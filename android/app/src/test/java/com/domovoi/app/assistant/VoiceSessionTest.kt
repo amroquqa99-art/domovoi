@@ -2,6 +2,7 @@ package com.domovoi.app.assistant
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -89,8 +90,12 @@ class VoiceSessionTest {
         },
         clock = clock.read,
     ).also { s ->
-        scope.launch { s.problems.collect { problems += it } }
-        Thread.sleep(30)   // the collector is listening before the first tap
+        // Subscribed before this returns: [VoiceSession.problems] keeps no
+        // replay, so a problem said before the collector had started was
+        // lost. A 30 ms sleep stood in for that, and on a loaded runner the
+        // collector sometimes started later (problems.single() on an empty
+        // list, the full suite 2026-11-29).
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { s.problems.collect { problems += it } }
     }
 
     private fun until(what: String, timeoutMs: Long = 20_000, ok: () -> Boolean) {
@@ -294,6 +299,51 @@ class VoiceSessionTest {
         // The whole reply was written before the voice started: one go.
         assertEquals(listOf("Typed question's answer. Second part."), out.spoken.toList())
         assertTrue(asked.isEmpty())
+    }
+
+    /**
+     * core-0097, FoldCheckVoiceTest's flake: a turn says Idle a moment before
+     * its coroutine has finished, and a tap in that moment (the mic button
+     * pressed the instant the last turn ended; the test's second talk()) was
+     * dropped without a word, because start() saw the old job still active.
+     * Here the tap comes exactly then: from a collector that runs inside the
+     * turn's own `phase = Idle`, while its job is still active.
+     */
+    @Test fun aTapTheMomentATurnSaysIdleStartsTheNextTurn() {
+        val s = session()
+        val idles = java.util.concurrent.atomic.AtomicInteger(0)
+        scope.launch(Dispatchers.Unconfined) {
+            var wasBusy = false
+            s.phase.collect { p ->
+                if (p != VoicePhase.Idle) wasBusy = true
+                else if (wasBusy) {
+                    wasBusy = false
+                    if (idles.incrementAndGet() == 1) s.tap()
+                }
+            }
+        }
+        Thread.sleep(20)
+        s.tap()
+        until("two turns asked") { asked.size == 2 }
+        until("idle after the second") { idles.get() == 2 && s.phase.value == VoicePhase.Idle }
+        assertTrue("no problem said: $problems", problems.isEmpty())
+    }
+
+    /** The same for a typed reply read aloud: a tap as it ends starts a turn. */
+    @Test fun aTapTheMomentAReadAloudReplyEndsStartsATurn() {
+        val s = session()
+        val tapped = java.util.concurrent.atomic.AtomicBoolean(false)
+        scope.launch(Dispatchers.Unconfined) {
+            var wasBusy = false
+            s.phase.collect { p ->
+                if (p != VoicePhase.Idle) wasBusy = true
+                else if (wasBusy && tapped.compareAndSet(false, true)) s.tap()
+            }
+        }
+        Thread.sleep(20)
+        s.answerAloud { onDelta -> onDelta("Typed question's answer.") }
+        until("the spoken turn asked") { asked.size == 1 }
+        until("idle") { s.phase.value == VoicePhase.Idle }
     }
 }
 

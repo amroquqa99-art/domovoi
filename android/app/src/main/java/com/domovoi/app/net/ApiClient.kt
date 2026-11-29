@@ -340,8 +340,11 @@ class ApiClient(
         onlyTo: String? = null,
     ): String =
         withContext(Dispatchers.IO) {
-            if (baseUrl.isBlank()) throw IOException("no server configured")
-            if (onlyTo != null && onlyTo.trim().trimEnd('/') != baseUrl.trim().trimEnd('/')) {
+            // The base is read ONCE: the check below and the URL built from
+            // it name the same server even if the app moves meanwhile.
+            val base = baseUrl
+            if (base.isBlank()) throw IOException("no server configured")
+            if (onlyTo != null && onlyTo.trim().trimEnd('/') != base.trim().trimEnd('/')) {
                 throw ServerChangedException()
             }
             // A credential a caller set goes only to the server's own paths:
@@ -351,7 +354,7 @@ class ApiClient(
                 throw IOException("an admin call goes only to this server's own paths")
             }
             val req = Request.Builder()
-                .url(absolute(path))
+                .url(if (path.startsWith("http://") || path.startsWith("https://")) path else base + path)
                 // Makes every call a preflighted one: a multipart or body-less
                 // POST would otherwise be a CORS simple request the server
                 // can't refuse before the side effect lands (WEB-6). The
@@ -380,6 +383,11 @@ class ApiClient(
         (body ?: JsonObject(emptyMap())).toString().toRequestBody("application/json".toMediaType())
 
     suspend fun get(path: String): JsonElement = parse(raw("GET", path))
+
+    /** A GET sent only to [onlyTo] ([raw]): what a cast or listening along
+     *  reads belongs to the server it began on. (An overload, not a default:
+     *  the plain read stays the one `get` the read-only screens' checks see.) */
+    suspend fun get(path: String, onlyTo: String?): JsonElement = parse(raw("GET", path, onlyTo = onlyTo))
 
     /**
      * A GET whose answer says nothing about pairing: a background read that
