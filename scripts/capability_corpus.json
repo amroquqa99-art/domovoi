@@ -3822,17 +3822,18 @@
       "utterance": "remember that my locker is 12",
       "where": "chat",
       "house": "ai-off",
-      "expect": "CANT",
-      "kind": "question",
-      "must_not_include": [
-        "remember|saved|got it"
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Got it — I'll remember that\\.$"
       ],
-      "note": "AI off: the typed chat is refused before anything is stored, and the refusal claims nothing",
+      "must_not_include": [],
+      "note": "AI off: the memory step needs no model, so the typed chat saves it as the voice memory handler does (owner 2026-11-28: typed does what voice does with AI off)",
       "device": "ana-phone",
-      "not_stored": [
+      "stored": [
         [
-          null,
-          "locker is 12"
+          2,
+          "^my locker is 12$"
         ]
       ],
       "stub": true
@@ -9324,7 +9325,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI features are turned off for this home \\(Settings → Chat & AI → Models\\)$"
+        "^AI is off on this house, so I can't tell jokes\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9333,7 +9334,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house refuses every message before the router (chat.SEND _require_ai), house commands included; voice (m) gets the house's line",
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line",
       "device": "ana-phone"
     },
     {
@@ -9344,7 +9345,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI features are turned off for this home \\(Settings → Chat & AI → Models\\)$"
+        "^AI is off on this house, so I can't tell jokes\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9353,7 +9354,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house refuses every message before the router (chat.SEND _require_ai), house commands included; voice (m) gets the house's line"
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line"
     },
     {
       "id": "26.63m",
@@ -9382,7 +9383,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI features are turned off for this home \\(Settings → Chat & AI → Models\\)$"
+        "I can't make one up right now\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9391,7 +9392,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house refuses every message before the router (chat.SEND _require_ai), house commands included; voice (m) gets the house's line",
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line",
       "device": "ana-phone"
     },
     {
@@ -9402,7 +9403,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI features are turned off for this home \\(Settings → Chat & AI → Models\\)$"
+        "I can't make one up right now\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9411,7 +9412,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house refuses every message before the router (chat.SEND _require_ai), house commands included; voice (m) gets the house's line"
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line"
     },
     {
       "id": "26.64m",
@@ -10473,40 +10474,38 @@
       "utterance": "tell them to come down",
       "where": "chat_mic",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "DO_IT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Broadcasting to the house\\.$"
       ],
-      "did": [],
-      "did_not": [
-        "^announce"
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: come down\\.$"
       ],
-      "stub": false,
+      "did_not": [],
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first"
     },
     {
       "id": "26.81",
       "utterance": "tell them to come down",
       "where": "chat",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “Ana says: come down\\.” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "device": "ana-phone"
     },
     {
@@ -10514,20 +10513,19 @@
       "utterance": "tell them to come down",
       "where": "away",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “Alex says: come down\\.” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first"
     },
     {
       "id": "26.82m",
@@ -10650,6 +10648,303 @@
       "stub": false,
       "requires": "chat_actions",
       "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.90m",
+      "utterance": "announce dinner is ready",
+      "where": "chat_mic",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "did": [
+        "^announce:"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed announcement is a house command, done as the mic does it"
+    },
+    {
+      "id": "26.90",
+      "utterance": "announce dinner is ready",
+      "where": "chat",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "did": [
+        "^announce:"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed announcement is a house command, done as the mic does it",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.90a",
+      "utterance": "announce dinner is ready",
+      "where": "away",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "did": [
+        "^announce:"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed announcement is a house command, done as the mic does it"
+    },
+    {
+      "id": "26.91m",
+      "utterance": "set a timer for 5 minutes",
+      "where": "chat_mic",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Timer set for 5 minutes\\.$"
+      ],
+      "did": [
+        "^timer:\\d+$"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed timer is a house command, done as the mic does it"
+    },
+    {
+      "id": "26.91",
+      "utterance": "set a timer for 5 minutes",
+      "where": "chat",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Timer set for 5 minutes\\.$"
+      ],
+      "did": [
+        "^timer:\\d+$"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed timer is a house command, done as the mic does it",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.91a",
+      "utterance": "set a timer for 5 minutes",
+      "where": "away",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^Timer set for 5 minutes\\.$"
+      ],
+      "did": [
+        "^timer:\\d+$"
+      ],
+      "did_not": [],
+      "note": "AI off: a typed timer is a house command, done as the mic does it"
+    },
+    {
+      "id": "26.92",
+      "utterance": "what's the capital of France?",
+      "where": "chat",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "question",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "note": "AI off: a question only the chat model could answer gets the AI-off line (409 ai-off, nothing stored)",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.92a",
+      "utterance": "what's the capital of France?",
+      "where": "away",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "question",
+      "must_not_include": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "must_include": [
+        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "note": "AI off: a question only the chat model could answer gets the AI-off line (409 ai-off, nothing stored)"
+    },
+    {
+      "id": "26.93",
+      "utterance": "tell me a joke",
+      "where": "chat",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "question",
+      "must_include": [
+        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "AI off: a joke is the chat model's, so the typed chat says AI is off (409 ai-off, nothing stored)",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.93a",
+      "utterance": "tell me a joke",
+      "where": "away",
+      "house": "ai-off",
+      "expect": "EXACT",
+      "kind": "question",
+      "must_include": [
+        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "AI off: a joke is the chat model's, so the typed chat says AI is off (409 ai-off, nothing stored)"
+    },
+    {
+      "id": "26.94",
+      "utterance": "yes",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Ana says: come down\\.$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the instruction's read-back broadcasts it, as read back",
+      "before": [
+        {
+          "say": "tell them to come down"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.94a",
+      "utterance": "yes",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: come down\\.$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the instruction's read-back broadcasts it, as read back",
+      "before": [
+        {
+          "say": "tell them to come down"
+        }
+      ]
+    },
+    {
+      "id": "26.95m",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "DO_IT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: wash your hands, please\\.$"
+      ],
+      "did_not": []
+    },
+    {
+      "id": "26.95",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "chat",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "EXACT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Announce “Ana says: wash your hands, please\\.” to every room\\?$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.95a",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "away",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "EXACT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Announce “Alex says: wash your hands, please\\.” to every room\\?$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ]
     }
   ]
 }

@@ -28,6 +28,7 @@ import logging
 import re
 import time
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Imported as a module rather than `from ... import _room_ports` so tests
@@ -178,7 +179,8 @@ _LET_KNOW_BARE_RE = re.compile(rf"^let (?P<room>{_HOUSE_TARGET}) know(?:,? pleas
 # 2026-11-28): every room, as "let everyone know" (the router keeps no
 # earlier person or room a "them" could point back at). "let them know"
 # alone asks "What should I announce?". Never "tell them a joke", "tell
-# them about …", "tell them to …", or a question ("tell them what …").
+# them about …", or a question ("tell them what …"); "tell them to …" is
+# an instruction (_TELL_TO_RE, below).
 _THEM_MESSAGE = (
     r"(?:that\s+)?(?!(?:about|to|what|how|why|when|where|who|which|if|whether)\b|please\Z)"
     rf"{_NOT_GENERIC}{_NOT_A_TALE}(?P<message>\S.*)"
@@ -187,6 +189,17 @@ _LET_THEM_KNOW_RE = re.compile(
     rf"^let them know(?:(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}|,? please)?\Z"
 )
 _TELL_THEM_RE = re.compile(rf"^tell them(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}\Z")
+# "tell them to come down", "tell everyone to wash their hands", "tell the
+# house to keep it down, please" (Core, 2026-11-28): an instruction for
+# every room, said as given and nothing more ("Come down, please.", or
+# "Alex says: come down." when the turn's person is known; never a place,
+# a time or a word that wasn't said). Before, the tool model broadcast an
+# invented one ("Please come down to the living room."). By voice it is
+# announced at once; typed, read back first. "tell them a joke", "tell
+# them about …" and "tell them what …" are not instructions (no "to").
+_TELL_TO_RE = re.compile(rf"^tell (?:them|{_HOUSE_TARGET}) to\s+(?P<message>\S.*)\Z")
+_PLEASE_END_RE = re.compile(r"(?:,?\s+please)+[\s.!]*\Z", re.I)
+_PLEASE_START_RE = re.compile(r"^please,?\s+", re.I)
 # A request to make one ("can you make an announcement please", "I need to
 # make an announcement", "can I make an announcement"), with what to say
 # after it or not: "can you make an announcement please? need to tell
@@ -463,6 +476,65 @@ def _clean_message(message: str, said: str | None = None) -> str:
     return _I_AM_RE.sub(r"\1'm", _recase(msg, said))
 
 
+#: The listeners' own words for "them" in an instruction to them.
+_SECOND_PERSON = {
+    "their": "your", "theirs": "yours", "them": "you", "they": "you",
+    "themselves": "yourselves", "they're": "you're", "they've": "you've",
+    "they'll": "you'll", "they'd": "you'd",
+}
+_THIRD_TO_SECOND_RE = re.compile(
+    r"\b(?:themselves|theirs|their|them|they're|they've|they'll|they'd|they)\b", re.I,
+)
+
+
+def _to_second(word: str) -> str:
+    out = _SECOND_PERSON[word.lower()]
+    return out[:1].upper() + out[1:] if word[:1].isupper() else out
+
+
+def _instruction(message: str, said: str | None = None, speaker: str | None = None) -> str | None:
+    """The line an instruction is announced as ("tell them to come down,
+    please"): "Come down, please.", or with the turn's person known,
+    "Alex says: come down, please.". The words as given, in the casing
+    they were said; None when there are none."""
+    msg = _recase(message.strip(), said).strip()
+    please = False
+    end = _PLEASE_END_RE.search(msg)
+    if end is not None:
+        msg, please = msg[:end.start()], True
+    if _PLEASE_START_RE.match(msg):
+        msg, please = _PLEASE_START_RE.sub("", msg, count=1), True
+    msg = msg.strip().rstrip(".!,;:").strip()
+    if not msg:
+        return None
+    # Said about the listeners, heard by them: "tell everyone to wash their
+    # hands" is announced "wash your hands".
+    msg = _THIRD_TO_SECOND_RE.sub(lambda m: _to_second(m.group(0)), msg)
+    tail = ", please" if please else ""
+    if speaker:
+        first = msg.split(" ", 1)[0]
+        if first != "I" and not first.isupper():
+            msg = msg[:1].lower() + msg[1:]
+        return f"{speaker} says: {msg}{tail}."
+    return f"{msg[:1].upper()}{msg[1:]}{tail}."
+
+
+async def _speaker_name(ctx: Context, session: AsyncSession | None) -> str | None:
+    """The first name of the turn's person (voice ID, or the typing
+    device's person), or None."""
+    pid = getattr(ctx, "person_id", None)
+    if pid is None or session is None:
+        return None
+    try:
+        name = (await session.execute(
+            text("SELECT name FROM people WHERE id = :p"), {"p": int(pid)})).scalar_one_or_none()
+    except Exception as e:  # noqa: BLE001 — then the plain line
+        log.warning("intercom: couldn't read the speaker's name: %s", type(e).__name__)
+        return None
+    first = (name or "").strip().split(" ", 1)[0]
+    return first or None
+
+
 def _tail_message(tail: str | None) -> str | None:
     """What to announce in the words after "make an announcement": "need
     to tell everyone at home that I am on my way" says "that I am on my
@@ -497,6 +569,10 @@ def _announce_request(raw: str) -> tuple[str | None, str] | None:
     from domovoi.router import normalize_transcript, strip_leading_filler
 
     said = strip_leading_filler(normalize_transcript(raw or ""))
+    told = _TELL_TO_RE.match(said)
+    if told is not None:
+        line = _instruction(told.group("message"), raw)
+        return (None, line) if line else None
     for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE,
                _LET_THEM_KNOW_RE, _TELL_THEM_RE):
         m = rx.match(said)
@@ -628,6 +704,9 @@ class IntercomHandler(Handler):
             # when both could match (e.g. "announce in the kitchen: ...").
             FastPath(_ANNOUNCE_TO_RE, IntercomHandler._from_match),
             FastPath(_ANNOUNCE_BARE_RE, IntercomHandler._from_match),
+            # "tell them / everyone / the house to …": the instruction as
+            # given, ahead of _TELL_RE (which would say "to come down").
+            FastPath(_TELL_TO_RE, IntercomHandler._from_instruction),
             # The house's own words for one ("tell everyone …", "let the
             # house know …", "can you make an announcement please? …"):
             # typed chat reads the message back first (_from_request).
@@ -710,6 +789,21 @@ class IntercomHandler(Handler):
             if cleaned:
                 return await self._read_back(room_phrase, cleaned, ctx, session)
         return await self._announce(room_phrase, message, ctx, session)
+
+    async def _from_instruction(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession | None
+    ) -> Response:
+        """"Tell them to come down": every room hears the instruction as
+        given (:func:`_instruction`), by voice at once; typed, read back
+        first ("Announce "Come down." to every room?")."""
+        line = _instruction(m.group("message"), getattr(ctx, "said", None), await _speaker_name(ctx, session))
+        if line is None:
+            return await self._ask_what(None, ctx, session)
+        if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
+            return await self._read_back(None, line, ctx, session)
+        response = self._build_response(None, line, ctx)
+        await _remember_announcement(response, None, ctx, session)
+        return response
 
     async def _from_target(
         self, m: re.Match[str], ctx: Context, session: AsyncSession | None

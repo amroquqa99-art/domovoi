@@ -1,19 +1,21 @@
 """The household's AI switch in the dashboard (owner direction 2026-10-21).
 
 * ``GET /api/capabilities`` publishes ``features.ai`` (live, from .env like
-  the core) for the dashboard and the app, which hide Chat when it is
-  false; voice chat mode (``features.chat``) needs it too.
+  the core) for the dashboard and the app; voice chat mode
+  (``features.chat``) needs it too.
 * Settings → Chat & AI → Models: ``GET /api/models/ai`` says whether AI is on and what
   turning it on would download (the role models Ollama doesn't have, with
   their sizes); ``POST /api/models/ai`` saves the switch through the
   core's config path and, asked to, starts those downloads as ordinary
   pull jobs (progress on the page).
-* The chat refuses a send or a picture with 409 ai-off while it is off;
-  the threads already there stay readable.
-* The page half: the launchers drop Chat (the sidebar, the phone strip,
-  Home's grid), #chat says why, and the Models card says what turning AI
-  off does and what turning it on downloads — driven in the Node interact
-  harness (needs ``node``).
+* The chat refuses a model send or a picture with 409 ai-off while it is
+  off (a house command is still done: test_chat_ai_off.py); the threads
+  already there stay readable.
+* The page half: Chat stays on the launchers (the sidebar, the phone
+  strip, Home's grid) with AI off, since typed house commands still work
+  there (owner 2026-11-28; the page itself: test_web_chat_ai_off.py), and
+  the Models card says what turning AI off does and what turning it on
+  downloads — driven in the Node interact harness (needs ``node``).
 """
 
 from __future__ import annotations
@@ -189,7 +191,8 @@ def test_the_chat_refuses_a_send_with_ai_off(monkeypatch) -> None:
         with ai_features.override(False):
             r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "hello"})
             assert r.status_code == 409
-            assert r.json()["detail"] == ai_features.TURNED_OFF_REASON
+            # A model turn (a house command is still done: test_chat_ai_off).
+            assert r.json()["detail"] == chat_api.CHAT_AI_OFF_TEXT
             assert r.headers["X-Domovoi-Refusal"] == "ai-off"
             up = c.post("/api/chat/uploads", files={"file": ("a.png", b"x", "image/png")})
             assert up.status_code == 409
@@ -242,15 +245,6 @@ SCENARIOS: dict[str, dict] = {
     "unanswered": _sidebar(None),
     "off": _sidebar({"features": {"ai": False}}),
     "remembered_off": _sidebar(None, ls={"domovoi-ai-features": "off"}),
-    "chat_page_off": {
-        "files": [COMPONENTS, "web/static/chat_markdown.js", "web/static/chat_details.js",
-                  "web/static/chat.jsx"], "component": "ChatPage",
-        # This browser already knows AI is off; the server says so too.
-        "api": {"GET /api/capabilities": {"features": {"ai": False}}},
-        "setup": "const __LS = {'domovoi-ai-features': 'off'};\n" + _SANDBOX,
-        "script": ("h.render(); for (let i = 0; i < 4; i++) { await h.settle(); h.rerender(); }"
-                   " return { text: h.text().join(' '), links: h.findAll({ type: 'a' }).map((e) => e.props.href) };"),
-    },
     "models_card_off": {
         "files": [COMPONENTS, "web/static/models.jsx"], "component": "AiFeaturesCard",
         "props": {"ai": _AI_OFF, "internetOff": False},
@@ -333,16 +327,26 @@ SCENARIOS: dict[str, dict] = {
         "script": "h.render(); await h.settle(); return { text: h.text().join(' ') };",
     },
     # A send refused with 409 ai-off reads as a plain sentence.
+    # The server's sentence when it sends one, else the page's own; both
+    # marked aiOff (chat.jsx shows it as the reply).
     "chat_send_ai_off": {
         "files": [COMPONENTS, "web/static/chat_markdown.js", "web/static/chat_details.js", "web/static/chat.jsx"],
-        "component": "(() => { window.__send = chatSendStream; return ChatAiOff; })()",
+        "component": "(() => { window.__send = chatSendStream; return () => null; })()",
         "setup": ("const __LS = {};\n" + _SANDBOX
-                  + "apiFetchRaw = () => Promise.resolve({ status: 409, ok: false, statusText: 'Conflict',"
-                    " body: {}, headers: { get: (k) => (k === 'X-Domovoi-Refusal' ? 'ai-off' : null) } });\n"),
+                  + "window.__json = null;\n"
+                    "apiFetchRaw = () => Promise.resolve({ status: 409, ok: false, statusText: 'Conflict',"
+                    " body: {}, json: () => window.__json(),"
+                    " headers: { get: (k) => (k === 'X-Domovoi-Refusal' ? 'ai-off' : null) } });\n"),
         "script": """
           h.render();
-          try { await h.global('window').__send(1, { content: 'hi' }, () => {}); return { error: null }; }
-          catch (e) { return { error: String(e.message) }; }
+          const out = {};
+          for (const [name, json] of [['said', () => Promise.resolve({ detail: 'The AI is turned off.' })],
+                                      ['silent', () => Promise.reject(new Error('not JSON'))]]) {
+            h.global('window').__json = json;
+            try { await h.global('window').__send(1, { content: 'hi' }, () => {}); out[name] = null; }
+            catch (e) { out[name] = { error: String(e.message), aiOff: e.aiOff === true }; }
+          }
+          return out;
         """,
     },
 }
@@ -376,11 +380,12 @@ def test_chat_is_offered_unless_the_server_says_ai_is_off(driven, name) -> None:
 
 
 @pytest.mark.parametrize("name", ["off", "remembered_off"])
-def test_ai_off_takes_chat_off_every_launcher(driven, name) -> None:
+def test_ai_off_keeps_chat_on_every_launcher(driven, name) -> None:
+    """Typed house commands work with AI off (owner 2026-11-28): Chat
+    stays where it was, and the page says what it can do."""
     routes, strip = _routes(driven, name)
-    assert "chat" not in routes
-    # The default bar without it: home · music · videos.
-    assert strip == ["home", "music", "videos"]
+    assert "chat" in routes
+    assert (routes, strip) == _routes(driven, "on")
 
 
 def test_the_answer_is_remembered_for_the_next_first_paint(driven) -> None:
@@ -388,16 +393,10 @@ def test_the_answer_is_remembered_for_the_next_first_paint(driven) -> None:
     assert driven["on"]["stored"] == "on"
 
 
-def test_chat_by_its_address_says_why(driven) -> None:
-    out = driven["chat_page_off"]
-    assert "chat is off" in out["text"] and "Voice commands still work" in out["text"]
-    assert "#settings/models" in out["links"]
-
-
 def test_the_models_card_says_what_off_means_and_what_on_downloads(driven) -> None:
     out = driven["models_card_off"]
     assert "Off: nothing uses the AI models" in out["before"]
-    assert "Voice commands still work" in out["before"] and "Chat is hidden" in out["before"]
+    assert "Voice commands still work" in out["before"] and "Chat does house commands only" in out["before"]
     # The size first, then the download.
     assert "downloads about 6.4 GB" in out["asking"]
     assert "about 2.0 GB" in out["asking"] and "about 1.9 GB" in out["asking"]
@@ -456,4 +455,6 @@ def test_the_manual_marks_every_phrase_the_models_answer() -> None:
 
 
 def test_a_send_refused_for_ai_off_says_so_plainly(driven) -> None:
-    assert driven["chat_send_ai_off"]["error"] == "AI chat is turned off on your home server"
+    out = driven["chat_send_ai_off"]
+    assert out["said"] == {"error": "The AI is turned off.", "aiOff": True}
+    assert out["silent"] == {"error": "AI chat is turned off on your home server", "aiOff": True}
