@@ -10,7 +10,8 @@ When the core doesn't answer, the web's lines come back on their own with
 ``core: "unreachable"`` (``"unavailable"`` when it answered but refused or
 doesn't have the route), so the page can say why the core's are missing.
 
-An admin READ at this hop too (``require_admin_read``). The core's lines
+A security-tier read at this hop too (``require_admin_security_read``: an
+admin Bearer, ``403`` for the cookie alone, ``501`` before setup). The core's lines
 are scrubbed and cut once more here: a core that skipped its own scrub
 still can't put a credential on the page.
 
@@ -25,7 +26,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request
 
 from domovoi import recent_problems
-from domovoi.admin_auth import require_admin_read
+from domovoi.admin_auth import require_admin_security_read
 from domovoi.log_privacy import scrub
 from web.backend.domovoi_client import auth_forward_headers, get_admin
 
@@ -81,7 +82,7 @@ def as_text(lines: list[dict[str, str]]) -> str:
     )
 
 
-@router.get("/recent-problems", dependencies=[Depends(require_admin_read)])
+@router.get("/recent-problems", dependencies=[Depends(require_admin_security_read)])
 async def recent(request: Request,
                  limit: int | None = Query(None, ge=1, le=MAX_MERGED)) -> dict[str, Any]:
     """The house's recent warnings and errors, newest first, each tagged

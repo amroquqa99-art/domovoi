@@ -12,10 +12,12 @@ a way that would otherwise get reported as a bug.
   of the two logged it and the message, a **copy** button and a refresh.
   No more saving the logs from the tray and opening `core.log` to see what
   just went wrong. "Report a problem" gains *include recent problems* for
-  an admin, which adds the newest 50 to the summary. New admin-read routes
-  (API_REFERENCE.md): `GET /v1/admin/health/recent-problems` on the core
-  and `GET /api/health/recent-problems` on the web, which merges both and
-  says `core: "unreachable"` when the core doesn't answer.
+  a signed-in admin, which adds the newest 50 to the summary. New
+  security-tier reads (API_REFERENCE.md; an admin Bearer, `501` before
+  setup, `403` on the cookie alone): `GET /v1/admin/health/recent-problems`
+  on the core and `GET /api/health/recent-problems` on the web, which
+  merges both and says `core: "unreachable"` when the core doesn't answer.
+  Before the admin password is set the section isn't shown.
 - **What to know.** The lines live in memory only (200 per process, 500
   characters each): a restart empties them, and nothing new is written to
   disk. They are redacted the way the journal is (tokens, passwords and a

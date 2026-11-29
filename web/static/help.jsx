@@ -99,11 +99,15 @@ const HelpResult = ({ r }) => {
 const HelpReport = ({ onBack }) => {
   const [what, setWhat] = React.useState('');
   const [names, setNames] = React.useState(false);
-  // An admin's choice only (the server ignores it for anyone else): the
-  // lines Settings → System → Health → Recent problems shows.
+  // A signed-in admin's choice only (the server ignores it for anyone
+  // else, the cookie alone and an unclaimed box included): the lines
+  // Settings → System → Health → Recent problems shows.
   const [problems, setProblems] = React.useState(false);
   const admin = (() => {
-    try { return typeof healthViewer === 'function' && healthViewer().isAdmin; } catch { return false; }
+    try {
+      return typeof Auth !== 'undefined' && !!(Auth.isLoggedIn && Auth.isLoggedIn())
+        && !(Auth.status && Auth.status.setup_complete === false);
+    } catch { return false; }
   })();
   const [busy, setBusy] = React.useState(false);
   const [text, setText] = React.useState(null);

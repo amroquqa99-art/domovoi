@@ -24,7 +24,7 @@ from domovoi.help_desk.facts import LiveFacts
 from domovoi.log_privacy import MASK, said
 from domovoi.main import app as core_app
 from domovoi.recent_problems import LINE_MAX, ProblemBuffer
-from domovoi.tests.auth_testkit import bearer, install_fake_db, make_request
+from domovoi.tests.auth_testkit import COOKIE, bearer, install_fake_db, make_request
 from web.backend.api import recent_problems as web_problems
 from web.backend.main import app as web_app
 
@@ -190,22 +190,50 @@ def test_nothing_unredacted_gets_into_the_process_buffer() -> None:
 # ─── The core's route ─────────────────────────────────────────────────────
 
 
-def _core() -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=core_app, raise_app_exceptions=False), base_url="http://test")
+def _client(app) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test")
 
 
-def _web() -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=web_app, raise_app_exceptions=False), base_url="http://test")
+PATHS = [(core_app, "/v1/admin/health/recent-problems"), (web_app, "/api/health/recent-problems")]
+PATH_IDS = ["core", "web"]
+
+
+@pytest.fixture
+def no_core(monkeypatch):
+    async def down(path, timeout=10.0, headers=None):
+        return 0, None
+
+    monkeypatch.setattr(web_problems, "get_admin", down)
 
 
 @pytest.mark.asyncio
-async def test_the_core_route_is_an_admin_read(monkeypatch) -> None:
+@pytest.mark.parametrize(("app", "path"), PATHS, ids=PATH_IDS)
+async def test_both_routes_are_closed_before_setup(monkeypatch, no_core, app, path) -> None:
+    """No pre-setup grace: before an admin exists nobody on the network
+    reads the house's warning lines."""
+    install_fake_db(monkeypatch, admin=False)
+    async with _client(app) as c:
+        assert (await c.get(path)).status_code == 501
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("app", "path"), PATHS, ids=PATH_IDS)
+async def test_both_routes_take_only_the_admin_bearer(monkeypatch, no_core, app, path) -> None:
     install_fake_db(monkeypatch, admin=True, sessions={ADMIN}, device_token="device-token")
+    async with _client(app) as c:
+        assert (await c.get(path)).status_code == 401
+        assert (await c.get(path, headers={"X-Device-Token": "device-token"})).status_code == 401
+        c.cookies.set(COOKIE, ADMIN)
+        assert (await c.get(path)).status_code == 403          # the cookie alone renders, never reads this
+    async with _client(app) as c:
+        assert (await c.get(path, headers=bearer(ADMIN))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_the_core_route_answers_its_lines(monkeypatch) -> None:
+    install_fake_db(monkeypatch, admin=True, sessions={ADMIN})
     _real_logger("test_real_path.core").warning("core route check")
-    async with _core() as c:
-        assert (await c.get("/v1/admin/health/recent-problems")).status_code == 401
-        refused = await c.get("/v1/admin/health/recent-problems", headers={"X-Device-Token": "device-token"})
-        assert refused.status_code == 401
+    async with _client(core_app) as c:
         r = await c.get("/v1/admin/health/recent-problems", params={"limit": 1}, headers=bearer(ADMIN))
     assert r.status_code == 200
     body = r.json()
@@ -213,22 +241,7 @@ async def test_the_core_route_is_an_admin_read(monkeypatch) -> None:
     assert set(body["lines"][0]) == {"at", "level", "logger", "message"}
 
 
-@pytest.mark.asyncio
-async def test_the_web_route_is_an_admin_read(monkeypatch) -> None:
-    install_fake_db(monkeypatch, admin=True, sessions={ADMIN}, device_token="device-token")
-
-    async def no_core(path, timeout=10.0, headers=None):
-        return 0, None
-
-    monkeypatch.setattr(web_problems, "get_admin", no_core)
-    async with _web() as c:
-        assert (await c.get("/api/health/recent-problems")).status_code == 401
-        refused = await c.get("/api/health/recent-problems", headers={"X-Device-Token": "device-token"})
-        assert refused.status_code == 401
-        assert (await c.get("/api/health/recent-problems", headers=bearer(ADMIN))).status_code == 200
-
-
-def test_both_routes_wear_the_admin_read_gate() -> None:
+def test_both_routes_wear_the_security_read_gate() -> None:
     from domovoi.tests.route_walk import iter_route_contexts
 
     def gates(app, path):
@@ -243,10 +256,11 @@ def test_both_routes_wear_the_admin_read_gate() -> None:
                 return out
         raise AssertionError(path)
 
-    for app, path in ((core_app, "/v1/admin/health/recent-problems"), (web_app, "/api/health/recent-problems")):
+    for app, path in PATHS:
         calls = gates(app, path)
-        assert admin_auth.require_admin_read in calls
-        assert admin_auth.require_device_read not in calls
+        assert admin_auth.require_admin_security_read in calls
+        for weaker in (admin_auth.require_admin_read, admin_auth.require_device_read, admin_auth.require_device):
+            assert weaker not in calls
 
 
 # ─── The web's merge ──────────────────────────────────────────────────────
@@ -379,9 +393,28 @@ async def test_the_report_includes_the_lines_only_when_an_admin_ticks_it(
     async def is_admin(_request):
         return admin
 
+    # The report's other admin-only parts follow caller_is_admin; this box
+    # follows the security tier (a signed-in admin only, never before setup).
     monkeypatch.setattr(help_api, "caller_is_admin", is_admin)
+    monkeypatch.setattr(help_api, "request_is_proven_admin", is_admin)
     body = help_api.ReportBody(include_recent_problems=ticked)
     text = (await help_api.report(body, _Req()))["text"]
     assert (diagnostics.RECENT_PROBLEMS_HEADING in text) is included
     assert ("domovoi.mpd" in text) is included
     assert report_state == ([diagnostics.RECENT_PROBLEMS_MAX] if included else [])
+
+
+@pytest.mark.asyncio
+async def test_the_box_is_ignored_before_setup_and_for_the_cookie_alone(monkeypatch, report_state) -> None:
+    """Before setup (and on the cookie alone) caller_is_admin is True for
+    the report's other parts, but the box follows the security tier, as
+    GET /api/health/recent-problems does: no lines."""
+    install_fake_db(monkeypatch, admin=False)
+    body = help_api.ReportBody(include_recent_problems=True)
+    text = (await help_api.report(body, _Req()))["text"]
+    assert diagnostics.RECENT_PROBLEMS_HEADING not in text and report_state == []
+    install_fake_db(monkeypatch, admin=True, sessions={ADMIN})
+    text = (await help_api.report(body, make_request(cookies={COOKIE: ADMIN})))["text"]
+    assert diagnostics.RECENT_PROBLEMS_HEADING not in text and report_state == []
+    text = (await help_api.report(body, make_request(headers=bearer(ADMIN))))["text"]
+    assert diagnostics.RECENT_PROBLEMS_HEADING in text and report_state == [diagnostics.RECENT_PROBLEMS_MAX]

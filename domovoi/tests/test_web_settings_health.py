@@ -365,6 +365,20 @@ SCENARIOS: dict[str, dict] = {
         "api": {**API_GREEN, "GET /api/health/recent-problems": {"lines": [], "max": 200, "core": "ok"}},
         "script": _PROBLEMS,
     },
+    "problems_unclaimed": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: false }, subscribe: () => () => {},"
+                 " isLoggedIn: () => false, isPaired: () => false, headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
+    },
+    "problems_cookie_only": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: true, authenticated: true },"
+                 " subscribe: () => () => {}, isLoggedIn: () => false, isPaired: () => true,"
+                 " headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": {"__error": {"status": 403, "message": "403"}}},
+        "script": _PROBLEMS,
+    },
     "problems_household": {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
         "setup": "globalThis.Auth = { status: { setup_complete: true }, subscribe: () => () => {},"
@@ -613,6 +627,21 @@ def test_recent_problems_is_never_read_or_shown_for_a_household_member(driven) -
     o = driven["problems_household"]
     assert o["card"] is False
     assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_is_never_read_or_shown_before_setup(driven) -> None:
+    """A security-tier read (501 before setup): an unclaimed box, where
+    every other admin read is open, doesn't draw the panel at all."""
+    o = driven["problems_unclaimed"]
+    assert o["card"] is False
+    assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_on_the_cookie_alone_says_sign_in_again(driven) -> None:
+    o = driven["problems_cookie_only"]
+    assert o["card"] is True and o["rows"] == [] and o["buttons"] == ["refresh"]
+    assert "sign in again in this tab to read them" in o["text"]
+    assert "nothing to show" not in o["text"]
 
 
 def test_home_holds_no_rules_of_its_own() -> None:

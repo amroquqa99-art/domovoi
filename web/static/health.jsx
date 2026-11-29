@@ -801,7 +801,9 @@ const HealthLimitsCard = () => {
 
 /* Recent problems (admin only): the last warnings and errors the web and
  * the core logged, newest first (GET /api/health/recent-problems,
- * web/backend/api/recent_problems.py). In memory only, redacted like the
+ * web/backend/api/recent_problems.py). A security-tier read: the admin's
+ * sign-in in this tab (the cookie alone gets 403), never before setup, so
+ * the panel isn't drawn on an unclaimed box. In memory only, redacted like the
  * log file, forgotten on a restart. Copy writes them as plain text, one
  * line each, for a forum post or a bug report. */
 const healthProblemsText = (lines) => (lines || [])
@@ -839,7 +841,10 @@ const HealthRecentProblems = () => {
             </div>
           )}
           {r.data == null && r.error != null && !r.loading && (
-            <div className="health-mem-missing" data-problems-error="1">couldn’t read them</div>
+            <div className="health-mem-missing" data-problems-error={r.error.status || 1}>
+              {r.error.status === 401 || r.error.status === 403
+                ? 'sign in again in this tab to read them' : 'couldn’t read them'}
+            </div>
           )}
           {r.data != null && lines.length === 0 && (
             <div className="health-mem-facts" data-problems-empty="1">nothing to show</div>
@@ -1045,7 +1050,8 @@ const HealthPanel = ({ marks = [] }) => {
         );
       })}
       {admin && <HealthLimitsCard/>}
-      {admin && <HealthRecentProblems/>}
+      {/* Security tier (an admin's sign-in, 501 before setup): never before setup. */}
+      {admin && !viewer.unclaimed && <HealthRecentProblems/>}
       {m.toastNode}
     </div>
   );
