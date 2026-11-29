@@ -1500,8 +1500,11 @@ resp = await sdk.playback.play_url(room_id, play, title="Rain", source="mine")
 
 The core reads the file from disk and serves it to that room's player only,
 with byte ranges, under the same token rules as `kind="file"` above (6
-hours, renewed while the queue still plays it, ended by the room's next
-relay or a stop). `path` must resolve, links followed, to an existing file
+hours, renewed while the queue still plays it, ended by a stop or a
+remote relay in that room), with two differences made for queues: minting
+one doesn't end the room's other local files (queue a story's next part
+while the last one plays; a room holds up to 64), and a local URL can be
+opened first any time in its 6 hours, when its turn in the queue comes. `path` must resolve, links followed, to an existing file
 inside `sdk.data_dir`; anything else is a `ValueError`. Served types: ogg,
 opus, mp3, flac, wav, m4a and aac (anything else is answered 415). Nothing
 needs `update_library_all_rooms()`: the player never indexes the file.

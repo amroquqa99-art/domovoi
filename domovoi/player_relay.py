@@ -71,7 +71,13 @@ grant holds the absolute path of a file inside the plugin's data folder
 (``sdk.playback.relay_file`` checks that before minting) and the core
 reads the bytes from disk, with byte ranges, under every rule above but
 the remote fetch. So a plugin's media never has to live in the music
-library, where it would show up as music.
+library, where it would show up as music. Two rules differ, because a
+local file is a queue of things to play rather than one stream: minting
+one doesn't end the room's other grants (a story queues its next passage
+while the last one plays; at most :data:`MAX_LOCAL_PER_ROOM` per room,
+oldest ended first), and a local grant can be first opened any time in
+its 6 hours, since a queued entry is opened only when its turn comes (or
+just before, when the player reads ahead to play it without a gap).
 
 Stalls (M4, review 2026-11-23): the remote server has
 :data:`OPEN_DEADLINE_SEC` to answer with its headers and first bytes, or
@@ -192,8 +198,11 @@ _GRANTS: dict[str, _Grant] = {}
 
 # ─── Records: what a queued relay URL stands for (L20) ────────────────────
 
+#: The most live local grants one room holds (oldest end first).
+MAX_LOCAL_PER_ROOM = 64
+
 #: The most records kept for one room, and in all (oldest go first).
-MAX_RECORDS_PER_ROOM = 8
+MAX_RECORDS_PER_ROOM = 72
 MAX_RECORDS = 1024
 
 
@@ -376,7 +385,10 @@ def mint(room_id: str, url: str, route: Any, *, kind: str = "file") -> str:
         parts = urlsplit(str(url or ""))
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("relay URL must be an http(s) URL with a host")
-    revoke_room(room_id)
+    if kind == LOCAL:
+        _make_room_for_local(room_id)
+    else:
+        revoke_room(room_id)
     now = _clock()
     _prune(now)
     token = secrets.token_urlsafe(32)
@@ -385,11 +397,24 @@ def mint(room_id: str, url: str, route: Any, *, kind: str = "file") -> str:
     return route.url(_PREFIX + token)
 
 
+def _make_room_for_local(room_id: str) -> None:
+    """Before a local mint: end the room's remote grant (the room is
+    playing something else now) and its oldest local ones past the cap."""
+    mine = [t for t, g in _GRANTS.items() if g.room_id == room_id]
+    for token in mine:
+        if _GRANTS[token].kind != LOCAL:
+            _end(token)
+    local = [t for t in mine if t in _GRANTS]
+    for token in local[: max(0, len(local) - MAX_LOCAL_PER_ROOM + 1)]:
+        _end(token)
+
+
 def _grant(token: str, room_id: str, url: str, kind: str, route: Any, now: float) -> _Grant:
+    ttl = FILE_TTL_SEC if kind in ("file", LOCAL) else MAX_DURATION_SEC
     grant = _Grant(
         room_id=room_id, url=url, kind=kind, route=route,
-        open_by=now + OPEN_WITHIN_SEC,
-        expires_at=now + (FILE_TTL_SEC if kind == "file" else MAX_DURATION_SEC),
+        open_by=now + (ttl if kind == LOCAL else OPEN_WITHIN_SEC),
+        expires_at=now + ttl,
     )
     _GRANTS[token] = grant
     return grant
@@ -444,7 +469,10 @@ async def _renew(token: str, caller: str | None) -> _Grant | None:
         return None
     if not await _plays_entry(rec.room_id, token):
         return None
-    revoke_room(rec.room_id)
+    if rec.kind == LOCAL:
+        _make_room_for_local(rec.room_id)
+    else:
+        revoke_room(rec.room_id)
     now = _clock()
     _prune(now)
     _grant(token, rec.room_id, rec.url, rec.kind, route, now)

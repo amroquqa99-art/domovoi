@@ -212,3 +212,49 @@ async def test_a_queued_local_entry_is_reminted_without_an_outbound_check(monkey
     monkeypatch.setattr(net_safety, "avet_outbound_url", no_fetch)
     url = await relay_queue._mint("den", str(sound), player_relay.LOCAL, ROUTE)
     assert url is not None and player_relay.target_for(url) == str(sound)
+
+
+# ─── A queue of local files in one room ─────────────────────────────────
+
+
+async def test_queued_local_files_share_the_room(app, tmp_path, sound) -> None:
+    """A story queues its next passage while the last one plays: minting
+    the second must not end the first."""
+    second = tmp_path / "data" / "sounds" / "two.ogg"
+    second.write_bytes(DATA)
+    first_url, second_url = _local(sound), _local(second)
+    assert (await _get(app, first_url)).status_code == 200
+    assert (await _get(app, second_url)).status_code == 200
+
+
+async def test_a_queued_local_file_opens_when_its_turn_comes(app, monkeypatch, sound) -> None:
+    """No 30-second window: the player reaches a queued entry minutes
+    later (or reads it ahead for a gapless start)."""
+    now = [1000.0]
+    monkeypatch.setattr(player_relay, "_clock", lambda: now[0])
+    url = _local(sound)
+    now[0] += 20 * 60
+    assert (await _get(app, url)).status_code == 200
+    now[0] += player_relay.FILE_TTL_SEC
+    assert (await _get(app, url)).status_code == 404
+
+
+async def test_a_remote_relay_ends_the_rooms_local_files(app, sound) -> None:
+    url = _local(sound)
+    player_relay.mint("kitchen", "http://files.example/song.flac", ROUTE, kind="file")
+    assert (await _get(app, url)).status_code == 404
+
+
+async def test_a_local_mint_ends_the_rooms_remote_relay(app, sound) -> None:
+    remote = player_relay.mint("kitchen", "http://files.example/song.flac", ROUTE, kind="file")
+    _local(sound)
+    assert player_relay.token_of(remote) not in player_relay._GRANTS
+
+
+def test_a_room_holds_a_bounded_number_of_local_files(sound) -> None:
+    urls = [_local(sound) for _ in range(player_relay.MAX_LOCAL_PER_ROOM + 5)]
+    live = [u for u in urls if player_relay.token_of(u) in player_relay._GRANTS]
+    assert len(live) == player_relay.MAX_LOCAL_PER_ROOM
+    assert live == urls[-player_relay.MAX_LOCAL_PER_ROOM:]           # the oldest went
+    other = _local(sound, room="den")
+    assert player_relay.token_of(other) in player_relay._GRANTS      # per room
