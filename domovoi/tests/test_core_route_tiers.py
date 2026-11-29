@@ -160,6 +160,9 @@ SECURITY_READ_TIER = [
 ADMIN_READ_TIER = [
     ("GET", "/v1/admin/satellite/{room_id}/logs"),
     ("GET", "/v1/admin/satellite/{room_id}/mic_dsp"),
+    # Recent problems (Settings → System → Health): the core's last warnings
+    # and errors, redacted, but still naming rooms and what failed.
+    ("GET", "/v1/admin/health/recent-problems"),
 ]
 
 # The groups list (V060) is a household read: the cookie may render it.

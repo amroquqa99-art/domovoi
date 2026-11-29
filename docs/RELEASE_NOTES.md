@@ -4,6 +4,25 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — Recent problems on Health
+
+- **What changed.** Settings → System → Health has a **Recent problems**
+  section for admins: the last warnings and errors the core and the
+  dashboard logged since they started, newest first, with the time, which
+  of the two logged it and the message, a **copy** button and a refresh.
+  No more saving the logs from the tray and opening `core.log` to see what
+  just went wrong. "Report a problem" gains *include recent problems* for
+  an admin, which adds the newest 50 to the summary. New admin-read routes
+  (API_REFERENCE.md): `GET /v1/admin/health/recent-problems` on the core
+  and `GET /api/health/recent-problems` on the web, which merges both and
+  says `core: "unreachable"` when the core doesn't answer.
+- **What to know.** The lines live in memory only (200 per process, 500
+  characters each): a restart empties them, and nothing new is written to
+  disk. They are redacted the way the journal is (tokens, passwords and a
+  Bearer blanked; what people said shown as a word count unless the server
+  logs at DEBUG), but they still name rooms, plugins and what failed, so
+  read a copy before you post it.
+
 ## 1.5.0 (unreleased) — "Still looking…" during a slow search (SDK 1.20)
 
 - **What changed.** Plugin SDK **1.20.0** adds `sdk.speech.interim(ctx,

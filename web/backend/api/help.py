@@ -15,7 +15,10 @@
   admin is here only for one.
 * ``POST /api/help/report`` — household tier: "Report a problem", the
   redacted summary the person reviews, then copies or saves. Nothing is
-  sent anywhere and nothing is kept.
+  sent anywhere and nothing is kept. An admin may tick "include recent
+  problems" (``include_recent_problems``): the newest of the lines
+  Settings → System → Health → Recent problems shows are added, already
+  redacted; for anyone else the box is ignored.
 * ``GET /api/help/deliveries`` — household READ: results sent by voice
   to a person's phones (V035), for the app's catch-up read. Since 1.5.0
   only a voice photo search sends ("Photos: …"); voice help answers aloud
@@ -319,6 +322,10 @@ async def checks(request: Request) -> dict[str, Any]:
 class ReportBody(BaseModel):
     what_happened: str = Field("", max_length=4000)
     include_room_names: bool = False
+    #: An admin's choice: add the recent warnings and errors (the web's and
+    #: the core's, web/backend/api/recent_problems.py). Ignored for anyone
+    #: else: they can't read those lines on Health either.
+    include_recent_problems: bool = False
 
 
 @router.post("/report", dependencies=DEVICE)
@@ -331,11 +338,17 @@ async def report(body: ReportBody, request: Request) -> dict[str, Any]:
     admin = await caller_is_admin(request)
     status = (state.last_update or {}).get("status") if admin else None
     facts_ = await gather_facts(rooms, plugins)
+    problems = None
+    if body.include_recent_problems and admin:
+        from web.backend.api import recent_problems
+
+        problems = (await recent_problems.merged(request, limit=diagnostics.RECENT_PROBLEMS_MAX))["lines"]
     with known_values(await known_for(rooms)):
         found = troubleshoot.findings(state, admin=admin)
         text_ = diagnostics.build(
             facts_, found, what_happened=body.what_happened,
             include_room_names=body.include_room_names, last_update_status=status,
+            recent_problems=problems,
         )
     return {"text": text_, "filename": "domovoi-problem-report.md"}
 

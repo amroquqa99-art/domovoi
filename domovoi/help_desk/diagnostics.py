@@ -41,6 +41,11 @@ NOTE = (
     "anything else you'd rather keep private."
 )
 WHAT_MAX = 2000
+#: The most "Recent problems" lines a report carries (the newest): enough to
+#: show what went wrong, short enough to post (a forum post has a limit).
+RECENT_PROBLEMS_MAX = 50
+RECENT_PROBLEMS_HEADING = "### Recent problems"
+_FENCE = "~~~"
 
 
 def host_kind() -> str:
@@ -75,7 +80,13 @@ def build(
     last_update_status: str | None = None,
     now: datetime | None = None,
     host: str | None = None,
+    recent_problems: list[dict[str, str]] | None = None,
 ) -> str:
+    """The report's text. ``recent_problems``: the lines Settings → System
+    → Health → Recent problems shows (already scrubbed by
+    :mod:`domovoi.log_privacy`), newest first, added only when an admin
+    ticked the box (``web/backend/api/help.py``); None leaves the section
+    out. They go through the same last pass as every other line."""
     rooms = list(facts.rooms)
     names = {r.name: (r.name if include_room_names else f"room {i}") for i, r in enumerate(rooms, 1)}
 
@@ -122,6 +133,18 @@ def build(
     lines += ["", "### What happened", ""]
     said = redact(what_happened, limit=WHAT_MAX).strip()
     lines.append(rename(said) if said else "_(not filled in)_")
+    if recent_problems is not None:
+        lines += ["", RECENT_PROBLEMS_HEADING, ""]
+        shown = recent_problems[:RECENT_PROBLEMS_MAX]
+        if shown:
+            lines.append(_FENCE)
+            for p in shown:
+                one = (f"{p.get('at', '')} {p.get('process', '')} {p.get('level', '')} "
+                       f"{p.get('logger', '')}: {p.get('message', '')}")
+                lines.append(rename(" ".join(one.replace(_FENCE, "~ ~ ~").split())))
+            lines.append(_FENCE)
+        else:
+            lines.append("- nothing: no warnings or errors since Domovoi last started")
     text = "\n".join(lines)
     # The whole text once more, line by line, so nothing slips through a
     # field that was not redacted on its own (a plugin's name, a status).

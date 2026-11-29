@@ -99,6 +99,12 @@ const HelpResult = ({ r }) => {
 const HelpReport = ({ onBack }) => {
   const [what, setWhat] = React.useState('');
   const [names, setNames] = React.useState(false);
+  // An admin's choice only (the server ignores it for anyone else): the
+  // lines Settings → System → Health → Recent problems shows.
+  const [problems, setProblems] = React.useState(false);
+  const admin = (() => {
+    try { return typeof healthViewer === 'function' && healthViewer().isAdmin; } catch { return false; }
+  })();
   const [busy, setBusy] = React.useState(false);
   const [text, setText] = React.useState(null);
   const [err, setErr] = React.useState(null);
@@ -106,7 +112,9 @@ const HelpReport = ({ onBack }) => {
   const build = async () => {
     setBusy(true); setErr(null);
     try {
-      const r = await apiPost('/api/help/report', { what_happened: what, include_room_names: names });
+      const r = await apiPost('/api/help/report', {
+        what_happened: what, include_room_names: names, include_recent_problems: admin && problems,
+      });
       setText(r.text);
     } catch (e) {
       setErr(mutationErrorText(e, 'Building the summary', { kept: true }));
@@ -151,6 +159,12 @@ const HelpReport = ({ onBack }) => {
             <input type="checkbox" checked={names} onChange={(e) => setNames(e.target.checked)}/>
             include room names (otherwise they read room 1, room 2…)
           </label>
+          {admin && (
+            <label className="help-check" data-report-option="recent-problems">
+              <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)}/>
+              include recent problems (the newest warnings and errors from Health, redacted · read them before you post)
+            </label>
+          )}
           {err && <div className="help-error">{err}</div>}
           <div className="help-actions">
             <Button onClick={onBack}>back</Button>

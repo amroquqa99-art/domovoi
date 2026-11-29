@@ -451,6 +451,10 @@ SPEECH_READS: list[tuple[str, str]] = [
 SPEECH_READS_ADMIN: list[tuple[str, str]] = [
     ("core", "/v1/admin/satellite/{room_id}/logs"),
     ("web", "/api/satellites/{room_id}/logs"),
+    # Recent problems (Settings → System → Health): the last warnings and
+    # errors either process logged, an admin read at both hops.
+    ("core", "/v1/admin/health/recent-problems"),
+    ("web", "/api/health/recent-problems"),
 ]
 
 # Speech gated at the SECURITY tier: the opt-in command recordings (owner

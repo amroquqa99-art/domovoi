@@ -799,6 +799,72 @@ const HealthLimitsCard = () => {
   );
 };
 
+/* Recent problems (admin only): the last warnings and errors the web and
+ * the core logged, newest first (GET /api/health/recent-problems,
+ * web/backend/api/recent_problems.py). In memory only, redacted like the
+ * log file, forgotten on a restart. Copy writes them as plain text, one
+ * line each, for a forum post or a bug report. */
+const healthProblemsText = (lines) => (lines || [])
+  .map((l) => `${l.at} ${l.process} ${l.level} ${l.logger}: ${l.message}`).join('\n');
+
+const HEALTH_PROBLEM_LEVEL = { WARNING: 'warning', ERROR: 'error', CRITICAL: 'critical' };
+
+const HealthRecentProblems = () => {
+  const r = useApiObject('/api/health/recent-problems', HEALTH_QUIET);
+  const [copied, setCopied] = React.useState(null);
+  const lines = (r.data && Array.isArray(r.data.lines)) ? r.data.lines : [];
+  const copy = async () => {
+    const ok = await copyToClipboard(healthProblemsText(lines));
+    setCopied(ok ? 'copied' : 'copy failed · select the lines and copy them');
+  };
+  const refresh = () => { setCopied(null); r.refresh(); };
+  const coreMissing = r.data && r.data.core && r.data.core !== 'ok';
+  return (
+    <div data-settings-mark="problems" data-health-recent="card">
+      <Card title="Recent problems" sub="warnings and errors since Domovoi last started · newest first">
+        <div className="health-problems" data-health-problems={lines.length}>
+          <div className="health-problems-actions">
+            <Button type="button" icon="refresh-cw" onClick={refresh} disabled={r.loading}
+                    data-problems-action="refresh">refresh</Button>
+            {lines.length > 0 && (
+              <Button type="button" icon="copy" onClick={copy} data-problems-action="copy">copy</Button>
+            )}
+            {copied && <span className="health-mem-facts" role="status">{copied}</span>}
+          </div>
+          {coreMissing && (
+            <div className="health-mem-missing" data-problems-core={r.data.core}>
+              {r.data.core === 'unreachable'
+                ? 'the core isn’t answering · only the dashboard’s own lines are here'
+                : 'the core didn’t share its lines · only the dashboard’s own are here'}
+            </div>
+          )}
+          {r.data == null && r.error != null && !r.loading && (
+            <div className="health-mem-missing" data-problems-error="1">couldn’t read them</div>
+          )}
+          {r.data != null && lines.length === 0 && (
+            <div className="health-mem-facts" data-problems-empty="1">nothing to show</div>
+          )}
+          {lines.length > 0 && (
+            <ul className="health-problems-list">
+              {lines.map((l, i) => (
+                <li key={`${l.at}-${l.process}-${i}`} className="health-problem" data-level={l.level}
+                    data-process={l.process}>
+                  <span className="health-problem-meta mono">
+                    <span title={l.at}>{relTime(l.at)}</span>
+                    {' · '}{l.process}
+                    {' · '}{HEALTH_PROBLEM_LEVEL[l.level] || String(l.level || '').toLowerCase()}
+                  </span>
+                  <span className="health-problem-msg mono">{l.logger}: {l.message}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+};
+
 const HealthRow = ({ c }) => {
   const problem = c.tone === 'err' || c.tone === 'warn';
   const [open, setOpen] = React.useState(false);
@@ -979,6 +1045,7 @@ const HealthPanel = ({ marks = [] }) => {
         );
       })}
       {admin && <HealthLimitsCard/>}
+      {admin && <HealthRecentProblems/>}
       {m.toastNode}
     </div>
   );
@@ -990,4 +1057,4 @@ window.DomovoiSettingsSections = window.DomovoiSettingsSections || {};
 window.DomovoiSettingsSections.health = { Panel: HealthPanel };
 
 Object.assign(window, { healthChecks, healthProblems, healthAudience, healthViewer, healthSize, healthTrimWords,
-  healthLimitsWords, HealthPanel });
+  healthLimitsWords, healthProblemsText, HealthRecentProblems, HealthPanel });
