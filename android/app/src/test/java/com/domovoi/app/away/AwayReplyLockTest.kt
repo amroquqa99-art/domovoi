@@ -229,6 +229,37 @@ class AwayReplyLockTest {
         }
     }
 
+    @Test fun aGraceStopQueuedBehindASlowStartLeavesAChatThatCameBack() = runBlocking {
+        // Seen on the emulator over real Tor: the chat went to the background
+        // during a slow Tor start, its grace stop queued behind that start,
+        // the chat came back, and the old stop then ended the new connection.
+        FakeHouse { c -> while (c.next(3_000) != null) Unit }.use { house ->
+            val stops = AtomicInteger()
+            val t = object : AwayTransport {
+                private val lock = Any()
+                override suspend fun open(e: AwayEnrolment): AwayStream = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    synchronized(lock) { Thread.sleep(800); house.stream() } // a slow start
+                }
+                override fun stop() = synchronized(lock) { stops.incrementAndGet(); Unit }
+                override fun stopIf(stillWanted: () -> Boolean) = synchronized(lock) { if (stillWanted()) stops.incrementAndGet(); Unit }
+            }
+            val s = AwaySession(t, { enrolment(house) }, "1.5.0", scope, graceMs = 100)
+            s.acquire()
+            val first = async(Dispatchers.IO) { s.connection() }
+            delay(50)
+            s.release() // to the background while Tor is starting
+            delay(300) // the grace is over: its stop waits behind the start
+            s.acquire() // back again before the start is done
+            val conn = withTimeout(10_000) { first.await() }
+            delay(600)
+            assertEquals("the old stop ended the Tor the chat came back to", 0, stops.get())
+            assertTrue(conn.isOpen)
+            assertTrue(s.connection() === conn)
+            s.stopNow().join()
+            assertEquals(1, stops.get())
+        }
+    }
+
     @Test fun aPictureCutOffPartWayClosesTheConnection() = runBlocking {
         val kinds = LinkedBlockingQueue<Int>()
         FakeHouse { c ->

@@ -153,6 +153,16 @@ class ArtiTransport(context: Context) : AwayTransport {
         }
     }
 
+    /** Asked under [lock], after any start in progress has finished: a
+     *  chat that came back meanwhile keeps the Tor it is using. */
+    override fun stopIf(stillWanted: () -> Boolean) {
+        synchronized(lock) {
+            if (!stillWanted()) return
+            stopNative()
+            runCatching { auth.deleteRecursively() }
+        }
+    }
+
     /** One end of the library's socket pair as a stream. Closing shuts the
      *  socket down first, so a read blocked on it returns at once. */
     private class FdStream(private val pfd: ParcelFileDescriptor) : AwayStream {

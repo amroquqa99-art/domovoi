@@ -18,6 +18,12 @@ interface AwayTransport {
 
     /** Stop everything this transport started (Tor), now. */
     fun stop()
+
+    /** [stop], unless [stillWanted] says no once nothing else (a start in
+     *  progress) is in the way: asked then, not when the stop was queued. */
+    fun stopIf(stillWanted: () -> Boolean) {
+        if (stillWanted()) stop()
+    }
 }
 
 /** Tor couldn't use the onion: [code] 0xF0 its descriptor wasn't found,

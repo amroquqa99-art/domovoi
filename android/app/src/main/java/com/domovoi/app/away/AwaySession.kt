@@ -117,7 +117,7 @@ class AwaySession(
             stopJob?.cancel()
             stopJob = scope.launch {
                 delay(graceMs)
-                stopNow()
+                stopNow(unlessInUse = true)
             }
         }
     }
@@ -128,7 +128,15 @@ class AwaySession(
      *  unpair, room mode, or shortly after the chat closed). Returns at once:
      *  the closing and Tor's stop (which can take seconds) run on
      *  Dispatchers.IO, and the next [connection] waits for them. */
-    fun stopNow(): Job {
+    fun stopNow(): Job = stopNow(unlessInUse = false)
+
+    /**
+     * [unlessInUse]: the grace period's stop. It can wait a while for a Tor
+     * start still in progress (ArtiTransport runs them one at a time); if
+     * the chat came back meanwhile, Tor is wanted again, so it stays (B3:
+     * an old stop must never end the Tor a new visit is using).
+     */
+    private fun stopNow(unlessInUse: Boolean): Job {
         val conn: AwayConnection?
         synchronized(this) {
             stopJob?.cancel()
@@ -142,7 +150,7 @@ class AwaySession(
         val job = scope.launch(Dispatchers.IO + NonCancellable) {
             previous?.join()
             runCatching { conn?.close() }
-            runCatching { transport.stop() }
+            runCatching { if (unlessInUse) transport.stopIf { !inUse } else transport.stop() }
         }
         stopping = job
         return job
