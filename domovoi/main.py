@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -2110,15 +2111,18 @@ def _file_under(root: Path, path: str) -> Path | None:
     checked as text first, so nothing outside ``root`` is looked up on disk:
     an absolute path, a drive, a backslash, a NUL or a ``..`` part is
     refused before any file is touched. Shared by the file channels below
-    (sounds, satellite code, wake models)."""
+    (sounds, satellite code, wake models). Each route repeats the realpath
+    and prefix check where it opens the file, and touches only the path
+    that check passed."""
     if not path or "\x00" in path or "\\" in path or ":" in path:
         return None
     if path.startswith("/") or ".." in path.split("/"):
         return None
-    target = (root / path).resolve()
-    if target == root or not target.is_relative_to(root):
+    base = os.path.realpath(root)
+    full = os.path.realpath(os.path.join(base, path))
+    if not full.startswith(base + os.sep):
         return None
-    return target
+    return Path(full)
 
 
 @app.get("/v1/sounds/{path:path}")
@@ -2126,8 +2130,13 @@ async def sounds_file(path: str, voice: str | None = None) -> FileResponse:
     """Serve a rendered clip from a voice's subtree. Guarded to MP3s
     strictly inside that subtree (no path-traversal, no .voice sidecars)."""
     root = (await _resolve_voice_root(voice)).resolve()
-    target = _file_under(root, path)
-    if target is None or target.suffix != ".mp3" or not target.is_file():
+    base = os.path.realpath(root)
+    checked = _file_under(root, path)
+    full = os.path.realpath(checked) if checked is not None else ""
+    if not full.startswith(base + os.sep):
+        raise HTTPException(status_code=404, detail="not found")
+    target = Path(full)
+    if target.suffix != ".mp3" or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
     return FileResponse(target, media_type="audio/mpeg")
 
@@ -2268,8 +2277,13 @@ async def satellite_code_file(path: str) -> FileResponse:
     guard's freeze is on."""
     await container_freeze.require_unfrozen("satellite_channel", public=True)
     root = SATELLITE_CODE_DIR.resolve()
-    target = _file_under(root, path)
-    if target is None or not _is_allowed_satellite_code(target) or not target.is_file():
+    base = os.path.realpath(root)
+    checked = _file_under(root, path)
+    full = os.path.realpath(checked) if checked is not None else ""
+    if not full.startswith(base + os.sep):
+        raise HTTPException(status_code=404, detail="not found")
+    target = Path(full)
+    if not _is_allowed_satellite_code(target) or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
     return FileResponse(target, media_type="application/octet-stream")
 
@@ -3236,10 +3250,15 @@ async def wake_models_file(path: str, request: Request) -> FileResponse:
     from domovoi import wake_model_access
 
     root = Path(settings.wake_models_dir).resolve()
-    target = _file_under(root, path)
-    if target is None or target.suffix not in _WAKE_MODEL_EXT_ALLOW or not target.is_file():
+    base = os.path.realpath(root)
+    checked = _file_under(root, path)
+    full = os.path.realpath(checked) if checked is not None else ""
+    if not full.startswith(base + os.sep):
         raise HTTPException(status_code=404, detail="not found")
-    rel = target.relative_to(root).as_posix()
+    target = Path(full)
+    if target.suffix not in _WAKE_MODEL_EXT_ALLOW or not target.is_file():
+        raise HTTPException(status_code=404, detail="not found")
+    rel = target.relative_to(base).as_posix()
     if not await wake_model_access.may_download(request, rel):
         raise HTTPException(
             status_code=403,

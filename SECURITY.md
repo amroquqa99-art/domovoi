@@ -75,13 +75,31 @@ In scope: everything in this repository that a household runs.
   update verifier.
 - The **iPhone app** (`ios/`): in development, not yet released. Reports
   are welcome.
+- The two features that reach the house from outside it, both over Tor
+  onion services with client authorization (only devices holding a key
+  can find the onion), and each connection then authenticated with a
+  Noise handshake against that device's or house's own key:
+  - **Friend Houses**: messages and shared lists between friends'
+    houses. Off until an admin turns it on.
+  - **Away chat**: a household member's paired phone chatting with its
+    own house from away. It runs only once a phone has set it up at home,
+    on the home network, with its device key, and an admin can turn it
+    off; each connection runs a Noise IK handshake against the house's
+    away key.
+
+  Both stop when the household's internet answer is "never".
+  [docs/SECURITY_PRIVACY.md](docs/SECURITY_PRIVACY.md) has the details
+  ("Away chat" and "Friend Houses").
 
 Out of scope:
 
 - **Third-party plugins.** Report those to their publishers. A way for a
   plugin to get past what Domovoi's plugin runtime promises is in scope.
 - **The household's own network**: router configuration, Wi-Fi security,
-  port forwarding. Domovoi is not designed to be exposed to the internet.
+  port forwarding. The dashboard (6369) and the core (6370) are for the
+  home network only and are never to be exposed to the internet; Friend
+  Houses and away chat reach the house only through their Tor onion
+  services, never through a forwarded port.
 - Problems that need an attacker who already has the admin password, or a
   shell on the server, unless they reach further than that should allow.
 - Known limits the threat model already states (below), unless you found a
