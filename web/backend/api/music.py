@@ -371,6 +371,59 @@ async def library_stats() -> LibraryStats:
     )
 
 
+#: The outcomes song recognition itself sets (a sweep's answer), as opposed
+#: to a person's (``manual``, ``reviewed``): the last of these is its last run.
+_SWEEP_OUTCOMES = ("matched", "no_match", "disagreed", "missing_file")
+
+
+@router.get("/library/matching")
+async def library_matching() -> dict[str, Any]:
+    """What smart matching (song recognition, the library enricher) is
+    doing, for the Music page's "Smart matching" tab: whether it is
+    switched on (``library_enricher_enabled``) and allowed online, and
+    counts only: songs matched, disagreed, not recognized, named by hand,
+    still waiting, waiting in Needs review, and when it last answered for
+    a song. Open like ``/library/stats`` (no names, no person): the tab
+    shows this summary to everyone and its actions to an admin only."""
+    from domovoi import egress
+    from domovoi.config import settings as core_settings
+
+    async with session_scope() as s:
+        row = (await s.execute(text(
+            """
+            SELECT
+              COUNT(*)::bigint,
+              COUNT(*) FILTER (WHERE enrich_outcome = 'matched')::bigint,
+              COUNT(*) FILTER (WHERE enrich_outcome = 'disagreed')::bigint,
+              COUNT(*) FILTER (WHERE enrich_outcome = 'no_match')::bigint,
+              COUNT(*) FILTER (WHERE enrich_outcome IN ('manual', 'reviewed'))::bigint,
+              COUNT(*) FILTER (WHERE enriched_at IS NULL)::bigint,
+              MAX(enriched_at) FILTER (WHERE enrich_outcome = ANY(:sweep))
+            FROM library_tracks
+            """
+        ), {"sweep": list(_SWEEP_OUTCOMES)})).one()
+        review = (await s.execute(text(
+            "SELECT COUNT(*)::bigint FROM library_match_candidates c "
+            "JOIN library_tracks t ON t.id = c.track_id WHERE c.decided IS NULL"
+        ))).scalar_one()
+    try:
+        online_ok = bool(egress.internet_allowed())
+    except Exception:  # noqa: BLE001 — can't tell: say nothing is paused
+        online_ok = True
+    return {
+        "enabled": bool(core_settings.library_enricher_enabled),
+        "internet_allowed": online_ok,
+        "total": int(row[0]),
+        "matched": int(row[1]),
+        "disagreed": int(row[2]),
+        "no_match": int(row[3]),
+        "by_hand": int(row[4]),
+        "waiting": int(row[5]),
+        "needs_review": int(review),
+        "last_run_at": row[6].isoformat() if row[6] is not None else None,
+    }
+
+
 @router.get("/library/{track_id}", response_model=Track)
 async def get_track(track_id: int) -> Track:
     async with session_scope() as s:
