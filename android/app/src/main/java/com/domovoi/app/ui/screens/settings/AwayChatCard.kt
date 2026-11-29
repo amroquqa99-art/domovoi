@@ -254,6 +254,9 @@ internal fun AwayHomeHost(atHome: Boolean) {
     if (asking != null && awayOfferShown(atHome, shared, HouseholdLock.roomModeActive, hasKey, enrolled, house)) {
         AlertDialog(
             onDismissRequest = dismiss,
+            // A tap beside it isn't an answer: only Yes / Not now (or back)
+            // close it, so it can't vanish unseen while the screen settles.
+            properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false),
             containerColor = Domovoi.colors.raised,
             title = { Text("Chat from away", style = MaterialTheme.typography.titleMedium) },
             text = {
