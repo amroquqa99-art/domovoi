@@ -324,6 +324,8 @@ two-way call into a room.
 **Try saying**
 
 - "tell everyone dinner's ready"
+- "let everyone know I'm on my way" (typed in a chat, it is read back first)
+- "make an announcement" (Domovoi asks what to say)
 - "tell the kitchen dinner's ready"
 - "drop in on the kitchen"
 - "hang up"

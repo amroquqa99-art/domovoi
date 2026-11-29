@@ -233,7 +233,7 @@
     },
     {
       "id": "2.6",
-      "utterance": "Can you make an announcement to the whole house?",
+      "utterance": "Can you make announcements to the whole house?",
       "where": "voice",
       "house": "base",
       "expect": "CAN",

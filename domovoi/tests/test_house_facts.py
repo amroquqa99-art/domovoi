@@ -401,7 +401,7 @@ async def _cap(said: str, facts: hf.HouseFacts = BASE, *, admin: bool = False) -
     ("Can you set timers?", 'Yes. Say "set a timer for 10 minutes".'),
     ("Can you set reminders?", 'Yes. Say "remind me to call Mom in 20 minutes".'),
     ("Can you play music in other rooms?", 'Yes. Say "play some music in the garage".'),
-    ("Can you make an announcement to the whole house?", "Yes. Say \"tell everyone dinner's ready\"."),
+    ("Can you make announcements to the whole house?", "Yes. Say \"tell everyone dinner's ready\"."),
     ("Can you write documents?", 'Yes. Say "take a letter to the landlord".'),
     ("Can you read me an audiobook?", 'Yes. Say "resume my audiobook".'),
     ("Can you do maths?", "Yes. Say \"what's 15 percent of 80\"."),

@@ -347,6 +347,112 @@ async def test_an_old_announcement_is_not_repeated(db_session, rooms, monkeypatc
     assert later.text == "What should I announce?" and not later.announce_text
 
 
+# ─── The house's own words for one (owner, 2026-11-28) ────────────────────
+#
+# From away the owner typed "can you make an announcement please? need to
+# tell everyone at home that I am on my way" and the chat's model answered:
+# no fast path took it. By voice it is announced at once; typed (at home or
+# away) it is read back first, and a yes broadcasts it. A request with
+# nothing to say asks "What should I announce?".
+
+POLITE = "can you make an announcement please? need to tell everyone at home that I am on my way"
+READ_BACK = "Announce “I'm on my way” to every room?"
+
+#: (said, what is announced); None: "What should I announce?".
+HOUSE_WORDS = [
+    ("can you make an announcement", None),
+    ("Can you make an announcement please", None),
+    ("could you make an announcement", None),
+    ("would you make an announcement please?", None),
+    ("I need to make an announcement", None),
+    ("I want to make an announcement", None),
+    ("I'd like to make an announcement", None),
+    ("make an announcement", None),
+    ("can I make an announcement", None),
+    ("Can you make an announcement to the whole house?", None),
+    ("let everyone know", None),
+    (POLITE, "I'm on my way"),
+    ("let everyone know dinner's ready", "dinner's ready"),
+    ("Let everyone know that I am on my way", "I'm on my way"),
+    ("tell the house Sam is home", "Sam is home"),
+    ("let the house know that we're leaving", "we're leaving"),
+]
+
+
+@requires_db
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "announced"), HOUSE_WORDS)
+async def test_the_houses_own_words_by_voice(db_session, rooms, said, announced) -> None:
+    response = await _say(said)
+    assert response.matched_handler == "intercom", (said, response.text)
+    if announced is None:
+        assert response.text == WHAT_TO_ANNOUNCE_TEXT and response.expect_followup is True
+        assert not response.announce_text
+        # The next words are the announcement, at once by voice.
+        told = await _say("Dinner is ready", session_id=response.session_id)
+        assert (told.text, told.announce_text) == ("Broadcasting to the house.", "Dinner is ready")
+    else:
+        assert (response.text, response.announce_text) == ("Broadcasting to the house.", announced)
+        assert sorted(response.announce_to_rooms) == ["kitchen", "office"]
+
+
+@requires_db
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "announced"), HOUSE_WORDS)
+async def test_the_houses_own_words_typed_are_read_back_then_broadcast(
+    db_session, open_gate, rooms, said, announced,
+) -> None:
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, said, fast_paths_only=True)
+        assert first["handled"] is True and first["matched_handler"] == "intercom", (said, first)
+        if announced is None:
+            assert first["reply"] == WHAT_TO_ANNOUNCE_TEXT and first["expect_followup"] is True
+            told = await _text(c, tid, "Dinner is ready", fast_paths_only=True)
+            assert told["reply"] == "Announce “Dinner is ready” to every room?"
+            announced = "Dinner is ready"
+        else:
+            assert first["reply"] == f"Announce “{announced}” to every room?", (said, first)
+            assert first["expect_followup"] is True
+        await _fanned_out()
+        assert all(sat.said == [] for sat in rooms.values())   # nothing until the yes
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert (yes["reply"], yes["matched_handler"]) == ("Broadcasting to the house.", "intercom")
+    assert rooms["kitchen"].said == rooms["office"].said == [announced]
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_no_to_the_typed_read_back_announces_nothing(db_session, open_gate, rooms) -> None:
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, POLITE, fast_paths_only=True)
+        no = await _text(c, tid, "no", fast_paths_only=True)
+    await _fanned_out()
+    assert first["reply"] == READ_BACK
+    assert no["reply"] == "Okay, I won't announce anything."
+    assert all(sat.said == [] for sat in rooms.values())
+
+
+@pytest.mark.parametrize(("said", "handler"), [
+    ("let me know when the pizza is ready", None),
+    ("tell me a joke", None),
+    ("tell everyone a joke", None),
+    ("tell everyone a story", None),
+    ("let everyone know dinner's ready", "intercom"),
+    ("tell the kitchen dinner is ready", None),     # the tool model's (it names the room)
+    ("announce in the kitchen: dinner is ready", "intercom"),
+    ("let the Bassetts know that we're on our way", None),   # Friend Houses', only for a friend's name
+])
+def test_the_house_words_poach_nothing(said: str, handler: str | None) -> None:
+    from domovoi.router import plan_route
+
+    plan = plan_route(said)
+    fast = plan.handler.name if plan is not None and plan.path == "fast" else None
+    assert fast == handler, (said, plan)
+
+
 @requires_db
 @pytest.mark.asyncio
 async def test_the_chat_mic_announces_the_message_as_said(db_session, open_gate, rooms, monkeypatch) -> None:
@@ -996,6 +1102,77 @@ async def test_an_away_send_on_a_live_house_ends_with_its_reply(
         away_keys.reset_bridge_secret()
 
 
+@requires_db
+@pytest.mark.asyncio
+async def test_the_owners_polite_announce_from_away_is_read_back_then_broadcast(
+    away_db, monkeypatch, rooms, web,
+) -> None:
+    """The owner's away chat (main cdd92e7a): "Hey domovoi! How are you?",
+    then "can you make an announcement please? need to tell everyone at
+    home that I am on my way". The chat's model answered it and nothing
+    was announced. Now, as typed at home: the read-back, then "yes"
+    broadcasts it in every room."""
+    import web.backend.api.chat as chat_api
+    from domovoi.away import keys as away_keys
+    from domovoi.friend_houses import service as svc
+    from domovoi.friend_houses.noise import public_bytes
+    from domovoi.tests.auth_testkit import web_client
+    from domovoi.tests.away_kit import claimed, enroll, lines, phone
+    from web.backend.api import away as away_api
+
+    core_app.dependency_overrides.pop(admin_auth.require_device_after_setup, None)
+    monkeypatch.setattr(core_app.state, "active_sessions", dict(rooms), raising=False)
+    monkeypatch.setattr(chat_api, "get_cached_snapshot", lambda: {"active_rooms": []})
+
+    async def tell(_request):
+        return True
+
+    async def state(_device):
+        return "ready"
+
+    monkeypatch.setattr(away_api, "tell_core", tell)
+    monkeypatch.setattr(away_api, "core_state", state)
+    monkeypatch.setattr(svc, "sys", SimpleNamespace(platform="linux"))
+    away_keys.reset_bridge_secret()
+    secret = away_keys.bridge_secret()
+    finals: list[dict[str, Any]] = []
+    try:
+        async with web_client() as c:
+            base, _admin, _token = await claimed(c)
+            p = await phone(c, base)
+            await enroll(c, p)
+            chat_id = None
+            for said in ("Hey domovoi! How are you?", POLITE, "yes"):
+                body = {"device_id": p["id"], "noise_pub": public_bytes(p["noise"]).hex(),
+                        "request": {"op": "chat.send", "chat_id": chat_id, "client_id": str(uuid.uuid4()),
+                                    "text": said},
+                        "picture": ""}
+                r = await c.post("/api/away/bridge", json=body, headers={**base, away_api.BRIDGE_HEADER: secret})
+                assert r.status_code == 200, r.text
+                out = lines(r.content)
+                assert out[0]["k"] == "resp", out
+                assert all(x["k"] == "event" and x["b"]["type"] in ("delta", "done", "error") for x in out[1:]), out
+                chat_id = out[0]["b"]["chat_id"]
+                finals.append(out[-1]["b"])
+                if said == POLITE:
+                    await _fanned_out()
+                    assert all(sat.said == [] for sat in rooms.values())   # nothing until the yes
+        await _fanned_out()
+        assert [f["type"] for f in finals] == ["done"] * 3, finals
+        hello, asked, done = (f["message"] for f in finals)
+        assert hello["content"] == "From the model."
+        assert asked["content"] == READ_BACK and asked["stats"]["matched_handler"] == "intercom"
+        assert asked["stats"]["expect_followup"] is True
+        assert done["content"] == "Broadcasting to the house."
+        assert done["stats"]["matched_path"] == "confirmation"
+        assert rooms["kitchen"].said == rooms["office"].said == ["I'm on my way"]
+        # Each hop went as the phone its away key proved.
+        assert _texts(web)[-2:] == [POLITE, "yes"]
+        assert {call["headers"][chat_access.AWAY_DEVICE_HEADER] for call in web.calls} == {p["id"]}
+    finally:
+        away_keys.reset_bridge_secret()
+
+
 # ─── The chat prompt's backstop ───────────────────────────────────────────
 
 
@@ -1088,7 +1265,7 @@ async def test_chit_chat_and_prose_go_to_the_model_with_no_action_and_no_model_c
 @pytest.mark.asyncio
 @pytest.mark.parametrize("said", ["forget me", "remember that jo likes tulips", "my name is jo", "help",
                                   "say that again", "never mind", "let's have a chat",
-                                  "could you let everyone know dinner is ready", "what is a mortgage"])
+                                  "could you help me plan dinner", "what is a mortgage"])
 async def test_the_core_never_runs_the_chats_own_handlers_or_a_model_for_typed_chat(
     db_session, open_gate, tool_model, said,
 ) -> None:
