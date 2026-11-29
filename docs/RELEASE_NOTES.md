@@ -4,6 +4,30 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — "Announce something", a room named, no raw 500 in chat
+
+- **What changed.**
+  - "Can you announce something for me?", "I have an announcement",
+    "can I announce something?" and "make an announcement for me" ask
+    "What should I announce?", by voice, typed and from away, with a
+    greeting in front ("Hey!", "Hi,", "Hey Domovoi,") taken as filler.
+    "Can you announce things?" is still a question about the ability.
+  - A room named in the sentence wins: "In the office, tell Alex dinner
+    is ready" and "tell Alex in the office dinner is ready" announce
+    "Alex, dinner is ready" in the office, wherever Alex was last heard;
+    "in the kitchen, let everyone know …" is the kitchen alone. Typed chat
+    reads it back first ("… Should I send it to the office?").
+  - Many typed chat messages failed with a raw "500 Internal Server
+    Error" on the dashboard: the web process refused an import the
+    music groups' fast path makes while the message was planned. The
+    import is allowed, a planning or hop failure is a plain "Something
+    went wrong. Try again." (the message goes back in the box), and the
+    dashboard never shows a raw HTTP error for a send.
+  - Recent problems collapses a line said again into one line with a
+    count ("×37, last just now"); Copy and the report include it. The
+    API adds `count`, `first_at` and `last_at` to each line.
+- **What to know.** Nothing to do; no migration.
+
 ## 1.5.0 (unreleased) — Fixes from the code scan
 
 - **What changed.** GitHub's code scanning (CodeQL) flagged these; each
