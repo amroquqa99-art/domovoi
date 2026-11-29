@@ -977,7 +977,7 @@ final class AwayChatExtrasTests: XCTestCase {
         let m = ChatModel(in: container, deviceID: "ios-1", pins: ChatPinBook(place: SavedStateBox()))
         link.history = #"""
         {"messages":[{"id":1,"role":"user","content":"announce dinner"},
-                     {"id":2,"role":"assistant","content":"Should I? Say yes or no.","stats":{"yes_no":true}}]}
+                     {"id":2,"role":"assistant","content":"Should I? Say yes or no.","stats":{"yes_no":true,"expect_followup":true}}]}
         """#
         m.useAway(link)
         m.open(thread: 5, title: "t")

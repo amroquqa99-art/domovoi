@@ -824,7 +824,7 @@ final class ChatModelTests: XCTestCase {
         house.transcript.set("""
         {"messages":[
           {"id":10,"role":"user","content":"announce dinner"},
-          {"id":11,"role":"assistant","content":"Should I announce it in every room? Say yes or no.","stats":{"yes_no":true}}
+          {"id":11,"role":"assistant","content":"Should I announce it in every room? Say yes or no.","stats":{"yes_no":true,"expect_followup":true}}
         ]}
         """)
         model.start()

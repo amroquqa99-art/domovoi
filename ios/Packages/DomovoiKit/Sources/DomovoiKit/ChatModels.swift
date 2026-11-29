@@ -260,8 +260,9 @@ public struct ChatStats: Equatable, Sendable, Decodable {
     /// before it is still shown, under ``ChatStrings/windowNote``.
     public let windowFromId: Int64?
 
-    /// The reply asks a yes/no question (core-0104): Yes / No buttons go
-    /// under it while it is the newest message.
+    /// The reply asks a yes/no question and the house waits for the answer
+    /// (core-0104/0106: `stats.yes_no` AND `stats.expect_followup`, both
+    /// true): Yes / No buttons go under it while it is the newest message.
     public let yesNo: Bool
 
     /// The reply is a "May I look this up online?" card (`lookup_card`).
@@ -285,6 +286,7 @@ public struct ChatStats: Equatable, Sendable, Decodable {
         case errorCode = "error_code"
         case windowFromId = "window_from_id"
         case yesNo = "yes_no"
+        case expectFollowup = "expect_followup"
         case lookupCard = "lookup_card"
         case aiOffNotice = "ai_off_notice"
     }
@@ -294,6 +296,7 @@ public struct ChatStats: Equatable, Sendable, Decodable {
         errorCode = try values.decodeIfPresent(String.self, forKey: .errorCode)
         windowFromId = try values.decodeIfPresent(Int64.self, forKey: .windowFromId)
         yesNo = (try? values.decodeIfPresent(Bool.self, forKey: .yesNo)) == true
+            && (try? values.decodeIfPresent(Bool.self, forKey: .expectFollowup)) == true
         hasLookupCard = values.contains(.lookupCard) && (try? values.decodeNil(forKey: .lookupCard)) == false
         aiOffNotice = (try? values.decodeIfPresent(Bool.self, forKey: .aiOffNotice)) == true
     }

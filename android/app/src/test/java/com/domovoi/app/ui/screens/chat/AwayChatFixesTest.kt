@@ -75,17 +75,18 @@ class AwayChatFixesTest {
     }
 
     @Test fun yesNoShowsUnderTheNewestQuestionOnly() {
-        val q = ChatStats(yes_no = true)
+        val q = ChatStats(yes_no = true, expect_followup = true)
         assertTrue(showsYesNo("assistant", q, pending = false, newest = true))
         assertFalse("answered, or something newer", showsYesNo("assistant", q, pending = false, newest = false))
         assertFalse("still being written", showsYesNo("assistant", q, pending = true, newest = true))
         assertFalse(showsYesNo("user", q, pending = false, newest = true))
         assertFalse(showsYesNo("assistant", ChatStats(), pending = false, newest = true))
+        assertFalse("yes_no without expect_followup (core-0106)", showsYesNo("assistant", ChatStats(yes_no = true), pending = false, newest = true))
         assertFalse(showsYesNo("assistant", null, pending = false, newest = true))
         assertEquals("yes", ANSWER_YES)
         assertEquals("no", ANSWER_NO)
         // The marker as the house sends it.
-        val row = DomovoiJson.decodeFromString(MessageRow.serializer(), """{"id":4,"role":"assistant","content":"Should I start it? Say yes or no.","stats":{"yes_no":true}}""")
+        val row = DomovoiJson.decodeFromString(MessageRow.serializer(), """{"id":4,"role":"assistant","content":"Should I start it? Say yes or no.","stats":{"yes_no":true,"expect_followup":true}}""")
         assertEquals(true, row.stats?.yes_no)
     }
 

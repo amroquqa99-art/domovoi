@@ -33,11 +33,12 @@ const val ANSWER_NO = "no"
 
 /**
  * Whether a message shows Yes / No under it: a finished reply the house
- * marked `stats.yes_no: true`, while it is the newest message (an answer,
- * or anything newer, ends the question).
+ * marked both `stats.yes_no: true` and `stats.expect_followup: true` (the
+ * house waits for the answer: core-0106), while it is the newest message
+ * (an answer, or anything newer, ends the question).
  */
 internal fun showsYesNo(role: String, stats: ChatStats?, pending: Boolean, newest: Boolean): Boolean =
-    role != "user" && !pending && newest && stats?.yes_no == true
+    role != "user" && !pending && newest && stats?.yes_no == true && stats.expect_followup == true
 
 @Composable
 internal fun YesNoButtons(enabled: Boolean, onAnswer: (String) -> Unit) {
