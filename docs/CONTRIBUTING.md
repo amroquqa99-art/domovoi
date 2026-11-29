@@ -737,8 +737,9 @@ wrong unless that migration has never shipped anywhere.
 
 ## Pull requests
 
-`main` takes changes only through pull requests (2026-11-17). A branch rule
-refuses direct pushes, with no bypass at all; for a release, the owner
+`main` takes changes only through pull requests (2026-11-17), each with one
+approving review from a maintainer other than its author (2026-11-29). A
+branch rule refuses direct pushes, with no bypass at all; for a release, the owner
 switches it off while the release run pushes ("Releasing", step 0).
 
 1. Work on a branch: `git switch -c wf/<name> origin/main`, or a worktree.
@@ -746,8 +747,10 @@ switches it off while the release run pushes ("Releasing", step 0).
    change: `gh pr create --base main --fill`. Small urgent fixes may go on
    their own.
 3. Turn on auto-merge: `gh pr merge --auto --merge`. CI runs on the pull
-   request, and when the `ci passed` check is green GitHub merges it with a
-   merge commit and deletes the branch. No approval is needed.
+   request. Every pull request also needs one approving review from a
+   maintainer other than its author (owner decision 2026-11-29). Once both
+   that review and the required `ci passed` check are in, GitHub merges it
+   with a merge commit and deletes the branch.
 4. Red? Read the failed job (see "CI" above), push a fix to the same
    branch, and the run starts again.
 5. An emergency that can't wait for CI: the owner switches the rule off in
