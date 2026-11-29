@@ -1465,6 +1465,18 @@
        "path": "fast"
       },
       {
+       "text": "let everyone know I'm on my way",
+       "handler": "intercom",
+       "path": "fast",
+       "note": "typed in a chat, it is read back first"
+      },
+      {
+       "text": "make an announcement",
+       "handler": "intercom",
+       "path": "fast",
+       "note": "Domovoi asks what to say"
+      },
+      {
        "text": "tell the kitchen dinner's ready",
        "handler": "intercom",
        "path": "llm",

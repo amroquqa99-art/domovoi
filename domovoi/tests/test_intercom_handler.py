@@ -249,3 +249,77 @@ def test_a_generic_object_is_never_broadcast(said: str) -> None:
 
     assert _ANNOUNCE_BARE_RE.match(said) is None and _TELL_RE.match(said) is None
     assert _TELL_RE.match("tell everyone dinner's ready") is not None
+
+
+# ─── The house's own words for one (2026-11-28) ─────────────────────────────
+#
+# "can you make an announcement please? need to tell everyone at home that
+# I am on my way", "let everyone know …", "tell the house …". The fast
+# paths read the normalized, filler-stripped words (router), as here.
+
+def _plain(said: str) -> str:
+    from domovoi.router import normalize_transcript, strip_leading_filler, strip_request_preamble
+
+    return strip_request_preamble(strip_leading_filler(normalize_transcript(said)))
+
+
+@pytest.mark.parametrize("said", [
+    "can you make an announcement", "Can you make an announcement please", "could you make an announcement",
+    "would you make an announcement please?", "I need to make an announcement", "I want to make an announcement",
+    "I'd like to make an announcement", "make an announcement", "can I make an announcement",
+    "make an announcement to everyone, please", "I need to make an announcement about the party",
+    "make an announcement, need to tell everyone",
+])
+def test_a_request_with_nothing_to_say_is_a_request_to_ask(said: str) -> None:
+    from domovoi.handlers.intercom import _MAKE_ANNOUNCEMENT_RE, _match_message
+
+    m = _MAKE_ANNOUNCEMENT_RE.match(_plain(said))
+    assert m is not None, said
+    assert _match_message(m) is None, said
+
+
+@pytest.mark.parametrize(("said", "announced"), [
+    ("can you make an announcement please? need to tell everyone at home that I am on my way", "I'm on my way"),
+    ("can you make an announcement please need to tell everyone at home that I am on my way", "I'm on my way"),
+    ("make an announcement: Dinner's ready", "Dinner's ready"),
+    ("Make an announcement to everyone that the car is here", "the car is here"),
+    ("I need to make an announcement. I want to let everyone know Jo is HOME", "Jo is HOME"),
+    ("let everyone know dinner's ready", "dinner's ready"),
+    ("Let everyone know that I am on my way", "I'm on my way"),
+    ("let everyone at home know: Sam is back", "Sam is back"),
+    ("let the house know that we're leaving", "we're leaving"),
+    ("tell the house Sam is home", "Sam is home"),
+    ("Tell everyone at home that I am on my way", "I'm on my way"),
+])
+def test_the_message_is_what_to_say_in_the_words_said(said: str, announced: str) -> None:
+    from domovoi.handlers.intercom import _announce_request
+
+    assert _announce_request(said) == (_announce_request(said)[0], announced)
+
+
+@pytest.mark.parametrize("said", [
+    "let me know when the pizza is ready", "let me know if it rains", "let us know",
+    "tell me a joke", "tell me about the moon", "tell everyone a joke", "tell everyone a story",
+    "tell everybody another joke", "let everyone know things", "tell the kitchen dinner is ready",
+    "make an announcement sound better", "what makes an announcement good",
+])
+def test_no_other_words_are_taken(said: str) -> None:
+    """Not intercom's fast paths: a reminder's "let me know", a joke for
+    everyone, a generic object, and "tell <room>" (the tool model's, which
+    names the room; Friend Houses' when it is a friend)."""
+    from domovoi.handlers.intercom import IntercomHandler
+
+    plain = _plain(said)
+    hits = [fp for fp in IntercomHandler().fast_paths if fp.pattern.match(plain)]
+    assert hits == [], said
+
+
+def test_everyone_at_home_is_the_house() -> None:
+    from domovoi.clients import mpd as mpd_module
+
+    mpd_module._room_ports = {"kitchen": (6600, 8001), "garage": (6601, 8002)}
+    try:
+        for phrase in ("everyone at home", "the whole house", "everybody at home"):
+            assert set(_resolve_target_rooms(phrase) or []) == {"kitchen", "garage"}, phrase
+    finally:
+        mpd_module._room_ports = {}
