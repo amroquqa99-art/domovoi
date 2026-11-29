@@ -68,7 +68,9 @@ import com.domovoi.app.ui.components.SectionLabel
 import com.domovoi.app.ui.components.Tone
 import com.domovoi.app.ui.components.fmtDur
 import com.domovoi.app.ui.screens.music.LyricsFollow
+import com.domovoi.app.ui.screens.music.PlayOnButton
 import com.domovoi.app.ui.screens.music.QueueAddBox
+import com.domovoi.app.ui.screens.music.rememberCastRooms
 import com.domovoi.app.ui.screens.music.QueueDragHandle
 import com.domovoi.app.ui.screens.music.QueueDragState
 import com.domovoi.app.ui.screens.music.QueueTarget
@@ -144,6 +146,8 @@ fun PlayerQueueSheet(onDismiss: () -> Unit) {
     // section under the queue rows, and aren't counted.
     val upNext = rememberPhoneUpNextView(queue, casting = isRemote)
     val rows = upNext.explicitRows(queue, index)
+    // The rooms "Play on…" offers (none while the house is out of reach).
+    val castRooms = rememberCastRooms()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -171,6 +175,13 @@ fun PlayerQueueSheet(onDismiss: () -> Unit) {
                 // ── Transport ─────────────────────────────────────────────
                 val effPlaying = if (isRemote) remote?.state == "play" else playing
                 item(key = "sheet-transport") { SheetTransport(playing = effPlaying, onDismiss = onDismiss) }
+
+                // ── Play on… (core-0088): this sheet had no cast control ──
+                item(key = "sheet-play-on") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                        PlayOnButton(castRooms)
+                    }
+                }
 
                 // ── Panel tabs: Lyrics · Queue · Hide ─────────────────────
                 item(key = "sheet-tabs") {
