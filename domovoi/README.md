@@ -179,7 +179,7 @@ Music in target rooms is auto-resumed after the announcement plays
 | "make an announcement" / "can I make an announcement" | Asks "What should I announce?"; the next words are the announcement |
 | "can you make an announcement please? need to tell everyone at home that I am on my way" | Broadcasts "I'm on my way" |
 | "tell the kitchen dinner's ready" / "let the garage know …" | One room, when the house has a room by that name ("Announcing in the kitchen.") |
-| "let Sam know dinner's ready" / "tell Sam that …" | A person of the household: announced ("Sam, dinner's ready") in the room Sam was last heard in, within 15 minutes; not known: "I don't know which room Sam is in. I can announce it to every room. Should I?" |
+| "let Sam know dinner's ready" / "tell Sam that …" | A person of the household: announced ("Sam, dinner's ready") in the room Sam was last heard in, within 15 minutes, and answered "Announcing to Sam." (typed: "Announce "…" to Sam?"): no reply ever says which room someone is in. Not known: "I don't know which room Sam is in. I can announce it to every room. Should I?" |
 | "let the Bassetts know …" / "tell the Bassetts …" | A friend house: Friend Houses reads the message back and sends it on "yes" |
 | "tell grandma that …" / "let grandma know …" | No one the house can reach: "I can't send messages to grandma. I can announce it at home, or message a friend house." |
 

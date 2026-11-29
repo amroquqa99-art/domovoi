@@ -498,15 +498,12 @@ VOICE_TARGETS = [
     ("Tell the kitchen dinner is ready", "Announcing in the kitchen.", ["kitchen"], "dinner is ready"),
     ("let the office know that the printer is free", "Announcing in the office.", ["office"],
      "the printer is free"),
-    # The person as the speaker named them.
-    ("Let Wrenna know dinner's ready", "Announcing in the office, where I last heard Wrenna.",
-     ["office"], "Wrenna, dinner's ready"),
-    ("Tell Wrenna that I am on my way", "Announcing in the office, where I last heard Wrenna.",
-     ["office"], "Wrenna, I'm on my way"),
-    ("tell wrenna that the car is here", "Announcing in the office, where I last heard Wrenna.",
-     ["office"], "Wrenna, the car is here"),
-    ("tell Wrenna Tellwell to come down for dinner",
-     "Announcing in the office, where I last heard Wrenna Tellwell.", ["office"],
+    # The person as the speaker named them, in the room she was last heard
+    # in; the reply never says which (privacy, Core 2026-11-28).
+    ("Let Wrenna know dinner's ready", "Announcing to Wrenna.", ["office"], "Wrenna, dinner's ready"),
+    ("Tell Wrenna that I am on my way", "Announcing to Wrenna.", ["office"], "Wrenna, I'm on my way"),
+    ("tell wrenna that the car is here", "Announcing to Wrenna.", ["office"], "Wrenna, the car is here"),
+    ("tell Wrenna Tellwell to come down for dinner", "Announcing to Wrenna Tellwell.", ["office"],
      "Wrenna Tellwell, come down for dinner"),
     ("Let the Bassetts know that we're on our way",
      "I can't send messages to the Bassetts. I can announce it at home.", [], None),
@@ -552,8 +549,8 @@ TYPED_TARGETS = [
      "Announcing in the kitchen."),
     ("Let the office know: the printer is free", "Announce “the printer is free” in the office?",
      "the printer is free", "Announcing in the office."),
-    ("let Wrenna know dinner's ready", "Announce “Wrenna, dinner's ready” in the office?",
-     "Wrenna, dinner's ready", "Announcing in the office."),
+    ("let Wrenna know dinner's ready", "Announce “Wrenna, dinner's ready” to Wrenna?",
+     "Wrenna, dinner's ready", "Announcing to Wrenna."),
 ]
 
 
@@ -573,9 +570,61 @@ async def test_a_message_for_someone_typed_is_read_back_then_announced(
         yes = await _text(c, tid, "yes", fast_paths_only=True)
     await _fanned_out()
     assert yes["reply"] == done
-    room = "kitchen" if "kitchen" in read_back else "office"
+    room = "kitchen" if "kitchen" in read_back else "office"   # Wrenna: the office, unsaid
     assert rooms[room].said == [announced]
     assert all(sat.said == [] for name, sat in rooms.items() if name != room)
+
+
+#: Every way to send a person a message, with a message and without one.
+PERSON_SAYINGS = [
+    "Let Wrenna know dinner's ready",
+    "Tell Wrenna that I am on my way",
+    "tell Wrenna Tellwell to come down for dinner",
+    "let Wrenna know",
+]
+
+
+def _names_no_room(reply: str) -> None:
+    low = reply.lower()
+    assert "office" not in low and "kitchen" not in low and " in the " not in low, reply
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_no_reply_for_a_person_names_the_room_they_are_in(db_session, open_gate, rooms, wren) -> None:
+    """Privacy (Core, 2026-11-28): Wrenna was last heard in the office and
+    the announcement goes there, but no reply or read-back, by voice or
+    typed, says so: where someone is is never read out to whoever asks."""
+    from domovoi.handlers.shared import house_names
+
+    house_names.remember([], [(wren.id, WREN)])
+    replies: list[str] = []
+    for said in PERSON_SAYINGS:
+        first = await _say(said)
+        replies.append(first.text)
+        if first.text == WHAT_TO_ANNOUNCE_TEXT:
+            told = await _say("Dinner is ready", session_id=first.session_id)
+            replies.append(told.text)
+            assert (told.text, told.announce_text, told.announce_to_rooms) == (
+                "Announcing to Wrenna.", "Wrenna, Dinner is ready", ["office"])
+        else:
+            assert first.announce_to_rooms == ["office"], (said, first.text)
+    tid = await _thread()
+    async with _client() as c:
+        for said in PERSON_SAYINGS:
+            first = await _text(c, tid, said, fast_paths_only=True)
+            replies.append(first["reply"])
+            if first["reply"] == WHAT_TO_ANNOUNCE_TEXT:
+                back = await _text(c, tid, "Dinner is ready", fast_paths_only=True)
+                replies.append(back["reply"])
+                assert back["reply"] == "Announce “Wrenna, Dinner is ready” to Wrenna?"
+            yes = await _text(c, tid, "yes", fast_paths_only=True)
+            replies.append(yes["reply"])
+            assert yes["reply"].startswith("Announcing to Wrenna"), (said, yes)
+    await _fanned_out()
+    for reply in replies:
+        _names_no_room(reply)
+    assert len(rooms["office"].said) == len(PERSON_SAYINGS) and rooms["kitchen"].said == []
 
 
 @requires_db
@@ -631,10 +680,12 @@ async def test_let_me_know_when_offers_a_timer_by_voice_and_typed(db_session, op
 @requires_db
 @pytest.mark.asyncio
 async def test_a_message_for_someone_from_away_is_read_back_then_announced(
-    away_db, monkeypatch, rooms, web,
+    away_db, monkeypatch, rooms, web, wren,
 ) -> None:
     """From away, "tell the kitchen dinner is ready" is read back, and the
-    yes announces it in the kitchen only, as typed at home."""
+    yes announces it in the kitchen only, as typed at home. "let Wrenna
+    know …" goes to the room she was last heard in (the office), and no
+    reply from away says which."""
     import web.backend.api.chat as chat_api
     from domovoi.away import keys as away_keys
     from domovoi.friend_houses import service as svc
@@ -665,7 +716,7 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
             p = await phone(c, base)
             await enroll(c, p)
             chat_id = None
-            for said in ("tell the kitchen dinner is ready", "yes"):
+            for said in ("tell the kitchen dinner is ready", "yes", "let Wrenna know dinner's ready", "yes"):
                 body = {"device_id": p["id"], "noise_pub": public_bytes(p["noise"]).hex(),
                         "request": {"op": "chat.send", "chat_id": chat_id, "client_id": str(uuid.uuid4()),
                                     "text": said},
@@ -676,11 +727,16 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
                 chat_id = out[0]["b"]["chat_id"]
                 finals.append(out[-1]["b"])
         await _fanned_out()
-        asked, done = (f["message"] for f in finals)
+        asked, done, asked_wren, done_wren = (f["message"] for f in finals)
         assert asked["content"] == "Announce “dinner is ready” in the kitchen?"
         assert asked["stats"]["matched_handler"] == "intercom"
         assert done["content"] == "Announcing in the kitchen."
-        assert rooms["kitchen"].said == ["dinner is ready"] and rooms["office"].said == []
+        assert asked_wren["content"] == "Announce “Wrenna, dinner's ready” to Wrenna?"
+        assert done_wren["content"] == "Announcing to Wrenna."
+        for reply in (asked_wren["content"], done_wren["content"]):
+            _names_no_room(reply)
+        assert rooms["kitchen"].said == ["dinner is ready"]
+        assert rooms["office"].said == ["Wrenna, dinner's ready"]
     finally:
         away_keys.reset_bridge_secret()
 

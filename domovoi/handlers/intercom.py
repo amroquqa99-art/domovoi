@@ -721,7 +721,14 @@ class IntercomHandler(Handler):
     ) -> Response:
         """A person of the household: announced in the room they were last
         heard in. Not known: an offer to announce it to every room (a yes
-        broadcasts it)."""
+        broadcasts it).
+
+        Privacy (Core, 2026-11-28): where someone is is never said to
+        whoever asks, at home or from away. The room is chosen here and
+        kept in the parked question's data; every reply and read-back names
+        the person only ("Announcing to Sam.", "Announce "…" to Sam?"), and
+        the announcement isn't remembered for "announce that" (its repeat
+        would name the room)."""
         room: str | None = None
         if session is not None:
             try:
@@ -730,15 +737,10 @@ class IntercomHandler(Handler):
                 log.warning("intercom: couldn't read where someone was heard: %s", type(e).__name__)
         if room is not None:
             if message is None:
-                return await self._ask_what(room, ctx, session)
+                return await self._ask_what(room, ctx, session, person=person)
             if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
-                return await self._read_back(room, message, ctx, session)
-            response = self._build_response(room, message, ctx)
-            if response.announce_to_rooms:
-                response.text = (f"Announcing in the {house_names.room_name(room)}, "
-                                 f"where I last heard {person}.")
-            await _remember_announcement(response, room, ctx, session)
-            return response
+                return await self._read_back(room, message, ctx, session, person=person)
+            return self._to_person_now(room, message, person, ctx)
         unknown = f"I don't know which room {person} is in."
         if message is None:
             return await self._ask_what(
@@ -753,6 +755,18 @@ class IntercomHandler(Handler):
             None, message, ctx, session,
             text=f"{unknown} I can announce {what} to every room. Should I?",
         )
+
+    def _to_person_now(self, room: str, message: str, person: str, ctx: Context) -> Response:
+        """Announced in ``room`` for ``person``; the reply names the person,
+        never the room (see :meth:`_to_person`)."""
+        response = self._build_response(room, message, ctx)
+        if response.announce_to_rooms:
+            response.text = f"Announcing to {person}."
+        elif not response.text.startswith("This speaker"):
+            # The room went away since it was chosen ("I don't know which
+            # room you mean by 'office'" would name it).
+            response.text = f"I can't reach {person} right now."
+        return response
 
     async def _announce(
         self, room_phrase: str | None, message: str, ctx: Context, session: AsyncSession | None,
@@ -775,16 +789,18 @@ class IntercomHandler(Handler):
 
     async def _ask_what(
         self, room_phrase: str | None, ctx: Context, session: AsyncSession | None, *, lead: str = "",
+        person: str | None = None,
     ) -> Response:
         """ "What should I announce?", its reply parked as a choice;
-        ``lead`` said before it."""
+        ``lead`` said before it; ``person``: who it is for (the reply then
+        names them, never the room)."""
         asked = False
         if session is not None and ctx.session_id is not None and ctx.answerable:
             from domovoi.confirmations import request_confirmation
 
             await request_confirmation(
                 session, ctx.session_id, kind=WHAT_KIND, handler=self.name,
-                data={"room": (room_phrase or "").strip() or None,
+                data={"room": (room_phrase or "").strip() or None, "person": person,
                       "expires_at": time.time() + WHAT_TTL_SEC},
                 prompt=WHAT_TO_ANNOUNCE_TEXT,
             )
@@ -808,6 +824,9 @@ class IntercomHandler(Handler):
             message = str(data.get("text") or "").strip()
             if not message:
                 return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
+            person = data.get("person") if isinstance(data.get("person"), str) else None
+            if person and room:
+                return self._to_person_now(room, message, person, ctx)
             response = self._build_response(room, message, ctx)
             await _remember_announcement(response, room, ctx, session)
             return response
@@ -815,18 +834,24 @@ class IntercomHandler(Handler):
 
     async def _read_back(
         self, room: str | None, message: str, ctx: Context, session: AsyncSession, *,
-        text: str | None = None,
+        text: str | None = None, person: str | None = None,
     ) -> Response:
-        """Typed chat: "Announce "X" to every room?" (or "in the kitchen"),
-        parked for a yes, before what was typed is broadcast. ``text``: the
-        question asked instead (an offer, :meth:`_to_person`)."""
+        """Typed chat: "Announce "X" to every room?" (or "in the kitchen",
+        or "to Sam": a person's room is never said), parked for a yes,
+        before what was typed is broadcast. ``text``: the question asked
+        instead (an offer, :meth:`_to_person`)."""
         from domovoi.confirmations import request_confirmation
 
-        where = "to every room" if room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS \
-            else f"in the {house_names.room_name(_normalize_room_phrase(room))}"
+        if person and room:
+            where = f"to {person}"
+        elif room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS:
+            where = "to every room"
+        else:
+            where = f"in the {house_names.room_name(_normalize_room_phrase(room))}"
         await request_confirmation(
             session, ctx.session_id, kind=CONFIRM_KIND, handler=self.name,
-            data={"room": room, "text": message, "expires_at": time.time() + WHAT_TTL_SEC},
+            data={"room": room, "text": message, "person": person if room else None,
+                  "expires_at": time.time() + WHAT_TTL_SEC},
             prompt="announce read-back",
         )
         return Response(
@@ -861,8 +886,13 @@ class IntercomHandler(Handler):
         if not message:
             return None
         room = data.get("room") if isinstance(data.get("room"), str) else None
+        person = data.get("person") if isinstance(data.get("person"), str) and room else None
+        if person:
+            message = f"{person}, {message}"
         if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
-            return await self._read_back(room, message, ctx, session)
+            return await self._read_back(room, message, ctx, session, person=person)
+        if person:
+            return self._to_person_now(room, message, person, ctx)
         response = self._build_response(room, message, ctx)
         await _remember_announcement(response, room, ctx, session)
         return response
