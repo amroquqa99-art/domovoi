@@ -16,6 +16,14 @@ slow read there stalls every other request the process is serving:
   quadratic the same way; the save allows 32 MB of HTML, so one save held
   the web process for hours. Device tier.
 
+Two more from the triage of 2026-11-29:
+
+* ``speech_sanitize``: the Markdown link, image and emphasis patterns
+  could take time growing with the square of a long text. Each span now
+  has a cap.
+* ``lists.clean_name``: the trailing "list" pattern could do the same on
+  a long name. The separators before the word are now trimmed in one pass.
+
 Each case is timed against a budget the old code missed by an order of
 magnitude, and the new readers are held equal to the old patterns on
 everything else (the old pattern is kept here, as the oracle).
@@ -26,6 +34,8 @@ from __future__ import annotations
 import random
 import re
 import time
+
+import pytest
 
 from domovoi.drafts import blocks
 from domovoi.handlers import music_choice
@@ -118,3 +128,72 @@ def test_tags_are_dropped_exactly_as_the_pattern_did():
     for _ in range(20000):
         s = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
         assert documents_api._strip_tags(s) == _OLD_TAGS.sub(" ", s), repr(s)
+
+
+# ─── text made ready for speech ───────────────────────────────────────────
+
+@pytest.mark.parametrize("unit", ["![", "[\\", "![](", "~~a ", "*a ", "_a "])
+def test_long_text_for_speech_is_read_in_linear_time(unit):
+    from domovoi.speech_sanitize import sanitize_for_speech
+
+    text = unit * 16_000
+    _, took = _timed(sanitize_for_speech, text)
+    assert took < BUDGET_SEC, f"sanitize_for_speech took {took:.2f}s on {len(text)} characters"
+
+
+# The patterns as they were, uncapped: the oracle for ordinary text.
+_OLD_SPEECH = [
+    (re.compile(r"!\[([^\]]*)\]\([^)]*\)"), r"\1"),
+    (re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),
+    (re.compile(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1"), r"\2"),
+    (re.compile(r"(?<![A-Za-z0-9])([*_])(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9])"), r"\2"),
+]
+
+
+def test_markdown_is_unwrapped_for_speech_exactly_as_before():
+    from domovoi import speech_sanitize as ss
+
+    new = [(ss._IMAGE_RE, r"\1"), (ss._LINK_RE, r"\1"), (ss._EMPH_DOUBLE_RE, r"\2"),
+           (ss._EMPH_SINGLE_RE, r"\2")]
+    rng = random.Random(6370)
+    alphabet = "![]()*_~ab \n"
+    for _ in range(20000):
+        s = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
+        for (old, rep), (cur, _r) in zip(_OLD_SPEECH, new):
+            assert cur.sub(rep, s) == old.sub(rep, s), (cur.pattern, s)
+    for s in ["**bold** and *it* and __u__ and ~~gone~~", "see [the site](https://example.org/x) now",
+              "![a cat](cat.png)", "snake_case stays", "5 * 3 = 15"]:
+        for (old, rep), (cur, _r) in zip(_OLD_SPEECH, new):
+            assert cur.sub(rep, s) == old.sub(rep, s), (cur.pattern, s)
+
+
+# ─── a list's name ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("unit", ["-", " -", "_"])
+def test_a_long_list_name_is_read_in_linear_time(unit):
+    from domovoi import lists
+
+    name = "a" + unit * 40_000 + "x"
+    _, took = _timed(lists.clean_name, name)
+    assert took < BUDGET_SEC, f"clean_name took {took:.2f}s on {len(name)} characters"
+
+
+_OLD_TRAILING_LIST = re.compile(r"(?:\s|-|_)+lists?\s*$", re.IGNORECASE)
+
+
+def _old_clean_name(name: str) -> str:
+    n = " ".join(str(name or "").split())
+    return _OLD_TRAILING_LIST.sub("", n).strip() or n
+
+
+def test_a_list_name_is_cleaned_exactly_as_before():
+    from domovoi import lists
+
+    rng = random.Random(6369)
+    words = ["list", "lists", "List", "LISTS", "-", "_", " ", "  ", "a", "camping", "checklist", "s", "\t"]
+    for _ in range(20000):
+        name = "".join(rng.choice(words) for _ in range(rng.randint(0, 7)))
+        assert lists.clean_name(name) == _old_clean_name(name), repr(name)
+    for name in ["Camping list", "Camping-list", "camping_lists ", "Checklist", "list", "To-do List",
+                 "groceries - list", "my list list"]:
+        assert lists.clean_name(name) == _old_clean_name(name), name

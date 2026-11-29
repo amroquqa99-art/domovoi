@@ -50,17 +50,26 @@ _EMOJI_RE = re.compile(
 # Stray bullet / list glyphs that show up mid-text (not just line-leading).
 _BULLET_GLYPHS_RE = re.compile(r"[•◦▪▫●○‣⁃]")
 
+# Every span below has a length cap. Uncapped, each pattern read on to the
+# end of the text from every opener that has no closer ("[" with no "]",
+# "~~" with no closing "~~"), so the time grew with the square of the text
+# (CodeQL py/polynomial-redos, 2026-11). A label, target or emphasised run
+# longer than its cap is simply left as written.
+_LABEL_MAX = 500
+_TARGET_MAX = 2048
+_EMPH_MAX = 500
+
 # Markdown image / link → keep the visible label, drop the target.
-_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_IMAGE_RE = re.compile(rf"!\[([^\]]{{0,{_LABEL_MAX}}})\]\([^)]{{0,{_TARGET_MAX}}}\)")
+_LINK_RE = re.compile(rf"\[([^\]]{{1,{_LABEL_MAX}}})\]\([^)]{{0,{_TARGET_MAX}}}\)")
 
 # Emphasis wrappers that properly enclose non-space text.
 #   double/tilde: ** __ ~~  ·  single: * _
 # The single-marker form is boundary-guarded so intra-word underscores
 # (snake_case) and a spaced "5 * 3" are left untouched.
-_EMPH_DOUBLE_RE = re.compile(r"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1")
+_EMPH_DOUBLE_RE = re.compile(rf"(\*\*|__|~~)(?=\S)(.{{1,{_EMPH_MAX}}}?)(?<=\S)\1")
 _EMPH_SINGLE_RE = re.compile(
-    r"(?<![A-Za-z0-9])([*_])(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9])"
+    rf"(?<![A-Za-z0-9])([*_])(?=\S)(.{{1,{_EMPH_MAX}}}?)(?<=\S)\1(?![A-Za-z0-9])"
 )
 
 # Line-leading structure markers (heading #, blockquote >, list bullets).
