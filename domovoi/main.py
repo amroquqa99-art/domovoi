@@ -135,6 +135,12 @@ logging.basicConfig(
 from domovoi import log_privacy  # noqa: E402
 
 log_privacy.install()
+# Recent problems (Settings → System → Health): the last warnings and
+# errors, in memory only, redacted like the lines above
+# (domovoi/recent_problems.py).
+from domovoi import recent_problems  # noqa: E402
+
+recent_problems.install()
 log = logging.getLogger(__name__)
 
 
@@ -1310,6 +1316,12 @@ app.include_router(identity_backup_router)
 from domovoi.away.routes import router as away_router  # noqa: E402
 
 app.include_router(away_router)
+
+# Recent problems (Settings → System → Health): this process's last
+# warnings and errors, an admin read (domovoi/recent_problems_routes.py).
+from domovoi.recent_problems_routes import router as recent_problems_router  # noqa: E402
+
+app.include_router(recent_problems_router)
 
 
 @app.get("/v1/voice/activity", dependencies=[Depends(require_device)])

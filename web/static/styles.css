@@ -2571,7 +2571,22 @@ a.home-att-row:hover { background: var(--brand-soft); }
 .health-limit-auto { color: var(--fg-muted); font-size: 12px; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; }
 .health-limit-value { color: var(--fg); min-width: 72px; text-align: right; font-size: 13px; }
 .health-limits-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Recent problems (admin): the last warnings and errors, monospaced, wrapping. */
+.health-problems { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; }
+.health-problems-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.health-problems-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
+.health-problem { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px;
+  border-top: 1px solid var(--border); min-width: 0; }
+.health-problem:first-child { border-top: none; }
+.health-problem-meta { font-size: 11px; color: var(--fg-muted); }
+.health-problem[data-level="ERROR"] .health-problem-meta,
+.health-problem[data-level="CRITICAL"] .health-problem-meta { color: var(--err-ink); }
+.health-problem-msg { font-size: 11px; line-height: 1.45; color: var(--fg); white-space: pre-wrap;
+  overflow-wrap: anywhere; word-break: break-word; }
 @media (max-width: 760px) {
+  .health-problems { padding: 12px; }
+  .health-problems-actions .btn { min-height: 44px; }
   .health-row { grid-template-columns: 10px minmax(0, 1fr); }
   .health-row .health-text, .health-row .health-fix { grid-column: 2; justify-self: start; }
   .health-disclose { min-height: 44px; }
@@ -2611,6 +2626,7 @@ a.home-att-row:hover { background: var(--brand-soft); }
 @media (max-width: 760px) {
   .help-backdrop { padding-top: 16px; }
   .help-actions .btn { height: 44px; }
+  .help-check { min-height: 44px; }
 }
 
 /* Chat lookups (chat_lookups.jsx): the header chip, the list's globe, the
