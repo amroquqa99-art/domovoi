@@ -61,6 +61,21 @@ a way that would otherwise get reported as a bug.
   logs at DEBUG), but they still name rooms, plugins and what failed, so
   read a copy before you post it.
 
+## 1.5.0 (unreleased) — A plugin's own audio stays out of the music library (SDK 1.21)
+
+- **What changed.** Plugin SDK **1.21.0** adds
+  `sdk.playback.relay_file(room_id, path)`: a room's music player plays a
+  file from the plugin's own data folder, read from disk by the core
+  through the same relay that plays remote files. A plugin that makes or
+  keeps audio of its own, such as sleep sounds or a bedtime story, no
+  longer has to put it in the music folder, where it showed up in the
+  Music page and in searches.
+- **What to know.** Only files inside the asking plugin's data folder can
+  be played this way, only by the room that asked, and only audio types
+  (ogg, opus, mp3, flac, wav, m4a, aac). Plugins update separately: the
+  Sleep plugin moves its sounds out of the music folder in its own
+  release.
+
 ## 1.5.0 (unreleased) — "Still looking…" during a slow search (SDK 1.20)
 
 - **What changed.** Plugin SDK **1.20.0** adds `sdk.speech.interim(ctx,

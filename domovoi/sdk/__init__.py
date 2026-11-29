@@ -86,7 +86,10 @@ from __future__ import annotations
 #         picture as the core's own PNG); every reply of a friend_houses
 #         plugin's handlers filtered for speech, a stand-in in the history.
 # 1.20.0: sdk.speech.interim
-API_VERSION = "1.20.0"
+# 1.21.0: playback.relay_file(room_id, path): a room's player plays a file
+#         from the plugin's own data folder through the core's relay, so a
+#         plugin's audio never has to live in the music library.
+API_VERSION = "1.21.0"
 
 from domovoi.capabilities import (  # noqa: E402,F401
     CAPABILITIES,

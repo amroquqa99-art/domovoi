@@ -39,6 +39,8 @@ refusal is a Response with no ``music_action`` and
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from typing import Any
 
 from domovoi import egress, registered_values
@@ -58,8 +60,10 @@ log = logging.getLogger(__name__)
 
 
 class PlaybackAPI:
-    def __init__(self, slug: str = "core") -> None:
+    def __init__(self, slug: str = "core", data_dir: Path | None = None) -> None:
         self.slug = slug
+        #: The plugin's own data folder: the one place ``relay_file`` plays from.
+        self.data_dir = data_dir
 
     async def play_url(
         self,
@@ -318,23 +322,65 @@ class PlaybackAPI:
         music, never on the caller's string (L25, review 2026-11-23): a
         made-up room name can't evict another room's relay."""
         from domovoi import net_safety, player_relay
+
+        if kind not in player_relay.KINDS:
+            raise ValueError(f"relay kind must be one of {player_relay.KINDS}, not {kind!r}")
+        host = self._relay_host(room_id)
+        await net_safety.avet_outbound_url(remote_url, require_resolution=False)
+        route = await self._relay_route(room_id, host)
+        return player_relay.mint(host, remote_url, route, kind=kind)
+
+    async def relay_file(self, room_id: str, path: str | os.PathLike[str]) -> str:
+        """SDK 1.21: a URL on the core for ``room_id``'s music player that
+        plays ``path``, a file in this plugin's own data folder
+        (``sdk.data_dir``), read from disk by the core. Hand it to
+        :meth:`play_url`. So a plugin's own audio (sounds it renders, files
+        a person uploads to it) plays in a room without living in the music
+        library, where it would show up as music.
+
+        The URL behaves as a ``relay_url(kind="file")`` one: byte ranges
+        (seek, resume), good for 6 hours and renewed while the room's queue
+        still plays it, bound to this room and its player's address, ended
+        by the room's next relay or a stop. Served types: ogg, opus, mp3,
+        flac, wav, m4a, aac.
+
+        ``ValueError`` when ``path`` (after resolving links) is not an
+        existing file inside the data folder; ``RelayUnavailable`` as for
+        :meth:`relay_url`."""
+        from domovoi import player_relay
+
+        if self.data_dir is None:
+            raise ValueError("relay_file needs the plugin's data folder")
+        root = Path(os.path.realpath(self.data_dir))
+        real = Path(os.path.realpath(os.fspath(path)))
+        if not real.is_relative_to(root) or real == root or not real.is_file():
+            raise ValueError("relay_file plays only a file inside the plugin's data folder")
+        host = self._relay_host(room_id)
+        route = await self._relay_route(room_id, host)
+        return player_relay.mint(host, str(real), route, kind=player_relay.LOCAL)
+
+    def _relay_host(self, room_id: str) -> str:
+        """The room whose player plays ``room_id``'s music (L25)."""
+        from domovoi import player_relay
         from domovoi.clients import mpd as mpd_module
         from domovoi.config import settings
         from domovoi.player_route import player_room
 
-        if kind not in player_relay.KINDS:
-            raise ValueError(f"relay kind must be one of {player_relay.KINDS}, not {kind!r}")
         host = mpd_module._host_of((room_id or "").strip())
         if not host:
             raise ValueError("relay needs a room")
         if not settings.use_stubs or mpd_module._room_ports:
             if player_room(host) != host:
                 raise player_relay.RelayUnavailable(f"no room {room_id!r} with a music player")
-        await net_safety.avet_outbound_url(remote_url, require_resolution=False)
+        return host
+
+    async def _relay_route(self, room_id: str, host: str) -> Any:
+        from domovoi import player_relay
+
         route = await player_route(host)
         if route is None:
             raise player_relay.RelayUnavailable(f"no route to room {room_id!r}'s player")
-        return player_relay.mint(host, remote_url, route, kind=kind)
+        return route
 
     def relay_target(self, player_url: str | None) -> str | None:
         """SDK 1.17: the remote URL a :meth:`relay_url` stands for while it
