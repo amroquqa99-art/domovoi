@@ -1062,6 +1062,9 @@ ACTION_READS: list[tuple[str, re.Pattern[str], Any]] = [
     ("house names", re.compile(r"^\s*SELECT room_id, name FROM rooms\s*$", re.I), _name_rooms),
     ("house names", re.compile(r"^\s*SELECT id, name FROM people WHERE name IS NOT NULL", re.I), _name_people),
     ("last heard", re.compile(r"SELECT room_id FROM intents_log WHERE person_id = :p", re.I), _last_heard),
+    # Who gave an instruction ("tell them to …": "Ana says: …").
+    ("speaker", re.compile(r"^\s*SELECT name FROM people WHERE id = :p\s*$", re.I),
+     lambda h, p: [{"name": x["name"]} for x in h.get("people") or [] if x["id"] == p.get("p")]),
     # The household's own wake words (a friend-house message's wording): none.
     ("wake words", re.compile(r"SELECT phrase FROM wake_words", re.I), lambda h, p: []),
 ]

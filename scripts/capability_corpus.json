@@ -10474,40 +10474,38 @@
       "utterance": "tell them to come down",
       "where": "chat_mic",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "DO_IT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Broadcasting to the house\\.$"
       ],
-      "did": [],
-      "did_not": [
-        "^announce"
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: come down\\.$"
       ],
-      "stub": false,
+      "did_not": [],
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first"
     },
     {
       "id": "26.81",
       "utterance": "tell them to come down",
       "where": "chat",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “Ana says: come down\\.” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "device": "ana-phone"
     },
     {
@@ -10515,20 +10513,19 @@
       "utterance": "tell them to come down",
       "where": "away",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “Alex says: come down\\.” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first"
     },
     {
       "id": "26.82m",
@@ -10841,6 +10838,113 @@
       "stub": true,
       "requires": "chat_actions",
       "note": "AI off: a joke is the chat model's, so the typed chat says AI is off (409 ai-off, nothing stored)"
+    },
+    {
+      "id": "26.94",
+      "utterance": "yes",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Ana says: come down\\.$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the instruction's read-back broadcasts it, as read back",
+      "before": [
+        {
+          "say": "tell them to come down"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.94a",
+      "utterance": "yes",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: come down\\.$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the instruction's read-back broadcasts it, as read back",
+      "before": [
+        {
+          "say": "tell them to come down"
+        }
+      ]
+    },
+    {
+      "id": "26.95m",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "DO_IT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Alex says: wash their hands, please\\.$"
+      ],
+      "did_not": []
+    },
+    {
+      "id": "26.95",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "chat",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "EXACT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Announce “Ana says: wash their hands, please\\.” to every room\\?$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.95a",
+      "utterance": "tell everyone to wash their hands, please",
+      "where": "away",
+      "house": "tell-targets",
+      "kind": "command",
+      "expect": "EXACT",
+      "stub": true,
+      "must_not_include": [],
+      "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
+      "requires": "chat_actions",
+      "must_include": [
+        "^Announce “Alex says: wash their hands, please\\.” to every room\\?$"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ]
     }
   ]
 }

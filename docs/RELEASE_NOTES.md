@@ -4,6 +4,19 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — "Tell them to …" is said as given
+
+- **What changed.** "Tell them to come down", "tell everyone to wash
+  their hands", "tell the house to keep it down, please" announce the
+  instruction in every room as it was said ("Come down.", "Keep it down,
+  please."), with the speaker in front when the house knows who asked
+  ("Alex says: come down."). By voice it is announced at once; typed in a
+  chat or from away it is read back first ("Announce “Come down.” to
+  every room?"). Before, the tool model wrote its own line and could name
+  a room the house doesn't have.
+- **What to know.** "Tell them a joke", "tell them about …", "tell them
+  what …" and "let him / her know …" still go to the model.
+
 ## 1.5.0 (unreleased) — Typed house commands with AI off
 
 - **What changed.** With AI features off, a typed chat message (dashboard,

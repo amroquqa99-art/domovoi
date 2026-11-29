@@ -789,8 +789,34 @@ async def test_let_them_know_is_every_room_by_voice_and_typed(db_session, open_g
     assert rooms["kitchen"].said == rooms["office"].said == ["dinner's ready"]
 
 
+@requires_db
+@pytest.mark.asyncio
+async def test_tell_them_to_is_the_instruction_as_given_by_voice_and_typed(db_session, open_gate, rooms) -> None:
+    """Core 2026-11-28: "tell them / everyone / the house to X" is X, as
+    given, in every room, with the turn's person in front when known; the
+    tool model used to broadcast an invented line with a made-up room."""
+    async with SessionLocal() as s:
+        alex = (await s.execute(text("INSERT INTO people (name) VALUES ('Alex Smith') RETURNING id"))).scalar_one()
+        await s.commit()
+    plain = await _say("Tell them to come down, please.")
+    assert (plain.matched_handler, plain.text, plain.announce_text) == (
+        "intercom", "Broadcasting to the house.", "Come down, please.")
+    known = await _say("tell everyone to wash their hands", person_id=alex)
+    assert known.announce_text == "Alex says: wash their hands."
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, "tell the house to keep it down", fast_paths_only=True)
+        assert first["reply"] == "Announce “Keep it down.” to every room?" and first["expect_followup"]
+        await _fanned_out()
+        assert all(sat.said == [] for sat in rooms.values())
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert yes["reply"] == "Broadcasting to the house."
+    assert rooms["kitchen"].said == rooms["office"].said == ["Keep it down."]
+
+
 #: "tell everyone a joke" (owner, 2026-11-28): asked first, made on a yes.
-JOKE_ASKED = "Tell everyone a joke? I'll say it in every room."
+JOKE_ASKED ="Tell everyone a joke? I'll say it in every room."
 
 
 @requires_db
