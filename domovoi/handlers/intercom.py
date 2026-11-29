@@ -476,6 +476,22 @@ def _clean_message(message: str, said: str | None = None) -> str:
     return _I_AM_RE.sub(r"\1'm", _recase(msg, said))
 
 
+#: The listeners' own words for "them" in an instruction to them.
+_SECOND_PERSON = {
+    "their": "your", "theirs": "yours", "them": "you", "they": "you",
+    "themselves": "yourselves", "they're": "you're", "they've": "you've",
+    "they'll": "you'll", "they'd": "you'd",
+}
+_THIRD_TO_SECOND_RE = re.compile(
+    r"\b(?:themselves|theirs|their|them|they're|they've|they'll|they'd|they)\b", re.I,
+)
+
+
+def _to_second(word: str) -> str:
+    out = _SECOND_PERSON[word.lower()]
+    return out[:1].upper() + out[1:] if word[:1].isupper() else out
+
+
 def _instruction(message: str, said: str | None = None, speaker: str | None = None) -> str | None:
     """The line an instruction is announced as ("tell them to come down,
     please"): "Come down, please.", or with the turn's person known,
@@ -491,6 +507,9 @@ def _instruction(message: str, said: str | None = None, speaker: str | None = No
     msg = msg.strip().rstrip(".!,;:").strip()
     if not msg:
         return None
+    # Said about the listeners, heard by them: "tell everyone to wash their
+    # hands" is announced "wash your hands".
+    msg = _THIRD_TO_SECOND_RE.sub(lambda m: _to_second(m.group(0)), msg)
     tail = ", please" if please else ""
     if speaker:
         first = msg.split(" ", 1)[0]

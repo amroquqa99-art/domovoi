@@ -10903,7 +10903,7 @@
         "^Broadcasting to the house\\.$"
       ],
       "did": [
-        "^announce:[^:]*kitchen[^:]*:Alex says: wash their hands, please\\.$"
+        "^announce:[^:]*kitchen[^:]*:Alex says: wash your hands, please\\.$"
       ],
       "did_not": []
     },
@@ -10919,7 +10919,7 @@
       "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "requires": "chat_actions",
       "must_include": [
-        "^Announce “Ana says: wash their hands, please\\.” to every room\\?$"
+        "^Announce “Ana says: wash your hands, please\\.” to every room\\?$"
       ],
       "did": [],
       "did_not": [
@@ -10939,7 +10939,7 @@
       "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "requires": "chat_actions",
       "must_include": [
-        "^Announce “Alex says: wash their hands, please\\.” to every room\\?$"
+        "^Announce “Alex says: wash your hands, please\\.” to every room\\?$"
       ],
       "did": [],
       "did_not": [

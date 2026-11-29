@@ -802,7 +802,7 @@ async def test_tell_them_to_is_the_instruction_as_given_by_voice_and_typed(db_se
     assert (plain.matched_handler, plain.text, plain.announce_text) == (
         "intercom", "Broadcasting to the house.", "Come down, please.")
     known = await _say("tell everyone to wash their hands", person_id=alex)
-    assert known.announce_text == "Alex says: wash their hands."
+    assert known.announce_text == "Alex says: wash your hands."
     tid = await _thread()
     async with _client() as c:
         first = await _text(c, tid, "tell the house to keep it down", fast_paths_only=True)

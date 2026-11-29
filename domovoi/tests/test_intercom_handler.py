@@ -506,8 +506,12 @@ def test_these_them_phrasings_are_not_every_room(said: str) -> None:
 @pytest.mark.parametrize(("said", "plain_line", "alex_line"), [
     ("tell them to come down", "Come down.", "Alex says: come down."),
     ("Tell them to come down, please.", "Come down, please.", "Alex says: come down, please."),
-    ("tell everyone to wash their hands", "Wash their hands.", "Alex says: wash their hands."),
+    ("tell everyone to wash their hands", "Wash your hands.", "Alex says: wash your hands."),
     ("tell the house to keep it down please", "Keep it down, please.", "Alex says: keep it down, please."),
+    # Said about the listeners, heard by them.
+    ("tell them to put their shoes on, they're late", "Put your shoes on, you're late.",
+     "Alex says: put your shoes on, you're late."),
+    ("tell everyone to help themselves", "Help yourselves.", "Alex says: help yourselves."),
     ("can you tell everyone at home to come to the kitchen", "Come to the kitchen.",
      "Alex says: come to the kitchen."),
     ("tell everybody to call Sam", "Call Sam.", "Alex says: call Sam."),
