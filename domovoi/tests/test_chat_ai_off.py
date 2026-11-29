@@ -314,7 +314,7 @@ def away_house(away_db, monkeypatch, rooms, web):  # noqa: F811
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -377,6 +377,49 @@ async def test_away_a_model_turn_is_ai_off_and_no_chat_is_made(away_house, web, 
     assert out == [{"k": "err", "b": {"code": "ai_off", "detail": OFF}, "end": True}]
     assert await _phone_threads(device) == 0
     assert web.model_calls == 0
+
+
+async def test_away_list_and_history_say_ai_is_off(away_house, web, ai_off) -> None:
+    """chat.list and chat.history carry ``ai_off`` and ``ai_off_notice``,
+    the same values as the home routes; with AI on, false and null."""
+    from domovoi.friend_houses.noise import public_bytes
+    from domovoi.tests.auth_testkit import web_client
+    from domovoi.tests.away_kit import lines
+
+    h = away_house
+    async with web_client() as c:
+        base, _admin, _token = await h.claimed(c)
+        p = await h.phone(c, base)
+        await h.enroll(c, p)
+
+        async def ask(request: dict[str, Any]) -> list[dict[str, Any]]:
+            body = {"device_id": p["id"], "noise_pub": public_bytes(p["noise"]).hex(), "request": request,
+                    "picture": ""}
+            r = await c.post("/api/away/bridge", json=body, headers={**base, h.api.BRIDGE_HEADER: h.secret})
+            assert r.status_code == 200, r.text
+            return lines(r.content)
+
+        async def resp(request: dict[str, Any]) -> dict[str, Any]:
+            out = await ask(request)
+            assert len(out) == 1 and out[0]["k"] == "resp" and out[0]["end"] is True, out
+            return out[0]["b"]
+
+        sent = await ask({"op": "chat.send", "chat_id": None, "client_id": str(uuid.uuid4()),
+                          "text": "set a timer for 5 minutes"})
+        assert sent[-1]["b"]["type"] == "done", sent
+        await _fanned_out()
+        listed = await resp({"op": "chat.list"})
+        chat_id = listed["threads"][0]["id"]
+        history = await resp({"op": "chat.history", "chat_id": chat_id})
+        with ai_features.override(True):
+            on_listed = await resp({"op": "chat.list"})
+            on_history = await resp({"op": "chat.history", "chat_id": chat_id})
+    for body in (listed, history):
+        assert body["ai_off"] is True and body["ai_off_notice"] == OFF
+    for body in (on_listed, on_history):
+        assert body["ai_off"] is False and body["ai_off_notice"] is None
+    assert set(listed) == {"threads", "next", "ai_off", "ai_off_notice"}
+    assert set(history) == {"thread", "messages", "more", "ai_off", "ai_off_notice"}
 
 
 async def test_away_a_picture_is_refused_before_it_is_stored(away_house, web, ai_off, tmp_path, monkeypatch) -> None:

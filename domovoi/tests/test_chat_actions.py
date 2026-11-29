@@ -916,7 +916,7 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -1488,7 +1488,7 @@ async def test_an_away_send_reaches_the_house_as_its_phone(away_db, monkeypatch,
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -1569,7 +1569,7 @@ async def test_an_away_send_on_a_live_house_ends_with_its_reply(
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -1634,7 +1634,7 @@ async def test_the_owners_polite_announce_from_away_is_read_back_then_broadcast(
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)

@@ -2813,9 +2813,9 @@ one its key resolves to, never an id the caller names. Errors are
 
 | Route | Tier | Body / query | Notes |
 |---|---|---|---|
-| `POST /api/away/enroll` | Device, **after setup** (501 before an admin exists), **LAN only** | `{"tor_auth_pub": "<52 chars: base32, upper case, no padding>", "noise_pub": "<43 chars: base64url, no padding>"}` | Sets away chat up for this phone, or replaces both of its keys (re-pairing, a lost Keychain). `200 {"onion": "<56>.onion", "port": 80, "house_noise_pub": "<43 chars>", "proto": 1, "state": "ready" \| "publishing" \| "starting"}`. `house_noise_pub` is the house's away Noise key, never the Friend Houses session key. `starting`: the onion is being brought up (the first phone's enrolment restarts Tor; later ones ride a batched reload); connect anyway. `publishing`: Tor has this phone's key and is putting the onion's new descriptor out (about a minute after a reload, two after a Tor start; it ends early once a request from the phone arrives over the onion); connect anyway. An app treats a state it doesn't know as `starting`. Refusals: `400 bad_key` (a key's shape or length, the two keys the same, or a key another phone holds), `401 device_key_required` (no or a wrong device key) or the device tier's own 401/403, `403 lan_only` (the caller's address isn't private, link-local or loopback), `409 away_off` (an admin turned it off), `409 internet_off` (the internet answer is "never"), `409 guest` (a shared screen, or a caller with no household credential). |
+| `POST /api/away/enroll` | Device, **after setup** (501 before an admin exists), **LAN only** | `{"tor_auth_pub": "<52 chars: base32, upper case, no padding>", "noise_pub": "<43 chars: base64url, no padding>"}` | Sets away chat up for this phone, or replaces both of its keys (re-pairing, a lost Keychain). `200 {"onion": "<56>.onion", "port": 80, "house_noise_pub": "<43 chars>", "proto": 1, "state": "ready" \| "publishing" \| "starting", "seconds_left": int \| null}`. `house_noise_pub` is the house's away Noise key, never the Friend Houses session key. `starting`: the onion is being brought up (the first phone's enrolment restarts Tor; later ones ride a batched reload); connect anyway. `publishing`: Tor has this phone's key and is putting the onion's new descriptor out (about a minute after a reload, two after a Tor start; it ends early once a request from the phone arrives over the onion); connect anyway. `seconds_left`: while `publishing`, the core's estimate of the seconds left in that window (an int, rounded up, never negative; the descriptor may land sooner); null in every other state. An app treats a state it doesn't know as `starting`. Refusals: `400 bad_key` (a key's shape or length, the two keys the same, or a key another phone holds), `401 device_key_required` (no or a wrong device key) or the device tier's own 401/403, `403 lan_only` (the caller's address isn't private, link-local or loopback), `409 away_off` (an admin turned it off), `409 internet_off` (the internet answer is "never"), `409 guest` (a shared screen, or a caller with no household credential). |
 | `DELETE /api/away/enroll` | Device, **LAN only** | — | This phone turns away chat off for itself (or is unpairing): its keys are revoked at once for the Noise check, and its Tor key goes in the next batched reload. Always `200 {"ok": true}`. Away from home, the onion's `away.leave` request does the same. |
-| `GET /api/away/status` | Device | — | `{"house": "on" \| "away_off" \| "internet_off", "enrolled": bool, "state": "ready" \| "publishing" \| "starting" \| null}`: why the onion can or can't be reached (the onion itself never says). `publishing` as for the enrolment above. Works off the LAN, but only at home is it useful. |
+| `GET /api/away/status` | Device | — | `{"house": "on" \| "away_off" \| "internet_off", "enrolled": bool, "state": "ready" \| "publishing" \| "starting" \| null, "seconds_left": int \| null}`: why the onion can or can't be reached (the onion itself never says). `publishing` and `seconds_left` as for the enrolment above. Works off the LAN, but only at home is it useful. |
 | `GET /api/away/phones` | Admin (read) | — | System → Chat from away: `{"on", "house", "phones": [{"device_id", "name", "platform", "enrolled_at", "updated_at", "current"}]}`. `current` is false for an enrolment that no longer counts (the device holds another key now, or is a shared screen). |
 | `DELETE /api/away/phones/{device_id}` | Admin, security tier (`X-Requested-With`) | — | Removes one phone's away chat, as the phone's own DELETE does. 404 when it has none. |
 | `PUT /api/away/setting` | Admin, security tier (`X-Requested-With`) | `{"on": bool}` | "Chat from away" for the house (on by default; stored as the household setting `away_chat`). Off removes the away onion and closes open connections with `BYE away_off`; enrolled phones keep their keys for when it's back on. `200 {"on", "house"}`. |
@@ -2833,8 +2833,8 @@ Inside the house (not API for clients): `POST /api/away/bridge` (not in
 the OpenAPI document) is the core's relay of one phone request to the chat
 code here, taken only from loopback with the household token **and** the
 core's bridge secret of this start; the core's own `POST /v1/away/reconcile`
-and `GET /v1/away/state?device=` (device tier) let the web say the phones
-changed and ask whether the onion is up.
+and `GET /v1/away/state?device=` (device tier: `{"state", "seconds_left"}`)
+let the web say the phones changed and ask whether the onion is up.
 
 **On the onion** (the wire is the phone builders' contract, design note
 AWAY-CHAT-WIRE, kept outside the repo): a 4-byte preface `DAC1`, Noise
@@ -2842,7 +2842,8 @@ AWAY-CHAT-WIRE, kept outside the repo): a 4-byte preface `DAC1`, Noise
 phone's enrolled `noise_pub` as its static key), framed messages with a
 `kind`/`req`/`flags` header, and strict JSON (no duplicate keys, depth at
 most 4, unknown keys refused). The request set is closed: `chat.list`,
-`chat.history`, `chat.send` (text up to 32,000 code points, an optional
+`chat.history` (both also say `ai_off` and `ai_off_notice`, as the home
+thread list and messages do), `chat.send` (text up to 32,000 code points, an optional
 JPEG or WebP picture up to 1 MiB with its sha256, an optional phone admin
 grant counting for that turn only), `chat.stream`, `chat.cancel` and
 `away.leave` (no fields: the phone turns away chat off for itself, the

@@ -266,11 +266,13 @@ async def test_the_state_route_says_what_the_core_knows(monkeypatch) -> None:
     monkeypatch.setitem(svc._AWAY, "state", "ready")
     monkeypatch.setitem(svc._AWAY, "authorized", frozenset({_phone(1).file_id, _phone(2).file_id}))
     monkeypatch.setitem(svc._AWAY, "publishing", {_phone(2).file_id: (svc.time.monotonic() + 60, "")})
-    assert await routes.away_state("android-1") == {"state": "ready"}
-    assert await routes.away_state("android-2") == {"state": "publishing"}
-    assert await routes.away_state("android-9") == {"state": "starting"}  # its key waits for a reload
+    assert await routes.away_state("android-1") == {"state": "ready", "seconds_left": None}
+    said = await routes.away_state("android-2")
+    assert said["state"] == "publishing" and type(said["seconds_left"]) is int and 59 <= said["seconds_left"] <= 60
+    assert await routes.away_state("android-9") == {"state": "starting", "seconds_left": None}  # waits for a reload
     monkeypatch.setitem(svc._AWAY, "state", None)
-    assert await routes.away_state("android-1") == {"state": None}
+    assert await routes.away_state("android-1") == {"state": None, "seconds_left": None}
+    assert await routes.away_state(None) == {"state": None, "seconds_left": None}
 
 
 
@@ -324,6 +326,29 @@ async def test_a_new_key_is_publishing_for_its_window_then_ready(away, clock) ->
     assert (svc.away_status("android-1"), svc.away_status("android-2")) == ("ready", "ready")
     # The house without a device asked about: the onion's own state.
     assert svc.away_status(None) == "ready"
+
+
+async def test_seconds_left_counts_down_the_window_and_is_null_outside_it(away, clock) -> None:
+    assert svc.away_seconds_left("android-1") is None                # not running
+    away.phones.append(_phone(1))
+    await svc.reconcile()                                            # a start: the longer window
+    assert svc.away_seconds_left("android-1") == int(svc.AWAY_PUBLISH_AFTER_START_SEC)
+    clock[0] += 30.4
+    assert svc.away_seconds_left("android-1") == int(svc.AWAY_PUBLISH_AFTER_START_SEC) - 30  # rounded up
+    clock[0] = 1000.0 + svc.AWAY_PUBLISH_AFTER_START_SEC - 0.2
+    assert svc.away_seconds_left("android-1") == 1                   # still publishing: never 0 early
+    clock[0] += 0.2
+    assert svc.away_status("android-1") == "ready"
+    assert svc.away_seconds_left("android-1") is None                # window over: null, not 0 or negative
+    clock[0] += 500
+    assert svc.away_seconds_left("android-1") is None
+    assert svc.away_seconds_left("android-9") is None                # not authorized: starting
+    assert svc.away_seconds_left(None) is None
+    away.phones.append(_phone(2))
+    await svc.reconcile()                                            # a batched reload: the shorter one
+    assert svc.away_seconds_left("android-2") == int(svc.AWAY_PUBLISH_AFTER_RELOAD_SEC)
+    svc.away_reached("android-2", away.phones[1].noise_pub.hex())     # found over the onion: ready
+    assert svc.away_seconds_left("android-2") is None
 
 
 async def test_a_restart_republishes_every_phone(away, clock) -> None:

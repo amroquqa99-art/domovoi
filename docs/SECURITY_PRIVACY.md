@@ -1573,14 +1573,19 @@ partly in GitHub's settings, which no file here can change. As of round 6
   takes changes only through pull requests, and the one required check,
   `ci passed`, is a job in `.github/workflows/ci.yml` as the pull request
   itself has it. A pull request that edits `ci.yml` (or the release
-  workflow, or `scripts/release/`) can make that check pass, and no review
-  is required, so it merges on its own say-so. A change to the signing
+  workflow, or `scripts/release/`) can make that check pass; since
+  2026-11-29 it still needs one approving review from a maintainer other
+  than its author, so that reviewer is the gate (a reviewer who doesn't
+  read the workflow diff lets it through). A change to the signing
   job's code then runs with the signing secrets at the next release the
   owner approves; the approval is the one gate in between, and it shows the
   run, not the diff since the last one.
-- **Known limit: nobody has to review anything.** There is no
-  `CODEOWNERS` and no required approval; auto-merge is the normal path
-  (owner decision 2026-11-17).
+- **One approving review per pull request** (owner decision 2026-11-29;
+  before, from 2026-11-17, nobody had to review anything). Every pull
+  request needs one approving review from a maintainer other than its
+  author, and auto-merge merges it once both that review and the required
+  `ci passed` check are in. Known limit: there is no `CODEOWNERS`, so any
+  maintainer's approval counts, for the release and signing code too.
 - **Known limit: `stable` has no rule of its own.** The one-line Linux
   install fetches `stable` and runs it as root. The release run moves it
   (fast-forward only, never forced), and nothing on GitHub refuses a force
@@ -1591,9 +1596,9 @@ GitHub setting):
 
 1. A `CODEOWNERS` file naming the owner for `.github/`, `scripts/release/`,
    `android/scripts/` and `windows/installer/`, with "Require review from
-   Code Owners" on the `main` rule. Every other change keeps merging by
-   itself; these wait for one approval. The cheapest real fix for the first
-   two limits.
+   Code Owners" on the `main` rule. Every change already waits for one
+   maintainer's approval; these would wait for the owner's. The cheapest
+   real fix for the first two limits.
 2. Keep the "no force push" and "no deletion" rules on `main` and `stable`
    switched on always, including while a release runs (only the
    pull-request rule needs switching off for the release's own push). The
