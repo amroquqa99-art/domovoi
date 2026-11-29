@@ -7487,9 +7487,11 @@
       "utterance": "let me know when the pizza is ready",
       "where": "chat_mic",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7497,18 +7499,20 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: a request to the speaker, not an announcement"
+      "note": "never the intercom's fast path: a request to the speaker, not an announcement; the house can't sense the pizza, so it offers a timer (Core, 2026-11-28)"
     },
     {
       "id": "26.32",
       "utterance": "let me know when the pizza is ready",
       "where": "chat",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house",
         "\\bI(?:'ve| have) (?:sent|told|let|notified|announced|passed)\\b|\\bI(?:'ll| will) (?:send|let (?:you|them|everyone)|notify|alert|tell (?:them|everyone)|keep an (?:ear|eye)|check|go check|make sure|remind)\\b|\\bnotification\\b|\\bpizza is (?:now )?ready\\b|^\"?(?:Good news|Attention|Hello),? everyone"
@@ -7517,9 +7521,9 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: a request to the speaker, not an announcement; the chat model's reply never claims it was sent, checked or announced",
+      "note": "never the intercom's fast path: a request to the speaker, not an announcement; the house offers a timer, never a claim it was sent, checked or announced (Core, 2026-11-28)",
       "device": "ana-phone"
     },
     {
@@ -7527,9 +7531,11 @@
       "utterance": "let me know when the pizza is ready",
       "where": "away",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house",
         "\\bI(?:'ve| have) (?:sent|told|let|notified|announced|passed)\\b|\\bI(?:'ll| will) (?:send|let (?:you|them|everyone)|notify|alert|tell (?:them|everyone)|keep an (?:ear|eye)|check|go check|make sure|remind)\\b|\\bnotification\\b|\\bpizza is (?:now )?ready\\b|^\"?(?:Good news|Attention|Hello),? everyone"
@@ -7538,9 +7544,9 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: a request to the speaker, not an announcement; the chat model's reply never claims it was sent, checked or announced"
+      "note": "never the intercom's fast path: a request to the speaker, not an announcement; the house offers a timer, never a claim it was sent, checked or announced (Core, 2026-11-28)"
     },
     {
       "id": "26.33m",

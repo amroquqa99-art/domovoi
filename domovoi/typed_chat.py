@@ -14,6 +14,7 @@ writers run).
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 #: A house command is short and one line: a longer or pasted message is
@@ -126,3 +127,95 @@ def hands_to_router(plan: Any, text: str) -> bool:
     if plan is None or getattr(plan, "path", None) != "fast":
         return False
     return plan.handler.name not in skip_handlers(plan, text)
+
+
+# ─── The backstop: a model reply that claims a house action ────────────────
+#
+# Core, 2026-11-28: typed chat never claims what it didn't do. When the
+# router left a typed message to the chat's model, no house action ran
+# that turn; a reply saying one did ("I've announced it to everyone",
+# "I'll remind you at six", "I'll let you know when the pizza is ready")
+# is replaced with NO_CLAIM_TEXT (web/backend/api/chat.py ``_answer``; the
+# original stays in the row's stats for Testing). Kept NARROW: a first-
+# person past or future action, in one sentence with a house word (an
+# announcement, message, reminder, timer, lights, music, everyone, the
+# house, a room). Plain answers, jokes, recipes, "I'll explain", "I can set
+# a timer if you ask", a question or an offer ("Would you like me to …?"),
+# and anything negated stay as written.
+
+NO_CLAIM_TEXT = (
+    "I didn't do that. I can only do it if you ask me directly, like "
+    "“announce dinner is ready” or “set a timer for 10 minutes”."
+)
+
+_HAVE = r"(?:'ve|\s+have|ve)"
+_ADVERB = r"(?:\s+(?:just|already|now|also|gone ahead and|went ahead and))?"
+#: What the house does, as a claim the model can't have made true.
+_DONE_VERBS = (
+    r"announced|broadcast(?:ed)?|sent|set|added|turned|switched|dimmed|played|started|queued|paused|stopped"
+    r"|reminded|notified|messaged|texted|told|passed (?:it|that|the message|your message) (?:on|along)"
+    r"|let (?:them|him|her|everyone|everybody|the house|\w+) know"
+)
+_WILL_VERBS = (
+    r"announce|broadcast|send|set|add|turn|switch|dim|play|start|queue|pause|stop|remind|notify|message|text"
+    r"|tell (?:them|him|her|everyone|everybody|the house|the \w+)|pass (?:it|that|the message|your message) "
+    r"(?:on|along)|let (?:them|him|her|everyone|everybody|the house|\w+) know|let you know"
+)
+_CLAIM_RE = re.compile(
+    rf"\bi(?:{_HAVE}{_ADVERB}\s+(?:{_DONE_VERBS})"
+    rf"|{_ADVERB}\s+(?:{_DONE_VERBS})"
+    rf"|(?:'ll|\s+will|ll|'m going to|\s+am going to|'m gonna){_ADVERB}(?:\s+go ahead and)?\s+(?:{_WILL_VERBS}))\b"
+    r"(?!\s+(?:my|myself)\b)",
+    re.I,
+)
+#: A claim that is a house action by its own words: a promise to come back
+#: later ("I'll let you know when …", "I'll remind you"), a message passed on.
+_SELF_EVIDENT_RE = re.compile(
+    r"\b(?:let you know (?:when|once|as soon as)|remind(?:ed)? you|let (?:them|him|her|everyone|everybody|the house"
+    r"|(?!you\b|me\b|us\b)\w+) know|pass(?:ed)? (?:it|that|the message|your message) (?:on|along)|told (?:them|everyone|everybody)"
+    r"|messaged|texted|notified)\b",
+    re.I,
+)
+_HOUSE_WORD_RE = re.compile(
+    r"\b(?:announc\w*|broadcast\w*|messages?|texts?|reminders?|remind\w*|timers?|alarms?|lights?|lamps?|music"
+    r"|songs?|playlists?|tracks?|album|radio|podcasts?|audiobooks?|thermostat|heat(?:ing)?|everyone|everybody"
+    r"|(?:the|whole|every|each|all(?: the)?) (?:house|home|rooms?)"
+    r"|(?:shopping|grocery|to-?do|your|the) list"
+    r"|(?:the|every) (?:kitchen|living room|bedroom|garage|office|basement|den|hallway|nursery|dining room"
+    r"|bathroom|attic|porch|study|family room|playroom|lounge|upstairs|downstairs))\b",
+    re.I,
+)
+#: Not a claim: negated, conditional, an offer or a question.
+_NOT_A_CLAIM_RE = re.compile(
+    r"\b(?:can't|cannot|can not|couldn't|won't|will not|wouldn't|didn't|did not|haven't|have not|not able"
+    r"|unable|if you(?:'d)?|would you|do you want|want me to|shall i|should i|could i|can i|i'd|i would"
+    r"|i can|i could|i'm not|i am not)\b",
+    re.I,
+)
+_SENTENCE_RE = re.compile(r"(?<=[.!?\n])\s+")
+#: The words after a claim's verb that say what it was done to: the next
+#: few, up to a topic word ("I'll add more about timers" is about timers).
+_OBJECT_WORDS = 8
+_TOPIC_RE = re.compile(r"\b(?:about|regarding|on how|how|explaining|of how|like)\b", re.I)
+
+
+def claims_house_action(reply: str, names: Iterable[str] = ()) -> bool:
+    """Whether the chat model's ``reply`` says, in the first person, that a
+    house action was done or will be (see above). ``names``: the house's
+    rooms and friend houses, which count as house words too."""
+    text_ = (reply or "").replace("’", "'").replace("‘", "'")
+    extra = [n.lower() for n in names if n and len(n) > 2]
+    for sentence in _SENTENCE_RE.split(text_):
+        s = sentence.strip()
+        if not s or s.endswith("?") or _NOT_A_CLAIM_RE.search(s):
+            continue
+        for m in _CLAIM_RE.finditer(s):
+            after = " ".join(s[m.end():].split()[:_OBJECT_WORDS])
+            topic = _TOPIC_RE.search(after)
+            obj = after[:topic.start()] if topic else after
+            said = s[m.start():m.end()] + " " + obj
+            low = said.lower()
+            if _SELF_EVIDENT_RE.search(said) or _HOUSE_WORD_RE.search(said) or any(
+                    re.search(rf"\b{re.escape(n)}\b", low) for n in extra):
+                return True
+    return False

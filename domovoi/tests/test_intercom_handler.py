@@ -305,8 +305,8 @@ def test_the_message_is_what_to_say_in_the_words_said(said: str, announced: str)
 ])
 def test_no_other_words_are_taken(said: str) -> None:
     """Not intercom's fast paths: a reminder's "let me know", a joke for
-    everyone, a generic object, and "tell <room>" (the tool model's, which
-    names the room; Friend Houses' when it is a friend)."""
+    everyone, a generic object, and "tell <room>" in a house that knows no
+    room by that name (the tool model's then)."""
     from domovoi.handlers.intercom import IntercomHandler
 
     plain = _plain(said)
@@ -323,3 +323,153 @@ def test_everyone_at_home_is_the_house() -> None:
             assert set(_resolve_target_rooms(phrase) or []) == {"kitchen", "garage"}, phrase
     finally:
         mpd_module._room_ports = {}
+
+
+# ─── "Tell X …" and "let X know …": a room, a person, a friend (1.5.0) ──────
+#
+# Who X is decides it, never a model: a friend house (Friend Houses' read-
+# back, test_friend_houses_voice), a room (announced there), a person of the
+# household (the room they were last heard in; not known, an offer to tell
+# every room), or no one the house can reach. Typed chat reads back first
+# (test_chat_actions); here, by voice, with no database.
+
+
+@pytest.fixture
+def named_house(monkeypatch):
+    """Rooms kitchen, garage and living_room with speakers, an attic with
+    none, and Sam and Ana Lopez in the household."""
+    import time
+
+    from domovoi.clients import mpd as mpd_module
+    from domovoi.handlers.shared import house_names
+
+    monkeypatch.setattr(mpd_module, "_room_ports",
+                        {"kitchen": (6600, 8001), "garage": (6601, 8002), "living_room": (6602, 8003)})
+    house_names.remember(
+        [("kitchen", "Kitchen"), ("garage", "Garage"), ("living_room", "Living Room"), ("attic", "Attic")],
+        [(1, "Sam"), (2, "Ana Lopez")],
+    )
+    house_names._NAMES["at"] = time.monotonic() + 1e9
+    return house_names
+
+
+async def _voice(said: str):
+    """``said`` routed to its first fast path as a satellite would, with no
+    database: (handler name, response)."""
+    from domovoi.router import first_fast_path
+
+    hit = first_fast_path(_plain(said))
+    assert hit is not None, said
+    handler, fp, m = hit
+    ctx = Context(session_id=None, room_id="kitchen", online=True, said=said, trigger="wake_word")
+    return handler.name, await fp.method(handler, m, ctx, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "text", "rooms", "announced"), [
+    ("Tell the kitchen dinner is ready", "Announcing in the kitchen.", ["kitchen"], "dinner is ready"),
+    ("tell the garage that the car is here", "Announcing in the garage.", ["garage"], "the car is here"),
+    ("Tell the living room, the movie is starting", "Announcing in the living room.", ["living_room"],
+     "the movie is starting"),
+    ("let the kitchen know pizza's here", "Announcing in the kitchen.", ["kitchen"], "pizza's here"),
+    ("Let the garage know that I am on my way", "Announcing in the garage.", ["garage"], "I'm on my way"),
+    ("tell the attic hello", "The attic has no speaker connected, so I can't announce there.", [], None),
+])
+async def test_a_room_by_name_is_announced_there_by_voice(named_house, said, text, rooms, announced) -> None:
+    name, r = await _voice(said)
+    assert name == "intercom", said
+    assert (r.text, r.announce_to_rooms, r.announce_text) == (text, rooms, announced)
+
+
+@pytest.mark.asyncio
+async def test_a_room_with_nothing_to_say_asks_what() -> None:
+    import time
+
+    from domovoi.clients import mpd as mpd_module
+    from domovoi.handlers.shared import house_names
+
+    mpd_module._room_ports = {"kitchen": (6600, 8001)}
+    try:
+        house_names.remember([("kitchen", "Kitchen")], [])
+        house_names._NAMES["at"] = time.monotonic() + 1e9
+        _, r = await _voice("let the kitchen know")
+        assert r.text == "What should I announce?" and not r.announce_text
+    finally:
+        mpd_module._room_ports = {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", [
+    "Tell Sam that dinner is ready", "Let Sam know dinner is ready", "tell Ana that the car is here",
+    "tell Ana Lopez the car is here", "Tell Sam to come down for dinner",
+])
+async def test_a_person_with_no_room_known_and_no_session_is_told_how(named_house, said) -> None:
+    # No session (and no turn record), so where they are isn't known and
+    # nothing can be asked: the honest line, never an announcement.
+    name, r = await _voice(said)
+    assert name == "intercom"
+    who = "Sam" if "Sam" in said else ("Ana Lopez" if "Lopez" in said else "Ana")   # as said
+    assert r.text == f"I don't know which room {who} is in. To tell every room, say \u201cannounce\u201d and the message."
+    assert r.announce_to_rooms == [] and r.announce_text is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "text"), [
+    ("tell grandma that I love her",
+     "I can't send messages to grandma. I can announce it at home."),
+    ("Let the Bassetts know that we're on our way",
+     "I can't send messages to the Bassetts. I can announce it at home."),
+    ("Tell my wife that I'll be late", "I can't send messages to my wife. I can announce it at home."),
+    ("let Grandpa know", "I can't send messages to Grandpa. I can announce it at home."),
+    ("tell Grandma: we're here", "I can't send messages to Grandma. I can announce it at home."),
+])
+async def test_anyone_else_is_a_plain_cant(named_house, said, text) -> None:
+    name, r = await _voice(said)
+    assert (name, r.text, r.announce_to_rooms) == ("intercom", text, [])
+
+
+@pytest.mark.asyncio
+async def test_with_friend_houses_on_the_cant_offers_a_friend_house(named_house, monkeypatch) -> None:
+    from domovoi.config import settings
+
+    monkeypatch.setattr(settings, "friend_houses_enabled", True, raising=False)
+    _, r = await _voice("let the Bassetts know that we're on our way")
+    assert r.text == ("I can't send messages to the Bassetts. I can announce it at home, "
+                      "or message a friend house.")
+
+
+@pytest.mark.parametrize("said", [
+    # The speaker, a pronoun, nobody in particular, the house's own paths.
+    "let me know when the pizza is ready", "let me know", "let us know", "let them know I'm coming",
+    "let him know", "tell me a joke", "tell me that you love me", "tell him that I said hi",
+    "tell them that we're late", "tell us a story", "let people know", "tell someone that it's late",
+    # A joke or a story for someone, everyday "tell" objects.
+    "tell Sam a joke", "tell the kitchen a story", "tell Ana a riddle", "tell the time", "tell the truth",
+    "tell the difference", "tell a joke that is funny",
+    # "tell <someone> X" with no "that": only a name the house knows.
+    "tell grandma we're here", "tell the kids to come downstairs", "tell the basement dinner is ready",
+])
+def test_these_are_not_a_message_for_someone(named_house, said: str) -> None:
+    from domovoi.handlers.intercom import _LET_NAME_KNOW_RE, _TELL_KNOWN, _TELL_THAT_RE
+
+    plain = _plain(said)
+    assert [rx for rx in (_TELL_KNOWN, _LET_NAME_KNOW_RE, _TELL_THAT_RE) if rx.match(plain)] == [], said
+
+
+@pytest.mark.parametrize(("said", "kind", "rest"), [
+    ("the kitchen dinner is ready", "room", "dinner is ready"),
+    ("kitchen, dinner is ready", "room", ", dinner is ready"),
+    ("the living room the movie is on", "room", "the movie is on"),
+    ("ana lopez the car is here", "person", "the car is here"),
+    ("ana the car is here", "person", "the car is here"),
+    ("sam", "person", ""),
+])
+def test_split_known_takes_the_longest_name(named_house, said, kind, rest) -> None:
+    t = named_house.split_known(said)
+    assert t is not None and (t.kind, t.rest) == (kind, rest)
+
+
+def test_a_first_name_two_people_share_is_no_name(named_house) -> None:
+    named_house.remember([], [(1, "Sam Smith"), (2, "Sam Jones")])
+    assert named_house.split_known("sam dinner is ready") is None
+    assert named_house.split_known("sam jones dinner is ready").key == (2, "Sam Jones")

@@ -1371,6 +1371,7 @@ def applied(house: dict, catalogue: dict[str, dict], *, lenient: bool = False) -
     from domovoi.config import settings
     from domovoi.handlers import friend_houses as fh
     from domovoi.handlers import register_handler, unregister_handler
+    from domovoi.handlers.shared import house_names
     from domovoi.help_desk import admin_tasks
     from domovoi.printing import store as printer_store
 
@@ -1383,6 +1384,7 @@ def applied(house: dict, catalogue: dict[str, dict], *, lenient: bool = False) -
         "music_popularity_enabled": settings.music_popularity_enabled,
     }
     saved_names = dict(fh._NAMES)
+    saved_house_names = dict(house_names._NAMES)
     saved_home = (home_location._cache, home_location._cached_at)
     saved_list_printers = printer_store.list_printers
     saved_installed_from_kit = admin_tasks.installed_from_kit
@@ -1414,6 +1416,12 @@ def applied(house: dict, catalogue: dict[str, dict], *, lenient: bool = False) -
                 for form in fh.spoken_forms(f["name"])
             )
             fh._NAMES["at"] = time.monotonic()
+            # The rooms and people the intercom's "tell <name> …" knows by
+            # name, as a running core has read them (no background read).
+            house_names.remember(
+                [(r["id"], r.get("name") or r["id"]) for r in house.get("rooms") or []],
+                [(p["id"], p["name"]) for p in house.get("people") or []],
+            )
             loc = house.get("home_location")
             home_location._cache, home_location._cached_at = (
                 home_location.clean(loc, rematch=False) if loc else None, time.monotonic())
@@ -1448,6 +1456,8 @@ def applied(house: dict, catalogue: dict[str, dict], *, lenient: bool = False) -
                 setattr(settings, k, v)
             fh._NAMES.clear()
             fh._NAMES.update(saved_names)
+            house_names._NAMES.clear()
+            house_names._NAMES.update(saved_house_names)
             home_location._cache, home_location._cached_at = saved_home
             printer_store.list_printers = saved_list_printers
             admin_tasks.installed_from_kit = saved_installed_from_kit

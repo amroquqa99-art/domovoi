@@ -248,6 +248,32 @@ async def test_intercom_hands_a_friend_house_to_friend_houses(house) -> None:
 
 
 @requires_db
+async def test_intercom_fast_paths_hand_a_friend_house_to_friend_houses(house) -> None:
+    """"tell the Smiths …", "let the Smiths know …" (Friend Houses' own
+    pattern didn't know the name yet) and "tell the Smiths that …": the
+    friend house's read-back, never an announcement or the model. Anyone
+    else: the plain can't."""
+    from domovoi.handlers import intercom
+
+    h = intercom.IntercomHandler()
+    await fhv.refresh_names()
+    for said, regex in (
+        ("tell the smiths dinners at six", intercom._TELL_KNOWN),
+        ("let the smiths know that dinners at six", intercom._LET_NAME_KNOW_RE),
+        ("tell the smiths that dinners at six", intercom._TELL_THAT_RE),
+    ):
+        assert fast_path_winner(said) in ("intercom", "friend_houses"), said
+        r = await h._from_target(_m(regex, said), house.ctx, house.session)
+        assert r.text == "Your message to The Smiths says: dinners at six. Should I send it?", said
+        assert not r.announce_text
+    assert [p["text"] for p in house.parked] == ["dinners at six"] * 3
+    other = await h._from_target(_m(intercom._TELL_THAT_RE, "tell the joneses that hi"), house.ctx, house.session)
+    assert other.text == ("I can't send messages to the joneses. I can announce it at home, "
+                          "or message a friend house.")
+    assert len(house.parked) == 3
+
+
+@requires_db
 async def test_an_old_yes_sends_nothing(house) -> None:
     h = fhv.FriendHousesHandler()
     await h._send(_m(fhv._MESSAGE_RE, "message the smiths running late"), house.ctx, house.session)
