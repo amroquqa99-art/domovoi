@@ -173,6 +173,31 @@ def test_the_groups_list_is_a_device_read() -> None:
     assert admin_auth.require_admin_mutation not in gates
 
 
+# The hardware snapshot (Models; Home and Health for an admin) is a
+# household read: it names the speech service's address and why it last
+# failed, which every device on the network needn't read.
+def test_the_hardware_snapshot_is_a_device_read() -> None:
+    gates = _gates_for("GET", "/v1/admin/hardware")
+    assert admin_auth.require_device_read in gates
+    assert admin_auth.require_admin_mutation not in gates
+
+
+@pytest.mark.asyncio
+async def test_the_hardware_snapshot_wants_a_household_credential_after_setup(monkeypatch) -> None:
+    install_fake_db(monkeypatch, admin=True, sessions={ADMIN_TOKEN}, device_token=DEVICE_TOKEN)
+    async with _client() as c:
+        assert (await c.get("/v1/admin/hardware")).status_code == 401
+        r = await c.get("/v1/admin/hardware", headers={HEADER: DEVICE_TOKEN})
+        assert r.status_code == 200, r.text
+        assert "stt" in r.json()
+        assert (await c.get("/v1/admin/hardware", headers=bearer(ADMIN_TOKEN))).status_code == 200
+    # Before setup there is no credential to present yet: the first-run
+    # pages still read it.
+    install_fake_db(monkeypatch, admin=False)
+    async with _client() as c:
+        assert (await c.get("/v1/admin/hardware")).status_code == 200
+
+
 # Device-tier reads (household token or admin Bearer).
 DEVICE_READS = [
     ("GET", "/v1/voice/activity"),

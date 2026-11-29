@@ -30,6 +30,34 @@ a way that would otherwise get reported as a bug.
   house asked a yes/no question. A script that matched the old wording
   ("Want me to …?", "Announce “…” to …?") needs the new one.
 
+## 1.5.0 (unreleased) — Music → Smart matching: check song names from the dashboard
+
+- **What changed.** The Music page has a **Smart matching** tab while
+  song recognition (`library_enricher_enabled`) is on, hidden while it is
+  off. Everyone sees a status line: songs matched, needing review,
+  disagreed and not recognized, and when it last matched a song. A
+  signed-in admin on a set-up Domovoi also gets **Check song names**,
+  which runs the re-match's dry run and lists every song whose names
+  don't match its file (its names now, what the file says, what fixing it
+  does; every row ticked except **bad encoding** ones, which can't be
+  applied; a filter box for long lists). **Apply selected** sends the dry
+  run's `batch_id` with the ticked `track_ids`, **Apply all** the
+  `batch_id` alone. Below it: **Needs review** (the same list as Tools,
+  plus **Edit names**), **Recent name changes** with **Undo** per batch,
+  and a link to the setting. Before, the re-match was reachable only
+  with curl.
+- **What to know.** One new open read, `GET /api/music/library/matching`
+  (counts and the switch only, no names, like `/library/stats`): nothing
+  else told the dashboard whether song recognition is on or what it has
+  done. The actions call the existing security-tier routes
+  (`/api/music/library/enrich/rematch`, its `/status`,
+  `/api/music/library/tag-changes` and its `/undo`) with the tab's admin
+  sign-in and follow a `202` through the status route; a `409` "the
+  library changed" is said as a sentence with **Check again**. **Edit
+  names** saves like the track drawer's edit (`PATCH
+  /api/music/library/{id}`), then marks the review decided (its skip
+  route).
+
 ## 1.5.0 (unreleased) — "Tell them to …" is said as given
 
 - **What changed.** "Tell them to come down", "tell everyone to wash

@@ -543,6 +543,31 @@ Your music library, on the server, played in any room or in the browser.
   like an edit by hand (song recognition won't change it again) and looks
   up its year and genre; **Skip** keeps the file's names and is
   remembered.
+- **Smart matching**: while song recognition is switched on, [Music →
+  Smart matching](#music/matching) says what it is doing: how many songs
+  it matched, how many need review or disagreed with their files, how
+  many it didn't recognize, and when it last matched a song. Everyone sees
+  that line; the rest of the tab is for an admin.
+- **Fix wrong song names** *(admin)*: when song recognition gave songs
+  the wrong names (another song by the same artist, say), open **Smart
+  matching** and press **Check song names**. It compares every song song
+  recognition named with its file's own tags and file name, and changes
+  nothing; on a big library it takes a few minutes, and you can leave the
+  page while it runs. Each song on the list shows its names **now**, what
+  the **file says**, and what fixing it does: **restore file names, then
+  re-match** (song recognition looks it up again) or **restore only,
+  needs review** (it waits in **Needs review**). Every song is ticked;
+  untick the ones you want to keep, or type in the filter box to find
+  some. **bad encoding** songs have broken characters and can't be fixed
+  here: edit their names by hand. **Apply selected** fixes the ticked
+  songs, **Apply all** every one. If the library changed since the check,
+  nothing is changed: press **Check again**. Songs you edited by hand are
+  never touched. Below the list, **Needs review** has the same songs as
+  in Tools, plus **Edit names** to type the right ones yourself;
+  **Recent name changes** lists each batch of changes (this one, and song
+  recognition's own runs) with **Undo**, which puts the old names back;
+  and **smart matching settings** opens the setting that switches song
+  recognition on or off.
 - **Cover art** comes from the Cover Art Archive for songs Domovoi has
   identified: song recognition's checked match, a **Needs review** choice,
   or a MusicBrainz id the file already carries. MP3 and FLAC files get the

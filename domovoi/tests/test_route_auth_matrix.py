@@ -793,6 +793,9 @@ MUSIC_LIBRARY_READS_OPEN: dict[tuple[str, str], str] = {
     ("web", "/api/music/artist"): "one performer's albums and track ids",
     ("web", "/api/music/genres"): "the library's genres, their counts and the genre read's progress",
     ("web", "/api/music/genre"): "one genre's name, count and track ids",
+    ("web", "/api/music/library/matching"): (
+        "smart matching's switch and counts only (the Music page's status line), like /library/stats"
+    ),
 }
 
 

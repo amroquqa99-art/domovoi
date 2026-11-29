@@ -210,9 +210,14 @@ def download(base: Path | None = None, *, fetch: Callable[..., None] | None = No
             except egress.InternetTurnedOff:
                 raise
             except Exception as e:  # noqa: BLE001 — said in the status, retried later
-                why = f"the {pin.role} list: {str(e) or type(e).__name__}"
+                # The status (read by every household device) says what went
+                # wrong in words; the error's own text, which can hold a
+                # path on this server, goes to the log.
+                from domovoi.satellite_media.fetchers import fetch_failure_reason
+
+                why = f"the {pin.role} list: {fetch_failure_reason(e)}"
                 _last_failure = (time.monotonic(), why)
-                log.warning("places: %s", why)
+                log.warning("places: %s (%s: %s)", why, type(e).__name__, e)
                 raise TableUnavailable(why) from None
             if not on_disk(pin, base):
                 target.unlink(missing_ok=True)

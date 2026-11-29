@@ -51,6 +51,8 @@ ROUTES: dict[str, dict] = {
     "music/genres": {"dashboard": "#music/genres", "app": {"dashboard": True}},
     # Library tools (V058): a dashboard tab only, for a signed-in admin.
     "music/tools": {"dashboard": "#music/tools", "app": {"dashboard": True}},
+    # Smart matching: a dashboard tab only, while song recognition is on.
+    "music/matching": {"dashboard": "#music/matching", "app": {"dashboard": True}},
     "podcasts": {"dashboard": "#podcasts", "app": {"screen": "Podcasts"}},
     "audiobooks": {"dashboard": "#audiobooks", "app": {"screen": "Audiobooks"}},
     "videos": {"dashboard": "#videos", "app": {"screen": "Videos"}},
@@ -154,7 +156,7 @@ PIECES: dict[str, tuple] = {
     "Everything it can do": ("everything", "every installed feature", ["what can you do", "features", "capabilities", "list", "help", "plugins"], {"live": "things-to-say"}),
     "When it mishears": ("mishears", "repeat, never mind, try again", ["repeat", "never mind", "misheard", "wake word not working", "doesn't hear", "sensitivity"], {}),
     # Music and media
-    "Music and room queues": ("music", "the library, every room", ["music", "queue", "playlist", "upload", "library", "favorites", "genre", "visualizer", "milkdrop", "preset", "full screen", "duplicates", "needs review", "cover art", "trash", "m3u"], {}),
+    "Music and room queues": ("music", "the library, every room", ["music", "queue", "playlist", "upload", "library", "favorites", "genre", "visualizer", "milkdrop", "preset", "full screen", "duplicates", "needs review", "smart matching", "song names", "wrong names", "re-match", "cover art", "trash", "m3u"], {}),
     "Up next": ("up-next", "keeps the music going", ["up next", "autoplay", "smart mix", "mix", "similar songs", "less like this", "listening history", "keep playing", "what plays next"], {}),
     "Lyrics": ("lyrics", "see the words, find a song", ["lyrics", "words", "song that goes", "lrclib"], {}),
     "Podcasts": ("podcasts", "shows and episodes", ["podcast", "episode", "subscribe", "rss"], {}),

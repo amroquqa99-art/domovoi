@@ -549,12 +549,30 @@ def _oww_http_client():
     return egress.sync_client(timeout=httpx.Timeout(30.0, read=120.0))
 
 
+class PinnedFetchError(ValueError):
+    """What :func:`_fetch_pinned` itself found wrong with an answer: its
+    HTTP status, or a size or checksum other than the pin. The message is
+    the fetcher's own words (never a path), so it may be shown as it is."""
+
+
+def fetch_failure_reason(e: BaseException) -> str:
+    """A pinned download's failure, in words the household may read: the
+    fetcher's own finding as it is, else only the kind of failure. The
+    error's own text (a path on this server, an address) is for the log."""
+    if isinstance(e, PinnedFetchError):
+        return str(e)
+    if isinstance(e, OSError):  # httpx's network errors are not OSErrors
+        return "couldn't save it on this server"
+    return "couldn't reach the download site"
+
+
 def _fetch_pinned(url: str, dest: Path, *, sha256: str, size: int, progress=None) -> None:
     """Download ``url`` to ``dest`` through net_safety (every hop to a
     public address), reading at most ``size`` bytes, and move it into
     place only when it is exactly ``size`` bytes with digest ``sha256``.
-    Raises ValueError otherwise; nothing partial is left behind.
-    ``progress``, when given, is called with each chunk's length."""
+    Raises :class:`PinnedFetchError` (a ValueError) otherwise; nothing
+    partial is left behind. ``progress``, when given, is called with each
+    chunk's length."""
     part = dest.with_name(f".{dest.name}.part")
     h = hashlib.sha256()
     written = 0
@@ -563,12 +581,12 @@ def _fetch_pinned(url: str, dest: Path, *, sha256: str, size: int, progress=None
             response = net_safety.open_raw_stream_sync(client, url)
             try:
                 if response.status_code != 200:
-                    raise ValueError(f"HTTP {response.status_code}")
+                    raise PinnedFetchError(f"HTTP {response.status_code}")
                 with open(part, "wb") as f:
                     for chunk in net_safety.iter_raw_sync(response, _OWW_CHUNK):
                         written += len(chunk)
                         if written > size:
-                            raise ValueError(f"larger than the pinned {size} bytes")
+                            raise PinnedFetchError(f"larger than the pinned {size} bytes")
                         h.update(chunk)
                         f.write(chunk)
                         if progress is not None:
@@ -576,9 +594,9 @@ def _fetch_pinned(url: str, dest: Path, *, sha256: str, size: int, progress=None
             finally:
                 response.close()
         if written != size:
-            raise ValueError(f"{written} bytes, pinned {size}")
+            raise PinnedFetchError(f"{written} bytes, pinned {size}")
         if h.hexdigest() != sha256:
-            raise ValueError(f"checksum mismatch: pinned {sha256}, got {h.hexdigest()}")
+            raise PinnedFetchError(f"checksum mismatch: pinned {sha256}, got {h.hexdigest()}")
         os.replace(part, dest)
     finally:
         part.unlink(missing_ok=True)

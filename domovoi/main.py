@@ -2104,17 +2104,30 @@ async def sounds_manifest_signed(voice: str | None = None) -> dict[str, Any]:
     )
 
 
+def _file_under(root: Path, path: str) -> Path | None:
+    """``root / path`` with links followed, when that stays strictly inside
+    ``root`` (already resolved); None otherwise. The request's ``path`` is
+    checked as text first, so nothing outside ``root`` is looked up on disk:
+    an absolute path, a drive, a backslash, a NUL or a ``..`` part is
+    refused before any file is touched. Shared by the file channels below
+    (sounds, satellite code, wake models)."""
+    if not path or "\x00" in path or "\\" in path or ":" in path:
+        return None
+    if path.startswith("/") or ".." in path.split("/"):
+        return None
+    target = (root / path).resolve()
+    if target == root or not target.is_relative_to(root):
+        return None
+    return target
+
+
 @app.get("/v1/sounds/{path:path}")
 async def sounds_file(path: str, voice: str | None = None) -> FileResponse:
     """Serve a rendered clip from a voice's subtree. Guarded to MP3s
     strictly inside that subtree (no path-traversal, no .voice sidecars)."""
     root = (await _resolve_voice_root(voice)).resolve()
-    target = (root / path).resolve()
-    if target.suffix != ".mp3" or not target.is_file():
-        raise HTTPException(status_code=404, detail="not found")
-    try:
-        target.relative_to(root)
-    except ValueError:
+    target = _file_under(root, path)
+    if target is None or target.suffix != ".mp3" or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
     return FileResponse(target, media_type="audio/mpeg")
 
@@ -2250,16 +2263,13 @@ async def satellite_code_bundle_digest() -> dict[str, Any]:
 async def satellite_code_file(path: str) -> FileResponse:
     """Serve one allowlisted file from satellite/. Guarded against
     path-traversal and the denylist (no __pycache__, .bak, .pyc, .env). The
-    extension/denylist check runs before the traversal check, mirroring
-    sounds_file. 423 while the container guard's freeze is on."""
+    path is confined to satellite/ before the file is looked at
+    (:func:`_file_under`), as in sounds_file. 423 while the container
+    guard's freeze is on."""
     await container_freeze.require_unfrozen("satellite_channel", public=True)
     root = SATELLITE_CODE_DIR.resolve()
-    target = (root / path).resolve()
-    if not _is_allowed_satellite_code(target) or not target.is_file():
-        raise HTTPException(status_code=404, detail="not found")
-    try:
-        target.relative_to(root)
-    except ValueError:
+    target = _file_under(root, path)
+    if target is None or not _is_allowed_satellite_code(target) or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
     return FileResponse(target, media_type="application/octet-stream")
 
@@ -3217,22 +3227,19 @@ async def wake_models_manifest_signed() -> dict[str, Any]:
 @app.get("/v1/wake-models/{path:path}")
 async def wake_models_file(path: str, request: Request) -> FileResponse:
     """Serve one wake-model file (.onnx / .onnx.json). Guarded against
-    path-traversal and locked to the allowlisted extensions. The
-    extension/existence check runs before the traversal check, mirroring
-    sounds_file / satellite_code_file. A model trained here (shaped by the
-    household's recordings) goes only to a room's address, a household
-    device or an admin: 403 otherwise (CORE-43,
+    path-traversal and locked to the allowlisted extensions; the path is
+    confined to the models folder before the file is looked at
+    (:func:`_file_under`), as in sounds_file / satellite_code_file. A model
+    trained here (shaped by the household's recordings) goes only to a
+    room's address, a household device or an admin: 403 otherwise (CORE-43,
     :mod:`domovoi.wake_model_access`)."""
     from domovoi import wake_model_access
 
     root = Path(settings.wake_models_dir).resolve()
-    target = (root / path).resolve()
-    if target.suffix not in _WAKE_MODEL_EXT_ALLOW or not target.is_file():
+    target = _file_under(root, path)
+    if target is None or target.suffix not in _WAKE_MODEL_EXT_ALLOW or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
-    try:
-        rel = target.relative_to(root).as_posix()
-    except ValueError:
-        raise HTTPException(status_code=404, detail="not found")
+    rel = target.relative_to(root).as_posix()
     if not await wake_model_access.may_download(request, rel):
         raise HTTPException(
             status_code=403,
@@ -9769,7 +9776,8 @@ async def admin_stt_engine(body: _SttEngineBody) -> dict[str, Any]:
     try:
         write_env_values({"whisper_remote_enabled": bool(body.use_host)})
     except Exception as e:  # noqa: BLE001 - said, not raised
-        raise HTTPException(status_code=500, detail=f".env write failed: {e}") from e
+        log.error("speech recognition: couldn't save whisper_remote_enabled to .env: %s", e)
+        raise HTTPException(status_code=500, detail="Couldn't save the speech settings.") from e
     settings.whisper_remote_enabled = bool(body.use_host)
     log.info("speech recognition: the household %s the host's speech service",
              "turned on" if body.use_host else "turned off")
@@ -10017,9 +10025,16 @@ async def windows_media_open_result(body: _TrayOpenResultBody, request: Request)
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/v1/admin/hardware")
+@app.get("/v1/admin/hardware", dependencies=[Depends(require_device_read)])
 async def admin_hardware() -> dict[str, Any]:
     """Host hardware snapshot for the web Models page's fit badges.
+
+    A household read (``require_device_read``): the household token, an
+    admin Bearer or the dashboard cookie, and anyone before setup. Every
+    caller is the dashboard (Models; Home and Health for an admin), which
+    carries one of those; the speech-service reason in ``stt.engine`` names
+    the service's address and why it didn't answer, which is the
+    household's to read, not every device on the network's.
 
     GPUs come from the same ``nvidia-smi`` probe HomelabHandler uses
     (reused, not re-implemented); CPU / RAM / model-storage disk come from

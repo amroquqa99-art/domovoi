@@ -1,9 +1,14 @@
-/* Music → Tools (admin): Duplicates, Needs review, Cover art, Trash (V058).
+/* Music → Tools (admin): Duplicates, Needs review, Cover art, Trash (V058),
+ * and Music → Smart matching (SmartMatchingTab, at the end of this file).
  *
  * Every change here is behind one confirmation and goes to
  * /api/music/library-tools/* (web/backend/api/library_tools.py), which
- * takes the admin sign-in. The tab is only shown to a signed-in admin
- * (music.jsx), so nothing here is a control that can't do what it says.
+ * takes the admin sign-in; Check song names goes to the re-match routes
+ * (/api/music/library/enrich/rematch and /library/tag-changes, the
+ * security tier). The Tools tab is only shown to a signed-in admin
+ * (music.jsx), and Smart matching's actions only to a signed-in admin on
+ * a set-up Domovoi, so nothing here is a control that can't do what it
+ * says.
  */
 
 const LT_SECTIONS = [
@@ -176,9 +181,52 @@ const LT_REASON = {
   low_confidence: 'Song recognition wasn’t sure enough to rename it.',
 };
 
-const LtReview = ({ fire, confirm }) => {
+/* "Edit names" on a Needs review song (Smart matching): the names typed
+ * here are saved like the track drawer's edit (PATCH, outcome `manual`, so
+ * song recognition never renames it), then the song leaves the list (its
+ * review is marked decided: the skip route, which changes no names). */
+const LtReviewEdit = ({ it, fire, onDone, onCancel }) => {
+  const [title, setTitle] = React.useState(it.title || '');
+  const [artist, setArtist] = React.useState(it.artist || '');
+  const [album, setAlbum] = React.useState(it.album || '');
+  const [busy, setBusy] = React.useState(false);
+  const save = async () => {
+    if (!title.trim()) return;
+    setBusy(true);
+    try {
+      await apiPatch(`/api/music/library/${it.track_id}`,
+        { title: title.trim(), artist: artist.trim() || null, album: album.trim() || null });
+      try { await apiPost(`/api/music/library-tools/review/${it.track_id}/skip`); }
+      catch { /* the names are saved; the row may already be decided */ }
+      fire('names saved');
+      onDone();
+    } catch (e) { reportMutationFailure(fire, 'save', e, { kept: true }); }
+    finally { setBusy(false); }
+  };
+  const field = (label, value, set) => (
+    <label className="lt-edit-field">
+      <span>{label}</span>
+      <input className="sn-search" value={value} onChange={e => set(e.target.value)} aria-label={label}/>
+    </label>
+  );
+  return (
+    <div className="lt-edit">
+      {field('title', title, setTitle)}
+      {field('artist', artist, setArtist)}
+      {field('album', album, setAlbum)}
+      <div className="lt-edit-acts">
+        <Button variant="primary" icon="check" disabled={busy || !title.trim()} onClick={save}>
+          {busy ? 'Saving…' : 'Save names'}</Button>
+        <Button icon="x" disabled={busy} onClick={onCancel}>Cancel</Button>
+      </div>
+    </div>
+  );
+};
+
+const LtReview = ({ fire, confirm, allowEdit = false }) => {
   const q = useLtLoad('/api/music/library-tools/review');
   const items = (q.data && q.data.items) || [];
+  const [editing, setEditing] = React.useState(null);
   const apply = (it, i) => {
     const c = it.candidates[i];
     confirm.ask({
@@ -234,7 +282,15 @@ const LtReview = ({ fire, confirm }) => {
               <Button icon="check" onClick={() => apply(it, i)}>Apply</Button>
             </div>
           ))}
-          <div style={{ marginTop: 6 }}><Button icon="x" onClick={() => skip(it)}>Skip</Button></div>
+          {editing === it.track_id
+            ? <LtReviewEdit it={it} fire={fire} onCancel={() => setEditing(null)}
+                            onDone={() => { setEditing(null); q.reload(); }}/>
+            : (
+              <div className="lt-review-acts" style={{ marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <Button icon="x" onClick={() => skip(it)}>Skip</Button>
+                {allowEdit && <Button icon="pencil" onClick={() => setEditing(it.track_id)}>Edit names</Button>}
+              </div>
+            )}
         </div>
       ))}
     </div>
@@ -334,6 +390,435 @@ const LtTrash = ({ fire, confirm }) => {
   );
 };
 
+/* ---- Song names: the re-match, without curl ---------------
+ *
+ * "Check song names" runs the re-match's dry run (POST
+ * /api/music/library/enrich/rematch, no body: changes nothing), lists every
+ * song whose names don't match its file, and applies exactly that list (its
+ * batch_id) or the ticked rows of it (track_ids). Recent batches of name
+ * changes (GET /api/music/library/tag-changes) each get an Undo (POST
+ * /api/music/library/tag-changes/undo). All four are security-tier routes:
+ * apiGet / apiPost send this tab's admin Bearer and X-Requested-With, like
+ * every admin action on the dashboard. A job that outlasts the request
+ * answers 202 {running: true}; the status route is polled until it ends.
+ * Refusals are said in sentences, never as JSON or a status code. */
+
+const SN_RUN = '/api/music/library/enrich/rematch';
+const SN_STATUS = '/api/music/library/enrich/rematch/status';
+const SN_BATCHES = '/api/music/library/tag-changes?limit=10';
+const SN_UNDO = '/api/music/library/tag-changes/undo';
+const SN_PAGE = 200;          // rows drawn at once; "show more" adds the next
+const SN_POLL_MS = 2000;
+
+const SN_ACTION = {
+  restore_rematch: { label: 'restore file names, then re-match', tone: 'idle' },
+  restore_review: { label: 'restore only, needs review', tone: 'warn' },
+  bad_encoding: { label: 'bad encoding', tone: 'err' },
+};
+
+const SN_CAUSE = {
+  enrich: 'song recognition', repair: 'repair', rematch: 'song name check', undo: 'undo',
+};
+
+const snPlural = (n, one, many) => `${fmtCount(n)} ${n === 1 ? one : many}`;
+
+/* Before setup the security tier answers 501: nothing here can work. */
+const snSetupDone = () => {
+  try { return !(typeof Auth !== 'undefined' && Auth.status && Auth.status.setup_complete === false); }
+  catch { return true; }
+};
+
+/* "Title — Artist · Album" from whichever of them there are. */
+const snNames = (title, artist, album) => {
+  const head = [title, artist].filter(Boolean).join(' — ');
+  return [head, album].filter(Boolean).join(' · ');
+};
+
+/* The refusal's reason: a route's {detail: {reason}} (or a job's error). */
+const snReason = (e) => {
+  if (e && e.snReason) return e.snReason;
+  const body = e && e.detail;
+  const d = body && typeof body === 'object' ? body.detail : null;
+  return (d && typeof d === 'object' && typeof d.reason === 'string') ? d.reason : null;
+};
+
+/* A refusal as a sentence. `doing` names the action ("checking song
+ * names"). Returns {text, again}: `again` offers "Check again". */
+const snErrorText = (e, doing) => {
+  const reason = snReason(e);
+  if (reason === 'changed') {
+    return { again: true,
+             text: 'The library changed since the check, so nothing was changed. Check again to get the current list.' };
+  }
+  if (reason === 'not_in_dry_run') {
+    return { again: true,
+             text: 'Some ticked songs are no longer on the list, so nothing was changed. Check again to get the current list.' };
+  }
+  if (reason === 'running') {
+    return { text: 'Song recognition is working on the library right now. Try again when it has finished.' };
+  }
+  if (reason === 'busy') {
+    return { text: 'Another song name check, fix or undo is still running. Try again when it has finished.' };
+  }
+  const status = e && e.status;
+  const cap = doing.charAt(0).toUpperCase() + doing.slice(1);
+  if ((e && e.authCancelled) || status === 401 || status === 403) {
+    return { text: `${cap} needs the admin sign-in. Sign in as admin and try again.` };
+  }
+  if (status === 501) {
+    return { text: 'Finish setting up Domovoi first: claim the admin account in Settings → System → Advanced.' };
+  }
+  if (!status || status === 502 || status === 503 || status === 504) {
+    return { text: "Domovoi's server didn't answer. Try again in a minute." };
+  }
+  return { text: `Something went wrong ${doing}. Try again; if it keeps happening, see Troubleshooting.` };
+};
+
+const snAppliedText = (r) => {
+  const n = r.applied || 0;
+  if (r.already_applied) return 'Those song names were already fixed. Nothing changed.';
+  const left = r.changed_since
+    ? ` ${snPlural(r.changed_since, 'song', 'songs')} changed since the check and ${r.changed_since === 1 ? 'was' : 'were'} left alone.`
+    : '';
+  if (!n) return `Nothing was fixed.${left}`;
+  let text = `Fixed ${snPlural(n, 'song name', 'song names')}. You can undo this.${left}`;
+  if (r.review) text += ` ${fmtCount(r.review)} wait${r.review === 1 ? 's' : ''} in Needs review.`;
+  if (r.rematch) {
+    text += r.sweep === 'queued'
+      ? ` Song recognition is looking ${r.rematch === 1 ? 'one' : fmtCount(r.rematch)} up again now.`
+      : ` Song recognition looks ${r.rematch === 1 ? 'one' : fmtCount(r.rematch)} up again on its next run.`;
+  }
+  return text;
+};
+
+const snUndoneText = (r) => {
+  const n = r.restored || 0;
+  const kept = (r.changed_since || 0) + (r.hand_edited || 0);
+  const left = kept
+    ? ` ${snPlural(kept, 'song was', 'songs were')} left alone: changed since, or edited by hand.`
+    : '';
+  if (!n) return `Nothing to put back.${left}`;
+  return `Put back ${snPlural(n, 'song name', 'song names')}.${left}`;
+};
+
+const SnRow = ({ r, ticked, onTick }) => {
+  const bad = r.action === 'bad_encoding';
+  const a = SN_ACTION[r.action] || { label: r.action_label || r.action, tone: 'idle' };
+  const db = r.db || {};
+  const ft = r.file_tags || {};
+  const now = snNames(db.title, db.artist, db.album);
+  const says = snNames(ft.title, ft.artist) || r.file;
+  return (
+    <div className="sn-row" data-track={r.id}>
+      <label className="sn-tick">
+        <input type="checkbox" checked={!bad && ticked} disabled={bad}
+               onChange={() => onTick(r.id)}
+               aria-label={bad ? `${db.title || r.file}: can't be fixed here` : `fix ${db.title || r.file}`}/>
+      </label>
+      <div className="sn-cell">
+        <div className="sn-k">now</div>
+        <div className="sn-v">{now || '(no names)'}</div>
+      </div>
+      <div className="sn-cell">
+        <div className="sn-k">file says</div>
+        <div className="sn-v">{says}</div>
+        <div className="mono sn-file">{r.file}</div>
+      </div>
+      <div className="sn-cell">
+        <div className="sn-k">action</div>
+        <Pill tone={a.tone}>{a.label}</Pill>
+        {bad && <div className="sn-file">The names hold broken characters. Fix this one by hand:
+          open the song and edit its names.</div>}
+      </div>
+    </div>
+  );
+};
+
+/* `children` go between the list and the recent changes (Smart matching
+ * puts Needs review there). */
+const SongNames = ({ fire, confirm, libraryTotal = null, pollMs = SN_POLL_MS, children = null }) => {
+  const [phase, setPhase] = React.useState('idle');   // idle | checking | applying | undoing
+  const [working, setWorking] = React.useState('');
+  const [plan, setPlan] = React.useState(null);
+  const [checkedAt, setCheckedAt] = React.useState(null);
+  const [ticked, setTicked] = React.useState(() => new Set());
+  const [filter, setFilter] = React.useState('');
+  const [shown, setShown] = React.useState(SN_PAGE);
+  const [note, setNote] = React.useState(null);       // {tone, text, again?, undo?}
+  const [batches, setBatches] = React.useState(null);
+  const [batchesErr, setBatchesErr] = React.useState(null);
+  const alive = React.useRef(true);
+  const timer = React.useRef(null);
+
+  React.useEffect(() => () => { alive.current = false; clearTimeout(timer.current); }, []);
+
+  const loadBatches = React.useCallback(async () => {
+    try {
+      const r = await apiGet(SN_BATCHES, { quiet: true });
+      if (!alive.current) return;
+      setBatches((r && r.batches) || []); setBatchesErr(null);
+    } catch (e) {
+      if (alive.current) setBatchesErr(snErrorText(e, 'loading recent name changes').text);
+    }
+  }, []);
+
+  /* Poll the status route until the job of `kind` ends: its answer, or
+   * a rejection carrying the job's refusal reason. */
+  const waitForJob = (kind) => new Promise((resolve, reject) => {
+    const tick = async () => {
+      if (!alive.current) return;
+      let st;
+      try { st = await apiGet(SN_STATUS, { quiet: true }); }
+      catch (e) { reject(e); return; }
+      const job = st && st.job;
+      if (job && job.state === 'running') { timer.current = setTimeout(tick, pollMs); return; }
+      if (!job || job.kind !== kind) { reject(Object.assign(new Error('lost'), { snReason: 'lost', status: 500 })); return; }
+      if (job.state === 'done') { resolve(job.result || {}); return; }
+      reject(Object.assign(new Error('failed'),
+        { snReason: (job.error && job.error.reason) || 'error', status: 500 }));
+    };
+    timer.current = setTimeout(tick, pollMs);
+  });
+
+  const showPlan = (r, at) => {
+    const rows = (r && r.rows) || [];
+    setPlan(r);
+    setCheckedAt(at || new Date().toISOString());
+    setTicked(new Set(rows.filter(x => x.action !== 'bad_encoding').map(x => x.id)));
+    setShown(SN_PAGE);
+  };
+
+  const finish = (kind, r) => {
+    if (kind === 'dry_run') { showPlan(r, null); return; }
+    if (kind === 'apply') {
+      setPlan(null);
+      const undo = r.applied && !r.already_applied && r.batch_id
+        ? { batch_id: r.batch_id, changes: r.applied, cause: 'rematch' } : null;
+      setNote({ tone: 'ok', text: snAppliedText(r), undo });
+      if (fire && r.applied && !r.already_applied) fire(`fixed ${snPlural(r.applied, 'song name', 'song names')}`);
+    } else {
+      // An undo changes rows a list on screen proposed: that list is stale.
+      setPlan(null);
+      setNote({ tone: 'ok', text: snUndoneText(r) });
+    }
+    loadBatches();
+  };
+
+  const DOING = { dry_run: 'checking song names', apply: 'fixing song names', undo: 'undoing that change' };
+
+  /* POST, then follow the job when it answers 202. */
+  const runJob = async (kind, path, body, words) => {
+    setNote(null); setPhase(kind === 'dry_run' ? 'checking' : kind === 'apply' ? 'applying' : 'undoing');
+    setWorking(words);
+    try {
+      let r = await apiPost(path, body);
+      if (r && r.running) r = await waitForJob(kind);
+      if (!alive.current) return;
+      finish(kind, r || {});
+    } catch (e) {
+      if (!alive.current) return;
+      const t = snErrorText(e, DOING[kind]);
+      if (t.again) setPlan(null);
+      setNote({ tone: 'err', text: t.text, again: !!t.again });
+    } finally {
+      if (alive.current) { setPhase('idle'); setWorking(''); }
+    }
+  };
+
+  /* Opening the tab picks up a job already running (a check started before
+   * a reload, say) and the last check's list. */
+  React.useEffect(() => {
+    (async () => {
+      let st = null;
+      try { st = await apiGet(SN_STATUS, { quiet: true }); } catch { /* the buttons say it */ }
+      const job = st && st.job;
+      if (!alive.current || !job) return;
+      if (job.state === 'running') {
+        const kind = job.kind;
+        setPhase(kind === 'dry_run' ? 'checking' : kind === 'apply' ? 'applying' : 'undoing');
+        setWorking(kind === 'dry_run' ? '' : kind === 'apply' ? 'Fixing song names…' : 'Undoing…');
+        try { finish(kind, await waitForJob(kind)); }
+        catch (e) {
+          if (alive.current) { const t = snErrorText(e, DOING[kind]); setNote({ tone: 'err', text: t.text, again: !!t.again }); }
+        } finally { if (alive.current) { setPhase('idle'); setWorking(''); } }
+      } else if (job.state === 'done' && job.kind === 'dry_run' && job.result) {
+        showPlan(job.result, job.finished_at);
+      }
+    })();
+    loadBatches();
+  }, []);
+
+  // Not awaited: the panel shows the progress while the job runs.
+  const check = () => { runJob('dry_run', SN_RUN, {}, ''); };
+
+  const rows = (plan && plan.rows) || [];
+  const fixable = rows.filter(r => r.action !== 'bad_encoding');
+  const badCount = rows.length - fixable.length;
+  const tickedCount = fixable.filter(r => ticked.has(r.id)).length;
+  const q = filter.trim().toLowerCase();
+  const visible = q
+    ? rows.filter(r => {
+        const db = r.db || {}; const ft = r.file_tags || {};
+        const a = SN_ACTION[r.action];
+        return [db.title, db.artist, db.album, ft.title, ft.artist, r.file, a && a.label]
+          .some(v => v && String(v).toLowerCase().includes(q));
+      })
+    : rows;
+  const visibleFixable = visible.filter(r => r.action !== 'bad_encoding');
+  const allShownTicked = visibleFixable.length > 0 && visibleFixable.every(r => ticked.has(r.id));
+
+  const tick = (id) => setTicked(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const tickShown = () => setTicked(prev => {
+    const next = new Set(prev);
+    visibleFixable.forEach(r => { if (allShownTicked) next.delete(r.id); else next.add(r.id); });
+    return next;
+  });
+
+  const apply = (all) => {
+    if (!plan) return;
+    const ids = all ? null : fixable.filter(r => ticked.has(r.id)).map(r => r.id).sort((x, y) => x - y);
+    const n = all ? fixable.length : ids.length;
+    if (!n) return;
+    const body = { apply: true, batch_id: plan.batch_id };
+    if (!all) body.track_ids = ids;
+    confirm.ask({
+      title: `Fix ${snPlural(n, 'song name', 'song names')}?`,
+      confirmLabel: 'Fix them', icon: 'check',
+      body: (<>
+        <div>Each song gets the names its file gives back. Songs marked “re-match” go back to song
+          recognition for a new match; the others wait in Needs review.</div>
+        <div>Songs you edited by hand are never changed. You can undo this afterwards, below.</div>
+      </>),
+      // Starts the job and closes the dialog: the panel shows the progress.
+      run: async () => { runJob('apply', SN_RUN, body, `Fixing ${snPlural(n, 'song name', 'song names')}…`); },
+    });
+  };
+
+  const undo = (b) => confirm.ask({
+    title: 'Undo this change?', confirmLabel: 'Undo', icon: 'rotate-ccw',
+    body: <div>{snPlural(b.changes, 'song name goes', 'song names go')} back to what {b.changes === 1 ? 'it was' : 'they were'} before
+      this {SN_CAUSE[b.cause] || 'change'}. Songs changed since, or edited by hand, are left alone.</div>,
+    run: async () => { runJob('undo', SN_UNDO, { batch_id: b.batch_id }, 'Undoing…'); },
+  });
+  const busy = phase !== 'idle';
+  const checking = phase === 'checking';
+
+  return (
+    <div className="sn">
+      <div className="sn-section">check song names</div>
+      <div className="sn-intro">
+        Song recognition can give a song the wrong names. This check compares every song it
+        recognized with the file's own tags and file name, and lists the ones that don't match.
+        It changes nothing: you choose what to fix.
+      </div>
+
+      {busy && (
+        <div className="sn-msg" role="status">
+          <Pill tone="live" live>working</Pill>
+          <span>{checking
+            ? (libraryTotal ? `Checking ${fmtCount(libraryTotal)} songs…` : 'Checking your songs…')
+            : working}</span>
+          {checking && <span className="sn-sub">This can take a few minutes on a big library. You can leave
+            this page; it keeps going.</span>}
+        </div>
+      )}
+
+      {note && !busy && (
+        <div className={`sn-msg sn-msg-${note.tone}`} role={note.tone === 'err' ? 'alert' : 'status'}>
+          <span>{note.text}</span>
+          {note.again && <Button icon="refresh-cw" onClick={check}>Check again</Button>}
+          {note.undo && <Button icon="rotate-ccw" onClick={() => undo(note.undo)}>Undo</Button>}
+        </div>
+      )}
+
+      {!plan && !busy && !(note && note.again) && (
+        <div className="sn-bar">
+          <Button variant="primary" icon="search" onClick={check}>Check song names</Button>
+        </div>
+      )}
+
+      {plan && (
+        <div>
+          <div className="sn-msg">
+            <span>
+              {rows.length
+                ? `${snPlural(rows.length, 'song has names', 'songs have names')} that don't match ${rows.length === 1 ? 'its file' : 'their files'}.`
+                : 'Every song name matches its file.'}
+              {' '}Checked {snPlural(plan.checked || 0, 'song', 'songs')}{checkedAt ? ` · ${relTime(checkedAt)}` : ''}.
+              {badCount ? ` ${snPlural(badCount, 'has', 'have')} bad encoding and can't be fixed here.` : ''}
+            </span>
+            <Button icon="refresh-cw" disabled={busy} onClick={check}>Check again</Button>
+          </div>
+
+          {rows.length > 0 && (<>
+            <div className="sn-bar">
+              <input className="sn-search" type="search" value={filter} placeholder="filter songs"
+                     aria-label="filter the list" onChange={e => { setFilter(e.target.value); setShown(SN_PAGE); }}/>
+              <label className="sn-all">
+                <input type="checkbox" checked={allShownTicked} disabled={!visibleFixable.length}
+                       onChange={tickShown} aria-label="tick every song shown"/>
+                all shown
+              </label>
+            </div>
+            <div className="sn-bar sn-actions">
+              <span className="mono sn-count">{fmtCount(tickedCount)} of {fmtCount(fixable.length)} ticked</span>
+              <Button variant="primary" icon="check" disabled={busy || !tickedCount}
+                      onClick={() => apply(false)}>Apply selected ({fmtCount(tickedCount)})</Button>
+              <Button icon="check-check" disabled={busy || !fixable.length}
+                      onClick={() => apply(true)}>Apply all ({fmtCount(fixable.length)})</Button>
+            </div>
+            <div className="sn-row sn-head" aria-hidden="true">
+              <span/><span>now</span><span>file says</span><span>action</span>
+            </div>
+            {visible.slice(0, shown).map(r => (
+              <SnRow key={r.id} r={r} ticked={ticked.has(r.id)} onTick={tick}/>
+            ))}
+            {!visible.length && <div className="sn-msg">no songs match the filter</div>}
+            {visible.length > shown && (
+              <div className="sn-bar">
+                <Button icon="chevron-down" onClick={() => setShown(shown + SN_PAGE)}>
+                  Show more ({fmtCount(visible.length - shown)} left)
+                </Button>
+              </div>
+            )}
+          </>)}
+        </div>
+      )}
+
+      {children}
+
+      <div className="sn-section">recent name changes</div>
+      {batchesErr && (
+        <div className="sn-msg sn-msg-err">
+          <span>{batchesErr}</span>
+          <Button icon="refresh-cw" onClick={loadBatches}>Retry</Button>
+        </div>
+      )}
+      {!batchesErr && batches === null && <div className="sn-msg">Loading…</div>}
+      {!batchesErr && batches && !batches.length && <div className="sn-msg">no name changes yet</div>}
+      {!batchesErr && (batches || []).map(b => {
+        const undone = b.undone >= b.changes;
+        return (
+          <div key={b.batch_id} className="sn-batch">
+            <div style={{ minWidth: 0 }}>
+              <div>{SN_CAUSE[b.cause] || b.cause} · {snPlural(b.changes, 'song', 'songs')}</div>
+              <div className="sn-file">{relTime(b.last_at)}
+                {b.undone && !undone ? ` · ${fmtCount(b.undone)} undone` : ''}</div>
+            </div>
+            {undone
+              ? <Pill tone="idle">undone</Pill>
+              : <Button icon="rotate-ccw" disabled={busy} onClick={() => undo(b)}>Undo</Button>}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 const LibraryToolsTab = ({ fire }) => {
   const [section, setSection] = React.useState('duplicates');
   const confirm = useLtConfirm();
@@ -350,3 +835,63 @@ const LibraryToolsTab = ({ fire }) => {
 };
 
 window.LibraryToolsTab = LibraryToolsTab;
+
+/* ---- Music → Smart matching -------------------------------
+ *
+ * The tab the Music page shows while song recognition (the library
+ * enricher, `library_enricher_enabled`) is switched on. Everyone sees what
+ * it is doing (GET /api/music/library/matching: counts only, open like the
+ * library's stats). A signed-in admin on a set-up Domovoi also gets the
+ * actions: Check song names (the re-match), Needs review (the review
+ * routes, with Edit names), recent name changes with Undo, and a link to
+ * the setting. Nobody else sees a control. */
+
+const smStatus = (m) => {
+  if (!m.internet_allowed) {
+    return { tone: 'warn', label: 'paused',
+             text: "Song recognition looks songs up online, and this Domovoi doesn't use the internet, so nothing new is matched." };
+  }
+  if (m.waiting) {
+    return { tone: 'idle', label: 'waiting',
+             text: `${snPlural(m.waiting, 'song waits', 'songs wait')} to be recognized at the next run.` };
+  }
+  return { tone: 'ok', label: 'up to date', text: 'Every song has been checked.' };
+};
+
+const SmartMatchingTab = ({ summary, admin = false, fire, libraryTotal = null, pollMs }) => {
+  const confirm = useLtConfirm();
+  const m = summary || {};
+  const st = smStatus(m);
+  const canAct = !!admin && snSetupDone();
+  return (
+    <div className="sm">
+      <div className="sm-status" role="status">
+        <div className="sn-msg">
+          <Pill tone={st.tone}>{st.label}</Pill>
+          <span>{st.text} {m.last_run_at ? `Last match ${relTime(m.last_run_at)}.` : 'No song matched yet.'}</span>
+        </div>
+        <div className="mono sm-counts">
+          {fmtCount(m.matched || 0)} of {fmtCount(m.total || 0)} matched
+          {' · '}{fmtCount(m.needs_review || 0)} need review
+          {' · '}{fmtCount(m.disagreed || 0)} disagreed
+          {' · '}{fmtCount(m.no_match || 0)} not recognized
+        </div>
+      </div>
+      {canAct && (
+        <SongNames fire={fire} confirm={confirm} libraryTotal={libraryTotal} pollMs={pollMs}>
+          <div className="sn-section">needs review</div>
+          <LtReview fire={fire} confirm={confirm} allowEdit/>
+        </SongNames>
+      )}
+      {canAct && (
+        <div className="sn-section sm-settings">
+          <a href={`#${ACOUSTID_KEY_ROUTE}`}>smart matching settings</a>
+          <span> · song recognition, its key, cover art</span>
+        </div>
+      )}
+      {confirm.node}
+    </div>
+  );
+};
+
+window.SmartMatchingTab = SmartMatchingTab;
