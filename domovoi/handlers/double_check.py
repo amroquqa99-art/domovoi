@@ -39,7 +39,7 @@ import re
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from domovoi import egress
-from domovoi import ai_features, weather
+from domovoi import ai_features, asking, weather
 from domovoi.uncertainty import CATEGORY_WEATHER, categorize_question
 from domovoi.clients.ollama import get_ollama_client
 from domovoi.clients.searxng import SearchOutcome, SearchResult, get_searxng_client
@@ -676,11 +676,11 @@ class DoubleCheckHandler(Handler):
             return  # already auto-searching; nothing to offer
 
         category_phrase = _category_phrase(category)
-        response.text = (
-            response.text
-            + " By the way, you've had me check a few "
+        response.text = response.text + " " + asking.ask(
+            ctx,
+            "By the way, you've had me check a few "
             + category_phrase
-            + " questions. Want me to do that automatically from now on?"
+            + " questions. Should I do that automatically from now on?",
         )
         try:
             await prefs_repo.mark_prefs_offered(ctx.person_id or 0, category)

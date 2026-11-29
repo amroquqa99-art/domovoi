@@ -136,7 +136,7 @@ async def test_what_should_i_announce_then_yes(db_session, web, rooms, ai_off, c
     await _fanned_out()
     # The line once, on the thread's first reply only.
     assert asked["content"] == _first("What should I announce?")
-    assert told["content"] == "Announce “Dinner is ready” to every room?"
+    assert told["content"] == "Here's the announcement: Dinner is ready. Should I send it to every room?"
     assert done["content"] == "Broadcasting to the house."
     assert "ai_off_notice" not in told["stats"] and "ai_off_notice" not in done["stats"]
     assert rooms["kitchen"].said == ["Dinner is ready"]

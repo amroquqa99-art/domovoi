@@ -217,7 +217,7 @@ stays yours to do:
 **Already on if you answered Yes:**
 
 - **The search helper (SearXNG)**, behind the weather, sports scores,
-  prices and current events ("Want me to check that online?"),
+  prices and current events ("Should I check that online?"),
   "double-check that", and news feed discovery. Saving **Yes** or
   **Sometimes** starts it (the first start downloads the pinned image,
   a few hundred MB, in the background); `dev.sh` / `dev.ps1` and the

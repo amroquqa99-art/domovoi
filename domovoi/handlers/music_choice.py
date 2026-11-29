@@ -56,7 +56,7 @@ What a reply can be (:func:`parse_choice_reply`, pure; a leading "uh,",
 * anything else said on that open mic is the music's to answer, never the
   language model's (owner, 2026-11-28: "Biomina." woke a cold Q&A model
   while a group's music waited): the question is asked once more, briefly
-  ("Which one, Sum 41 or Eminem?"), and after a second miss the house says it didn't
+  ("Which one do you want, Sum 41 or Eminem?"), and after a second miss the house says it didn't
   catch it and the music the question interrupted comes back. A dismissal
   ("never mind") is a "no"; "never mind, X" runs X when a fast path
   takes it.
@@ -97,6 +97,7 @@ from typing import Any, Literal, Mapping
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.config import settings
 from domovoi.confirmations import request_confirmation
 from domovoi.handlers.shared import library_match
@@ -340,6 +341,18 @@ def parse_choice_reply(transcript: str, n: int) -> ChoiceReply:
     # "Uh, yes." / "Oh, no.": the interjection is no part of the answer.
     core = _INTERJECTION_RE.sub("", t).strip()
 
+    from domovoi import asking
+
+    # 0. a no of the house's one list (domovoi/asking.py) said whole ("not
+    # now", "no thanks"), or a yes that takes itself back ("yeah, no"): a
+    # no. "stop", "cancel" and the dismissals ("never mind", "forget it")
+    # stay the turns of their own they always were (the music stops, the
+    # dismissal answers): the question is dropped with them.
+    took_back = asking.YES_RE.match(core) is not None and asking.parse_yes_no(core) is False
+    whole_no = (asking.COMPLETE_NO_RE.match(core) is not None and not _NOT_A_NAME_RE.match(core)
+                and not core.startswith(("stop", "cancel")))
+    if (took_back or whole_no) and _no_rest(core) is None:
+        return _DECLINE
     # 1. yes, and whatever follows it.
     m = _YES_RE.match(core) or _MORE_YES_RE.match(core)
     if m is not None:
@@ -724,6 +737,10 @@ class MusicChoiceMixin:
 
     confirmation_kinds: tuple[str, ...] = (MUSIC_CHOICE_KIND,)
     choice_kinds: tuple[str, ...] = (MUSIC_CHOICE_KIND,)
+    #: The question asks itself again (:meth:`_ask_again`); a reply it
+    #: hands back (None) is a turn of its own, never asked about again by
+    #: the router.
+    asks_again_itself: bool = True
 
     # ── asking ──
     async def ask_did_you_mean(
@@ -748,9 +765,9 @@ class MusicChoiceMixin:
             return None
         phrases = [await self._choice_phrase(c, session) for c in candidates[:SPOKEN_CHOICES]]
         if len(phrases) == 1:
-            prompt = f"Did you mean {phrases[0]}?"
+            prompt = asking.ask(ctx, f"Did you mean {phrases[0]}?")
         else:
-            prompt = f"Did you mean {phrases[0]}, or {phrases[1]}?"
+            prompt = asking.ask(ctx, f"Did you mean {phrases[0]}, or {phrases[1]}?", asking.pick_cue(2))
         payload = {
             "candidates": [c.to_dict() for c in candidates],
             "artist_speak": await self._artist_speaks(candidates, session),
@@ -791,7 +808,7 @@ class MusicChoiceMixin:
         session: AsyncSession,
     ) -> Response | None:
         """Offer ``cand`` in place of a song the house doesn't have ("I
-        don't have X. Want me to shuffle Y instead?"), parked as the SAME
+        don't have X. Should I shuffle Y instead?"), parked as the SAME
         ``core.music_choice`` question :meth:`ask_did_you_mean` parks, so
         "yes" plays it, "no" ends it ("OK.") and a name plays that. None —
         the caller just says it doesn't have the song — when nobody can
@@ -822,7 +839,7 @@ class MusicChoiceMixin:
             cand.ref.type, cand.ref.label, said(heard),
         )
         return Response(
-            text=prompt,
+            text=asking.ask(ctx, prompt),
             session_id=ctx.session_id,
             matched_handler=self.name,  # type: ignore[attr-defined]
             expect_followup=True,
@@ -861,7 +878,10 @@ class MusicChoiceMixin:
             sentence = f"It might be {phrases[0]}, or {phrases[1]}."
         if not (settings.music_choice_enabled and ctx.session_id is not None and ctx.answerable):
             return self._choice_text(ctx, sentence)
-        prompt = sentence + (" Want me to play it?" if len(candidates) == 1 else " Want me to play one?")
+        if len(candidates) == 1:
+            prompt = asking.ask(ctx, f"{sentence} Should I play it?")
+        else:
+            prompt = asking.ask(ctx, f"{sentence} Which one should I play?", asking.pick_cue(len(phrases)))
         payload = {
             "candidates": [c.to_dict() for c in candidates],
             "artist_speak": await self._artist_speaks(candidates, session),
@@ -1095,14 +1115,15 @@ class MusicChoiceMixin:
     async def _ask_again(
         self, data: Mapping[str, Any], ctx: Context, session: AsyncSession,
     ) -> Response:
-        """The same question once more, briefly ("Which one, Sum 41 or Eminem?"),
+        """The same question once more, briefly ("Which one do you want, Sum 41
+        or Eminem?"),
         parked again for its own reply; a second miss is not asked again."""
         options = _parked_options(data)[:SPOKEN_CHOICES]
         names = short_names(options) if options else []
         if len(names) >= 2:
-            prompt = f"Which one, {names[0]} or {names[1]}?"
+            prompt = asking.ask(ctx, f"Which one do you want, {names[0]} or {names[1]}?", asking.pick_cue(2))
         elif names:
-            prompt = f"Do you want {names[0]}?"
+            prompt = asking.ask(ctx, f"Do you want {names[0]}?")
         else:
             return self._choice_text(ctx, DIDNT_CATCH_TEXT)
         payload = {k: v for k, v in data.items() if k not in ("handler", "kind", "prompt")}

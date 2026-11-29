@@ -27,6 +27,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.capabilities import (
     ACQUISITION_ABSENCE_MESSAGE,
     CAPABILITIES,
@@ -271,9 +272,11 @@ class PlaylistHandler(Handler):
                 session=session,
             )
         await self._park_play_confirmation(ctx, session, candidates, mode)
-        names = " or ".join(c["name"] for c in candidates[:2])
+        # A yes plays the first one, so the question names it (domovoi/asking.py).
+        names = " and ".join(c["name"] for c in candidates[:2])
         return Response(
-            text=f"I have {len(candidates)} playlists matching. Do you want {names}?",
+            text=asking.ask(ctx, f"I have {len(candidates)} playlists matching, like {names}. "
+                                 f"Should I play {candidates[0]['name']}?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -735,12 +738,12 @@ class PlaylistHandler(Handler):
                 )
             except Exception as e:
                 log.warning("add-to: couldn't park pending: %s", e)
-        names = " or ".join(c["name"] for c in candidates[:2])
+        names = " and ".join(c["name"] for c in candidates[:2])
         return Response(
-            text=(
-                f"I have {len(candidates)} matching playlists — "
-                f"{names}? (For {track_title or 'this track'}.)"
-            ),
+            text=asking.ask(ctx, (
+                f"I have {len(candidates)} matching playlists, like {names}. "
+                f"Should I add {track_title or 'this track'} to {candidates[0]['name']}?"
+            )),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,

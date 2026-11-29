@@ -854,7 +854,11 @@ def _turn_stats(
 ) -> dict[str, Any]:
     """The reply row's ``stats``: the stage times, who answered, and whether
     Domovoi asked a question back (the next message in the thread answers
-    it, as the next press does)."""
+    it, as the next press does). A yes/no question also carries
+    ``yes_no``: the web chat shows Yes and No buttons under it
+    (domovoi/asking.py)."""
+    from domovoi import asking
+
     stats: dict[str, Any] = {
         **stages,
         "model_role": role,
@@ -865,6 +869,8 @@ def _turn_stats(
         stats["matched_path"] = response.matched_path
         if response.expect_followup:
             stats["expect_followup"] = True
+            if asking.asks_yes_no(response.text or ""):
+                stats["yes_no"] = True
     if error is not None:
         stats["error_code"] = error["code"]
     return {k: v for k, v in stats.items() if v is not None}

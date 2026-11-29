@@ -140,7 +140,7 @@ async def test_plugin_fails_sometimes_gets_cores_offer(db_session) -> None:
     with a, b, c, egress.override_policy("sometimes"), _plugin("raise"):
         response = await _ask(db_session)
     assert response.matched_path == "volatile_offer"
-    assert "want me to check" in response.text.lower()
+    assert "should i check" in response.text.lower()
     assert fake.places == []
 
 

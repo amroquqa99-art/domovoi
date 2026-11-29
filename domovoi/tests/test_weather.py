@@ -122,7 +122,7 @@ async def test_always_skips_offer_and_speaks_weather(db_session, monkeypatch) ->
     a, b, c = _patched(fake)
     with a, b, c, egress.override_policy("always"):
         response = await _ask(db_session)
-    assert "want me to check" not in response.text.lower()
+    assert "should i check" not in response.text.lower()
     assert response.text == "It's 70 and sunny in Springfield."
     assert fake.places == ["Springfield"]
     assert fake.searched == []
@@ -151,7 +151,7 @@ async def test_ask_policy_still_offers(db_session) -> None:
     with a, b, c, egress.override_policy("sometimes"):
         response = await _ask(db_session)
     assert response.matched_path == "volatile_offer"
-    assert "want me to check" in response.text.lower()
+    assert "should i check" in response.text.lower()
     assert fake.places == []
 
 

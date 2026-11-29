@@ -164,7 +164,7 @@ async def test_print_by_voice_confirms_first(voice):
         await _add_printer(voice, fake)
         (voice.docs / "Cover letter.pdf").write_bytes(_pdf(2))
         r = await voice("print my cover letter")
-        assert r.text == "That's 2 pages to the office printer. Should I print it?"
+        assert r.text == "That's 2 pages to the office printer. Should I print it? Say yes or no."
         assert r.expect_followup
         assert await store.list_jobs() == []          # nothing until yes
         r = await voice("yes")
@@ -173,7 +173,8 @@ async def test_print_by_voice_confirms_first(voice):
         assert job["state"] == "done" and job["source"] == "voice" and job["room_id"] == "kitchen"
         assert job["who"] == "kitchen (voice)"
         r = await voice("print two copies of my cover letter, double-sided")
-        assert r.text == "That's 2 pages, two copies, double-sided, to the office printer. Should I print it?"
+        assert r.text == ("That's 2 pages, two copies, double-sided, to the office printer. Should I print it? "
+                          "Say yes or no.")
         r = await voice("no")
         assert r.text == "OK, not printing."
         assert len(await store.list_jobs()) == 1
@@ -189,9 +190,10 @@ async def test_two_documents_match_and_a_choice_picks_one(voice):
         (voice.docs / "Banana bread.pdf").write_bytes(_pdf(1))
         (voice.docs / "Bread rolls.pdf").write_bytes(_pdf(1))
         r = await voice("print the bread")
-        assert r.text == "I found two: Banana bread and Bread rolls. Which one?"
+        assert r.text == ("I found two: Banana bread and Bread rolls. Which one should I print? "
+                          "Say the first or the second.")
         r = await voice("the rolls")
-        assert r.text == "That's 1 page to the office printer. Should I print it?"
+        assert r.text == "That's 1 page to the office printer. Should I print it? Say yes or no."
     finally:
         await fake.close()
 
@@ -314,7 +316,7 @@ async def test_set_up_the_printer_by_voice(voice, monkeypatch):
     monkeypatch.setattr(discovery, "browse_mdns", answer)
     try:
         r = await voice("set up the printer")
-        assert r.text == "I found an HP OfficeJet Pro 8020. Should I add it and print a test page?"
+        assert r.text == "I found an HP OfficeJet Pro 8020. Should I add it and print a test page? Say yes or no."
         r = await voice("yes")
         assert r.text == "Added as the kitchen printer. Printing a test page now."
         [row] = await store.list_printers()
@@ -344,11 +346,12 @@ async def test_scan_by_voice_asks_about_the_glass_then_another_page(voice):
         await devices.add_device(ipp_target=None, escl_target=t, name="office printer", room_id=None,
                                  room_label=None, added_via="typed")
         r = await voice("scan this to documents")
-        assert r.text == "Is the page face down on the glass?"
+        assert r.text == "Is the page face down on the glass? Say yes or no."
         r = await voice("yes")
-        assert r.text == "Got it. Another page? Put it on the glass and say yes, or say done."
+        assert r.text == ("Got it. If there's another page, put it on the glass. Should I scan it? "
+                          "Say yes, or say done.")
         r = await voice("yes")
-        assert r.text.startswith("Got it. Another page?")
+        assert r.text.startswith("Got it. If there's another page")
         r = await voice("done")
         assert r.text.startswith("Saved to Documents as Scan, ") and r.text.endswith(", 2 pages.")
         assert "what it says" not in r.text          # no reader yet: no question
@@ -401,7 +404,7 @@ async def test_a_test_page_by_voice_asks_first(voice):
     try:
         await _add_printer(voice, fake)
         r = await voice("print a test page")
-        assert r.text == "Should I print a test page on the office printer?" and r.expect_followup
+        assert r.text == "Should I print a test page on the office printer? Say yes or no." and r.expect_followup
         assert await store.list_jobs() == []
         r = await voice("no")
         assert r.text == "OK, no test page."
@@ -434,7 +437,7 @@ async def test_ink_names_from_the_printer_are_not_spoken(voice):
 
 @requires_db
 async def test_yes_reads_the_scan_and_offers_the_whole_text(voice, monkeypatch):
-    """"Want me to tell you what it says?" (plan Q13) → yes: the scan reader
+    """"Should I tell you what it says?" (plan Q13) → yes: the scan reader
     reads it right then (OCR; a fake here), says the short summary, and
     offers the whole text, which is read the way "read me ..." reads."""
     from domovoi.scan_reader import answer_for_voice, ocr
@@ -458,10 +461,10 @@ async def test_yes_reads_the_scan_and_offers_the_whole_text(voice, monkeypatch):
         await voice("scan this to documents")
         await voice("yes")
         r = await voice("done")
-        assert r.text.endswith("Want me to tell you what it says?")
+        assert r.text.endswith("Should I tell you what it says? Say yes or no.")
         r = await voice("yes")
         assert r.text.startswith("It's from the stub company.")
-        assert r.text.endswith("Want me to read all of it?")
+        assert r.text.endswith("Should I read all of it? Say yes or no.")
         r = await voice("yes")
         assert r.text == words
     finally:

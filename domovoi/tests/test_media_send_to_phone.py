@@ -45,7 +45,9 @@ async def test_a_recognized_voice_with_a_phone_is_offered_and_yes_sends_the_card
     await voice.phone("android-alex", alex)
     r = await voice("show me photos of the beach", person=sarah)
     assert r.matched_handler == "media_search"
-    assert r.text.startswith("I found 1 photo") and r.text.endswith(OFFER_TEXT) and r.expect_followup
+    # By voice the offer ends with its answer cue (domovoi/asking.py).
+    assert r.text.startswith("I found 1 photo") and r.text.endswith(OFFER_TEXT + " Say yes or no.")
+    assert r.expect_followup
     pending = await _pending(voice)
     assert pending["kind"] == "core.media_send" and pending["person_id"] == sarah
     r = await voice("yes", person=sarah)

@@ -984,7 +984,9 @@ class MusicRoomsMixin(RoomCommandsMixin):
         where = "in here" if ask.place.kind == "here" else f"in {ask.place.said}"
         if ask.place.kind == "rooms":
             where = f"in {self._pick_room(ask.place.rooms).spoken}"
-        prompt = f"Did you mean {phrase}? Say no to play {ask.obj} {where} instead."
+        # The cue says what a no does, so it stays on a typed turn too
+        # (domovoi/asking.py).
+        prompt = f"Did you mean {phrase}? Say yes, or say no to play {ask.obj} {where} instead."
         try:
             await request_confirmation(
                 session, ctx.session_id, kind=ROOM_OR_TITLE_KIND,

@@ -1191,7 +1191,7 @@ class MusicHandler(MusicRoomsMixin, MusicQueueMixin, MusicChoiceMixin, Handler):
         look songs up), ``"offline"`` (it is installed, but the box is
         offline) or ``"not_found"`` (it looked and found nothing). A request
         that named a song AND an artist the library has offers that artist
-        as a yes/no — "I don't have DTMF. Want me to shuffle Bad Bunny
+        as a yes/no — "I don't have DTMF. Should I shuffle Bad Bunny
         instead?" — parked as the did-you-mean question, so "yes" shuffles
         the artist and "no" ends it. The reply never mentions plugins or
         providers by name. Everything else: "I couldn't find anything
@@ -1200,7 +1200,7 @@ class MusicHandler(MusicRoomsMixin, MusicQueueMixin, MusicChoiceMixin, Handler):
         ``other``: the same song by another artist (a ``Candidate``; the
         resolver's "other_artist" answer), offered instead of the artist
         (owner, 2026-11-11): "I don't have Let Em Know by T.I. I have one
-        by Bryson Tiller. Want me to play that instead?" — "yes" plays that one."""
+        by Bryson Tiller. Should I play that instead?" — "yes" plays that one."""
         title = str(query.get("title") or "").strip()
         artist = str(query.get("artist") or "").strip()
         if other is not None and other.ref not in avoid:
@@ -1217,7 +1217,7 @@ class MusicHandler(MusicRoomsMixin, MusicQueueMixin, MusicChoiceMixin, Handler):
             have = f"I have one by {by}." if by else "I have another version."
             if allow_choice:
                 reply = await self.offer_instead(
-                    other, f"{statement} {have} Want me to play that instead?",
+                    other, f"{statement} {have} Should I play that instead?",
                     heard=f"{title} by {artist}", query=query, ctx=ctx, session=session,
                 )
                 if reply is not None:
@@ -1230,13 +1230,13 @@ class MusicHandler(MusicRoomsMixin, MusicQueueMixin, MusicChoiceMixin, Handler):
             name = await self._choice_phrase(offer, session)
             if why == "offline":
                 statement = f"I don't have {title}, and I can't look it up while Domovoi is offline."
-                question = f"Want me to play {name} instead?"
+                question = f"Should I play {name} instead?"
             elif why == "not_found":
                 statement = f"I couldn't find {title} anywhere."
-                question = f"Want me to shuffle {name} instead?"
+                question = f"Should I shuffle {name} instead?"
             else:
                 statement = f"I don't have {title}."
-                question = f"Want me to shuffle {name} instead?"
+                question = f"Should I shuffle {name} instead?"
             if allow_choice:
                 reply = await self.offer_instead(
                     offer, f"{statement} {question}", heard=f"{title} by {artist}",

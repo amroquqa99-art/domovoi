@@ -367,7 +367,7 @@ async def test_self_intro_parks_pending_confirmation(db_session) -> None:
 
     # A satellite's introduction asks for the spelling (2026-11-16): the
     # answer settles the name and is more of the voice.
-    assert response.text == "Nice to meet you! How do you spell that?"
+    assert response.text == "Nice to meet you! How do you spell that? Say the letters one at a time."
     assert response.expect_followup is True
 
     # Pending confirmation parked.

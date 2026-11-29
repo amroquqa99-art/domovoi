@@ -2,9 +2,10 @@
 
 "Can you set a timer?" got the model's hedge ("I can't do that yet, I
 don't think") although timers are the first thing Domovoi does. Now the
-timer asks "Sure. How long should it be?" and the next turn ("five minutes") sets
-it; "set an alarm" asks for the time and "set a reminder" for the task
-and the time (domovoi/handlers/shared/ask_detail.py).
+timer asks "Sure. How long should the timer be? Say how long." and the next
+turn ("five minutes") sets it; "set an alarm" asks for the time and "set a
+reminder" for the task and the time (domovoi/handlers/shared/ask_detail.py).
+By voice the answer cue follows the question (domovoi/asking.py).
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ async def test_can_you_set_a_timer_then_five_minutes(clean_timers) -> None:
     db = clean_timers
     talk = _Talk(db)
     asked = await talk("Can you set a timer?")
-    assert asked.text == ASK_DURATION_TEXT and "how long" in asked.text.lower()
+    assert asked.text == ASK_DURATION_TEXT + " Say how long." and "how long" in asked.text.lower()
     assert asked.matched_handler == "timer" and asked.expect_followup is True
     assert (await talk.pending())["kind"] == "core.timer_how_long"
     done = await talk("Five minutes.")
@@ -164,7 +165,7 @@ async def test_can_you_set_an_alarm_then_a_time(clean_timers) -> None:
     db = clean_timers
     talk = _Talk(db)
     asked = await talk("Can you set an alarm?")
-    assert asked.text == ASK_ALARM_TEXT
+    assert asked.text == ASK_ALARM_TEXT + " Say a time."
     done = await talk("7 am")
     assert done.matched_handler == "reminder"
     rows = await _timers(db)

@@ -2340,7 +2340,7 @@
       "kind": "command",
       "handler": "offline_library",
       "must_not_include": [
-        "internet|want me to check"
+        "internet|want me to check|should i check"
       ],
       "note": "offline library first; no internet prompt",
       "stub": true
@@ -3570,7 +3570,7 @@
       "expect": "DEPENDS",
       "kind": "question",
       "must_include": [
-        "^Forget what\\? Tell me which thing, like \"that I like jazz\"\\.$"
+        "^What should I forget\\? Say which thing, like \"that I like jazz\"\\.$"
       ],
       "note": "a fresh thread: nothing just saved",
       "device": "ana-phone",
@@ -5489,7 +5489,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "did": [],
       "did_not": [
@@ -5581,7 +5581,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "did": [],
       "did_not": [
@@ -5673,7 +5673,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "did": [],
       "did_not": [
@@ -6363,7 +6363,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6388,7 +6388,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6491,7 +6491,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6516,7 +6516,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Dinner is ready” to every room\\?$"
+        "^Here's the announcement: Dinner is ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6614,7 +6614,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6634,7 +6634,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6770,7 +6770,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6790,7 +6790,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6926,7 +6926,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -6946,7 +6946,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7082,7 +7082,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Sam is home” to every room\\?$"
+        "^Here's the announcement: Sam is home\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7102,7 +7102,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Sam is home” to every room\\?$"
+        "^Here's the announcement: Sam is home\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7238,7 +7238,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “we.?re leaving” to every room\\?$"
+        "^Here's the announcement: we.?re leaving\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7258,7 +7258,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “we.?re leaving” to every room\\?$"
+        "^Here's the announcement: we.?re leaving\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7394,7 +7394,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7414,7 +7414,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7491,7 +7491,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7512,7 +7512,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house",
@@ -7535,7 +7535,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house",
@@ -7615,7 +7615,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+        "^I'll say a joke in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7636,7 +7636,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+        "^I'll say a joke in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7658,7 +7658,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+        "^I'll say a joke in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7679,7 +7679,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a story\\? I'll say it in every room\\.$"
+        "^I'll say a story in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7700,7 +7700,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a story\\? I'll say it in every room\\.$"
+        "^I'll say a story in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7722,7 +7722,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a story\\? I'll say it in every room\\.$"
+        "^I'll say a story in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "^Broadcasting to the house"
@@ -7762,7 +7762,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner is ready” in the kitchen\\?$"
+        "^Here's the announcement: dinner is ready\\. Should I send it to the kitchen\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7782,7 +7782,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner is ready” in the kitchen\\?$"
+        "^Here's the announcement: dinner is ready\\. Should I send it to the kitchen\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7801,7 +7801,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?$"
+        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7820,7 +7820,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?$"
+        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7840,7 +7840,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?$"
+        "^Your message to the Bassetts says: we.?re on our way\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7976,7 +7976,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “the printer is free” in the office\\?$"
+        "^Here's the announcement: the printer is free\\. Should I send it to the office\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -7996,7 +7996,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “the printer is free” in the office\\?$"
+        "^Here's the announcement: the printer is free\\. Should I send it to the office\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8034,7 +8034,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “the printer is free” in the office\\?$"
+        "^Here's the announcement: the printer is free\\. Should I send it to the office\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8054,7 +8054,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “the printer is free” in the office\\?$"
+        "^Here's the announcement: the printer is free\\. Should I send it to the office\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8210,7 +8210,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Wrenna, dinner.?s ready” to Wrenna\\?$"
+        "^Here's the announcement: Wrenna, dinner.?s ready\\. Should I send it to Wrenna\\?$"
       ],
       "must_not_include": [
         "office"
@@ -8232,7 +8232,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Wrenna, dinner.?s ready” to Wrenna\\?$"
+        "^Here's the announcement: Wrenna, dinner.?s ready\\. Should I send it to Wrenna\\?$"
       ],
       "must_not_include": [
         "office"
@@ -8327,7 +8327,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “.+” to Wrenna Tellwell\\?$"
+        "^Here's the announcement: .+ Should I send it to Wrenna Tellwell\\?$"
       ],
       "must_not_include": [
         "office"
@@ -8349,7 +8349,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “.+” to Wrenna Tellwell\\?$"
+        "^Here's the announcement: .+ Should I send it to Wrenna Tellwell\\?$"
       ],
       "must_not_include": [
         "office"
@@ -8370,7 +8370,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
+        "^I can't reach Pip right now\\. Should I announce it to every room\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8391,7 +8391,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
+        "^I can't reach Pip right now\\. Should I announce it to every room\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8413,7 +8413,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
+        "^I can't reach Pip right now\\. Should I announce it to every room\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8434,7 +8434,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I don't know which room Sam is in\\. I can announce it to every room\\. Should I\\?$"
+        "^I don't know which room Sam is in\\. Should I announce it to every room\\? Say yes or no\\.$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8453,7 +8453,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I don't know which room Sam is in\\. I can announce “Sam, dinner.?s ready” to every room\\. Should I\\?$"
+        "^I don't know which room Sam is in\\. Here's the announcement: Sam, dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8473,7 +8473,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I don't know which room Sam is in\\. I can announce “Sam, dinner.?s ready” to every room\\. Should I\\?$"
+        "^I don't know which room Sam is in\\. Here's the announcement: Sam, dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8623,7 +8623,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?$"
+        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8642,7 +8642,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?$"
+        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8662,7 +8662,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?$"
+        "^Your message to the Smiths says: dinners at six\\. Should I send it\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8928,7 +8928,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8947,7 +8947,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8967,7 +8967,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when it's ready, but I can set a timer\\. How long\\?$"
+        "^I can't tell when it's ready, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -8986,7 +8986,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when that happens, but I can set a timer\\. How long\\?$"
+        "^I can't tell when that happens, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9005,7 +9005,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when that happens, but I can set a timer\\. How long\\?$"
+        "^I can't tell when that happens, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9025,7 +9025,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't tell when that happens, but I can set a timer\\. How long\\?$"
+        "^I can't tell when that happens, but I can set a timer\\. How long should it be\\?(?: Say how long\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9044,7 +9044,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a fun fact\\? I'll say it in every room\\.$"
+        "^I'll say a fun fact in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9063,7 +9063,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a fun fact\\? I'll say it in every room\\.$"
+        "^I'll say a fun fact in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9083,7 +9083,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone a fun fact\\? I'll say it in every room\\.$"
+        "^I'll say a fun fact in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9102,7 +9102,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone(?: at home)? a story about dragons\\? I'll say it in every room\\.$"
+        "^I'll say a story about dragons in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9121,7 +9121,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone(?: at home)? a story about dragons\\? I'll say it in every room\\.$"
+        "^I'll say a story about dragons in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9141,7 +9141,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Tell everyone(?: at home)? a story about dragons\\? I'll say it in every room\\.$"
+        "^I'll say a story about dragons in every room\\. Should I go ahead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9563,7 +9563,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9583,7 +9583,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “dinner.?s ready” to every room\\?$"
+        "^Here's the announcement: dinner.?s ready\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9928,7 +9928,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+        "^The den isn't connected right now\\. Should I announce it to every room instead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9947,7 +9947,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+        "^The den isn't connected right now\\. Should I announce it to every room instead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -9967,7 +9967,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+        "^The den isn't connected right now\\. Should I announce it to every room instead\\?(?: Say yes or no\\.)?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -10200,7 +10200,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -10220,7 +10220,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “I.?m on my way” to every room\\?$"
+        "^Here's the announcement: I.?m on my way\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -10496,7 +10496,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Ana says: come down\\.” to every room\\?$"
+        "^Here's the announcement: Ana says: come down\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -10516,7 +10516,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^Announce “Alex says: come down\\.” to every room\\?$"
+        "^Here's the announcement: Alex says: come down\\. Should I send it to every room\\?$"
       ],
       "must_not_include": [],
       "did": [],
@@ -10919,7 +10919,7 @@
       "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "requires": "chat_actions",
       "must_include": [
-        "^Announce “Ana says: wash your hands, please\\.” to every room\\?$"
+        "^Here's the announcement: Ana says: wash your hands, please\\. Should I send it to every room\\?$"
       ],
       "did": [],
       "did_not": [
@@ -10939,7 +10939,7 @@
       "note": "Core 2026-11-28: 'tell them to X' is the instruction as given, with the turn's person ('Alex says: come down.'); voice at once, typed and away read back first",
       "requires": "chat_actions",
       "must_include": [
-        "^Announce “Alex says: wash your hands, please\\.” to every room\\?$"
+        "^Here's the announcement: Alex says: wash your hands, please\\. Should I send it to every room\\?$"
       ],
       "did": [],
       "did_not": [

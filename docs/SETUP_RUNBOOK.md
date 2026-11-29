@@ -226,7 +226,7 @@ sometimes:
 - `docker compose run --rm flyway-test` — migrates the **test** database.
   You only need it to run `pytest`, so it's not part of a normal boot.
 - `docker compose up -d searxng` — the metasearch proxy behind web
-  answers: the weather, scores, prices and current events ("Want me to
+  answers: the weather, scores, prices and current events ("Should I
   check that online?"), "double-check that", and news feed discovery.
   Bound to `127.0.0.1:6888`, so the LAN can't reach it. `dev.ps1` starts
   it when the internet question is answered **Yes** or **Sometimes**, and

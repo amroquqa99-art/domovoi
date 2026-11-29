@@ -199,7 +199,7 @@ async def test_announce_that_with_nothing_announced_asks_what(db_session, open_g
         # back first, and a yes broadcasts it.
         back = await _text(c, tid, "Dinner is ready")
         await _fanned_out()
-        assert back["reply"] == "Announce \u201cDinner is ready\u201d to every room?"
+        assert back["reply"] == _read_back("Dinner is ready")
         assert back["expect_followup"] is True and rooms["kitchen"].said == []
         reply = await _text(c, tid, "yes")
     await _fanned_out()
@@ -356,7 +356,13 @@ async def test_an_old_announcement_is_not_repeated(db_session, rooms, monkeypatc
 # nothing to say asks "What should I announce?".
 
 POLITE = "can you make an announcement please? need to tell everyone at home that I am on my way"
-READ_BACK = "Announce “I'm on my way” to every room?"
+READ_BACK = "Here's the announcement: I'm on my way. Should I send it to every room?"
+
+
+def _read_back(words: str, where: str = "to every room") -> str:
+    """The typed read-back (domovoi/asking.py): the words, then the question."""
+    words = words if words.endswith((".", "!", "?")) else words + "."
+    return f"Here's the announcement: {words} Should I send it {where}?"
 
 #: (said, what is announced); None: "What should I announce?".
 HOUSE_WORDS = [
@@ -409,10 +415,10 @@ async def test_the_houses_own_words_typed_are_read_back_then_broadcast(
         if announced is None:
             assert first["reply"] == WHAT_TO_ANNOUNCE_TEXT and first["expect_followup"] is True
             told = await _text(c, tid, "Dinner is ready", fast_paths_only=True)
-            assert told["reply"] == "Announce “Dinner is ready” to every room?"
+            assert told["reply"] == _read_back("Dinner is ready")
             announced = "Dinner is ready"
         else:
-            assert first["reply"] == f"Announce “{announced}” to every room?", (said, first)
+            assert first["reply"] == _read_back(announced), (said, first)
             assert first["expect_followup"] is True
         await _fanned_out()
         assert all(sat.said == [] for sat in rooms.values())   # nothing until the yes
@@ -528,7 +534,8 @@ async def test_a_message_for_someone_by_voice(db_session, rooms, wren, said, rep
 async def test_a_person_whose_room_isnt_known_is_offered_every_room_by_voice(db_session, rooms, wren) -> None:
     await _forget_where(wren.id)
     asked = await _say("let Wrenna know dinner's ready")
-    assert asked.text == "I don't know which room Wrenna is in. I can announce it to every room. Should I?"
+    assert asked.text == ("I don't know which room Wrenna is in. Should I announce it to every room? "
+                          "Say yes or no.")
     assert asked.expect_followup is True and not asked.announce_text
     yes = await _say("yes", session_id=asked.session_id)
     assert (yes.text, yes.announce_text) == ("Broadcasting to the house.", "Wrenna, dinner's ready")
@@ -545,11 +552,11 @@ async def test_a_person_whose_room_isnt_known_is_offered_every_room_by_voice(db_
 
 #: (said, the typed read-back, what a yes announces, the yes reply).
 TYPED_TARGETS = [
-    ("tell the kitchen dinner is ready", "Announce “dinner is ready” in the kitchen?", "dinner is ready",
+    ("tell the kitchen dinner is ready", _read_back("dinner is ready", "to the kitchen"), "dinner is ready",
      "Announcing in the kitchen."),
-    ("Let the office know: the printer is free", "Announce “the printer is free” in the office?",
+    ("Let the office know: the printer is free", _read_back("the printer is free", "to the office"),
      "the printer is free", "Announcing in the office."),
-    ("let Wrenna know dinner's ready", "Announce “Wrenna, dinner's ready” to Wrenna?",
+    ("let Wrenna know dinner's ready", _read_back("Wrenna, dinner's ready", "to Wrenna"),
      "Wrenna, dinner's ready", "Announcing to Wrenna."),
 ]
 
@@ -617,7 +624,7 @@ async def test_no_reply_for_a_person_names_the_room_they_are_in(db_session, open
             if first["reply"] == WHAT_TO_ANNOUNCE_TEXT:
                 back = await _text(c, tid, "Dinner is ready", fast_paths_only=True)
                 replies.append(back["reply"])
-                assert back["reply"] == "Announce “Wrenna, Dinner is ready” to Wrenna?"
+                assert back["reply"] == _read_back("Wrenna, Dinner is ready", "to Wrenna")
             yes = await _text(c, tid, "yes", fast_paths_only=True)
             replies.append(yes["reply"])
             assert yes["reply"].startswith("Announcing to Wrenna"), (said, yes)
@@ -634,8 +641,8 @@ async def test_typed_offers_every_room_for_a_person_whose_room_isnt_known(db_ses
     tid = await _thread()
     async with _client() as c:
         first = await _text(c, tid, "Tell Wrenna that the car is here", fast_paths_only=True)
-        assert first["reply"] == ("I don't know which room Wrenna is in. I can announce "
-                                  "“Wrenna, the car is here” to every room. Should I?")
+        assert first["reply"] == ("I don't know which room Wrenna is in. "
+                                  + _read_back("Wrenna, the car is here"))
         yes = await _text(c, tid, "yes", fast_paths_only=True)
         assert yes["reply"] == "Broadcasting to the house."
         await _fanned_out()
@@ -650,8 +657,9 @@ async def test_typed_offers_every_room_for_a_person_whose_room_isnt_known(db_ses
 
 
 #: "let me know when …": a timer instead (the house can't sense the pizza).
-WHEN_READY = "I can't tell when it's ready, but I can set a timer. How long?"
-WHEN_ELSE = "I can't tell when that happens, but I can set a timer. How long?"
+#: Typed; by voice "Say how long." follows (domovoi/asking.py).
+WHEN_READY = "I can't tell when it's ready, but I can set a timer. How long should it be?"
+WHEN_ELSE = "I can't tell when that happens, but I can set a timer. How long should it be?"
 
 
 @requires_db
@@ -663,7 +671,7 @@ WHEN_ELSE = "I can't tell when that happens, but I can set a timer. How long?"
 ])
 async def test_let_me_know_when_offers_a_timer_by_voice_and_typed(db_session, open_gate, said, asked) -> None:
     first = await _say(said)
-    assert (first.matched_handler, first.text, first.expect_followup) == ("timer", asked, True)
+    assert (first.matched_handler, first.text, first.expect_followup) == ("timer", asked + " Say how long.", True)
     set_ = await _say("20 minutes", session_id=first.session_id)
     assert set_.text == "Timer set for 20 minutes."
     tid = await _thread()
@@ -684,8 +692,10 @@ async def test_let_me_know_when_offers_a_timer_by_voice_and_typed(db_session, op
 # room instead, a yes broadcasts, a no announces nothing.
 
 PIP = "Pipkin Denholm"
-DEN_OFFLINE = "The den isn't connected right now. Want me to announce it to every room instead?"
-PIP_OFFLINE = "I can't reach Pipkin right now. Want me to announce it to every room?"
+#: Typed; by voice "Say yes or no." follows (domovoi/asking.py).
+DEN_OFFLINE = "The den isn't connected right now. Should I announce it to every room instead?"
+PIP_OFFLINE = "I can't reach Pipkin right now. Should I announce it to every room?"
+_CUE = " Say yes or no."
 
 
 @pytest.fixture
@@ -718,14 +728,14 @@ async def den(rooms, monkeypatch):
 ])
 async def test_an_offline_room_is_offered_every_room_by_voice(db_session, rooms, den, said, asked, announced) -> None:
     first = await _say(said)
-    assert (first.matched_handler, first.text, first.expect_followup) == ("intercom", asked, True), said
+    assert (first.matched_handler, first.text, first.expect_followup) == ("intercom", asked + _CUE, True), said
     assert not first.announce_text and not first.announce_to_rooms
     yes = await _say("yes", session_id=first.session_id)
     assert (yes.text, yes.announce_text) == ("Broadcasting to the house.", announced)
     again = await _say(said)
     no = await _say("no", session_id=again.session_id)
     assert (no.text, no.announce_text, no.announce_to_rooms) == ("Okay, I won't announce anything.", None, [])
-    assert "den" not in first.text.lower() or first.text == DEN_OFFLINE   # a person's room is never said
+    assert "den" not in first.text.lower() or first.text == DEN_OFFLINE + _CUE   # a person's room is never said
 
 
 @requires_db
@@ -754,11 +764,11 @@ async def test_a_room_gone_offline_before_the_yes_is_offered_every_room(db_sessi
     tid = await _thread()
     async with _client() as c:
         first = await _text(c, tid, "tell the office the printer is free", fast_paths_only=True)
-        assert first["reply"] == "Announce “the printer is free” in the office?"
+        assert first["reply"] == _read_back("the printer is free", "to the office")
         del core_app.state.active_sessions["office"]   # its satellite drops
         yes = await _text(c, tid, "yes", fast_paths_only=True)
         assert yes["reply"] == ("The office isn't connected right now. "
-                                "Want me to announce it to every room instead?")
+                                "Should I announce it to every room instead?")
         again = await _text(c, tid, "yes", fast_paths_only=True)
     await _fanned_out()
     assert again["reply"] == "Broadcasting to the house."
@@ -780,7 +790,7 @@ async def test_let_them_know_is_every_room_by_voice_and_typed(db_session, open_g
     tid = await _thread()
     async with _client() as c:
         first = await _text(c, tid, "let them know dinner's ready", fast_paths_only=True)
-        assert first["reply"] == "Announce “dinner's ready” to every room?"
+        assert first["reply"] == _read_back("dinner's ready")
         await _fanned_out()
         assert all(sat.said == [] for sat in rooms.values())
         yes = await _text(c, tid, "yes", fast_paths_only=True)
@@ -806,7 +816,7 @@ async def test_tell_them_to_is_the_instruction_as_given_by_voice_and_typed(db_se
     tid = await _thread()
     async with _client() as c:
         first = await _text(c, tid, "tell the house to keep it down", fast_paths_only=True)
-        assert first["reply"] == "Announce “Keep it down.” to every room?" and first["expect_followup"]
+        assert first["reply"] == _read_back("Keep it down.") and first["expect_followup"]
         await _fanned_out()
         assert all(sat.said == [] for sat in rooms.values())
         yes = await _text(c, tid, "yes", fast_paths_only=True)
@@ -816,14 +826,16 @@ async def test_tell_them_to_is_the_instruction_as_given_by_voice_and_typed(db_se
 
 
 #: "tell everyone a joke" (owner, 2026-11-28): asked first, made on a yes.
-JOKE_ASKED ="Tell everyone a joke? I'll say it in every room."
+#: Typed: the question alone; by voice the answer cue follows (domovoi/asking.py).
+JOKE_ASKED = "I'll say a joke in every room. Should I go ahead?"
+JOKE_ASKED_VOICE = JOKE_ASKED + " Say yes or no."
 
 
 @requires_db
 @pytest.mark.asyncio
 async def test_a_joke_for_everyone_by_voice_is_asked_then_made_and_said_everywhere(db_session, rooms) -> None:
     asked = await _say("tell everyone a joke")
-    assert (asked.matched_handler, asked.text, asked.expect_followup) == ("intercom", JOKE_ASKED, True)
+    assert (asked.matched_handler, asked.text, asked.expect_followup) == ("intercom", JOKE_ASKED_VOICE, True)
     assert not asked.announce_text
     yes = await _say("yes", session_id=asked.session_id)
     assert yes.text == "Broadcasting to the house."
@@ -831,12 +843,12 @@ async def test_a_joke_for_everyone_by_voice_is_asked_then_made_and_said_everywhe
     assert sorted(yes.announce_to_rooms) == ["kitchen", "office"]
     # "about X" is kept, and asked for.
     about = await _say("Tell everyone at home a story about Dragons")
-    assert about.text == "Tell everyone a story about Dragons? I'll say it in every room."
+    assert about.text == "I'll say a story about Dragons in every room. Should I go ahead? Say yes or no."
     told = await _say("yes", session_id=about.session_id)
     assert "tell me a story about Dragons" in told.announce_text
     # No: nothing.
     fact = await _say("tell the house a fun fact")
-    assert fact.text == "Tell everyone a fun fact? I'll say it in every room."
+    assert fact.text == "I'll say a fun fact in every room. Should I go ahead? Say yes or no."
     no = await _say("no", session_id=fact.session_id)
     assert (no.text, no.announce_text, no.announce_to_rooms) == ("Okay.", None, [])
 
@@ -934,10 +946,10 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
         assert asked_joke["content"] == JOKE_ASKED and done_joke["content"] == "Broadcasting to the house."
         joke = rooms["kitchen"].said.pop()
         assert "tell me a joke" in joke and rooms["office"].said.pop() == joke
-        assert asked["content"] == "Announce “dinner is ready” in the kitchen?"
+        assert asked["content"] == _read_back("dinner is ready", "to the kitchen")
         assert asked["stats"]["matched_handler"] == "intercom"
         assert done["content"] == "Announcing in the kitchen."
-        assert asked_wren["content"] == "Announce “Wrenna, dinner's ready” to Wrenna?"
+        assert asked_wren["content"] == _read_back("Wrenna, dinner's ready", "to Wrenna")
         assert done_wren["content"] == "Announcing to Wrenna."
         for reply in (asked_wren["content"], done_wren["content"]):
             _names_no_room(reply)
@@ -1320,7 +1332,7 @@ async def test_a_bare_announce_that_asks_and_the_next_message_is_announced(db_se
         done = await _send(c, tid, "yes")
     await _fanned_out()
     assert asked["content"] == "What should I announce?"
-    assert told["content"] == "Announce \u201cDinner is ready\u201d to every room?"
+    assert told["content"] == _read_back("Dinner is ready")
     assert done["content"] == "Broadcasting to the house."
     assert rooms["kitchen"].said == ["Dinner is ready"]
     assert web.model_calls == 0

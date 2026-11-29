@@ -280,7 +280,7 @@ async def test_cross_off_and_remove(voice) -> None:
 async def test_clear_asks_first_and_only_yes_clears(voice) -> None:
     await voice("add milk, eggs to the shopping list")
     r = await voice("clear the shopping list")
-    assert r.text == "Should I clear all 2 things off your shopping list?" and r.expect_followup
+    assert r.text == "Should I clear all 2 things off your shopping list? Say yes or no." and r.expect_followup
     r = await voice("no")
     assert r.text == "OK, I'll leave it."
     assert len(await _items(voice.db, "shopping")) == 2
@@ -317,7 +317,7 @@ async def test_clear_done_takes_only_crossed_off_items(voice) -> None:
 @pytest.mark.asyncio
 async def test_an_unknown_list_is_asked_about_never_made_silently(voice) -> None:
     r = await voice("add tents to my camping list")
-    assert r.text == "You don't have a camping list. Want me to make one and add tents?"
+    assert r.text == "You don't have a camping list. Should I make one and add tents? Say yes or no."
     assert r.expect_followup
     assert await L.find_list(voice.db, "camping") is None
     pending = (await SessionRepository(voice.db).get_context(voice.sessions["kitchen"]))["pending_confirmation"]
@@ -335,7 +335,7 @@ async def test_an_unknown_list_is_asked_about_never_made_silently(voice) -> None
 @pytest.mark.asyncio
 async def test_a_bare_list_goes_to_the_only_list_else_asks(voice) -> None:
     r = await voice("add milk to my list")
-    assert r.text == "You have to-do and shopping. Which one should I add milk to?"
+    assert r.text == "You have to-do and shopping. Which one should I add milk to? Say the list's name."
     r = await voice("to-do")
     assert r.text == "Added milk to your to-do list."
     todo = await L.find_list(voice.db, "todo")
@@ -356,7 +356,7 @@ async def test_lists_made_named_and_deleted(voice) -> None:
     r = await voice("what lists do I have")
     assert r.text == "You have 3 lists: to-do, shopping, and camping."
     r = await voice("delete the camping list")
-    assert r.text == "Should I delete your camping list?" and r.expect_followup
+    assert r.text == "Should I delete your camping list? Say yes or no." and r.expect_followup
     r = await voice("yes")
     assert r.text == "Deleted your camping list."
     assert await L.find_list(voice.db, "camping") is None
@@ -468,7 +468,8 @@ async def test_a_bare_add_that_is_another_features_is_not_lists(said: str) -> No
 async def test_a_bare_add_asks_which_list_and_keeps_the_items(voice) -> None:
     r = await voice("Add seaweed, water.")
     assert (r.matched_handler, r.matched_path) == ("lists", "fast")
-    assert r.text == "You have to-do and shopping. Which one should I add seaweed and water to?"
+    assert r.text == ("You have to-do and shopping. Which one should I add seaweed and water to? "
+                      "Say the list's name.")
     assert r.expect_followup
     r = await voice("the shopping list")
     assert r.matched_handler == "lists"

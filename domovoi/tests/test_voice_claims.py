@@ -162,7 +162,7 @@ async def test_a_stranger_claims_priya_then_forget_me_takes_only_the_strangers_v
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Priya.", STRANGER)
-        assert asked["reply"] == "Should I add this phone's voice to Priya?"
+        assert asked["reply"] == "Should I add this phone's voice to Priya? Say yes or no."
         await _say(c, tid, whisper, "Yes.", STRANGER)
         rows = await _rows(priya)
         assert [(r["source"], r["claimed_at"] is not None) for r in rows] == [
@@ -242,7 +242,7 @@ async def test_a_known_voice_claiming_someone_else_is_recorded_as_who_claimed(
     tid = await _thread()
     async with _client() as c:
         assert (await _say(c, tid, whisper, "My name is Priya.", STRANGER))["reply"] == (
-            "Should I add this phone's voice to Priya?"
+            "Should I add this phone's voice to Priya? Say yes or no."
         )
         await _say(c, tid, whisper, "Yes.", STRANGER)
     claim = (await _rows(priya))[-1]
@@ -282,7 +282,7 @@ async def test_a_room_claim_is_marked_and_forget_me_from_that_voice_keeps_the_pe
     async with SessionLocal() as s:
         asked = await handler._start_self_intro("Priya", ctx, s)
         await s.commit()
-    assert asked.text == "I already know someone called Priya. Is that you?"
+    assert asked.text == "I already know someone called Priya. Is that you? Say yes or no."
     async with SessionLocal() as s:
         pending = (await SessionRepository(s).get_context(sid))["pending_confirmation"]
         done = await handler.handle_choice_reply(pending["kind"], pending, "yes", ctx, s)

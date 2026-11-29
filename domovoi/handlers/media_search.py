@@ -53,6 +53,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.confirmations import request_confirmation
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.media_understanding import ask
@@ -61,7 +62,7 @@ from domovoi.models import Context, Intent, Response
 log = logging.getLogger(__name__)
 
 SEND_KIND = "core.media_send"
-OFFER_TEXT = "Do you want them on your phone?"
+OFFER_TEXT = "Should I send them to your phone?"
 #: The chat a send makes is titled this, then what was asked.
 TITLE_PREFIX = "Photos: "
 #: A yes from someone with no phone marked as theirs (any more): nothing
@@ -166,11 +167,11 @@ class MediaSearchHandler(Handler):
                       "person_id": int(ctx.person_id)},
                 prompt=OFFER_TEXT,
             )
-            said = f"{said} {OFFER_TEXT}"
+            said = asking.ask(ctx, f"{said} {OFFER_TEXT}")
         return Response(text=said, session_id=ctx.session_id, expect_followup=offer,
                         matched_handler=self.name, data={"media": data})
 
-    # ── "Do you want them on your phone?" ───────────────────────────────────────
+    # ── "Should I send them to your phone?" ─────────────────────────────────────
 
     @staticmethod
     async def _may_offer(found: ask.Answer, ctx: Context, session: AsyncSession) -> bool:

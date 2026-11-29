@@ -355,8 +355,8 @@ async def test_a_streamed_answer_that_admits_it_is_stale_gets_the_offer_after_it
     [s async for s in routed.qa_stream.answer.sentences()]
     response, rest = await routed.qa_stream.finish(db_session)
     await db_session.commit()
-    assert rest == "Want me to check that online?"
-    assert response.text.endswith(" Want me to check that online?")
+    assert rest == "Should I check that online? Say yes or no."
+    assert response.text.endswith(" Should I check that online? Say yes or no.")
     assert response.expect_followup is True
 
 

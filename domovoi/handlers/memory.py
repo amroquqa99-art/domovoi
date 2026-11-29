@@ -134,7 +134,7 @@ def forgotten_text(body: str) -> str:
     path (G5): "forget that <fact>", a bare "forget that", the answer to
     "Forget what?", by voice and in typed chat."""
     return f"OK, forgotten: {(body or '').rstrip(' .!?')}."
-_FORGET_WHAT_TEXT = 'Forget what? Tell me which thing, like "that I like jazz".'
+_FORGET_WHAT_TEXT = 'What should I forget? Say which thing, like "that I like jazz".'
 # A reply to "Forget what?" that drops the question.
 _NEVER_MIND_RE = re.compile(
     r"^(?:no|nope|nah|nothing|never ?mind|nvm|forget it|forget about it|cancel|"
@@ -726,8 +726,10 @@ class MemoryHandler(Handler):
         new turn (None)."""
         if kind != FORGET_WHAT_KIND or float(data.get("expires_at") or 0) < time.time():
             return None
+        from domovoi import asking
+
         said = (transcript or "").strip()
-        if _NEVER_MIND_RE.match(said):
+        if _NEVER_MIND_RE.match(said) or asking.COMPLETE_NO_RE.match(said):
             return Response(text=_ack(), session_id=ctx.session_id, matched_handler=self.name)
         if said.startswith("forget "):
             # A whole forget command: the fast paths take it as one.
