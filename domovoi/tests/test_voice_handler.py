@@ -220,7 +220,7 @@ async def test_a_voice_not_downloaded_is_offered_never_denied(two_voices, monkey
         r = await VoiceHandler()._sample_response("linda", ctx, two_voices)
     assert "don't have a voice called" not in r.text
     assert r.text.startswith("Linda isn't downloaded on this server yet.")
-    assert "about 64 megabytes" in r.text and r.text.endswith("Want me to download her?")
+    assert "about 64 megabytes" in r.text and r.text.endswith("Should I download her? Say yes or no.")
     assert r.expect_followup and r.voice_override is None
     pending = await _pending(two_voices, ctx)
     assert pending["kind"] == "core.voice_download"

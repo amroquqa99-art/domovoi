@@ -213,10 +213,11 @@ async def test_a_short_document_is_read_whole(db_session, docs):
 async def test_a_long_document_says_its_length_then_reads_part_by_part(db_session, docs):
     room = Room(db_session)
     r = await room.say("read me the lease", trigger="wake_word")
-    assert r.text.startswith("Lease. It's ") and r.text.endswith("Do you want the whole thing, or just the start?")
+    assert r.text.startswith("Lease. It's ") and r.text.endswith(
+        "Do you want the whole thing, or just the start? Say the whole thing, or the start.")
     assert r.expect_followup
     r = await room.say("the whole thing")
-    assert r.text.startswith("Lease agreement. Clause 1.") and r.text.endswith("more. Should I go on?")
+    assert r.text.startswith("Lease agreement. Clause 1.") and r.text.endswith("more. Should I go on? Say yes or no.")
     assert r.expect_followup and r.matched_path == "confirmation"
     first = r.text
     words = len(first.split())
@@ -246,7 +247,7 @@ async def test_just_the_start_then_continue_reading_later(db_session, docs):
     r = await room.say("what time is it", trigger="wake_word")
     assert r.matched_handler == "clock"
     r = await room.say("continue reading", trigger="wake_word")
-    assert r.matched_handler == "documents" and r.text.endswith("Should I go on?")
+    assert r.matched_handler == "documents" and r.text.endswith("Should I go on? Say yes or no.")
     r = await room.say("pause")
     assert r.text == "Okay. Say continue reading when you want the rest."
     # Read to the end.
@@ -274,7 +275,8 @@ async def test_a_part_cut_off_by_the_wake_word_is_read_again(db_session, docs):
 async def test_two_that_fit_ask_which_and_none_says_so(db_session, docs):
     room = Room(db_session)
     r = await room.say("read me the insurance documents", trigger="wake_word")
-    assert r.text == "I found two: Insurance letter and Insurance policy. Which one?" and r.expect_followup
+    assert r.text == ("I found two: Insurance letter and Insurance policy. Which one should I read? "
+                      "Say the first or the second.") and r.expect_followup
     r = await room.say("the policy")
     assert r.text == "Cover starts on the first of March."
     r = await room.say("read me the tax document", trigger="wake_word")
@@ -296,11 +298,11 @@ async def test_a_misheard_name_is_asked_about_never_read_on_a_guess(db_session, 
     leaves" for "read me the lease"."""
     room = Room(db_session)
     r = await room.say("read me the leaves document", trigger="wake_word")
-    assert r.text == "Did you mean Lease?" and r.expect_followup
+    assert r.text == "Did you mean Lease? Say yes or no." and r.expect_followup
     r = await room.say("yes")
     assert r.text.startswith("Lease. It's ")
     r = await room.say("read me the hose rules file", trigger="wake_word")
-    assert r.text == "Did you mean House rules?"
+    assert r.text == "Did you mean House rules? Say yes or no."
     r = await room.say("no")
     assert r.text == "Okay."
     # Without a document word, only an exact name is claimed (review r1):
@@ -668,7 +670,7 @@ async def test_parked_questions_expire_and_never_take_a_later_command(db_session
     assert (await room.say("the heating is broken")).matched_handler != "documents"
     # "Should I go on?" then "ok" with a fresh wake word: not the lease.
     await room.say("read me the lease", trigger="wake_word")
-    assert (await room.say("the whole thing")).text.endswith("Should I go on?")
+    assert (await room.say("the whole thing")).text.endswith("Should I go on? Say yes or no.")
     r = await room.say("ok", trigger="wake_word")
     assert r.matched_handler != "documents"
     # "just the start" then "next" much later: not the lease either.

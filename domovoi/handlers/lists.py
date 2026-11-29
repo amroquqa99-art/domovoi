@@ -35,7 +35,8 @@ off", "tick off"):
 Names: "to-do", "todo", "to do" are the To-do list; "grocery" and
 "groceries" the Shopping list (``domovoi.lists.name_key``). A list nobody
 made is never made from a mis-hearing: "add tents to my camping list" asks
-"You don't have a camping list. Want me to make one?" and waits for yes.
+"You don't have a camping list. Should I make one and add tents?" and waits
+for yes.
 A bare "my list" goes to the only list when there is one, else asks which.
 
 Never poached: a playlist ("add this song to my playlist", "add it to my
@@ -57,6 +58,7 @@ from typing import Any, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi import lists as L
 from domovoi.confirmations import request_confirmation
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
@@ -375,14 +377,15 @@ class ListsHandler(Handler):
     async def _ask(self, ctx: Context, session: AsyncSession, kind: str, prompt: str,
                    data: dict[str, Any]) -> Response | None:
         """Park a yes/no question; None when this turn has no session to
-        park it in (the caller then says what to do instead)."""
+        park it in (the caller then says what to do instead). A voice turn
+        hears "Say yes or no." after it (domovoi/asking.py)."""
         if ctx.session_id is None:
             return None
         await request_confirmation(
             session, ctx.session_id, kind=kind, handler=self.name, prompt=prompt[:200],
             data={**data, "expires_at": time.time() + CONFIRM_TTL_SEC},
         )
-        return self._reply(ctx, prompt, ask=True)
+        return self._reply(ctx, asking.ask(ctx, prompt), ask=True)
 
     @staticmethod
     def _declined_name(m: re.Match[str]) -> bool:
@@ -404,7 +407,7 @@ class ListsHandler(Handler):
         if not all_:
             return None, self._reply(ctx, "You don't have any lists yet. Say make a list called, and a name.")
         return None, self._reply(
-            ctx, f"Which list? You have {_and_join([L.spoken_name(x.name) for x in all_])}."
+            ctx, f"You have {_and_join([L.spoken_name(x.name) for x in all_])}. Which list do you mean?"
         )
 
     # ─── entry points ─────────────────────────────────────────────────
@@ -507,7 +510,7 @@ class ListsHandler(Handler):
                     L.valid_name(name)
                 except L.ListError:
                     return self._reply(ctx, "That's not a name I can give a list.")
-                prompt = (f"You don't have a {L.spoken_name(name)} list. Want me to make one "
+                prompt = (f"You don't have a {L.spoken_name(name)} list. Should I make one "
                           f"and add {_and_join([_said(i) for i in items])}?")
                 asked = await self._ask(ctx, session, CREATE_KIND, prompt, {"name": name, "items": items})
                 if asked is not None:
@@ -536,7 +539,7 @@ class ListsHandler(Handler):
             session, ctx.session_id, kind=ADD_WHICH_KIND, handler=self.name, prompt=prompt[:200],
             data={"items": items, "expires_at": time.time() + CONFIRM_TTL_SEC},
         )
-        return self._reply(ctx, prompt, ask=True)
+        return self._reply(ctx, asking.ask(ctx, prompt, "Say the list's name."), ask=True)
 
     async def handle_choice_reply(self, kind, data, transcript, ctx, session) -> Response | None:
         if kind != ADD_WHICH_KIND:
@@ -545,7 +548,7 @@ class ListsHandler(Handler):
         if not items or float(data.get("expires_at") or 0) < time.time():
             return None
         said = " ".join((transcript or "").lower().replace(".", " ").replace("?", " ").split())
-        if _NEVER_MIND_RE.match(said):
+        if _NEVER_MIND_RE.match(said) or asking.COMPLETE_NO_RE.match(said.strip(" ,!")):
             return self._reply(ctx, "Okay, I didn't add anything.")
         m = _WHICH_REPLY_RE.match(said)
         if m is None:

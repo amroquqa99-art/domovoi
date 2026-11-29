@@ -207,7 +207,7 @@ async def test_my_name_from_the_phone_for_someone_known_asks_then_adds_a_phone_s
         asked = await _say(c, tid, whisper, "My name is Priya.", PRIYA_PHONE)
         # The phone mic's Priya is nobody yet: the satellite sample is too far.
         assert asked["speaker"] is None
-        assert asked["reply"] == "Should I add this phone's voice to Priya?"
+        assert asked["reply"] == "Should I add this phone's voice to Priya? Say yes or no."
         assert asked["expect_followup"] is True
         assert await _samples(priya) == [("satellite", "kitchen")]
 
@@ -248,7 +248,7 @@ async def test_a_new_name_from_the_phone_enrols_into_the_phone_set(db_session, o
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Ana.", PRIYA_PHONE)
-        assert asked["reply"] == "Nice to meet you, Ana. That's A, N, A. Did I get that right?"
+        assert asked["reply"] == "Nice to meet you, Ana. That's A, N, A. Did I get that right? Say yes or no."
         done = await _say(c, tid, whisper, "Yes.", PRIYA_PHONE)
         assert done["reply"] == "Got it, Ana."
         later = await _say(c, tid, whisper, "Who am I?", PRIYA_PHONE)
@@ -270,7 +270,7 @@ async def test_phone_samples_are_capped_oldest_first(db_session, open_gate, whis
     async with _client() as c:
         for clip in clips:
             asked = await _say(c, tid, whisper, "My name is Priya.", clip)
-            assert asked["reply"] == "Should I add this phone's voice to Priya?"
+            assert asked["reply"] == "Should I add this phone's voice to Priya? Say yes or no."
             await _say(c, tid, whisper, "Yes.", clip)
     async with SessionLocal() as s:
         kept = (await s.execute(
@@ -318,7 +318,7 @@ async def test_on_a_satellite_my_name_never_takes_the_phone_path(db_session, ope
         r = await VoiceProfileHandler()._start_self_intro("Priya", ctx, s)
         await s.commit()
         pending = (await SessionRepository(s).get_context(sid))["pending_confirmation"]
-    assert r.text == "I already know someone called Priya. Is that you?"
+    assert r.text == "I already know someone called Priya. Is that you? Say yes or no."
     assert pending["kind"] == "core.room_voice_add" and pending["origin"] == "satellite"
 
 
@@ -372,7 +372,7 @@ async def test_a_yes_from_elsewhere_on_the_phones_session_saves_nothing(
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Ana.", PRIYA_PHONE)
-        assert asked["reply"] == "Nice to meet you, Ana. That's A, N, A. Did I get that right?"
+        assert asked["reply"] == "Nice to meet you, Ana. That's A, N, A. Did I get that right? Say yes or no."
         replay = await c.post(
             "/v1/intent",
             json={"transcript": "yes", "room_id": "kitchen", "session_id": asked["session_id"]},
@@ -394,7 +394,7 @@ async def test_add_this_phones_voice_answered_from_elsewhere_saves_nothing(
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Priya.", PRIYA_PHONE)
-        assert asked["reply"] == "Should I add this phone's voice to Priya?"
+        assert asked["reply"] == "Should I add this phone's voice to Priya? Say yes or no."
         replay = await c.post(
             "/v1/intent",
             json={"transcript": "yes", "room_id": "kitchen", "session_id": asked["session_id"]},
@@ -478,7 +478,7 @@ async def test_an_opted_out_voice_is_not_added_by_the_phones_yes(db_session, ope
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Priya.", PRIYA_PHONE)
-        assert asked["reply"] == "Should I add this phone's voice to Priya?"
+        assert asked["reply"] == "Should I add this phone's voice to Priya? Say yes or no."
         no = await _say(c, tid, whisper, "Yes.", PRIYA_PHONE)
     assert no["reply"] == "I wasn't able to save that voice profile."
     assert await _samples(priya) == [("satellite", "kitchen")]

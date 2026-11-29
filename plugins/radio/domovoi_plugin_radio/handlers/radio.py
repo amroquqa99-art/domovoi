@@ -173,6 +173,18 @@ _FAVORITE_STATION_RE = re.compile(
 _STATION_CHOICE_KIND = "radio.station_choice"
 #: How long a "did you mean …?" stays answerable, in seconds.
 _CHOICE_TTL_SEC = 60.0
+#: Said after a question on a voice turn: Piper reads a question as flat as
+#: a statement, so the house says how to answer (the core's rule, its
+#: domovoi/asking.py). A typed turn (trigger "typed") gets the question alone.
+_YES_NO_CUE = "Say yes or no."
+_EITHER_CUE = "Say the first or the second."
+
+
+def _asked(ctx: Context, text_: str, cue: str) -> str:
+    """``text_`` (the question last), with ``cue`` after it on a voice turn."""
+    if getattr(ctx, "trigger", None) == "typed":
+        return text_
+    return f"{text_} {cue}"
 #: Most directory hits offered by voice.
 _OFFERED = 2
 #: Most non-favorite rows read for a name lookup (an FCC import is a few
@@ -566,7 +578,8 @@ class RadioHandler(Handler):
             names = [s["name"] for s in decision.stations]
             return await self._ask(
                 ctx, session, list(decision.stations), heard=query,
-                prompt=f"Do you want {_either(names)}?",
+                prompt=f"Which one do you want, {_either(names)}?",
+                cue=_EITHER_CUE if len(names) == 2 else "Say its name.",
                 no_answer=f"I have {decision.close} stations like that: {_either(names)}.",
             )
         if decision.action == "ask":
@@ -609,9 +622,11 @@ class RadioHandler(Handler):
             )
         if len(hits) == 1:
             prompt = f"It's not in your stations. I found {names[0]} online. Should I play it?"
+            cue = _YES_NO_CUE
         else:
-            prompt = f"It's not in your stations. Online there's {_either(names)}. Which one?"
-        return await self._ask(ctx, session, hits, heard=query, prompt=prompt, no_answer=prompt)
+            prompt = f"It's not in your stations. Online there's {_either(names)}. Which one should I play?"
+            cue = _EITHER_CUE if len(names) == 2 else "Say its name."
+        return await self._ask(ctx, session, hits, heard=query, prompt=prompt, no_answer=prompt, cue=cue)
 
     async def _search_directory(self, query: str) -> list[dict[str, Any]]:
         """The internet directory's best one or two for ``query`` — the
@@ -670,8 +685,10 @@ class RadioHandler(Handler):
         heard: str,
         prompt: str,
         no_answer: str,
+        cue: str = _YES_NO_CUE,
     ) -> Response:
-        """Park the question (or, where nobody can answer, just say so)."""
+        """Park the question (or, where nobody can answer, just say so); a
+        voice turn hears ``cue`` after it."""
         if not ctx.answerable:
             return self._reply(ctx, no_answer)
         try:
@@ -691,7 +708,7 @@ class RadioHandler(Handler):
         except Exception as e:
             log.warning("radio: couldn't park pending confirmation: %s", e)
         return Response(
-            text=prompt,
+            text=_asked(ctx, prompt, cue),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,

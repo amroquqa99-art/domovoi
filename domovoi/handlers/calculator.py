@@ -773,7 +773,7 @@ class CalculatorHandler(Handler):
                     return self._ask("What percentage did you want?", ctx, missing="percent")
                 if value is None:
                     question = {
-                        "of": f"{_format_number(pct)} percent of what?",
+                        "of": f"What should I take {_format_number(pct)} percent of?",
                         "tax": "What amount is the tax on?",
                         "off": "What's the original price?",
                     }[kind]
@@ -851,7 +851,7 @@ class CalculatorHandler(Handler):
             if tip_pct:
                 return self._respond_tip(amount, tip_pct, ctx)
             return self._ask(
-                f"Split {_format_money(amount)} how many ways, or what tip percentage?",
+                f"How many ways should I split {_format_money(amount)}, or what tip percentage?",
                 ctx, missing="people",
             )
         return Response(

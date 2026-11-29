@@ -47,7 +47,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import egress
+from domovoi import asking, egress
 from domovoi.clients.tts import SHIPPED_VOICES, ShippedVoice, piper_voice_on_disk
 from domovoi.confirmations import request_confirmation
 from domovoi.db.repositories import VoicesRepository
@@ -449,8 +449,8 @@ class VoiceHandler(Handler):
                 f"{head} Say \"download {voice.name}'s voice\" to get {her}.", ctx
             )
         return self._r(
-            f"{head} {_capitalized(she)}'s about {_megabytes(voice)} megabytes. "
-            f"Want me to download {her}?",
+            asking.ask(ctx, f"{head} {_capitalized(she)}'s about {_megabytes(voice)} megabytes. "
+                            f"Should I download {her}?"),
             ctx,
             expect_followup=True,
         )

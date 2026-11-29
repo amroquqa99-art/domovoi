@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.models import Context, Response
 
 log = logging.getLogger(__name__)
@@ -30,11 +31,11 @@ log = logging.getLogger(__name__)
 #: How long the question waits for its answer.
 TTL_SEC = 120.0
 
-_NEVER_MIND_RE = re.compile(
-    r"^(?:no|nope|nah|never ?mind|nvm|forget it|forget about it|cancel|cancel that|stop"
-    r"|don't bother|no thanks|no thank you)(?:,? thanks|,? thank you)?\Z"
-)
-_YES_RE = re.compile(r"^(?:yes|yeah|yep|sure|ok|okay|please|yes please)\Z")
+# A bare no (the house's one list, domovoi/asking.py), or "nvm".
+_NEVER_MIND_RE = re.compile(rf"(?:{asking.COMPLETE_NO_RE.pattern})|^nvm\Z")
+# A bare yes (the house's one list, domovoi/asking.py) or "please": not the
+# detail, so the question is asked again.
+_YES_RE = re.compile(rf"(?:{asking.COMPLETE_YES_RE.pattern})|^please\Z")
 # Said in front of the detail: "um, five minutes", "make it 7 am", "for 10
 # minutes please".
 _LEAD_RE = re.compile(
@@ -47,24 +48,26 @@ _TAIL_RE = re.compile(r"(?:,?\s+(?:please|thanks|thank you))+\Z")
 
 async def ask(
     handler: Any, ctx: Context, session: AsyncSession, *, kind: str, question: str,
-    prefixes: tuple[str, ...],
+    prefixes: tuple[str, ...], cue: str = "",
 ) -> Response:
     """Ask ``question`` and park it: the reply is completed with each of
     ``prefixes`` in turn ("timer for " + "five minutes") and run through
-    ``handler``'s fast paths."""
+    ``handler``'s fast paths. ``cue`` ("Say how long.") follows the
+    question on a voice turn (domovoi/asking.py)."""
+    from domovoi import asking
     from domovoi.confirmations import request_confirmation
 
     if ctx.session_id is not None:
         try:
             await request_confirmation(
                 session, ctx.session_id, kind=kind, handler=handler.name, prompt=question,
-                data={"prefixes": list(prefixes), "expires_at": time.time() + TTL_SEC},
+                data={"prefixes": list(prefixes), "cue": cue, "expires_at": time.time() + TTL_SEC},
             )
         except Exception as e:  # noqa: BLE001 — the question is still asked
             log.warning("couldn't park %s: %s", kind, e)
     return Response(
-        text=question, session_id=ctx.session_id, matched_handler=handler.name,
-        expect_followup=ctx.session_id is not None,
+        text=asking.ask(ctx, question, cue if ctx.session_id is not None else ""), session_id=ctx.session_id,
+        matched_handler=handler.name, expect_followup=ctx.session_id is not None,
     )
 
 
@@ -95,14 +98,14 @@ async def answer(
     if expired:
         return None
     said = (transcript or "").strip().rstrip(".,!?")
-    if _NEVER_MIND_RE.match(said):
+    if _NEVER_MIND_RE.match(said) or asking.parse_yes_no(said) is False:
         return Response(text="Okay.", session_id=ctx.session_id, matched_handler=handler.name)
     if _YES_RE.match(said):
         question = str(data.get("prompt") or "")
         if not question:
             return None
         return await ask(handler, ctx, session, kind=kind, question=question,
-                         prefixes=tuple(data.get("prefixes") or ()))
+                         prefixes=tuple(data.get("prefixes") or ()), cue=str(data.get("cue") or ""))
     from domovoi.handlers.base import as_fast_path
     from domovoi.router import run_fast_path
 

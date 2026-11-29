@@ -1,21 +1,28 @@
-"""Spoken yes/no confirmations end in a real question (house rule).
+"""A question the house waits on is heard as one (house rule, 2026-11-29).
 
-Piper reads a declarative sentence that ends in "?" flat ("Delete the
-grocery list?"), so a spoken confirmation doesn't sound like a question.
-The rule for every yes/no confirmation the house speaks: the asked part
-is its own final sentence and starts with "Should I", "Want me to" or
-"Do you want" ("Should I delete your grocery list?").
+Piper has no rising inflection: it reads "Delete the grocery list?" or
+"Tell everyone a joke? I'll say it in every room." as flat statements, and
+people didn't notice they were being asked. The rule for every prompt that
+waits for an answer (domovoi/asking.py has it in full):
 
-The prompts are built at run time, so this test reads the source: every
-module that parks a pending confirmation (it calls
-``request_confirmation`` or declares ``confirmation_kinds``; found by
-scanning, so a new handler or bundled plugin is covered without editing
-this file), and every question string in it. The final sentence of each
-must start with an allowed confirm opener, or be a genuine question that
-doesn't ask leave to act: a wh-question ("Which one?") or an inverted
-one about a fact ("Is that you?", "Did I get that right?"). A
-declarative with a trailing "?" fails, and so does a permission question
-in other words ("Can I delete it?", "Is that okay?").
+1. a clear question form: "Should I", "Do you want", a wh-question
+   ("Which one should I play?") or a fact question ("Did I get that
+   right?"). Not "Want me to …?" (elliptical: flat, it sounds like a
+   remark) and not a permission question in other words ("Can I delete
+   it?", "Is that okay?");
+2. the content first, the question last: nothing after the question but an
+   answer cue ("Say yes or no.");
+3. on a voice turn, an answer cue after it, added by ``asking.ask``; a
+   typed turn (``ctx.trigger == "typed"``) gets the question alone.
+
+The prompts are built at run time, so this test reads the source of every
+module that waits on an answer: it parks a question (``request_confirmation``
+or ``confirmation_kinds``), keeps the mic open for one (``expect_followup``)
+or declares ``choice_kinds``. They are found by scanning, so a new handler
+or bundled plugin is covered without editing this file. Rules 1 and 2 are
+checked on every string in them; rule 3 by every module that parks a
+question using the cue (``asking.ask`` or a "Say …" cue of its own), and by
+the helper's own tests below.
 """
 
 from __future__ import annotations
@@ -23,41 +30,57 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+from types import SimpleNamespace
+
+from domovoi import asking
 
 REPO = Path(__file__).resolve().parents[2]
 
-#: Where confirmation-owning code lives: core and the bundled plugins.
+#: Where question-asking code lives: core and the bundled plugins.
 _ROOTS = (REPO / "domovoi", REPO / "plugins")
 
-CONFIRM_OPENERS = ("should i", "want me to", "do you want")
-# Questions that don't ask leave to act: their answer is a name, a
-# choice or a fact, and Piper lifts an inverted question on its own.
-_WH = r"what|what's|which|who|whose|where|when|how|why"
+#: A module that waits on an answer.
+_WAITS = ("request_confirmation(", "confirmation_kinds = (", "expect_followup=True",
+          "expect_followup = True", "choice_kinds = (")
+#: A module that parks a question (its answer comes back through the router).
+_PARKS = ("request_confirmation(", "confirmation_kinds = (")
+
+CONFIRM_OPENERS = ("should i", "do you want")
+# Questions whose answer is a name, a choice, an amount or a fact.
+_WH = r"what|what's|which|who|who's|whose|where|when|how|why"
 _FACT = r"is|are|was|were|did|do|does|has|have"
 _ALLOWED_RE = re.compile(
     rf"^(?:{'|'.join(re.escape(o) for o in CONFIRM_OPENERS)})\b|^(?:{_WH}|{_FACT})\b",
     re.IGNORECASE,
 )
-# Asking leave to act in any words but the allowed ones.
+# Asking leave to act in any words but the allowed ones, or elliptically.
 _PERMISSION_RE = re.compile(
-    r"^(?:can|could|may|shall|would) (?:i|you)\b|^is (?:that|it) (?:ok|okay|alright|all right)\b",
+    r"^(?:can|could|may|shall|would) (?:i|you)\b|^is (?:that|it) (?:ok|okay|alright|all right)\b"
+    r"|^want me to\b",
     re.IGNORECASE,
 )
 # Strings that are not spoken text: regular expressions and the like.
-_NOT_SPOKEN_RE = re.compile(r"\(\?|\\[a-z]|\[|\|")
+_NOT_SPOKEN_RE = re.compile(r"\(\?|\?\)|\\[a-z]|\[|\||^\^")
 _WORDS_RE = re.compile(r"[A-Za-z]{2,} [A-Za-z]")
 _PLACEHOLDER = "Alex"
+# A question mark inside a quoted line ("say 'Good morning X, what's on
+# today?' like you would at breakfast") is not the house's question.
+_QUOTED_Q_RE = re.compile(r"\?[\"'”’]")
 
-#: Questions another change is rewording, by file and literal text
-#: (placeholders as {}). An entry that no longer matches is harmless.
-_REWORDED_ELSEWHERE = {
-    # The friend-houses send confirm becomes "Your message to X says: ….
-    # Should I send it?" in its own change.
-    ("domovoi/handlers/friend_houses.py", 'Send "{}" to {}?'),
+#: Modules that park a question but whose questions need no cue: every
+#: question they park is an open one the wh-word already asks ("What
+#: should I announce?"), or is answered by a "Say …" line of its own.
+_NO_CUE_NEEDED: dict[str, str] = {
+    "domovoi/handlers/dropin.py": "its question is said by domovoi/streaming.py (prompt_dropin), cue and all",
+    "domovoi/handlers/music.py": "its questions are asked by music_choice.py / music_rooms.py, cue and all",
+    "domovoi/handlers/memory.py": (
+        "the memory offer is asked by router.py (cue added there); its own question, "
+        "'What should I forget? Say which thing, …', carries its cue"
+    ),
 }
 
 
-def _confirm_modules() -> list[Path]:
+def _modules(markers: tuple[str, ...]) -> list[Path]:
     out = []
     for root in _ROOTS:
         for p in sorted(root.rglob("*.py")):
@@ -65,7 +88,7 @@ def _confirm_modules() -> list[Path]:
             if "/tests/" in rel or rel.startswith("domovoi/sdk/"):
                 continue
             src = p.read_text(encoding="utf-8")
-            if "request_confirmation(" in src or "confirmation_kinds = (" in src:
+            if any(m in src for m in markers):
                 out.append(p)
     return out
 
@@ -104,14 +127,19 @@ def _strings(tree: ast.AST):
             yield node.lineno, t
 
 
+def _spoken(text: str) -> str:
+    return text.replace("%s", _PLACEHOLDER).replace("%d", "2").strip()
+
+
 def _final_sentence(text: str) -> str:
-    text = text.replace("%s", _PLACEHOLDER).replace("%d", "2").strip()
+    """The last question of ``text`` (ending in "?"), without its lead-in."""
+    text = _spoken(text)
     body = text[:-1]
     cut = max(body.rfind(". "), body.rfind("! "), body.rfind("? "))
     last = (body[cut + 2:] if cut >= 0 else body).strip()
     # "By the way, was that you, Alex?": the lead-in is not the question.
-    last = re.sub(r"^(?:by the way|okay|ok|also|and|so),\s*", "", last, flags=re.I)
-    # "{statement} {have} Want me to …?": placeholders that are whole
+    last = re.sub(r"^(?:by the way|okay|ok|also|and|so|got it|sure|thanks),\s*", "", last, flags=re.I)
+    # "{statement} {have} Should I …?": placeholders that are whole
     # sentences of their own.
     last = re.sub(rf"^(?:{_PLACEHOLDER}\s+)+(?=[A-Z])", "", last)
     return last.strip(" \"'—-")
@@ -121,52 +149,157 @@ def allowed(last: str) -> bool:
     return bool(_ALLOWED_RE.match(last)) and not _PERMISSION_RE.match(last)
 
 
+def after_question(text: str) -> str:
+    """What follows the text's last question mark ("" when it ends on it)."""
+    text = _QUOTED_Q_RE.sub("", _spoken(text))
+    at = text.rfind("?")
+    return text[at + 1:].strip() if at >= 0 else ""
+
+
+def question_last(text: str) -> bool:
+    """Nothing after the question but an answer cue ("Say …")."""
+    rest = after_question(text)
+    return not rest or rest.startswith(("Say ", _PLACEHOLDER))
+
+
 def offending_questions() -> list[str]:
     bad = []
-    for path in _confirm_modules():
+    for path in _modules(_WAITS):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         rel = path.relative_to(REPO).as_posix()
         for line, text in _strings(tree):
             t = text.strip()
-            if not t.endswith("?") or _NOT_SPOKEN_RE.search(t) or not _WORDS_RE.search(t):
+            if "?" not in t or _NOT_SPOKEN_RE.search(t) or not _WORDS_RE.search(t):
                 continue
-            if (rel, t.replace(_PLACEHOLDER, "{}")) in _REWORDED_ELSEWHERE:
-                continue
-            if not allowed(_final_sentence(t)):
-                bad.append(f"{rel}:{line}: {t!r}")
+            if t.endswith("?") and not allowed(_final_sentence(t)):
+                bad.append(f"{rel}:{line}: {t!r} (not a clear question)")
+            elif not question_last(t):
+                bad.append(f"{rel}:{line}: {t!r} (the question isn't last)")
     return bad
 
 
-def test_spoken_confirmations_end_in_an_allowed_question():
+def modules_without_cue() -> list[str]:
+    bad = []
+    for path in _modules(_PARKS):
+        rel = path.relative_to(REPO).as_posix()
+        if rel in _NO_CUE_NEEDED or rel == "domovoi/confirmations.py":
+            continue
+        src = path.read_text(encoding="utf-8")
+        if re.search(r"\basking\.(?:ask\(|YES_NO|HOW_LONG|A_TIME)", src) or "Say yes" in src:
+            continue
+        bad.append(rel)
+    return bad
+
+
+def test_waiting_questions_are_clear_and_last():
     bad = offending_questions()
     assert not bad, (
-        "A spoken question in a confirmation module ends in a declarative clause "
-        "with '?' (Piper reads it flat) or asks leave in other words. Make the "
-        "asked part its own final sentence starting with 'Should I', 'Want me "
-        "to' or 'Do you want' (a wh-question is fine for a choice):\n"
-        + "\n".join(bad)
+        "A question the house waits on is either not a clear question (a "
+        "declarative with '?', 'Want me to …?', or asking leave in other "
+        "words) or not the last thing said. Piper reads it flat, so the ask "
+        "must be its own final sentence: 'Should I …', 'Do you want …', a "
+        "wh-question or a fact question, with only an answer cue ('Say yes "
+        "or no.') after it (domovoi/asking.py):\n" + "\n".join(bad)
     )
 
 
-def test_the_scan_finds_the_confirmation_modules():
+def test_every_module_that_parks_a_question_adds_the_voice_cue():
+    bad = modules_without_cue()
+    assert not bad, (
+        "These modules park a question but never add a voice answer cue. Pass "
+        "the prompt through domovoi.asking.ask(ctx, text, cue) (voice adds "
+        "'Say yes or no.', typed keeps the question alone), or list the "
+        "module in _NO_CUE_NEEDED with the reason:\n" + "\n".join(bad)
+    )
+
+
+def test_the_scan_finds_the_question_modules():
     # Guards against the scan silently finding nothing.
-    names = {p.name for p in _confirm_modules()}
-    assert {"lists.py", "printing.py", "router.py", "friend_houses.py", "radio.py"} <= names
+    waits = {p.name for p in _modules(_WAITS)}
+    assert {"lists.py", "printing.py", "router.py", "friend_houses.py", "radio.py", "intercom.py",
+            "timer.py", "voice_profile.py", "music_choice.py", "news.py", "documents.py"} <= waits
+    parks = {p.name for p in _modules(_PARKS)}
+    assert {"intercom.py", "music_rooms.py", "radio.py", "ask_detail.py"} <= parks
 
 
 def test_rule_examples():
     for s in ("That deletes the grocery list. Should I delete it?",
-              "Want me to send the steps to your phone?",
               "Do you want the full article?",
+              "Do you want me to read it?",
               "By the way, was that you, Alex?",
               "Your message to Alex says: hi there. Should I send it?",
+              "I'll say a joke in every room. Should I go ahead?",
+              "Here's the announcement: I'm on my way. Should I send it to every room?",
               "Which one?"):
         assert allowed(_final_sentence(s)), s
     for s in ("Delete the grocery list?", "Print it?", "Can I delete it?",
               "The kitchen wants to drop in. Is that okay?",
-              "I'd need the internet — want me to check?"):
+              "I'd need the internet — want me to check?",
+              "Want me to send the steps to your phone?",
+              "Tell everyone a joke?",
+              'Announce "I\'m on my way" to every room?'):
         assert not allowed(_final_sentence(s)), s
+    for s in ("Should I go ahead? Say yes or no.", "Which document? Say read me and its name.",
+              "Thanks — one more: say 'Good morning Alex, what's on today?' like you would."):
+        assert question_last(s), s
+    for s in ("Tell everyone a joke? I'll say it in every room.",
+              "Did you mean Sam? I already know someone called Sam.",
+              "Want me to learn your voice better here? It takes about a minute."):
+        assert not question_last(s), s
+
+
+# ─── domovoi/asking.py ─────────────────────────────────────────────────────
+
+_VOICE = SimpleNamespace(trigger="wake_word")
+_TYPED = SimpleNamespace(trigger="typed")
+
+
+def test_voice_hears_the_cue_typed_does_not():
+    q = "I'll say a joke in every room. Should I go ahead?"
+    assert asking.ask(_VOICE, q) == q + " Say yes or no."
+    assert asking.ask(SimpleNamespace(trigger="followup"), q).endswith("Say yes or no.")
+    assert asking.ask(None, q).endswith("Say yes or no.")
+    assert asking.ask(_TYPED, q) == q
+    assert asking.ask(_VOICE, "How long should the timer be?", asking.HOW_LONG).endswith("Say how long.")
+    assert asking.ask(_VOICE, q, "") == q
+
+
+def test_pick_cues():
+    assert asking.pick_cue(1) == asking.YES_NO
+    assert asking.pick_cue(2) == "Say the first or the second."
+    assert asking.pick_cue(3) == "Say the first, the second, or the third."
+    assert asking.pick_cue(5).startswith("Say which one")
+
+
+def test_asks_yes_no():
+    for s in ("Should I delete your grocery list?", "Should I delete your grocery list? Say yes or no.",
+              "That's 2 pages. Should I print it?", "Did you mean Glass Harbor?",
+              "Nice to meet you, Jo. That's J, O. Did I get that right?",
+              "Answer. By the way, was that you, Sam?"):
+        assert asking.asks_yes_no(s), s
+    for s in ("Did you mean Glass Harbor, or Velvet Kites?", "What should I announce?",
+              "Which one should I print? Say the first or the second.", "Okay.",
+              "Do you want the whole thing, or just the start?"):
+        assert not asking.asks_yes_no(s), s
+
+
+def test_a_yes_no_reply_row_carries_yes_no_for_the_chat_buttons():
+    """The web chat shows Yes / No under a reply whose stats say yes_no
+    (web/static/chat.jsx); an open question gets no buttons."""
+    import time
+
+    from domovoi import phone_voice
+    from domovoi.models import Response
+
+    def stats(text: str, followup: bool = True) -> dict:
+        return phone_voice._turn_stats({}, time.perf_counter(), "action",
+                                       Response(text=text, expect_followup=followup), None)
+
+    assert stats("I'll say a joke in every room. Should I go ahead?")["yes_no"] is True
+    assert stats("Should I delete your camping list? Say yes or no.")["yes_no"] is True
+    assert "yes_no" not in stats("What should I announce?")
+    assert "yes_no" not in stats("Should I delete your camping list?", followup=False)
 
 
 if __name__ == "__main__":
-    print("\n".join(offending_questions()))
+    print("\n".join(offending_questions() + modules_without_cue()))

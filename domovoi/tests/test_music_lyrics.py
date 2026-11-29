@@ -472,7 +472,8 @@ async def test_explicit_ask_asks_did_you_mean_and_parks_the_words(faked) -> None
     faked["res"] = Resolution("ask", (_cand(LANTERN, 0.83), _cand(COPPER, 0.8), _cand(ATTIC, 0.79)),
                               heard=PHRASE, reason="lyrics")
     resp = await _music()._play_lyrics(PHRASE, _ctx(session_id=sid), None, mode="explicit")
-    assert resp.text == "Did you mean Lantern Song by The Example Band, or Copper Morning by Glass Harbor?"
+    assert resp.text == ("Did you mean Lantern Song by The Example Band, or Copper Morning by Glass Harbor? "
+                         "Say the first or the second.")
     assert resp.expect_followup is True and resp.music_action is None
     (park,) = faked["parks"].calls
     assert park["kind"] == MUSIC_CHOICE_KIND and park["session_id"] == sid
@@ -481,7 +482,7 @@ async def test_explicit_ask_asks_did_you_mean_and_parks_the_words(faked) -> None
     assert [c["ref"]["label"] for c in data["candidates"]] == ["Lantern Song", "Copper Morning", "Attic Light"]
     faked["res"] = Resolution("ask", (_cand(LANTERN, 0.83),), heard=PHRASE, reason="lyrics")
     resp = await _music()._play_lyrics(PHRASE, _ctx(), None, mode="explicit")
-    assert resp.text == "Did you mean Lantern Song by The Example Band?"
+    assert resp.text == "Did you mean Lantern Song by The Example Band? Say yes or no."
 
 
 @pytest.mark.parametrize("why", ["not_answerable", "no_session", "setting_off", "turned_down"])
@@ -505,7 +506,7 @@ async def test_identify_names_the_song_and_offers_to_play_it(faked) -> None:
     sid = _ctx().session_id
     faked["res"] = Resolution("play", (_cand(LANTERN, 1.0),), heard=PHRASE, reason="lyrics")
     resp = await _music()._play_lyrics(PHRASE, _ctx(session_id=sid), None, mode="identify")
-    assert resp.text == "That's Lantern Song by The Example Band. Want me to play it?"
+    assert resp.text == "That's Lantern Song by The Example Band. Should I play it? Say yes or no."
     assert resp.expect_followup is True and resp.music_action is None
     assert [c["ref"]["label"] for c in resp.data["choice"]] == ["Lantern Song"]
     (park,) = faked["parks"].calls
@@ -518,12 +519,12 @@ async def test_identify_names_the_song_and_offers_to_play_it(faked) -> None:
 async def test_identify_in_the_ask_band_says_it_might_be(faked) -> None:
     faked["res"] = Resolution("ask", (_cand(LANTERN, 0.83),), heard=PHRASE, reason="lyrics")
     resp = await _music()._play_lyrics(PHRASE, _ctx(), None, mode="identify")
-    assert resp.text == "It might be Lantern Song by The Example Band. Want me to play it?"
+    assert resp.text == "It might be Lantern Song by The Example Band. Should I play it? Say yes or no."
     faked["res"] = Resolution("ask", (_cand(LANTERN, 0.83), _cand(COPPER, 0.8), _cand(ATTIC, 0.79)),
                               heard=PHRASE, reason="lyrics")
     resp = await _music()._play_lyrics(PHRASE, _ctx(), None, mode="identify")
     assert resp.text == ("It might be Lantern Song by The Example Band, or Copper Morning by "
-                         "Glass Harbor. Want me to play one?")
+                         "Glass Harbor. Which one should I play? Say the first or the second.")
     assert len(faked["parks"].calls[-1]["data"]["candidates"]) == 3
 
 
@@ -675,7 +676,7 @@ async def test_whats_the_song_that_goes_then_yes_plays_it(db_session, lyric_libr
     caplog.set_level(logging.DEBUG, logger="domovoi")
     sid = await _session(db_session)
     resp = await _say(db_session, sid, f"What's the song that goes {CHORUS_1}?")
-    assert resp.text == "That's Lantern Song by The Example Band. Want me to play it?"
+    assert resp.text == "That's Lantern Song by The Example Band. Should I play it? Say yes or no."
     assert resp.expect_followup is True and resp.music_action is None
     assert resp.matched_handler == "music" and resp.matched_path == "fast"
     pending = await _pending(db_session, sid)
@@ -702,12 +703,12 @@ async def test_identify_then_an_ordinal_or_a_no(db_session, lyric_library, playe
     # orders them.
     resp = await _say(db_session, sid, "who sings the song that goes the mailbox keeps a secret for the moon")
     assert resp.text == (
-        "It might be Attic Light by The Velvet Kites, or Copper Morning by Glass Harbor. Want me to play one?")
+        "It might be Attic Light by The Velvet Kites, or Copper Morning by Glass Harbor. Which one should I play? Say the first or the second.")
     resp = await _say(db_session, sid, "the second one")
     assert resp.text == "Playing Copper Morning by Glass Harbor."
     assert resp.music_action == "start" and player.files_calls == [[_path_of(3)]]
     resp = await _say(db_session, sid, f"what song goes {HERON}")
-    assert resp.text == "That's Attic Light by The Velvet Kites. Want me to play it?"
+    assert resp.text == "That's Attic Light by The Velvet Kites. Should I play it? Say yes or no."
     resp = await _say(db_session, sid, "No.")
     assert resp.text == "OK." and len(player.files_calls) == 1
 
@@ -722,7 +723,7 @@ async def test_play_the_song_that_goes_plays_and_a_near_phrase_asks(db_session, 
 
     near = "the lantern hums beside river door"
     resp = await _say(db_session, sid, f"play the one with the words {near}")
-    assert resp.text == "Did you mean Lantern Song by The Example Band?"
+    assert resp.text == "Did you mean Lantern Song by The Example Band? Say yes or no."
     assert resp.expect_followup is True
     assert (await _pending(db_session, sid))["query"] == {"lyrics": near}
     resp = await _say(db_session, sid, "yes")
@@ -775,7 +776,7 @@ async def test_the_last_resort_asks_about_a_near_or_short_phrase(db_session, lyr
     caplog.set_level(logging.DEBUG, logger="domovoi")
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "play a sleepy heron counts the")     # exact, five words
-    assert resp.text == "Did you mean Attic Light by The Velvet Kites?"
+    assert resp.text == "Did you mean Attic Light by The Velvet Kites? Say yes or no."
     assert resp.expect_followup is True and player.files_calls == []
     pending = await _pending(db_session, sid)
     assert pending["kind"] == MUSIC_CHOICE_KIND and pending["query"] == {"any": "a sleepy heron counts the"}
@@ -795,7 +796,7 @@ async def test_play_x_from_y_is_read_as_it_was_said(db_session, lyric_library, p
     ctx = Context(session_id=sid, room_id=ROOM, online=False)
     resp = await _music()._play({"title": "we sailed", "artist": "the harbor at noon"}, ctx, db_session)
     await db_session.commit()
-    assert resp.text == "Did you mean Copper Morning by Glass Harbor?"
+    assert resp.text == "Did you mean Copper Morning by Glass Harbor? Say yes or no."
 
 
 @requires_db

@@ -1185,7 +1185,7 @@ async def test_a_missing_song_with_no_provider_offers_its_artist(db_session, mus
     handler = MusicHandler()
     ctx = await _ctx(db_session, online=True)
     r = await _say(handler, "play vrtx by brass lantern", ctx, db_session)
-    assert r.text == "I don't have vrtx. Want me to shuffle Brass Lantern instead?"
+    assert r.text == "I don't have vrtx. Should I shuffle Brass Lantern instead? Say yes or no."
     assert "provider" not in r.text.lower() and "plugin" not in r.text.lower()
     assert r.expect_followup is True and r.music_action is None
     parked = await _parked(db_session, ctx)
@@ -1218,7 +1218,7 @@ async def test_a_missing_song_while_offline_says_it_cant_look_it_up(db_session, 
         r = await _say(handler, "play vrtx by brass lantern", ctx, db_session)
         assert r.text == (
             "I don't have vrtx, and I can't look it up while Domovoi is offline. "
-            "Want me to play Brass Lantern instead?"
+            "Should I play Brass Lantern instead? Say yes or no."
         )
         assert r.expect_followup is True
         # No artist the library knows: no offer.

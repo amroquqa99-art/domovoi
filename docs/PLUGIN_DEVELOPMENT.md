@@ -1604,17 +1604,32 @@ await sdk.sessions.request_confirmation(
 )
 ```
 
-**Word a spoken yes/no question as a real question.** The house's speech
-voice reads a statement that ends in "?" flat ("Delete the playlist?",
-"Play it?"), so it doesn't sound like a question. For every yes/no
-confirmation your handler speaks, the asked part is its own final
-sentence and starts with **"Should I"**, **"Want me to"** or **"Do you
-want"**: "That's 2 pages to the office printer. Should I print it?",
-"I found it online. Want me to play it?". Keep any read-back in the
-sentences before it. Don't put quote marks in the spoken text. A choice
-can be a wh-question ("Which one?") and a check on a fact an inverted
-one ("Did you mean KEXP?"), but never a bare statement with "?". Core
-enforces this for its own prompts and the bundled plugins in
+**Word a spoken question as a real question, last, with an answer cue.**
+The house's speech voice has no rising inflection: it reads any question
+flat, and "Delete the playlist?" or "Play it?" sounds like a statement,
+so people don't notice they are being asked. For every question your
+handler waits on (it parks a confirmation or sets `expect_followup`):
+
+1. The asked part is its own sentence and starts with **"Should I"** or
+   **"Do you want"** ("Do you want me to …" too): "That's 2 pages to the
+   office printer. Should I print it?", "I found it online. Should I play
+   it?". A choice is a wh-question ("Which one should I play?") and a
+   check on a fact an inverted one ("Did you mean KEXP?"); never a bare
+   statement with "?", and not "Want me to …?".
+2. The content comes first and the question last: keep any read-back in
+   the sentences before it. Don't put quote marks in the spoken text.
+3. On a voice turn, an answer cue follows the question: "Say yes or no.",
+   "Say the first or the second." A typed turn (`ctx.trigger == "typed"`:
+   the web chat, the phone's chat, away chat) gets the question without
+   it. The radio plugin's `_asked` helper is a worked example.
+4. Read the answer with the core's words, not your own list: a plain
+   yes/no question gets them through the router (your
+   `handle_confirmation` sees "yeah please", "go for it", "nah", "not
+   now", and "yeah, no" as a no); a choice reads its reply with
+   `domovoi.sdk.choices.parse_choice_reply`. A reply it can't read is
+   asked about once more by the core, then dropped.
+
+Core enforces this for its own prompts and the bundled plugins in
 `domovoi/tests/test_confirm_question_wording.py`.
 
 ### 4.9 Events — `sdk.events`

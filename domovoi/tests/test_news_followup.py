@@ -213,7 +213,7 @@ async def test_briefing_reads_each_headline_as_its_own_numbered_paragraph(
         "Nationally. First, County bridge closes for repairs.",
         "Second, Hot tub maker recalls heaters.",
         "Around the world. Third, Storm moves up the coast.",
-        "Do you want more on any of them?",
+        "Do you want more on any of them? Say tell me more about, and which one.",
     ]
     assert ";" not in r.text
     assert r.expect_followup  # the satellite listens on for "tell me more"
@@ -367,7 +367,7 @@ async def test_thin_summary_online_asks_then_reads_the_article(db_session, monke
     _, ctx, ids = await _briefing(db_session, monkeypatch)
     r = await _say(db_session, ctx, "tell me more about the second one")
     assert r.expect_followup
-    assert r.text.endswith("Want me to read the full article online?")
+    assert r.text.endswith("Should I read the full article online? Say yes or no.")
     pending = (await _context(db_session, r.session_id))["pending_confirmation"]
     assert pending["kind"] == "core.news_read_article"
     assert pending["item"]["id"] == ids[1]
@@ -443,5 +443,5 @@ async def test_subject_readout_is_numbered_with_sources(db_session, monkeypatch)
         "Here's what I have on bridge.",
         "First, Bridge vote set, from Example News.",
         "Second, Bridge crews start work, from Example News.",
-        "Do you want more on any of them?",
+        "Do you want more on any of them? Say tell me more about, and which one.",
     ]

@@ -11,7 +11,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import ai_features, loud_room, registered_values
+from domovoi import ai_features, asking, loud_room, registered_values
 from domovoi.clients.mpd import MPDNotProvisioned
 from domovoi.clients.ollama import QAWithUncertainty, SearchSubject, get_ollama_client
 from domovoi.config import settings
@@ -84,7 +84,7 @@ _LLM_UNREACHABLE_TEXT = (
 # in under a second, and the user heard that the model was down.
 _NO_ANSWER_TEXT = "Sorry, I don't have an answer for that."
 
-_ONLINE_CHECK_OFFER = "Want me to check that online?"
+_ONLINE_CHECK_OFFER = "Should I check that online?"
 
 #: Said when the turn itself raised: a handler's or a plugin's bug, a
 #: database that went away mid-turn (capability N5: a failure is said out
@@ -248,18 +248,15 @@ def said_slice(said: str, rest: str) -> str:
     return " ".join(found.groups()) if found else rest
 
 
-# Yes/no detection for the multi-turn confirmation flow. Tight on
-# purpose — anything not clearly affirmative or negative falls through
-# to normal routing rather than getting accidentally wired into a
-# pending confirmation. Terminal punctuation is already stripped by
-# the time we get here.
-_YES_RE = re.compile(
-    r"^(?:yes|yeah|yep|yup|sure|correct|right|that's right|exactly|affirmative|"
-    r"that is right|that's correct|confirmed)\b"
-)
-_NO_RE = re.compile(
-    r"^(?:no|nope|nah|wrong|incorrect|that's wrong|not quite|not exactly)\b"
-)
+# Yes/no detection for the multi-turn confirmation flow: the house's one
+# word list (domovoi/asking.py, owner 2026-11-29: "yeah please", "go for
+# it", "nah", "not now"). Still tight — anything not clearly affirmative or
+# negative falls through to normal routing rather than getting wired into
+# a pending confirmation, and "ok" / "stop" / "cancel" count only as a
+# whole answer. Terminal punctuation is already stripped by the time we
+# get here.
+_YES_RE = asking.YES_RE
+_NO_RE = asking.NO_RE
 
 # Polite/filler prefixes that Whisper transcribes verbatim and would
 # confound the start-anchored fast-path regexes ("please add that to
@@ -306,12 +303,41 @@ _PLAY_COMMA_RE = re.compile(r"^(play|put on)\s*[,.:;]+\s*")
 
 
 def _parse_yes_no(transcript: str) -> bool | None:
-    """True for affirmative, False for negative, None for neither."""
-    if _YES_RE.match(transcript):
-        return True
-    if _NO_RE.match(transcript):
-        return False
-    return None
+    """True for affirmative, False for negative, None for neither; a yes
+    that takes itself back ("yeah, no") is a no (asking.parse_yes_no)."""
+    return asking.parse_yes_no(transcript)
+
+
+def _reply_parts(transcript: str, affirmative: bool, handler: Handler) -> Any:
+    """A yes or a no to a parked confirmation, and the request it also
+    carries (``ReplyParts``: affirmative, rest). The rest is kept only when
+    another handler's fast path takes it: "yes, print it" to "Should I
+    print it?" is the answer alone."""
+    from domovoi.handlers.voice_profile import ReplyParts, read_reply
+
+    parts = read_reply(transcript, affirmative, questions=False)
+    if parts.rest:
+        hit = first_fast_path(parts.rest)
+        if hit is None or hit[0] is handler:
+            return ReplyParts(parts.affirmative, None, parts.took_back)
+    return parts
+
+
+#: How long a question asked again stays answerable, in seconds.
+REASK_TTL_SEC = 60.0
+# Said instead of an answer, never one the house failed to read: a thank-
+# you, a goodbye, "shut up" (routed as usual; the question is not asked
+# again).
+_NOT_AN_ANSWER_RE = re.compile(
+    r"^(?:thanks|thank you|thanks for watching|thank you for watching|bye|bye bye|goodbye"
+    r"|good ?night|shut up|be quiet|quiet|hush)(?: (?:please|thanks|thank you))?\Z"
+)
+# An answer that is plainly a question of its own ("what time is it"), not
+# a reply the house failed to read: routed, never asked about again.
+_QUESTION_REPLY_RE = re.compile(
+    r"^(?:what|what's|whats|who|who's|where|where's|when|why|how|how's|which|whose"
+    r"|is|are|was|were|can|could|do|does|did|will|would|should|shall)\b"
+)
 
 
 # ─── The fast tiers, as pure functions ─────────────────────────────────────
@@ -998,7 +1024,7 @@ async def _ask_loud(
         session_id, PENDING_CONFIRMATION_KEY, payload,
     )
     return Response(
-        text=payload["prompt"],
+        text=asking.ask(ctx, payload["prompt"]),
         session_id=session_id,
         matched_handler=handler.name,
         matched_path="fast",
@@ -1250,6 +1276,47 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
             routed.history_text = with_lead(lead, routed.history_text)
         return routed
 
+    async def _ask_again_or_drop(handler: Handler, kind: str, pending: dict) -> Response | None:
+        """The parked question once more (the first miss), or dropped with
+        "Sorry, I didn't catch that." (the second); None when the turn is
+        something of its own (a fast path, a question) or the question has
+        expired, and is routed as usual."""
+        from domovoi.confirmations import _note_choice
+
+        try:
+            expired = float(pending.get("expires_at") or float("inf")) < time.time()
+        except (TypeError, ValueError):
+            expired = False
+        rest = strip_request_preamble(strip_leading_filler(transcript))
+        if (expired or getattr(handler, "asks_again_itself", False)
+                or not any(ch.isalnum() for ch in rest) or first_fast_path(rest) is not None
+                or intent.transcript.strip().endswith("?") or _QUESTION_REPLY_RE.match(rest)
+                or _NOT_AN_ANSWER_RE.match(rest)):
+            return None
+        if pending.get("reasked"):
+            await session_repo.set_context_key(session_id, PENDING_CONFIRMATION_KEY, None)
+            _note_choice(session_id, False)
+            log.info("room=%s %s's question not answered after asking again; dropped",
+                     ctx.room_id, handler.name)
+            text_, again = asking.DIDNT_CATCH, False
+        else:
+            asked = (await session_repo.get_context(session_id) or {}).get("last_assistant_response")
+            payload = {**pending, "reasked": True}
+            if "expires_at" in pending:
+                payload["expires_at"] = time.time() + REASK_TTL_SEC
+            await session_repo.set_context_key(session_id, PENDING_CONFIRMATION_KEY, payload)
+            _note_choice(session_id, kind in handler.choice_kinds)
+            text_, again = asking.reask_line(asked if isinstance(asked, str) else None), True
+        response = Response(
+            text=text_, session_id=session_id, matched_handler=handler.name,
+            matched_path="confirmation", online=ctx.online, expect_followup=again,
+        )
+        await _persist_turn(
+            session=session, session_id=session_id, intent=intent, ctx=ctx, response=response,
+            matched_handler=handler.name, matched_path="confirmation", latency_ms=_elapsed_ms(),
+        )
+        return response
+
     # ── A live drop-in: "stop" / "hang up" end it, before anything else ──
     # Said in a room that is in a call, these end the call — ahead of a
     # parked question or an introduction collecting its clips (whose own
@@ -1349,6 +1416,9 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
     # and the "play X" would be lost. The in-process CHOICE_PARKED set says
     # whether this session has one waiting, so an ordinary command turn
     # still makes no context read here.
+    # A parked question this turn answered with nothing it understood
+    # (handler, kind, payload): asked once more below, then dropped.
+    unanswered: tuple[Handler, str, dict] | None = None
     if take_parked_choice(session_id):
         ctx_data = await session_repo.get_context(session_id) or {}
         pending = ctx_data.get(PENDING_CONFIRMATION_KEY)
@@ -1357,6 +1427,7 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
             response = await _answer_choice(choice[0], choice[1], pending)
             if response is not None:
                 return response
+            unanswered = (choice[0], choice[1], pending)
 
     # ── Pending confirmation pre-empt ─────────────────────────────────
     # If the previous turn parked a pending_confirmation in the session
@@ -1403,9 +1474,17 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
             response = await _answer_choice(target[0], target[1], pending)
             if response is not None:
                 return response
+            unanswered = (target[0], target[1], pending)
             target = None
         if target is not None:
             handler, kind = target
+            # "yes, and turn it up" / "no, play jazz": the answer, then the
+            # rest as a turn of its own (the room check's rule, made
+            # general: handlers/voice_profile.read_reply). "yeah, no" is a
+            # no. A rest the question's own handler would take ("yes, print
+            # it" to "Should I print it?") is part of the answer.
+            parts = _reply_parts(transcript, affirmative, handler)
+            affirmative = parts.affirmative
             response = await handler.handle_confirmation(
                 kind,
                 pending,
@@ -1426,6 +1505,12 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
                 await session_repo.set_context_key(
                     session_id, "pending_confirmation", None
                 )
+            if parts.rest and not response.then_route and ctx.answered_first is None:
+                response.matched_handler = response.matched_handler or handler.name
+                response.then_route = parts.rest
+            if response.then_route and ctx.answered_first is None:
+                return await _route_rest(response)
+            response.then_route = None
             response.matched_handler = response.matched_handler or handler.name
             response.matched_path = "confirmation"
             response.session_id = session_id
@@ -1441,6 +1526,26 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
                 latency_ms=_elapsed_ms(),
             )
             return response
+
+    # ── An answer that matched nothing (owner, 2026-11-29) ─────────────
+    # Said on the open mic right after the question, words the question's
+    # reader didn't understand ("hmm, the blue one?") are asked about once
+    # more, with the cue ("Sorry, I didn't catch that. Should I send it?
+    # Say yes or no."), and after a second miss the question is dropped
+    # ("Sorry, I didn't catch that."), as the music's which-one question
+    # does (handlers/music_choice.py). A command a fast path takes, a
+    # question, a long capture, and any turn that isn't that open mic (a
+    # wake word, the phone's mic, typed chat) are routed as usual.
+    if ctx.trigger == "followup" and not ctx.long_capture and not ctx.capped_capture:
+        if unanswered is None and affirmative is None:
+            pending = (await session_repo.get_context(session_id) or {}).get(PENDING_CONFIRMATION_KEY)
+            target = dispatchable_confirmation(pending) if isinstance(pending, dict) else None
+            if target is not None and target[1] not in target[0].choice_kinds:
+                unanswered = (target[0], target[1], pending)
+        if unanswered is not None:
+            reasked = await _ask_again_or_drop(*unanswered)
+            if reasked is not None:
+                return reasked
 
     # Strip leading polite/filler prefixes ("please", "can you", "yeah,"
     # etc.) so anchored fast-path regexes still match conversational
@@ -1821,10 +1926,7 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
             phrase = (subj.subject or "").strip() or _VOLATILE_SUBJECT_FALLBACK.get(
                 category, "that"
             )
-            answer = (
-                "I'd need the internet to get you that. "
-                f"Want me to check {phrase}?"
-            )
+            answer = asking.ask(ctx, f"I'd need the internet to get you that. Should I check {phrase}?")
             parked = False
             try:
                 await request_confirmation(
@@ -2163,6 +2265,10 @@ async def _finish_qa(
     history_text = answer if (offer and memory_offer_made) else None
     if offer:
         answer = _end_sentence(answer) + " " + offer
+    if expect_followup:
+        # A parked offer (ours, or the model's own "…can I look that up?"):
+        # a voice turn hears the answer cue after it (domovoi/asking.py).
+        answer = asking.ask(ctx, answer)
     response = Response(
         text=answer,
         session_id=session_id,
@@ -2183,4 +2289,7 @@ async def _finish_qa(
         latency_ms=latency_ms(),
     )
     rest = " ".join(part for part in (note, offer) if part)
+    if expect_followup:
+        # What is said after a streamed answer carries the cue too.
+        rest = asking.ask(ctx, rest).strip()
     return response, (rest if spoken else response.text)

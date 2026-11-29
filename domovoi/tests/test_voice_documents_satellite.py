@@ -146,10 +146,11 @@ def test_read_me_from_a_satellite(satellite):
         assert end["expect_followup"] is False
 
         text, end = _say(ws, satellite, "Read me the lease.")
-        assert text == "Lease. It's 3 pages, about 7 minutes. Do you want the whole thing, or just the start?"
+        assert text == ("Lease. It's 3 pages, about 7 minutes. Do you want the whole thing, or just the start? "
+                        "Say the whole thing, or the start.")
         assert end["expect_followup"] is True
         text, end = _say(ws, satellite, "The whole thing.", trigger="followup")
-        assert text.startswith("Clause 1. The tenant") and text.endswith("Should I go on?")
+        assert text.startswith("Clause 1. The tenant") and text.endswith("Should I go on? Say yes or no.")
         assert end["expect_followup"] is True
         text, end = _say(ws, satellite, "Stop.", trigger="barge_in")
         assert text == "Okay, I've stopped reading." and end["expect_followup"] is False

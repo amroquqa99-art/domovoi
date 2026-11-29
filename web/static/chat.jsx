@@ -375,7 +375,7 @@ const ChatDetailsDialog = ({ m, threadId, onCopy, onClose }) => {
 const CHAT_LONG_PRESS_MS = 500;
 
 const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, stoppedJob, onCarryOn, draftHooks = null,
-                       videoJobs = null, onStopVideo = null }) => {
+                       videoJobs = null, onStopVideo = null, onAnswer = null }) => {
   const isUser = m.role === 'user';
   const [menuAt, setMenuAt] = React.useState(null);
   const [details, setDetails] = React.useState(false);
@@ -499,6 +499,15 @@ const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, st
             )}
             {m.pending && !m.job && <span className="mono" style={{ color: 'var(--fg-faint)' }}>▍</span>}
             {!m.pending && !headsUp && <ChatDocs.DocAnswer doc={m.doc} stoppedJob={stoppedJob} onCarryOn={onCarryOn}/>}
+            {!m.pending && onAnswer && m.stats && m.stats.yes_no && m.stats.expect_followup && (
+              // The house asked a yes/no question (stats.yes_no, set by the
+              // core: domovoi/asking.py): one press answers it, as typing
+              // "yes" or "no" does. Only under the thread's last message.
+              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                <Button disabled={busy} onClick={() => onAnswer('yes')}>Yes</Button>
+                <Button variant="ghost" disabled={busy} onClick={() => onAnswer('no')}>No</Button>
+              </div>
+            )}
             <ChatReplyError m={m} admin={admin}/>
           </div>
         </div>
@@ -1037,6 +1046,8 @@ const ChatPageMain = ({ ai = true }) => {
 
   // `revise`: {draftId, text} from a draft card's Revise box (that text is
   // a revision of that draft, whatever it says); else the composer's.
+  // {text} alone (no draftId): a Yes or No button's answer, sent as typed
+  // without touching the composer.
   const send = async (revise = null) => {
     const content = revise ? revise.text : draft.trim();
     const docs = revise ? [] : docAttachments;
@@ -1073,7 +1084,7 @@ const ChatPageMain = ({ ai = true }) => {
       // heads_up: this browser's heads-up switch and silenced kinds (D3).
       const body = { content, images, documents: docs.map((d) => ({ token: d.token })),
                      device_id: DeviceIdentity.id(), heads_up: ChatDocs.headsUpPrefs() };
-      if (revise) body.revise_draft = revise.draftId;
+      if (revise && revise.draftId != null) body.revise_draft = revise.draftId;
       if (video) body.videos = [{ token: video.token }];
       const { done, errorDetail, errorCode, errorModel } = await chatSendStream(id, body, (delta) => {
         setMessages((cur) => cur.map((m) =>
@@ -1340,8 +1351,9 @@ const ChatPageMain = ({ ai = true }) => {
                          your chats ({threads.length})
                        </Button>
                      : null}/>
-          ) : messages.map((m) => (
+          ) : messages.map((m, i) => (
             <ChatMessage key={m.id} m={m} threadId={threadId} onCopy={copyMessage} admin={admin}
+                         onAnswer={i === messages.length - 1 && !sending ? (word) => send({ text: word }) : null}
                          onLookup={ai ? decideLookup : null} onHeadsUp={ai ? pickHeadsUp : null} busy={sending}
                          stoppedJob={m.doc && m.doc.job && carryOnAt[m.doc.job.id] === m.id
                            ? stoppedJobs.find((j) => j.id === m.doc.job.id) : null}

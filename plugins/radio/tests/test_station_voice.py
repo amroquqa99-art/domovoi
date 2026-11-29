@@ -184,7 +184,7 @@ async def test_unsure_asks_and_yes_plays(stub_sdk, db_session) -> None:
     h = RadioHandler(stub_sdk)
     m = _PLAY_X_RADIO_RE.match("play low 5 24-7 radio")
     resp = await h._play_x_radio_from_match(m, _ctx(), db_session)
-    assert resp.text == "Did you mean Lofi 24/7?"
+    assert resp.text == "Did you mean Lofi 24/7? Say yes or no."
     assert resp.expect_followup is True
     assert _plays(stub_sdk) == []
     (conf,) = stub_sdk.sessions.confirmations
@@ -214,13 +214,44 @@ async def test_no_drops_it_and_a_correction_plays_the_one_named(stub_sdk, db_ses
 
 
 @requires_db
+async def test_natural_answers_to_did_you_mean(stub_sdk, db_session) -> None:
+    """Owner 2026-11-29: the house's one word list (core domovoi/asking.py,
+    read through the SDK's choice reader): a natural yes plays, a natural
+    no or a yes taken back drops it, and words it can't read are left to
+    the router (None), which asks once more and then drops the question."""
+    await _favorites(db_session)
+    h = RadioHandler(stub_sdk)
+    await h._stream_by_name("low 5 24-7", _ctx(), db_session)
+    data = stub_sdk.sessions.confirmations[-1]["data"]
+    for said in ("nah", "not now", "no thanks", "yeah, no", "yes, no wait"):
+        resp = await h.handle_choice_reply(KIND, data, said, _ctx(), db_session)
+        assert resp.text == "OK.", said
+    assert _plays(stub_sdk) == []
+    assert await h.handle_choice_reply(KIND, data, "purple elephant", _ctx(), db_session) is None
+    resp = await h.handle_choice_reply(KIND, data, "yeah please", _ctx(), db_session)
+    assert resp.text == "Streaming Lofi 24/7."
+    resp = await h.handle_choice_reply(KIND, data, "go for it", _ctx(), db_session)
+    assert resp.text == "Streaming Lofi 24/7."
+
+
+def test_the_cue_is_voice_only() -> None:
+    from types import SimpleNamespace
+
+    from domovoi_plugin_radio.handlers.radio import _asked
+
+    q = "Did you mean Jazz FM?"
+    assert _asked(SimpleNamespace(trigger="followup"), q, "Say yes or no.") == q + " Say yes or no."
+    assert _asked(SimpleNamespace(trigger="typed"), q, "Say yes or no.") == q
+
+
+@requires_db
 async def test_two_close_favorites_are_offered_and_an_ordinal_picks(stub_sdk, db_session) -> None:
     await _favorites(db_session)
     h = RadioHandler(stub_sdk)
     resp = await h._play_station_from_match(
         _PLAY_STATION_RE.match("play the station lofi"), _ctx(), db_session
     )
-    assert resp.text == "Do you want Lofi 24/7 or Lofi Hip Hop?"
+    assert resp.text == "Which one do you want, Lofi 24/7 or Lofi Hip Hop? Say the first or the second."
     data = stub_sdk.sessions.confirmations[-1]["data"]
     resp = await h.handle_choice_reply(KIND, data, "the second one", _ctx(), db_session)
     assert resp.text == "Streaming Lofi Hip Hop."
@@ -265,7 +296,7 @@ async def test_directory_search_offers_two_and_plays_the_pick(stub_sdk, db_sessi
     )
     assert resp.text == (
         "It's not in your stations. Online there's Groove Salad or "
-        "Groove Salad Classic. Which one?"
+        "Groove Salad Classic. Which one should I play? Say the first or the second."
     )
     assert directory.calls and directory.calls[0]["name"] == "groove salad"
     assert _plays(stub_sdk) == []
@@ -293,7 +324,8 @@ async def test_one_directory_hit_is_offered_as_a_yes_or_no(stub_sdk, db_session)
     )
     h = RadioHandler(stub_sdk)
     resp = await h._stream_by_name("nightwave plaza", _ctx(), db_session)
-    assert resp.text == "It's not in your stations. I found Nightwave Plaza online. Should I play it?"
+    assert resp.text == ("It's not in your stations. I found Nightwave Plaza online. Should I play it? "
+                         "Say yes or no.")
     data = stub_sdk.sessions.confirmations[-1]["data"]
     resp = await h.handle_choice_reply(KIND, data, "yes please", _ctx(), db_session)
     assert resp.text == "Streaming Nightwave Plaza."

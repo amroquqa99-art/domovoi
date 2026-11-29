@@ -1855,7 +1855,7 @@
     {"utterance": "let everyone know dinner's ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
     {"utterance": "let the house know that we're leaving", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
     {"utterance": "tell the house Sam is home", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
-    {"utterance": "tell everyone a joke", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 owner: asked first ('Tell everyone a joke? I'll say it in every room.'), made on yes; never the words 'a joke' in every room, never the tool model"},
+    {"utterance": "tell everyone a joke", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 owner: asked first ('I'll say a joke in every room. Should I go ahead?'), made on yes; never the words 'a joke' in every room, never the tool model"},
     {"utterance": "tell everyone a story", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: as 'tell everyone a joke'"},
     {"utterance": "tell the house a fun fact about space", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: as 'tell everyone a joke', 'about X' kept"},
     {"utterance": "let me know when the pizza is ready", "handler": "timer", "path": "fast", "tags": ["action", "intercom", "timer"], "note": "2026-11-28: never intercom's; the house can't sense the pizza, so it offers a timer ('How long?')"},

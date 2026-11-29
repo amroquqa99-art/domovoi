@@ -58,7 +58,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import off_answers
+from domovoi import asking, off_answers
 from domovoi.confirmations import request_confirmation, take_parked_choice, PENDING_CONFIRMATION_KEY
 from domovoi.db.repositories import SessionRepository
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
@@ -374,7 +374,7 @@ class DocumentsHandler(Handler):
                         "Did you mean", "Say read me and its name:").rstrip("?") + ".")
                 await self._set(session, ctx, READING_KEY, {"pick": [{"rel": d.rel, "title": d.title} for d in near]})
                 await self._park(ctx, session, DOC_PICK, text)
-                return self._reply(ctx, text, ask=True)
+                return self._reply(ctx, asking.ask(ctx, text, asking.pick_cue(len(names))), ask=True)
             if not [w for w in re.findall(r"[a-z0-9]+", what.lower())
                     if w not in ("a", "an", "the", "my", "our", "some", "any", "document", "documents", "file",
                                  "files", "doc", "docs", "pdf", "letter", "letters")]:
@@ -386,12 +386,12 @@ class DocumentsHandler(Handler):
             from domovoi.handlers.printing import _list_words, _number_word
 
             names = [_title(d.title) for d in found]
-            text = "I found %s: %s. Which one?" % (_number_word(len(names)), _list_words(names))
+            text = "I found %s: %s. Which one should I read?" % (_number_word(len(names)), _list_words(names))
             if ctx.session_id is None or not ctx.answerable:
-                return self._reply(ctx, text.replace(" Which one?", " Say the whole name."))
+                return self._reply(ctx, text.replace(" Which one should I read?", " Say the whole name."))
             await self._set(session, ctx, READING_KEY, {"pick": [{"rel": d.rel, "title": d.title} for d in found]})
             await self._park(ctx, session, DOC_PICK, text)
-            return self._reply(ctx, text, ask=True)
+            return self._reply(ctx, asking.ask(ctx, text, asking.pick_cue(len(names))), ask=True)
         return await self._open(found[0].rel, ctx, session)
 
     async def _open(self, rel: str, ctx: Context, session: AsyncSession) -> Response:
@@ -411,7 +411,7 @@ class DocumentsHandler(Handler):
         await self._set(session, ctx, READING_KEY, {"rel": sp.rel, "title": sp.title, "mtime": sp.mtime,
                                                     "pos": 0, "last": 0, "size": reading.PART_WORDS})
         await self._park(ctx, session, DOC_LENGTH, line)
-        return self._reply(ctx, line, ask=True)
+        return self._reply(ctx, asking.ask(ctx, line, "Say the whole thing, or the start."), ask=True)
 
     async def _read_from(self, sp: reading.Spoken, pos: int, size: int, mode: str, ctx: Context,
                          session: AsyncSession) -> Response:
@@ -443,7 +443,7 @@ class DocumentsHandler(Handler):
         # The question comes at the end of the part: its window opens once
         # the part has played.
         await self._park(ctx, session, DOC_MORE, tail, ttl=_play_sec(words) + CHOICE_TTL_SEC)
-        return self._reply(ctx, text + tail, ask=True)
+        return self._reply(ctx, asking.ask(ctx, text + tail), ask=True)
 
     async def _resume(self, state: dict, ctx: Context, session: AsyncSession, *, at: int | None = None) -> Response:
         try:
@@ -531,7 +531,7 @@ class DocumentsHandler(Handler):
             picks = (state or {}).get("pick") if isinstance(state, dict) else None
             if not picks:
                 return None
-            if _NEITHER.match(said):
+            if _NEITHER.match(said) or asking.parse_yes_no(said) is False:
                 await self._set(session, ctx, READING_KEY, None)
                 return self._reply(ctx, "Okay.")
             from domovoi.handlers.printing import _pick_from
@@ -546,10 +546,11 @@ class DocumentsHandler(Handler):
         if not isinstance(state, dict) or not state.get("rel"):
             return None
         if kind == DOC_LENGTH:
-            if _STOP.match(said) or _NEITHER.match(said):
+            answer = asking.parse_yes_no(said)
+            if _STOP.match(said) or _NEITHER.match(said) or answer is False:
                 await self._set(session, ctx, READING_KEY, None)
                 return self._reply(ctx, "Okay.")
-            whole, start = bool(_WHOLE.search(said)), bool(_START.search(said))
+            whole, start = bool(_WHOLE.search(said)) or bool(answer), bool(_START.search(said))
             if not whole and not start:
                 return None
             try:
@@ -569,7 +570,9 @@ class DocumentsHandler(Handler):
         if _STOP.match(said):
             await self._set(session, ctx, READING_KEY, None)
             return self._reply(ctx, "Okay, I've stopped reading.")
-        if _PAUSE.match(said):
+        # A no of the house's one list (domovoi/asking.py) pauses, as "no"
+        # always has; so does a yes that takes itself back ("yeah, no").
+        if _PAUSE.match(said) or asking.parse_yes_no(said) is False:
             if interrupted:
                 state["pos"] = state.get("last", 0)
                 await self._set(session, ctx, READING_KEY, state)
@@ -577,7 +580,7 @@ class DocumentsHandler(Handler):
             return self._reply(ctx, "Okay. Say continue reading when you want the rest.")
         if _AGAIN.search(said) and not _MORE.match(said):
             return await self._resume(state, ctx, session, at=int(state.get("last") or 0))
-        if _MORE.match(said) or _CONTINUE_RE.match(said):
+        if _MORE.match(said) or _CONTINUE_RE.match(said) or asking.parse_yes_no(said):
             return await self._resume(state, ctx, session, at=int(state.get("last") or 0) if interrupted else None)
         if interrupted:
             # Something else said over the part: it is answered as usual,
