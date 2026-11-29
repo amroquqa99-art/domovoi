@@ -23,15 +23,29 @@ source you trust, and keep this note current.
 
 ## domovoi-tor (away chat's Tor: Arti)
 
-Not a third-party package: `DomovoiTor.xcframework` is built here, from the
+Not a third-party package: `DomovoiTor.xcframework` is built from the
 repository's own `native/domovoi-tor` crate (Arti 2.8.0, the Tor Project's
-Tor in Rust, MIT OR Apache-2.0, and the crates its `Cargo.lock` pins), by
-`native/domovoi-tor/build-ios.sh --install`: a static library for the
-iPhone (`ios-arm64`) and a universal one for the Simulator
+Tor in Rust, MIT OR Apache-2.0, and the crates its `Cargo.lock` pins) by
+`native/domovoi-tor/build-ios.sh`: a static library for the iPhone
+(`ios-arm64`) and a universal one for the Simulator
 (`ios-arm64_x86_64-simulator`), each with `domovoi_tor.h` as the module
-`DomovoiTorFFI`. `SHA256SUMS` holds the bytes (`DomovoiTorLibraryTests`
-checks them), `BUILD-INFO.txt` says what built them, and `Package.swift`
-wraps it as the local package DomovoiKit depends on, iOS only. Rebuild it
-after any change to the crate; the build script compares with the committed
-hashes unless told to `--install`. Its licence notice is
+`DomovoiTorFFI`. It is not in git. Zipped reproducibly, it is the
+`DomovoiTor.xcframework.zip` asset of the `domovoi-tor-arti-0.48.0` release
+of github.com/coders-farm-official/domovoi-models; `Package.swift` here is
+`.binaryTarget(url:checksum:)` for it, so SwiftPM downloads it and refuses
+any other bytes. `SHA256SUMS` holds the zip's hash (the package's
+`checksum`) and every file's in it (`DomovoiTorLibraryTests` checks them),
+`BUILD-INFO.txt` says what built it. DomovoiKit depends on this package,
+iOS only.
+
+Before a release exists, or offline, build against a local build instead:
+
+```bash
+bash native/domovoi-tor/build-ios.sh
+export DOMOVOI_TOR_XCFRAMEWORK=../../../native/domovoi-tor/target/ios/DomovoiTor.xcframework.zip
+ios/scripts/build-sim.sh
+```
+
+(the path is relative to this folder; SwiftPM doesn't check a local file's
+checksum). Its licence notice is
 `ios/licences/notices/domovoi-tor/THIRD-PARTY-LICENSES.txt`.

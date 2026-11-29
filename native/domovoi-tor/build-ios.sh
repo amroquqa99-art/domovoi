@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 # Builds away chat's Tor library (Arti, an embedded onion client, plus the
 # dtor_* C calls the app makes) as static libraries for the iPhone and the
-# Simulator, and packages them with the C header as
-# ios/Vendor/domovoi-tor/DomovoiTor.xcframework, which DomovoiKit links
-# (its Package.swift, binary target DomovoiTor). See README.md beside this
-# file.
+# Simulator, packages them with the C header as DomovoiTor.xcframework, and
+# zips that (DomovoiTor.xcframework.zip, reproducibly), into
+# native/domovoi-tor/target/ios/. The xcframework isn't in git: DomovoiKit's
+# local package ios/Vendor/domovoi-tor fetches the published zip (the
+# domovoi-tor-arti-<version> release of coders-farm-official/domovoi-models)
+# and SwiftPM checks it against the checksum in its Package.swift. This
+# script holds its build to ios/Vendor/domovoi-tor/SHA256SUMS. See README.md
+# beside this file.
 #
 #   bash native/domovoi-tor/build-ios.sh            # build, compare with SHA256SUMS
-#   bash native/domovoi-tor/build-ios.sh --install  # ...and replace the committed files
+#   bash native/domovoi-tor/build-ios.sh --install  # ...and record this build as the new
+#                                                   # SHA256SUMS, BUILD-INFO.txt and
+#                                                   # Package.swift checksum (a new release)
+#
+# To build the app against this build instead of the release (before a
+# release exists, or offline):
+#   DOMOVOI_TOR_XCFRAMEWORK=../../../native/domovoi-tor/target/ios/DomovoiTor.xcframework.zip
+# (relative to ios/Vendor/domovoi-tor; ios/Vendor/README.md says more).
 #
 # Environment:
-#   DOMOVOI_TOR_IOS_OUT  where DomovoiTor.xcframework, SHA256SUMS and
-#                        BUILD-INFO.txt go (default: ios/Vendor/domovoi-tor)
+#   DOMOVOI_TOR_IOS_OUT  where DomovoiTor.xcframework(.zip) and the build's
+#                        SHA256SUMS go (default: native/domovoi-tor/target/ios)
 #
 # Runs on a Mac with Xcode (xcodebuild -create-xcframework, lipo).
 set -euo pipefail
@@ -32,7 +43,9 @@ export ZERO_AR_DATE=1                 # Apple's ar/libtool: no member dates
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
-out=${DOMOVOI_TOR_IOS_OUT:-$repo/ios/Vendor/domovoi-tor}
+out=${DOMOVOI_TOR_IOS_OUT:-$here/target/ios}
+# What git holds: the hashes, what built them, and the package's checksum.
+record=$repo/ios/Vendor/domovoi-tor
 install=no
 [ "${1:-}" = "--install" ] && install=yes
 die() { echo "build-ios.sh: $*" >&2; exit 1; }
@@ -42,9 +55,9 @@ rustc --version | grep -q "^rustc $RUST_VERSION " || die "needs rustc $RUST_VERS
 command -v xcodebuild >/dev/null || die "needs Xcode (xcodebuild)"
 grep -q "IPHONEOS_DEPLOYMENT_TARGET: \"$IOS_DEPLOYMENT_TARGET\"" "$repo/ios/project.yml" \
   || die "ios/project.yml's IPHONEOS_DEPLOYMENT_TARGET is not $IOS_DEPLOYMENT_TARGET: change the pin here to match"
-installed=$(rustup target list --installed 2>/dev/null || true)
+sysroot=$(rustc --print sysroot)
 for t in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
-  grep -qx "$t" <<< "$installed" || die "needs the Rust target $t (rustup target add $t)"
+  [ -d "$sysroot/lib/rustlib/$t/lib" ] || die "needs the Rust target $t (rustup target add $t)"
 done
 
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
@@ -142,18 +155,32 @@ cat > "$built/DomovoiTor.xcframework/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-sums() { ( cd "$1" && find DomovoiTor.xcframework -type f | LC_ALL=C sort | xargs shasum -a 256 ); }
+# The zip SwiftPM downloads (`.binaryTarget(url:checksum:)`), the same bytes
+# from every build: fixed dates (UTC) and modes, a sorted list, no extra
+# attributes (zip -X), Info-ZIP's own deflate.
+find "$built/DomovoiTor.xcframework" -type d -exec chmod 755 {} +
+find "$built/DomovoiTor.xcframework" -type f -exec chmod 644 {} +
+find "$built/DomovoiTor.xcframework" -exec env TZ=UTC touch -h -t 202511270000.00 {} +
+( cd "$built" && find DomovoiTor.xcframework | LC_ALL=C sort | TZ=UTC zip -X -9 -q -@ DomovoiTor.xcframework.zip )
+
+sums() {
+  ( cd "$1" && find DomovoiTor.xcframework -type f | LC_ALL=C sort | xargs shasum -a 256
+    shasum -a 256 DomovoiTor.xcframework.zip )
+}
 sums "$built" > "$built/SHA256SUMS"
 cat "$built/SHA256SUMS"
 ( cd "$built" && find DomovoiTor.xcframework -name '*.a' | LC_ALL=C sort | while read -r a; do
     printf '%s: %s bytes (%s)\n' "$a" "$(stat -f %z "$a")" "$(lipo -archs "$a")"
   done )
 
+mkdir -p "$out"
+rm -rf "$out/DomovoiTor.xcframework"
+cp -R "$built/DomovoiTor.xcframework" "$out/"
+cp "$built/DomovoiTor.xcframework.zip" "$built/SHA256SUMS" "$out/"
+echo "built into $out"
+zipsum=$(awk '$2 == "DomovoiTor.xcframework.zip" { print $1 }' "$built/SHA256SUMS")
 if [ "$install" = yes ]; then
-  mkdir -p "$out"
-  rm -rf "$out/DomovoiTor.xcframework"
-  cp -R "$built/DomovoiTor.xcframework" "$out/"
-  cp "$built/SHA256SUMS" "$out/SHA256SUMS"
+  cp "$built/SHA256SUMS" "$record/SHA256SUMS"
   {
     echo "DomovoiTor.xcframework (libdomovoi_tor.a), built by native/domovoi-tor/build-ios.sh"
     echo "rustc: $(rustc --version)"
@@ -161,12 +188,12 @@ if [ "$install" = yes ]; then
     echo "arti-client: $(grep -A1 '^name = "arti-client"' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
     echo "targets: $DEVICE_TARGET; ${SIM_TARGETS[*]} (one universal Simulator library)"
     echo "IPHONEOS_DEPLOYMENT_TARGET: $IOS_DEPLOYMENT_TARGET"
-  } > "$out/BUILD-INFO.txt"
-  echo "installed into $out"
-elif [ -f "$out/SHA256SUMS" ]; then
-  if diff "$out/SHA256SUMS" "$built/SHA256SUMS"; then
-    echo "same as the committed xcframework"
-  else
-    die "differs from $out/SHA256SUMS"
-  fi
+  } > "$record/BUILD-INFO.txt"
+  sed -i '' -E "s/^let checksum = \"[0-9a-f]{64}\"/let checksum = \"$zipsum\"/" "$record/Package.swift"
+  grep -q "^let checksum = \"$zipsum\"" "$record/Package.swift" || die "couldn't set the checksum in $record/Package.swift"
+  echo "recorded in $record (SHA256SUMS, BUILD-INFO.txt, Package.swift): publish it as a new release (README.md, \"Releases\")"
+elif diff "$record/SHA256SUMS" "$built/SHA256SUMS"; then
+  echo "same as the published xcframework ($record/SHA256SUMS)"
+else
+  die "differs from $record/SHA256SUMS"
 fi

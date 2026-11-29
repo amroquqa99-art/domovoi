@@ -76,7 +76,7 @@ a 64-bit process whose class loader finds `liblitertlm_jni.so`).
 | `libsherpa-onnx-jni.so` (speech recognition, voice detection) | yes | yes | yes | yes | built here, `native/sherpa-onnx/` |
 | `libandroidx.graphics.path.so`, `libdatastore_shared_counter.so` | yes | yes | yes | yes | AndroidX |
 | `libimage_processing_util_jni.so`, `libsurface_util_jni.so` (room mode's QR scanner) | yes | yes | yes | yes | CameraX 1.4.2 |
-| `libdomovoi_tor.so` (chat from away's Tor: Arti) | yes | yes | yes | yes | built here, `../native/domovoi-tor/` |
+| `libdomovoi_tor.so` (chat from away's Tor: Arti) | yes | yes | yes | yes | built from `../native/domovoi-tor/`; the build fetches the published copy and checks its SHA-256 (`domovoiTorLibs`), or takes a local build with `-Pdomovoi.tor.fromSource` |
 
 **16 KB pages.** Every 64-bit library is built with 16 KB aligned LOAD
 segments and stored uncompressed at a 16 KB offset in the APK, so it maps
@@ -1319,7 +1319,9 @@ handshake against the phone's key.
   proves a different identity.
 - **Tor** is [Arti](https://gitlab.torproject.org/tpo/core/arti) in the
   app's own process (`libdomovoi_tor.so`, built from source by
-  `native/domovoi-tor/build-android.sh`; no Orbot). It runs only while
+  `native/domovoi-tor/build-android.sh`, reproducibly; the Gradle build
+  fetches the published copy and holds it to
+  `android/native/domovoi-tor/SHA256SUMS`; no Orbot). It runs only while
   Chat is open AND the saved server isn't answering on this network, and
   stops 20 seconds after Chat closes or the app leaves the screen; it
   never runs in the background (`away/AwaySession.kt`). On the home

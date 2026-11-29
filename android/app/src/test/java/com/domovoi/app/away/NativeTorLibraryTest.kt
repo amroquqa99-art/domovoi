@@ -2,6 +2,7 @@ package com.domovoi.app.away
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
@@ -9,10 +10,14 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 
 /**
- * Away chat's Tor library, android/native/domovoi-tor (built from the
- * repository's native/domovoi-tor crate by its build-android.sh): the
- * committed files are the ones SHA256SUMS records, each is built for its
- * ABI with the four JNI calls ArtiTor makes, the 64-bit ones load on
+ * Away chat's Tor library (libdomovoi_tor.so, built from the repository's
+ * native/domovoi-tor crate by its build-android.sh). Git holds only
+ * android/native/domovoi-tor/SHA256SUMS and BUILD-INFO.txt: the Gradle task
+ * domovoiTorLibs fetches the published libraries (or takes a from-source
+ * build) and stops the build on any hash mismatch. Here: SHA256SUMS records
+ * all four ABIs and no library is committed; and, when domovoiTorLibs ran in
+ * the same build, the libraries it verified are the recorded ones, each for
+ * its ABI with the four JNI calls ArtiTor makes, the 64-bit ones load on
  * 16 KB-page phones, and no build machine's path is in them.
  */
 class NativeTorLibraryTest {
@@ -24,18 +29,40 @@ class NativeTorLibraryTest {
 
     private val abis = mapOf("arm64-v8a" to (2 to 183), "x86_64" to (2 to 62), "armeabi-v7a" to (1 to 40), "x86" to (1 to 3))
 
-    @Test fun everyAbiIsCommittedWithItsRecordedHash() {
-        abis.keys.forEach { abi ->
+    /** What domovoiTorLibs wrote in this build (build/domovoi-tor/jniLibs). */
+    private val verified: File? = System.getProperty("domovoi.tor.libs")?.let(::File)
+
+    private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    @Test fun sha256SumsRecordsEveryAbiAndNoLibraryIsCommitted() {
+        assertEquals(abis.keys.map { "jniLibs/$it/libdomovoi_tor.so" }.toSet(), sums.keys)
+        sums.values.forEach { assertTrue(it, it.matches(Regex("[0-9a-f]{64}"))) }
+        assertTrue(File(dir, "BUILD-INFO.txt").readText().contains("arti-client: "))
+        val committed = dir.walkTopDown().filter { it.isFile && it.name.endsWith(".so") }.toList()
+        assertTrue("binaries belong to the domovoi-models release, not git: $committed", committed.isEmpty())
+    }
+
+    private fun present(): Map<String, File> {
+        val libs = abis.keys.associateWith { File(verified ?: File("/nonexistent"), "$it/libdomovoi_tor.so") }.filterValues { it.isFile }
+        assumeTrue(
+            "libdomovoi_tor.so wasn't fetched in this build (the domovoiTorLibs task didn't run): " +
+                "./gradlew testDebugUnitTest assembleDebug fetches and checks it",
+            libs.isNotEmpty(),
+        )
+        return libs
+    }
+
+    @Test fun theVerifiedLibrariesAreTheRecordedOnes() {
+        present().forEach { (abi, f) ->
             val path = "jniLibs/$abi/libdomovoi_tor.so"
-            val f = File(dir, path)
-            assertTrue("missing $path", f.isFile)
-            assertEquals(path, sums[path], MessageDigest.getInstance("SHA-256").digest(f.readBytes()).joinToString("") { "%02x".format(it) })
+            assertEquals(path, sums[path], sha256(f.readBytes()))
         }
     }
 
     @Test fun eachIsForItsAbiWithTheJniCallsAndNoBuildPaths() {
-        abis.forEach { (abi, want) ->
-            val bytes = File(dir, "jniLibs/$abi/libdomovoi_tor.so").readBytes()
+        present().forEach { (abi, f) ->
+            val want = abis.getValue(abi)
+            val bytes = f.readBytes()
             val elf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             assertEquals(0x464C457F, elf.getInt(0))
             assertEquals(abi, want.first, elf.get(4).toInt())

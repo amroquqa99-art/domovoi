@@ -109,8 +109,11 @@ Main's AWAY-CHAT-WIRE v1; the house's side is `domovoi/away/`.
   path.
 - **The engine** is Arti 2.8.0, from the shared Rust crate
   `native/domovoi-tor` (Android's too), linked in as
-  `Vendor/domovoi-tor/DomovoiTor.xcframework` (its `build-ios.sh` builds it,
-  reproducibly; about 4.8 MB of the arm64 binary). ``DomovoiTorEngine`` is its
+  `DomovoiTor.xcframework` (its `build-ios.sh` builds it, reproducibly;
+  about 4.8 MB of the arm64 binary). Not in git: the local package
+  `Vendor/domovoi-tor` downloads it from the domovoi-models release and
+  checks its SHA-256 (`Vendor/README.md`; `DOMOVOI_TOR_XCFRAMEWORK` builds
+  against a local build instead). ``DomovoiTorEngine`` is its
   three C calls and ``EngineAwayTransport`` runs it; that is what
   ``AwayTransports/forApp()`` returns. A DEBUG build launched with
   `-domovoi-away-direct 127.0.0.1:PORT` talks plain TCP to a loopback house

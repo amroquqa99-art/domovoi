@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # Builds away chat's Tor library (libdomovoi_tor.so: Arti, an embedded onion
 # client, plus the JNI calls the app makes) for every ABI the Android app
-# ships, into android/native/domovoi-tor/jniLibs/<abi>/, and writes the
-# SHA256SUMS beside them. F-Droid runs this from its build line; see
-# README.md beside this file.
+# ships, into native/domovoi-tor/target/android/jniLibs/<abi>/, and holds
+# them to android/native/domovoi-tor/SHA256SUMS. The libraries aren't in
+# git: the app's Gradle build fetches the published ones (the
+# domovoi-tor-arti-<version> release of coders-farm-official/domovoi-models)
+# and checks them against the same SHA256SUMS, or, with
+# -Pdomovoi.tor.fromSource, takes this script's. F-Droid runs this from its
+# build line and never downloads; see README.md beside this file.
 #
 #   bash native/domovoi-tor/build-android.sh            # build, compare with SHA256SUMS
-#   bash native/domovoi-tor/build-android.sh --install  # ...and replace the committed files
+#   bash native/domovoi-tor/build-android.sh --install  # ...and record these as the new
+#                                                       # SHA256SUMS and BUILD-INFO.txt
+#                                                       # (a new release; README.md)
 #
 # Environment:
 #   ANDROID_NDK_HOME  the NDK below (default: $ANDROID_HOME/ndk/<revision>,
 #                     or ~/Library/Android/sdk/ndk/<revision>)
 #   ABIS              which ABIs (default: all four the app ships)
-#   DOMOVOI_TOR_OUT   where jniLibs/<abi>/ and SHA256SUMS go (default:
-#                     android/native/domovoi-tor, what the app's Gradle reads)
+#   DOMOVOI_TOR_OUT   where jniLibs/<abi>/ and the build's SHA256SUMS go
+#                     (default: native/domovoi-tor/target/android, what
+#                     -Pdomovoi.tor.fromSource reads by default)
 set -euo pipefail
 
 # ── Pins ─────────────────────────────────────────────────────────────────
@@ -27,7 +34,9 @@ export SOURCE_DATE_EPOCH=1764201600   # 2025-11-27T00:00:00Z
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
-out=${DOMOVOI_TOR_OUT:-$repo/android/native/domovoi-tor}
+out=${DOMOVOI_TOR_OUT:-$here/target/android}
+# What git holds: the hashes and what built them.
+record=$repo/android/native/domovoi-tor
 install=no
 [ "${1:-}" = "--install" ] && install=yes
 die() { echo "build-android.sh: $*" >&2; exit 1; }
@@ -70,13 +79,16 @@ done
 
 ( cd "$built" && find jniLibs -name '*.so' | LC_ALL=C sort | xargs shasum -a 256 ) > "$built/SHA256SUMS"
 cat "$built/SHA256SUMS"
+mkdir -p "$out"
+for abi in "${abis[@]}"; do
+  mkdir -p "$out/jniLibs/$abi"
+  cp "$built/jniLibs/$abi/libdomovoi_tor.so" "$out/jniLibs/$abi/"
+done
+cp "$built/SHA256SUMS" "$out/SHA256SUMS"
+echo "built into $out"
 if [ "$install" = yes ]; then
-  mkdir -p "$out"
-  for abi in "${abis[@]}"; do
-    mkdir -p "$out/jniLibs/$abi"
-    cp "$built/jniLibs/$abi/libdomovoi_tor.so" "$out/jniLibs/$abi/"
-  done
-  ( cd "$out" && find jniLibs -name '*.so' | LC_ALL=C sort | xargs shasum -a 256 ) > "$out/SHA256SUMS"
+  [ "${#abis[@]}" -eq "${#ALL_ABIS[@]}" ] || die "--install records all four ABIs: leave ABIS unset"
+  cp "$built/SHA256SUMS" "$record/SHA256SUMS"
   {
     echo "libdomovoi_tor.so, built by native/domovoi-tor/build-android.sh"
     echo "rustc: $(rustc --version)"
@@ -84,12 +96,10 @@ if [ "$install" = yes ]; then
     echo "NDK: $NDK_REVISION"
     echo "arti-client: $(grep -A1 '^name = "arti-client"' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
     echo "API: $ANDROID_API"
-  } > "$out/BUILD-INFO.txt"
-  echo "installed into $out"
-elif [ -f "$out/SHA256SUMS" ]; then
-  if diff <(grep -E "$(printf '%s|' "${abis[@]}" | sed 's/|$//')" "$out/SHA256SUMS") "$built/SHA256SUMS"; then
-    echo "same as the committed libraries"
-  else
-    die "differs from $out/SHA256SUMS"
-  fi
+  } > "$record/BUILD-INFO.txt"
+  echo "recorded in $record/SHA256SUMS and BUILD-INFO.txt: publish them as a new release (README.md, \"Releases\")"
+elif diff <(grep -E "$(printf '%s/|' "${abis[@]}" | sed 's/|$//')" "$record/SHA256SUMS") "$built/SHA256SUMS"; then
+  echo "same as the published libraries ($record/SHA256SUMS)"
+else
+  die "differs from $record/SHA256SUMS"
 fi

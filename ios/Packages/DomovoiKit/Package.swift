@@ -38,10 +38,13 @@ import PackageDescription
 // ## Away chat's Tor (1.5.0): ios/Vendor/domovoi-tor
 //
 // `DomovoiTor.xcframework`, the static library native/domovoi-tor's
-// build-ios.sh writes from the shared Rust crate (Arti, MIT OR Apache-2.0;
-// the same crate as Android's libdomovoi_tor.so). iOS only: `DomovoiTorEngine`
-// calls its three C functions (`import DomovoiTorFFI`), and is compiled only
-// where the module is there.
+// build-ios.sh builds from the shared Rust crate (Arti, MIT OR Apache-2.0;
+// the same crate as Android's libdomovoi_tor.so). Not in git: that local
+// package downloads it from the domovoi-models release (domovoi-tor-arti-*)
+// and checks its SHA-256, or takes a local build (DOMOVOI_TOR_XCFRAMEWORK;
+// ios/Vendor/README.md). iOS only: `DomovoiTorEngine` calls its three C
+// functions (`import DomovoiTorFFI`), and is compiled only where the module
+// is there.
 let package = Package(
     name: "DomovoiKit",
     platforms: [
