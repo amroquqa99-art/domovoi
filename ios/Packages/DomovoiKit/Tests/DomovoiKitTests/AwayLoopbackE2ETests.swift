@@ -88,14 +88,18 @@ final class AwayLoopbackE2ETests: XCTestCase {
         var said: [String] = []
         let api = api(c)
 
-        // 1. Enrolment at home, over HTTP.
-        let enrolment = try await api.enroll(server: c.web)
+        // 1. Enrolment at home, over HTTP. The house's onion is "publishing"
+        // until its first request (B1: anything but ready is getting ready).
+        let enrolled = try await api.enrollment(server: c.web)
+        let enrolment = enrolled.enrolment
         XCTAssertTrue(enrolment.onion.hasSuffix(".onion"))
         XCTAssertEqual(enrolment.port, 80)
+        XCTAssertEqual(enrolled.state, "publishing", "the enrol answer's own state")
         let status = try await api.status()
         XCTAssertEqual(status.house, "on")
         XCTAssertTrue(status.enrolled)
-        said.append("enrolled (onion \(enrolment.onion.prefix(8))…, state \(status.state ?? "nil"))")
+        XCTAssertTrue(status.gettingReady, "publishing is getting ready")
+        said.append("enrolled (onion \(enrolment.onion.prefix(8))…, state \(enrolled.state ?? "nil"): getting ready)")
         // The house rewrites the listener's phone list every 0.2 s.
         try await Task.sleep(for: .milliseconds(600))
 
@@ -111,6 +115,10 @@ final class AwayLoopbackE2ETests: XCTestCase {
         XCTAssertEqual(done?.content, "you said: What's on the shopping list?")
         let deltas = events.filter { $0.name == "delta" }.count
         said.append("chat.send: new chat \(start.chatID), \(deltas) deltas, done")
+        let readyNow = try await api.status()
+        XCTAssertEqual(readyNow.state, "ready")
+        XCTAssertFalse(readyNow.gettingReady)
+        said.append("publishing -> ready once a request arrived")
 
         let list = try await client.threads(archived: false)
         XCTAssertEqual(list.threads.map(\.id), [start.chatID], "private to this phone, and only its own")
@@ -165,7 +173,13 @@ final class AwayLoopbackE2ETests: XCTestCase {
         XCTAssertTrue(reread, "the reply, then the stored rows")
         said.append("ChatModel sent a new chat from away and drew the reply")
 
-        // 5. Turned off at home: the open connection is cut, the next is silence.
+        // 5. The second batch.
+        try await dropThenResend(c, enrolment, chat: start.chatID, said: &said)
+        try await busyIsTheHouses(c, configURL, enrolment, chat: start.chatID, client: client, said: &said)
+        try await yesNo(c, configURL, client: client, chat: start.chatID, said: &said)
+        try await aiOff(c, configURL, client: client, said: &said)
+
+        // 6. Turned off at home: the open connection is cut, the next is silence.
         let connection = try await session.connection()
         let closed = ClosedBox()
         await connection.onClose { closed.set($0) }
@@ -185,8 +199,266 @@ final class AwayLoopbackE2ETests: XCTestCase {
         XCTAssertFalse(after.enrolled)
         said.append("DELETE cut the open connection (BYE revoked); the next connect was silence; status enrolled:false")
 
+        // 7. Off from away: away.leave over the Noise channel (§4.7).
+        try await leaveFromAway(c, said: &said)
+        // 8. Rate, last: the house limits this device for a minute after it.
+        try await rate(c, chat: start.chatID, said: &said)
+
         try (said.joined(separator: "; ") + "\n").write(to: URL(fileURLWithPath: configURL.path + ".done"),
                                                       atomically: true, encoding: .utf8)
         print("away e2e: " + said.joined(separator: "\n  "))
+    }
+
+    // MARK: - the second batch (core-0078 to core-0104)
+
+    /// Write one of the house's levers (`away_loopback_house.py` reads them
+    /// every 0.2 s) and give it time to act.
+    private func lever(_ configURL: URL, _ name: String, _ text: String = "") async throws {
+        try text.write(to: URL(fileURLWithPath: configURL.path + "." + name), atomically: true, encoding: .utf8)
+        try await Task.sleep(for: .milliseconds(700))
+    }
+
+    private func unlever(_ configURL: URL, _ name: String) async throws {
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: configURL.path + "." + name))
+        try await Task.sleep(for: .milliseconds(700))
+    }
+
+    @MainActor
+    private static func chatModel(_ c: Config, _ link: any ChatAwayLink) -> ChatModel {
+        let store = InMemoryShellStore(serverURL: c.web, token: c.token)
+        let container = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock())
+        let model = ChatModel(in: container, deviceID: c.device_id, pins: ChatPinBook(place: SavedStateBox()))
+        model.useAway(link)
+        return model
+    }
+
+    /// The connection drops right after a send went out, before its answer:
+    /// the message is marked not sent, and "Tap to retry" sends it again with
+    /// the same client_id, so the house keeps it once.
+    private func dropThenResend(_ c: Config, _ enrolment: AwayEnrolment, chat: Int64, said: inout [String]) async throws {
+        let transport = DropFirstSendTransport(inner: DirectAwayTransport(host: "127.0.0.1", port: c.listener_port))
+        let session = AwaySession(enrolment: enrolment, transport: transport, version: "1.5.0", handshakeTimeout: 10)
+        let link = RecordingLink(AwayChatClient(session: session))
+        let model = await Self.chatModel(c, link)
+        await MainActor.run { model.open(thread: chat, title: "e2e") }
+        _ = await awayEventually(10) { !model.transcript.messages.isEmpty }
+        let words = "Please remember this one, which went out just before the line dropped. "
+            + String(repeating: "It is a long message so its request is easy to spot. ", count: 6)
+        let sent = await MainActor.run { model.send(words) }
+        XCTAssertTrue(sent)
+        let marked = await awayEventually(15) { model.transcript.messages.contains { $0.notSent != nil } && !model.sending }
+        XCTAssertTrue(marked, "marked not sent under the message")
+        let failed = await MainActor.run { model.transcript.messages.first { $0.notSent != nil } }
+        XCTAssertEqual(failed?.notSent, AwayStrings.unreachable)
+        XCTAssertTrue(transport.dropped)
+        let retried = await MainActor.run { failed.map { model.retryUnsent($0) } ?? false }
+        XCTAssertTrue(retried)
+        let landed = await awayEventually(15) { !model.sending && !model.transcript.messages.contains { $0.notSent != nil } }
+        XCTAssertTrue(landed)
+        let rows = try await link.messages(chat)
+        XCTAssertEqual(rows.messages.filter { $0.content == words }.count, 1, "kept once")
+        XCTAssertEqual(link.sendIDs.count, 2)
+        XCTAssertEqual(Set(link.sendIDs).count, 1, "the resend reused the client_id")
+        said.append("a send cut off before its answer was marked not sent; Tap to retry reused its client_id and the house kept it once")
+        await session.stop()
+    }
+
+    /// ERR busy is the house's (a reply still running), said as such; it is
+    /// never a timeout or a lock held on the phone.
+    private func busyIsTheHouses(_ c: Config, _ configURL: URL, _ enrolment: AwayEnrolment, chat: Int64,
+                                 client: AwayChatClient, said: inout [String]) async throws {
+        try await lever(configURL, "slow")
+        let running = try await client.send(chatID: chat, clientID: AwayRequest.newClientID(), text: "a slow one", picture: nil)
+        let other = AwaySession(enrolment: enrolment, transport: DirectAwayTransport(host: "127.0.0.1", port: c.listener_port),
+                                version: "1.5.0", handshakeTimeout: 10)
+        do {
+            _ = try await AwayChatClient(session: other).send(chatID: chat, clientID: AwayRequest.newClientID(),
+                                                              text: "meanwhile", picture: nil)
+            XCTFail("a second send while a reply runs")
+        } catch let err as AwayErr {
+            XCTAssertEqual(err.code, "busy")
+            XCTAssertEqual(awayFailureLine(err), "Your house is still answering your last message.")
+        }
+        try await lever(configURL, "go")
+        do { _ = try await drain(running.events) } catch {}
+        await other.stop()
+        said.append("a send while a reply ran: ERR busy, \"Your house is still answering your last message.\"")
+    }
+
+    /// A reply that asks a yes/no question carries stats.yes_no over the away
+    /// wire; the Yes button sends "yes".
+    private func yesNo(_ c: Config, _ configURL: URL, client: AwayChatClient, chat: Int64, said: inout [String]) async throws {
+        try await lever(configURL, "ask", "\(chat)")
+        let model = await Self.chatModel(c, client)
+        await MainActor.run { model.open(thread: chat, title: "e2e") }
+        let asked = await awayEventually(10) { model.transcript.messages.last?.stats?.yesNo == true }
+        XCTAssertTrue(asked, "stats.yes_no came over chat.history")
+        let offered = await MainActor.run { model.transcript.messages.last.map { model.offersYesNo($0) } ?? false }
+        XCTAssertTrue(offered)
+        let answered = await MainActor.run { model.answerYesNo(true) }
+        XCTAssertTrue(answered)
+        _ = await awayEventually(10) { !model.sending }
+        let rows = try await client.messages(chat)
+        let question = rows.messages.lastIndex { $0.stats?.yesNo == true }
+        XCTAssertNotNil(question)
+        if let question {
+            XCTAssertEqual(rows.messages.dropFirst(question + 1).first?.content, "yes")
+        }
+        said.append("a yes/no reply came with stats.yes_no; Yes sent \"yes\"")
+    }
+
+    /// AI off: ERR ai_off's sentence is the reply, nothing stored, no ghost
+    /// chat, the notice is up and the box stays.
+    private func aiOff(_ c: Config, _ configURL: URL, client: AwayChatClient, said: inout [String]) async throws {
+        try await lever(configURL, "aioff")
+        let before = try await client.threads(archived: false).threads.count
+        let model = await Self.chatModel(c, client)
+        await MainActor.run { model.startNewChat() }
+        let sent = await MainActor.run { model.send("What's the capital of Peru?") }
+        XCTAssertTrue(sent)
+        _ = await awayEventually(10) { !model.sending }
+        let reply = await MainActor.run { model.transcript.messages.last }
+        XCTAssertTrue(reply?.content.hasPrefix("AI is off on this house") == true, reply?.content ?? "")
+        XCTAssertNil(reply?.error)
+        let state = await MainActor.run { (model.newChat, model.openThread, model.aiOffNotice, model.canSend, model.modelControlsOffered) }
+        XCTAssertTrue(state.0)
+        XCTAssertNil(state.1, "no ghost chat")
+        XCTAssertNotNil(state.2, "the notice is up")
+        XCTAssertTrue(state.3, "the box stays usable")
+        XCTAssertFalse(state.4, "no picture button")
+        let after = try await client.threads(archived: false).threads.count
+        XCTAssertEqual(after, before, "the chat made for it is gone at the house")
+        try await unlever(configURL, "aioff")
+        said.append("AI off: ERR ai_off's sentence was the reply, no chat left behind, the notice up, the box kept")
+    }
+
+    /// Off from away (§4.7) through the app's own model: away.leave, RESP {},
+    /// the keys wiped, and the house says not enrolled.
+    private func leaveFromAway(_ c: Config, said: inout [String]) async throws {
+        let api = api(c)
+        let keys = AwayKeyStore()
+        let model = await MainActor.run {
+            AwayModel(keys: keys, api: api, transport: DirectAwayTransport(host: "127.0.0.1", port: c.listener_port),
+                      version: "1.5.0", server: { c.web })
+        }
+        await model.turnOn()
+        let on = await MainActor.run { model.enrolled }
+        XCTAssertTrue(on)
+        try await Task.sleep(for: .milliseconds(600))
+        await MainActor.run { model.controller.homeChanged(atHome: false) }
+        await model.turnOff()
+        let line = await MainActor.run { model.line }
+        XCTAssertNil(line, line ?? "")
+        XCTAssertNil(keys.enrolment, "the keys and the onion are gone")
+        let status = try await api.status()
+        XCTAssertFalse(status.enrolled)
+        said.append("off from away: away.leave answered {}, the keys went, status enrolled:false")
+    }
+
+    /// ERR rate with retry_after: its own text, and nothing more goes to the
+    /// house until it has run out.
+    private func rate(_ c: Config, chat: Int64, said: inout [String]) async throws {
+        let api = api(c)
+        let enrolment = try await api.enroll(server: c.web)
+        try await Task.sleep(for: .milliseconds(600))
+        let session = AwaySession(enrolment: enrolment, transport: DirectAwayTransport(host: "127.0.0.1", port: c.listener_port),
+                                  version: "1.5.0", handshakeTimeout: 10)
+        let client = AwayChatClient(session: session)
+        var refused: AwayErr?
+        var asked = 0
+        for _ in 0..<90 {
+            asked += 1
+            do { _ = try await client.cancel(chat) } catch let err as AwayErr { refused = err; break }
+        }
+        XCTAssertEqual(refused?.code, "rate")
+        XCTAssertGreaterThan(refused?.retryAfter ?? 0, 0)
+        if let refused { XCTAssertEqual(awayFailureLine(refused), "You're sending messages too fast. Wait a moment.") }
+        do {
+            try await session.checkHoldOff()
+            XCTFail("not held off")
+        } catch let err as AwayErr {
+            XCTAssertEqual(err.code, "rate")
+        }
+        XCTAssertNotEqual(AwayStrings.busy, AwayStrings.rate)
+        said.append("after \(asked) requests: ERR rate retry_after \(refused?.retryAfter ?? 0), \"You're sending messages too fast. Wait a moment.\", held off here")
+        await session.stop()
+    }
+}
+
+/// The first connection's stream is cut right after the first large write (a
+/// chat.send's request); later connections are left alone. Each send's
+/// client_id is noted from the request as the phone built it.
+final class DropFirstSendTransport: AwayTransport, @unchecked Sendable {
+    let inner: any AwayTransport
+    private let lock = NSLock()
+    private var _dropped = false
+    private var opened = 0
+
+    init(inner: any AwayTransport) { self.inner = inner }
+
+    var available: Bool { true }
+    var dropped: Bool { lock.lock(); defer { lock.unlock() }; return _dropped }
+
+    func markDropped() { lock.lock(); _dropped = true; lock.unlock() }
+    private func countOpen() -> Bool { lock.lock(); defer { lock.unlock() }; opened += 1; return opened == 1 }
+
+    func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
+        let stream = try await inner.open(endpoint, clientAuth: clientAuth)
+        let first = countOpen()
+        return first ? CutAfterBigWrite(stream, owner: self) : stream
+    }
+
+    func stop() async { await inner.stop() }
+}
+
+/// The away link, noting each send's client_id as the app built it.
+final class RecordingLink: ChatAwayLink, @unchecked Sendable {
+    let inner: AwayChatClient
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    init(_ inner: AwayChatClient) { self.inner = inner }
+
+    var sendIDs: [String] { lock.lock(); defer { lock.unlock() }; return ids }
+    private func note(_ id: String) { lock.lock(); ids.append(id); lock.unlock() }
+
+    func threads(archived: Bool) async throws -> ChatThreadList { try await inner.threads(archived: archived) }
+    func messages(_ chatID: Int64) async throws -> ChatMessageList { try await inner.messages(chatID) }
+    func send(chatID: Int64?, clientID: String, text: String, picture: AwayPicture?) async throws -> AwaySendStart {
+        note(clientID)
+        return try await inner.send(chatID: chatID, clientID: clientID, text: text, picture: picture)
+    }
+    func resume(_ chatID: Int64) async throws -> AsyncThrowingStream<ServerEvent, Error>? { try await inner.resume(chatID) }
+    func cancel(_ chatID: Int64) async throws -> Bool { try await inner.cancel(chatID) }
+}
+
+final class CutAfterBigWrite: AwayByteStream, @unchecked Sendable {
+    let inner: any AwayByteStream
+    weak var owner: DropFirstSendTransport?
+    private let lock = NSLock()
+    private var cut = false
+
+    init(_ inner: any AwayByteStream, owner: DropFirstSendTransport) {
+        self.inner = inner
+        self.owner = owner
+    }
+
+    func read() async throws -> Data { try await inner.read() }
+
+    func write(_ data: Data) async throws {
+        try await inner.write(data)
+        if cutNow(data.count) {
+            owner?.markDropped()
+            await inner.close()
+        }
+    }
+
+    func close() async { await inner.close() }
+
+    private func cutNow(_ size: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if cut || size < 300 { return false }
+        cut = true
+        return true
     }
 }

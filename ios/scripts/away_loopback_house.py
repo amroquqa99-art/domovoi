@@ -22,6 +22,19 @@ device id and device key; test values minted here), keeps the listener's
 phone list in step with the database (what the core does on every change),
 and stops when the phone writes `<config>.done`, or after five minutes.
 
+The phone steers a few house-side conditions with files beside the config
+(the second batch, core-0078 to core-0104):
+
+- the onion says `publishing` until the listener has relayed a request,
+  then `ready`;
+- `<config>.slow` holds the echoing model after its first word until
+  `<config>.go` appears (a reply still running: ERR busy);
+- `<config>.aioff` turns the house's AI off while it exists;
+- `<config>.ask` holds a chat id: the house adds a reply there that asks a
+  yes/no question (`stats.yes_no`), as the router's confirmations do;
+- `away.leave` works (the reconcile it asks for is recorded, not run), and
+  the send limit is raised so the steps before the rate test aren't limited.
+
 Not collected by the repo's pytest run (`testpaths`); pass the file. The
 root conftest keeps HOME in a temp folder, as for every test.
 """
@@ -60,14 +73,42 @@ def fresh_relay(monkeypatch):
     bridge.stop_all()
 
 
-async def test_serve_a_house_for_the_iphone(house, tmp_path) -> None:  # noqa: F811
+async def test_serve_a_house_for_the_iphone(house, tmp_path, monkeypatch) -> None:  # noqa: F811
     import uvicorn
+    from sqlalchemy import text
 
+    from domovoi import ai_features
+    from domovoi.away import bridge, routes
+    from domovoi.away import listener as al
+    from domovoi.db.session import session_scope
+    from web.backend.api import away as away_api
     from web.backend.main import app as web_app
 
     config_path = Path(os.environ["AWAY_E2E_CONFIG"])
     done = Path(str(config_path) + ".done")
-    done.unlink(missing_ok=True)
+    side = {name: Path(f"{config_path}.{name}") for name in ("slow", "go", "aioff", "ask")}
+    for f in [done, *side.values()]:
+        f.unlink(missing_ok=True)
+    relayed = {"any": False}
+
+    async def state(_device):
+        return "ready" if relayed["any"] else "publishing"
+
+    monkeypatch.setattr(away_api, "core_state", state)
+    monkeypatch.setattr(routes, "kick", lambda: None)
+    monkeypatch.setattr(bridge, "LEAVE_KICK_DELAY_SEC", 0.5)
+    monkeypatch.setitem(al.LIMITS, "send_minute", (60.0, 40))
+    ai_off_pinned = False
+
+    async def ask(chat_id: int) -> None:
+        async with session_scope() as s:
+            await s.execute(text(
+                "INSERT INTO chat_messages (thread_id, role, content, stats) "
+                "VALUES (:t, 'assistant', :c, CAST(:st AS JSONB))"
+            ), {"t": chat_id, "c": "I'll announce dinner in every room. Should I go ahead? Say yes or no.",
+                "st": json.dumps({"model_role": "action", "expect_followup": True, "yes_no": True})})
+            await s.commit()
+
     async with web_client() as c:
         base, _, _ = await claimed(c)
         p = await phone(c, base, prefix="ios")
@@ -78,7 +119,12 @@ async def test_serve_a_house_for_the_iphone(house, tmp_path) -> None:  # noqa: F
     try:
         while not server.started:
             await asyncio.sleep(0.05)
-        async with AwayLoopback(tmp_path / "listener", house_key=house_key) as loop:
+        # web_socket: the relay reaches the web over a real socket, so a reply
+        # streams (over the in-process ASGI transport a RESP would wait for
+        # the whole reply, and a reply held on purpose would never answer).
+        async with AwayLoopback(tmp_path / "listener", house_key=house_key, web_socket=True) as loop:
+            # The core's one writer of the listener's files (away.leave).
+            monkeypatch.setattr(svc, "_listener_folder", lambda: loop.folder)
             await svc._write_phones(loop.folder)
             config_path.write_text(json.dumps({
                 "web": f"http://127.0.0.1:{WEB_PORT}",
@@ -95,8 +141,27 @@ async def test_serve_a_house_for_the_iphone(house, tmp_path) -> None:  # noqa: F
                 # then the watch that cuts a revoked phone off.
                 await svc._write_phones(loop.folder)
                 loop.state.watch_once()
+                relayed["any"] = relayed["any"] or any(e["event"] == "away" for e in loop.events)
+                if side["slow"].exists() and house.gate["slow"] is None:
+                    house.gate["slow"] = asyncio.Event()
+                if side["go"].exists() and house.gate["slow"] is not None:
+                    house.gate["slow"].set()
+                    house.gate["slow"] = None
+                    side["slow"].unlink(missing_ok=True)
+                    side["go"].unlink(missing_ok=True)
+                if side["aioff"].exists() != ai_off_pinned:
+                    ai_off_pinned = not ai_off_pinned
+                    if ai_off_pinned:
+                        ai_features._overrides.append(False)
+                    else:
+                        ai_features._overrides.pop()
+                if side["ask"].exists():
+                    await ask(int(side["ask"].read_text(encoding="utf-8").strip()))
+                    side["ask"].unlink()
                 await asyncio.sleep(0.2)
                 waited += 0.2
+            if ai_off_pinned:
+                ai_features._overrides.pop()
             events = [e["event"] for e in loop.events]
             print(f"away house: {events.count('away')} requests relayed, {events.count('away_closed')} connections closed",
                   flush=True)

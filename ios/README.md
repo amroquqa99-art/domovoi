@@ -95,9 +95,14 @@ the house's own away onion, with the same chats and answers as at home
 (`Away*.swift` in DomovoiKit, `Domovoi/Chat/AwayChatView.swift`). The wire is
 Main's AWAY-CHAT-WIRE v1; the house's side is `domovoi/away/`.
 
-- **Set up at home only**: right after pairing the app offers it ("Chat with
-  your house when you're away? You can turn this off any time."), and
-  Settings → Chat & AI → Chat has it for phones paired before. Two X25519
+- **Set up at home only**: when someone claims their profile on the phone
+  ("this is me", "this phone belongs to") and right after pairing, the app
+  offers it ("Chat with your house when you're away? You can turn this off
+  any time.", Yes / Not now), but only at home and only when
+  `GET /api/away/status` says the house has it on; Settings → Chat & AI →
+  Chat has it for everyone else. Turning it off away from home (this phone's
+  own settings) sends `away.leave` over the Noise channel and wipes the keys
+  once the house has removed the phone. Two X25519
   keys (Tor client authorization, Noise static) are made on the phone; the
   private halves stay in the Keychain, `WhenUnlockedThisDeviceOnly`, never
   synchronised, and are wiped when it is turned off, the server is forgotten
@@ -106,7 +111,19 @@ Main's AWAY-CHAT-WIRE v1; the house's side is `domovoi/away/`.
 - **Tor runs only while the chat screen is open and the phone is away** (the
   shell's out-of-reach screen), never in the background, and stops shortly
   after the chat closes (``AwayChatController``). At home chat is today's
-  path.
+  path. Start, open and stop of the engine are serialised, and a new session
+  opens nothing until the previous one's stop has finished. Any onion state
+  but `ready` ("starting", "publishing", or one this build doesn't know) is
+  "Your house is getting ready. This can take a minute or two.", and the
+  chat keeps connecting. Tor's folders are never in a backup (the cache is
+  under Caches) and the client-authorization file never outlives a launch.
+- **What the chat says**: one sentence per refusal code, shared with
+  Android (busy, rate, unavailable, internal, ai_off); a send the house never
+  answered is marked "Not sent. Tap to retry" under the message, and the
+  retry reuses its `client_id`. `retry_after` and HOUSE_HELLO's
+  `max_picture` are honoured. With the house's AI off, chat keeps its box
+  and says so at the top; Yes / No buttons go under a reply that asks
+  (`stats.yes_no`).
 - **The engine** is Arti 2.8.0, from the shared Rust crate
   `native/domovoi-tor` (Android's too), linked in as
   `DomovoiTor.xcframework` (its `build-ios.sh` builds it, reproducibly;
@@ -123,8 +140,10 @@ Main's AWAY-CHAT-WIRE v1; the house's side is `domovoi/away/`.
   (`scripts/make-away-noise-fixture.py`).
 - **End to end against a real house**: `scripts/away_loopback_house.py` serves
   the dashboard API and the real away listener on loopback (it says how), and
-  `AwayLoopbackE2ETests` enrols, chats, sends a picture and is cut off by a
-  turn-off, over the direct transport. `AwayTorE2ETests` does it over real
+  `AwayLoopbackE2ETests` enrols ("publishing", then ready), chats, sends a
+  picture, resends a send cut off before its answer, meets ERR busy, ERR
+  rate and AI off, answers a yes/no question, is cut off by a turn-off and
+  leaves from away, over the direct transport. `AwayTorE2ETests` does it over real
   Tor on a Simulator (`xcodebuild test` with
   `TEST_RUNNER_AWAY_TOR_E2E_HOUSE`), against a maintainer's house behind a C
   tor onion with client authorization; it says what it needs.
