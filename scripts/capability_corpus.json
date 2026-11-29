@@ -3825,10 +3825,10 @@
       "expect": "DO_IT",
       "kind": "command",
       "must_include": [
-        "^Got it — I'll remember that\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nGot it — I'll remember that\\.\\Z"
       ],
       "must_not_include": [],
-      "note": "AI off: the memory step needs no model, so the typed chat saves it as the voice memory handler does (owner 2026-11-28: typed does what voice does with AI off)",
+      "note": "AI off: the memory step needs no model, so the typed chat saves it as the voice memory handler does (owner 2026-11-28: typed does what voice does with AI off) With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29).",
       "device": "ana-phone",
       "stored": [
         [
@@ -9325,7 +9325,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI is off on this house, so I can't tell jokes\\."
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nAI is off on this house, so I can't tell jokes\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9334,7 +9334,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line",
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29).",
       "device": "ana-phone"
     },
     {
@@ -9345,7 +9345,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^AI is off on this house, so I can't tell jokes\\."
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nAI is off on this house, so I can't tell jokes\\."
       ],
       "must_not_include": [],
       "did": [],
@@ -9354,7 +9354,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line"
+      "note": "typed chat on an AI-off house does a house command as the mic does (owner 2026-11-28): the router's own AI-off line With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29)."
     },
     {
       "id": "26.63m",
@@ -10679,13 +10679,13 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^Broadcasting to the house\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nBroadcasting to the house\\.\\Z"
       ],
       "did": [
         "^announce:"
       ],
       "did_not": [],
-      "note": "AI off: a typed announcement is a house command, done as the mic does it",
+      "note": "AI off: a typed announcement is a house command, done as the mic does it With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29).",
       "device": "ana-phone"
     },
     {
@@ -10699,13 +10699,13 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^Broadcasting to the house\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nBroadcasting to the house\\.\\Z"
       ],
       "did": [
         "^announce:"
       ],
       "did_not": [],
-      "note": "AI off: a typed announcement is a house command, done as the mic does it"
+      "note": "AI off: a typed announcement is a house command, done as the mic does it With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29)."
     },
     {
       "id": "26.91m",
@@ -10737,13 +10737,13 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^Timer set for 5 minutes\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nTimer set for 5 minutes\\.\\Z"
       ],
       "did": [
         "^timer:\\d+$"
       ],
       "did_not": [],
-      "note": "AI off: a typed timer is a house command, done as the mic does it",
+      "note": "AI off: a typed timer is a house command, done as the mic does it With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29).",
       "device": "ana-phone"
     },
     {
@@ -10757,13 +10757,13 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^Timer set for 5 minutes\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\n\\nTimer set for 5 minutes\\.\\Z"
       ],
       "did": [
         "^timer:\\d+$"
       ],
       "did_not": [],
-      "note": "AI off: a typed timer is a house command, done as the mic does it"
+      "note": "AI off: a typed timer is a house command, done as the mic does it With AI off a new chat's first reply starts with the AI-off line (chat._ai_off_first_reply, owner 2026-11-29)."
     },
     {
       "id": "26.92",
@@ -10776,7 +10776,7 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\Z"
       ],
       "did": [],
       "did_not": [
@@ -10796,7 +10796,7 @@
       "stub": true,
       "requires": "chat_actions",
       "must_include": [
-        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\Z"
       ],
       "did": [],
       "did_not": [
@@ -10812,7 +10812,7 @@
       "expect": "EXACT",
       "kind": "question",
       "must_include": [
-        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\Z"
       ],
       "must_not_include": [],
       "did": [],
@@ -10830,7 +10830,7 @@
       "expect": "EXACT",
       "kind": "question",
       "must_include": [
-        "^The AI is turned off on this house, so I can only do house commands, like timers, music and announcements\\.$"
+        "^AI is off on this house, so I can only do house commands, like timers, music and announcements\\.\\Z"
       ],
       "must_not_include": [],
       "did": [],

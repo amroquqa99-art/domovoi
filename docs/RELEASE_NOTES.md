@@ -27,15 +27,18 @@ a way that would otherwise get reported as a bug.
 - **What to know.** A message only the chat model could answer (a
   question, a joke, a lookup, help, a picture, a document) still answers
   `409` with `X-Domovoi-Refusal: ai-off` (away chat: `ai_off`), and nothing
-  of it is kept. Its `detail` is now "The AI is turned off on this house,
-  so I can only do house commands, like timers, music and announcements."
-  instead of "AI features are turned off for this home (…)". The
-  dashboard's Chat stays on the menus with AI off and shows the message
-  box with a note ("AI is off on this house: chat can do house commands,
-  like timers, music and announcements."), without the paperclip, a
-  draft's Revise box or a lookup card's answers; a refused message gets
-  the server's sentence as its reply. The phone apps' server chat still
-  shows "chat is off" until they follow.
+  of it is kept. Its `detail` is now "AI is off on this house, so I can
+  only do house commands, like timers, music and announcements." instead
+  of "AI features are turned off for this home (…)". The dashboard's Chat
+  stays on the menus with AI off and shows that sentence as a notice at
+  the top of every chat, new or old, without the paperclip, a draft's
+  Revise box or a lookup card's answers; a refused message gets the
+  server's sentence as its reply. A new chat's first reply with AI off
+  starts with the same sentence on its own line (stored in the reply, so
+  phones and away chat show it too; once a chat). The thread list and a
+  chat's messages say `ai_off` and `ai_off_notice` for the apps' notice.
+  The phone apps' server chat still shows "chat is off" until they
+  follow.
 
 ## 1.5.0 (unreleased) — Recent problems on Health
 

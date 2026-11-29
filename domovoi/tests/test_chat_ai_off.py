@@ -14,6 +14,10 @@ away chat did nothing, while the same words by voice worked. Pinned here
   nothing of it is kept: no user row, no title, no chat made for it;
 * pictures (home and away) are refused before anything is stored;
 * away chat answers the same, its refusal the ERR ``ai_off``;
+* a new chat's first reply starts with the AI-off line as its own first
+  line, stored in the row (``stats.ai_off_notice``), once a thread: home,
+  phone and away read it from the row;
+* the thread list and a thread's messages say ``ai_off`` (and the line);
 * with AI on nothing changes.
 """
 
@@ -48,7 +52,12 @@ from domovoi.tests.test_chat_actions import (  # noqa: F401 — fixtures
 
 pytestmark = [requires_db, pytest.mark.asyncio]
 
-OFF = "The AI is turned off on this house, so I can only do house commands, like timers, music and announcements."
+OFF = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
+
+
+def _first(reply: str) -> str:
+    """A new chat's first reply with AI off: the line, then the reply."""
+    return OFF + "\n\n" + reply
 
 
 @pytest.fixture
@@ -96,13 +105,14 @@ async def test_a_typed_announcement_is_broadcast(db_session, web, rooms, ai_off)
     async with _web() as c:
         done = await _send(c, tid, "announce dinner is ready")
     await _fanned_out()
-    assert done["content"] == "Broadcasting to the house."
+    assert done["content"] == _first("Broadcasting to the house.")
     assert done["stats"]["model_role"] == "action" and done["source"] == "typed"
+    assert done["stats"]["ai_off_notice"] is True
     assert rooms["kitchen"].said == rooms["office"].said == ["dinner is ready"]
     assert web.model_calls == 0
     rows = await _rows(tid)
     assert [(r["role"], r["content"]) for r in rows] == [
-        ("user", "announce dinner is ready"), ("assistant", "Broadcasting to the house.")]
+        ("user", "announce dinner is ready"), ("assistant", _first("Broadcasting to the house."))]
 
 
 async def test_a_typed_timer_is_set(db_session, web, ai_off) -> None:
@@ -110,7 +120,7 @@ async def test_a_typed_timer_is_set(db_session, web, ai_off) -> None:
     tid = await _thread()
     async with _web() as c:
         done = await _send(c, tid, "set a timer for 5 minutes")
-    assert done["content"] == "Timer set for 5 minutes." and done["stats"]["model_role"] == "action"
+    assert done["content"] == _first("Timer set for 5 minutes.") and done["stats"]["model_role"] == "action"
     assert await _timers() == before + 1
     assert web.model_calls == 0 and await _title(tid) is not None
 
@@ -124,9 +134,11 @@ async def test_what_should_i_announce_then_yes(db_session, web, rooms, ai_off, c
         assert rooms["kitchen"].said == []
         done = await _send(c, tid, "yes")
     await _fanned_out()
-    assert asked["content"] == "What should I announce?"
+    # The line once, on the thread's first reply only.
+    assert asked["content"] == _first("What should I announce?")
     assert told["content"] == "Announce “Dinner is ready” to every room?"
     assert done["content"] == "Broadcasting to the house."
+    assert "ai_off_notice" not in told["stats"] and "ai_off_notice" not in done["stats"]
     assert rooms["kitchen"].said == ["Dinner is ready"]
     assert web.model_calls == 0
     assert [r["role"] for r in await _rows(tid)] == ["user", "assistant"] * 3
@@ -137,7 +149,7 @@ async def test_a_joke_for_everyone_says_ai_is_off_and_announces_nothing(db_sessi
     async with _web() as c:
         done = await _send(c, tid, "tell everyone a joke")
     await _fanned_out()
-    assert done["content"] == ai_features.off_request_line("tell me a joke")
+    assert done["content"] == _first(ai_features.off_request_line("tell me a joke"))
     assert all(sat.said == [] for sat in rooms.values())
     assert web.model_calls == 0
 
@@ -152,6 +164,9 @@ async def test_the_houses_own_steps_run(db_session, web, ai_off) -> None:
         facts = await _send(c, tid, "do you record me?")
     assert memory["stats"]["model_role"] == chat_memory.MODEL_ROLE
     assert facts["stats"]["model_role"] == "house_facts"
+    # The house's own reply carries the line too, when it is the first.
+    assert memory["content"].startswith(OFF + "\n\n") and memory["stats"]["ai_off_notice"] is True
+    assert OFF not in facts["content"] and "ai_off_notice" not in facts["stats"]
     assert web.model_calls == 0 and _texts(web) == []
 
 
@@ -208,6 +223,58 @@ async def test_a_picture_upload_is_still_refused(db_session, web, ai_off) -> Non
     assert r.status_code == 409 and r.headers[ai_features.REFUSAL_HEADER] == ai_features.REFUSAL_VALUE
 
 
+# ─── the line, once a thread ─────────────────────────────────────────────
+
+
+async def test_an_old_thread_gets_no_line(db_session, web, core_up) -> None:
+    """A thread with replies from before AI was turned off: its next reply
+    is the house's alone (the page's notice says AI is off)."""
+    tid = await _thread()
+    async with _web() as c:
+        await _send(c, tid, "tell me a joke")
+        with ai_features.override(False):
+            done = await _send(c, tid, "set a timer for 5 minutes")
+    assert done["content"] == "Timer set for 5 minutes." and "ai_off_notice" not in done["stats"]
+
+
+async def test_a_refused_first_message_then_a_command_gets_the_line(db_session, web, ai_off, core_up) -> None:
+    """The refusal is the line itself and keeps nothing, so the command
+    after it is still the chat's first reply."""
+    tid = await _thread()
+    async with _web() as c:
+        _refused(await c.post(f"/api/chat/threads/{tid}/messages", json={"content": "tell me a joke"}))
+        done = await _send(c, tid, "set a timer for 5 minutes")
+    assert done["content"] == _first("Timer set for 5 minutes.")
+    rows = await _rows(tid)
+    assert sum(OFF in (r["content"] or "") for r in rows) == 1
+
+
+async def test_the_line_is_never_added_twice(db_session, web, ai_off) -> None:
+    import web.backend.api.chat as chat_api
+
+    tid = await _thread()
+    async with _web() as c:
+        done = await _send(c, tid, "set a timer for 5 minutes")
+    row = await chat_api._assistant_row(tid, row_id=done["id"])
+    again = await chat_api._ai_off_first_reply(tid, row)
+    assert again["content"] == _first("Timer set for 5 minutes.")
+    assert [r["content"] for r in await _rows(tid) if r["role"] == "assistant"] == [again["content"]]
+
+
+async def test_the_list_and_messages_say_ai_is_off(db_session, web, ai_off) -> None:
+    tid = await _thread()
+    async with _web() as c:
+        threads = (await c.get("/api/chat/threads")).json()
+        messages = (await c.get(f"/api/chat/threads/{tid}/messages")).json()
+        with ai_features.override(True):
+            on = (await c.get("/api/chat/threads")).json()
+            on_messages = (await c.get(f"/api/chat/threads/{tid}/messages")).json()
+    for body in (threads, messages):
+        assert body["ai_off"] is True and body["ai_off_notice"] == OFF
+    for body in (on, on_messages):
+        assert body["ai_off"] is False and body["ai_off_notice"] is None
+
+
 # ─── with AI on nothing changes ───────────────────────────────────────────
 
 
@@ -218,7 +285,15 @@ async def test_with_ai_on_the_model_answers_and_commands_still_run(db_session, w
         timer = await _send(c, tid, "set a timer for 5 minutes")
     assert joke["content"] == "From the model." and joke["stats"]["model_role"] == "chat"
     assert timer["content"] == "Timer set for 5 minutes."
+    assert "ai_off_notice" not in joke["stats"] and "ai_off_notice" not in timer["stats"]
     assert web.model_calls == 1
+
+
+async def test_with_ai_on_a_first_command_has_no_line(db_session, web) -> None:
+    tid = await _thread()
+    async with _web() as c:
+        done = await _send(c, tid, "set a timer for 5 minutes")
+    assert done["content"] == "Timer set for 5 minutes." and "ai_off_notice" not in done["stats"]
 
 
 # ─── away chat ────────────────────────────────────────────────────────────
@@ -282,13 +357,18 @@ async def _phone_threads(device_id: str) -> int:
 async def test_away_a_timer_is_set(away_house, web, ai_off) -> None:
     out, _device = await _away_send(away_house, "set a timer for 5 minutes")
     assert out[0]["k"] == "resp", out
-    assert out[-1]["b"]["type"] == "done" and out[-1]["b"]["message"]["content"] == "Timer set for 5 minutes."
+    assert out[-1]["b"]["type"] == "done"
+    assert out[-1]["b"]["message"]["content"] == _first("Timer set for 5 minutes.")
+    # The streamed words say it too (the wire's own delta events).
+    said = "".join(o["b"].get("text", "") for o in out if o.get("b", {}).get("type") == "delta")
+    assert said == _first("Timer set for 5 minutes."), out
     assert web.model_calls == 0
 
 
 async def test_away_an_announcement_is_broadcast(away_house, web, rooms, ai_off) -> None:
     out, _device = await _away_send(away_house, "announce dinner is ready")
-    assert out[-1]["b"]["type"] == "done" and out[-1]["b"]["message"]["content"] == "Broadcasting to the house."
+    assert out[-1]["b"]["type"] == "done"
+    assert out[-1]["b"]["message"]["content"] == _first("Broadcasting to the house.")
     assert rooms["kitchen"].said == ["dinner is ready"]
 
 

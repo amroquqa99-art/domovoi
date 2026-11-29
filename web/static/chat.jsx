@@ -52,9 +52,11 @@ const hasMediaCards = (m) => !!(m && m.media && Array.isArray(m.media.items) && 
 /* What a send says when the household's AI features are off and the
  * server's refusal carries no sentence of its own. */
 const CHAT_AI_OFF_TEXT = 'AI chat is turned off on your home server';
-/* The note above the composer while AI is off (house commands still work:
- * web/backend/api/chat.py send_message). */
-const CHAT_AI_OFF_NOTE = 'AI is off on this house: chat can do house commands, like timers, music and announcements.';
+/* The notice at the top of every chat view while AI is off (house
+ * commands still work: web/backend/api/chat.py send_message). The same
+ * sentence as the server's CHAT_AI_OFF_TEXT, which a new chat's first
+ * reply also starts with (the apps read it from the stored row). */
+const CHAT_AI_OFF_NOTICE = 'AI is off on this house, so I can only do house commands, like timers, music and announcements.';
 
 /* SSE reader for the send endpoint: fetch + ReadableStream, calling
  * onDelta(text) per chunk and resolving with the final done payload. A
@@ -570,18 +572,18 @@ const useChatNarrow = (ref) => {
 };
 
 /* Chat while the household's AI features are off (Settings → Chat & AI →
- * Models): the same page, with a note above the composer, because house
+ * Models): the same page, with a notice at the top of the thread view
+ * (every chat, new or old; once, not again by the composer), because house
  * commands still work (web/backend/api/chat.py send_message, owner
  * 2026-11-28). The controls only the model can answer are hidden (no
  * misleading controls): the paperclip and a pasted picture, a draft's
  * Revise box, a lookup card's answers, a heads-up card's picks and a
  * stopped summary's "carry on". A message only the model could answer gets
  * the server's sentence as its reply. */
-const ChatAiOffNote = () => (
-  <div className="chat-ai-off-note" role="note"
-       style={{ fontSize: 12, color: 'var(--fg-muted)', background: 'var(--sunken)',
-                border: '1px solid var(--border)', borderRadius: 'var(--r-sm)', padding: '6px 10px' }}>
-    {CHAT_AI_OFF_NOTE}
+const ChatAiOffNotice = () => (
+  <div className="chat-ai-off-notice" role="note">
+    <Icon name="info" size={14}/>
+    <span className="chat-ai-off-notice-text">{CHAT_AI_OFF_NOTICE}</span>
   </div>
 );
 
@@ -1315,6 +1317,7 @@ const ChatPageMain = ({ ai = true }) => {
                          fire={fire} canPrint={!!printing.hasPrinter} onClose={() => setCanvas(null)}
                          onPrint={draftHooks.print} onVersion={keepCanvasVersion}/>
         )}
+        {!ai && <ChatAiOffNotice/>}
         <div ref={scrollRef} className="chat-thread" onScroll={onThreadScroll}
              style={canvas && Drafts && !wideCanvas ? { display: 'none' } : undefined}>
           {threadId == null && messages.length === 0 && !ai ? (
@@ -1368,7 +1371,6 @@ const ChatPageMain = ({ ai = true }) => {
         {/* composer */}
         {!(threadId != null && openThread && openThread.can_write === false) && (
         <div className="chat-composer">
-          {!ai && <ChatAiOffNote/>}
           {attachments.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               {attachments.map((a) => (
