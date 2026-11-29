@@ -142,7 +142,7 @@ PLUGIN_STATUS = ("ok", "error", "crash")
 # broadcast) runs as the chat mic does (path B), never a pretend-done.
 # N20 (2026-11-27): the intercom announces the pronoun ('announce that' plays
 # "that") and keeps a leading 'that' in the message.
-NEEDS_CHANGE_IDS = tuple(f"N{i}" for i in range(1, 22) if i not in (7, 10))
+NEEDS_CHANGE_IDS = tuple(f"N{i}" for i in range(1, 23) if i not in (7, 10))
 CASE_STATUS = ("verified", "unverified")
 
 # What a house fixture may say (the schema the test checks).
@@ -992,6 +992,36 @@ def _list_item_read(h: dict, p: dict) -> list[dict[str, Any]]:
              "via": it.get("v"), "c": None, "u": None}]
 
 
+def _name_rooms(h: dict, p: dict) -> list[dict[str, Any]]:
+    return [{"room_id": r["id"], "name": r.get("name")} for r in h.get("rooms") or []]
+
+
+def _name_people(h: dict, p: dict) -> list[dict[str, Any]]:
+    return [{"id": x["id"], "name": x["name"]} for x in h.get("people") or [] if x.get("name")]
+
+
+def _last_heard(h: dict, p: dict) -> list[dict[str, Any]]:
+    """The room a person last spoke in (a house fixture's people[].last_room,
+    within the presence window), else nothing."""
+    who = next((x for x in h.get("people") or [] if x["id"] == p.get("p")), {})
+    return [{"room_id": who["last_room"]}] if who.get("last_room") else []
+
+
+def _friend_rows(h: dict, p: dict) -> list[dict[str, Any]]:
+    """The house fixture's friend houses as friend_houses_friends rows."""
+    if h.get("friend_houses") != "friends":
+        return []
+    rows = []
+    for i, f in enumerate(h.get("friends") or [], 1):
+        key = bytes([i]) * 32
+        rows.append({"id": f"f{i}", "house_key": key, "session_key": key, "onion_key": key,
+                     "reach_public": key, "reach_private": None, "local_name": f["name"],
+                     "state": "active", "code": None, "verified_at": None, "added_at": None,
+                     "alert": "inbox", "last_seen_at": None})
+    want = p.get("i") or p.get("h")
+    return [r for r in rows if want is None or want in (r["id"], r["house_key"])]
+
+
 def _room_rows(h: dict, p: dict) -> list[dict[str, Any]]:
     return [{"room_id": r["id"], "label": None, "sat_type": "pi", "seen": True}
             for r in h.get("rooms") or []]
@@ -1024,9 +1054,16 @@ ACTION_READS: list[tuple[str, re.Pattern[str], Any]] = [
     ("media search", re.compile(
         r"^\s*SELECT\b.*?\bFROM\s+(?:library_tracks|podcast_episodes|podcast_subscriptions|audiobook\w*|video\w*)\b",
         re.I | re.S), lambda h, p: []),
-    # Friend Houses: this house has no friends ("let the Bassetts know").
+    # Friend Houses: the house fixture's friends.
     ("friend houses", re.compile(r"^\s*SELECT\b.*?\bFROM\s+friend_houses_friends\b", re.I | re.S),
-     lambda h, p: []),
+     _friend_rows),
+    # The names "tell X ..." knows (handlers/shared/house_names.py), and
+    # where a person was last heard.
+    ("house names", re.compile(r"^\s*SELECT room_id, name FROM rooms\s*$", re.I), _name_rooms),
+    ("house names", re.compile(r"^\s*SELECT id, name FROM people WHERE name IS NOT NULL", re.I), _name_people),
+    ("last heard", re.compile(r"SELECT room_id FROM intents_log WHERE person_id = :p", re.I), _last_heard),
+    # The household's own wake words (a friend-house message's wording): none.
+    ("wake words", re.compile(r"SELECT phrase FROM wake_words", re.I), lambda h, p: []),
 ]
 
 
@@ -1562,7 +1599,7 @@ def action_turn(house: dict) -> Iterator[Any]:
     mpd_mod._clients.clear()
     mpd_mod._room_ports.clear()
     mpd_mod._room_ports.update({r["id"]: (6600 + 2 * i, 6601 + 2 * i)
-                                for i, r in enumerate(house.get("rooms") or [])})
+                                for i, r in enumerate(house.get("rooms") or []) if r.get("speaker", True)})
     room_music.dispatch_music = dispatch
     CURRENT["actions"] = True
     try:
@@ -1849,8 +1886,34 @@ async def run_chat_turn(
                   *STATE.get("chat_log", {}).get(thread, []),
                   {"role": "user", "content": utterance}],
     )
-    _chat_row(thread, "assistant", {"model_role": "chat"})
-    return Turn("reply", resp["message"]["content"], None, "chat", STATE.pop("hop_note", ""))
+    content = resp["message"]["content"]
+    note = STATE.pop("hop_note", "")
+    stats: dict[str, Any] = {"model_role": "chat"}
+    claims = _backstop()
+    if claims is not None and content and claims(content):
+        # chat._answer's backstop: the model said a house action was done
+        # (or will be) and none ran this turn.
+        from domovoi import typed_chat
+
+        stats.update(claim_replaced=True, claimed_text=content)
+        note = (note + "; " if note else "") + "claim replaced: " + content[:200]
+        content = typed_chat.NO_CLAIM_TEXT
+    _chat_row(thread, "assistant", stats)
+    return Turn("reply", content, None, "chat", note)
+
+
+def _backstop():
+    """typed_chat.claims_house_action with the house's names, where this
+    checkout has it (wf/tell-targets); else None."""
+    try:
+        from domovoi import typed_chat
+        from domovoi.handlers.shared import house_names
+    except ImportError:
+        return None
+    check = getattr(typed_chat, "claims_house_action", None)
+    if check is None:
+        return None
+    return lambda reply: check(reply, house_names.known_names())
 
 
 async def run_playbox_turn(utterance: str, house: dict) -> Turn:
