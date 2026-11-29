@@ -8,6 +8,10 @@ Three usage shapes:
    ("in <room>" or "to <room>" both supported).
 3. Bare "tell" alias: "tell the house dinner's ready" / "tell the kitchen
    the package arrived". Same routing rules as `announce`.
+4. A message for someone: "let Sam know dinner's ready", "tell grandma
+   that we're here", "tell the Bassetts we're late": a friend house,
+   a room, a person of the household (the room they were last heard
+   in), or a plain "I can't send messages to …" (``_from_target``).
 
 The handler resolves the target list to room_ids that match currently-
 provisioned MPD rooms (via `clients.mpd._room_ports`) and writes them
@@ -33,6 +37,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from domovoi.clients import mpd as _mpd
 from domovoi.dropin_common import room_may_reach_other_rooms
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
+# At load, not inside the pattern: the web process plans typed turns with
+# these fast paths (router.plan_route), and its import guard refuses a
+# domovoi.* module imported later (web/backend/plugin_host.py).
+from domovoi.handlers.shared import house_names
 from domovoi.house_facts import GENERIC_OBJECT
 from domovoi.models import Context, Intent, Response, is_phone_room
 
@@ -136,16 +144,21 @@ _ANNOUNCE_BARE_RE = re.compile(
 # "tell the house dinner's ready" / "tell everyone the package is here"
 # Tightly restricted to broadcast phrases — "tell me a story" / "tell me
 # about Jupiter" must fall through to QA, not get hijacked by intercom.
-# Per-room "tell the kitchen X" intentionally isn't here: users can say
-# "announce in the kitchen X" instead, which is unambiguously intercom
-# and avoids the "tell the time" / "tell the truth" overlap.
+# Per-room "tell the kitchen X" isn't here: _TELL_KNOWN (below) takes it
+# only for a room (or person, or friend house) the house knows, which
+# keeps out "tell the time" / "tell the truth".
 #
 # "Tell everyone a joke" / "a story" is a request for one, never an
 # announcement of the words "a joke".
-_NOT_A_TALE = r"(?!(?:a |an |another |some |us a |them a )?(?:joke|story|riddle|fun fact|tale)s?\b)"
+_NOT_A_TALE = (
+    r"(?!(?:a |an |another |one more |some |us a |them a )?(?:(?:funny|short|good|quick|bedtime) )?"
+    r"(?:joke|story|riddle|fun fact|tale)s?\b)"
+)
+# "(?!at home\b)": "tell everyone at home a joke" is never "everyone" and
+# the message "at home a joke".
 _TELL_RE = re.compile(
     r"^tell (?P<room>everyone|everybody|everywhere|the house|the whole house|all rooms|all the rooms)"
-    rf"(?: at home)?(?:\s*[:,]\s*|\s+){_NOT_GENERIC}{_NOT_A_TALE}(?P<message>.+)$"
+    rf"(?: at home)?(?:\s*[:,]\s*|\s+)(?!at home\b){_NOT_GENERIC}{_NOT_A_TALE}(?P<message>.+)$"
 )
 
 # Who a "let … know" or "make an announcement to …" is for: the whole
@@ -161,6 +174,19 @@ _LET_KNOW_RE = re.compile(
 )
 # "let everyone know" with nothing to say: "What should I announce?".
 _LET_KNOW_BARE_RE = re.compile(rf"^let (?P<room>{_HOUSE_TARGET}) know(?:,? please)?\Z")
+# "let them know dinner's ready", "tell them that we're leaving" (Core,
+# 2026-11-28): every room, as "let everyone know" (the router keeps no
+# earlier person or room a "them" could point back at). "let them know"
+# alone asks "What should I announce?". Never "tell them a joke", "tell
+# them about …", "tell them to …", or a question ("tell them what …").
+_THEM_MESSAGE = (
+    r"(?:that\s+)?(?!(?:about|to|what|how|why|when|where|who|which|if|whether)\b|please\Z)"
+    rf"{_NOT_GENERIC}{_NOT_A_TALE}(?P<message>\S.*)"
+)
+_LET_THEM_KNOW_RE = re.compile(
+    rf"^let them know(?:(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}|,? please)?\Z"
+)
+_TELL_THEM_RE = re.compile(rf"^tell them(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}\Z")
 # A request to make one ("can you make an announcement please", "I need to
 # make an announcement", "can I make an announcement"), with what to say
 # after it or not: "can you make an announcement please? need to tell
@@ -189,6 +215,165 @@ _MAKE_ANNOUNCEMENT_RE = re.compile(
 )
 #: The words of a request about the announcement, not the announcement.
 _ABOUT_RE = re.compile(r"^(?:about|regarding|for)\b")
+
+
+# ─── "Tell X …" and "let X know …" for one room, a person or a friend ────
+#
+# 1.5.0, the owner's rules for typed chat (it never claims what it didn't
+# do) and for chat and the mic (the same on the deterministic paths): who
+# X is decides it, never a model (:meth:`IntercomHandler._from_target`):
+#
+# 1. a friend house: Friend Houses' message, read back before it is sent
+#    (friend_houses.offer_to_friend);
+# 2. a room: announced there (typed: read back first);
+# 3. a person of the household: announced in the room they were last
+#    heard in (house_names.last_heard_room); not known, an offer to
+#    announce it to every room;
+# 4. anyone else: "I can't send messages to X", and what Domovoi can do.
+#
+# "let X know …" and "tell X that …" are a message for X whoever X is;
+# "tell X …" is one only when X is a name the house knows (_KnownTarget),
+# so "tell the time" and "tell the truth" stay what they were. Never "me",
+# "us", a pronoun or the house (the broadcast paths above), and never a
+# joke or a story ("tell Sam a joke").
+
+#: Not who a message is for: the speaker, a pronoun, nobody in particular,
+#: or the house (whose own paths come first).
+_NOT_A_NAME = (
+    r"(?!(?:me|us|you|ya|y'all|yall|him|her|them|it|this|that|yourself|myself|ourselves|"
+    r"someone|somebody|anyone|anybody|people|folks|everyone|everybody|the house|"
+    r"the whole house|every room|all rooms|all the rooms)\b)"
+)
+#: One word of a name: never a tale, a question word or an everyday "tell"
+#: object ("tell the time", "tell the truth", "tell a lie").
+_NAME_WORD = (
+    r"(?!(?:a|an|another|some|joke|jokes|story|stories|riddle|riddles|tale|tales|fact|facts|"
+    r"truth|time|difference|lie|lies|secret|secrets|news|world|what|how|why|when|where|who|"
+    r"which|if|whether|about|to|know)\b)[^\s,:;]+"
+)
+_TARGET = rf"{_NOT_A_NAME}(?P<target>{_NAME_WORD}(?: {_NAME_WORD}){{0,4}}?)"
+#: "let Sam know dinner's ready", "let the Bassetts know that we're on our
+#: way", "let the kitchen know: pizza's here", "let Sam know".
+_LET_NAME_KNOW_RE = re.compile(
+    rf"^let {_TARGET},? know(?:(?:\s*[:,]\s*|\s+)(?P<message>\S.*))?\Z"
+)
+#: "tell Sam that I'm on my way", "tell grandma: we're here".
+_TELL_THAT_RE = re.compile(rf"^tell {_TARGET}(?:,? that|\s*:)\s+(?P<message>\S.*)\Z")
+#: What a message may start with that is not said: "tell Sam that …",
+#: "tell the kitchen to keep it down" ("to": an instruction, said with the
+#: person's name in front).
+_MESSAGE_LEAD_RE = re.compile(r"^(?:[,:;]\s*)?(?:(?P<to>to)\s+|that\s+)?")
+_TALE_RE = re.compile(_NOT_A_TALE.replace("(?!", "(?=", 1))
+_PLEASE_ONLY_RE = re.compile(r"^(?:,?\s*please)\Z")
+
+
+class _KnownTarget:
+    """``^tell (?P<rest>…)``, taken only when ``rest`` starts with a friend
+    house, a room or a person the house knows (house_names.split_known,
+    as far as this process last read them) and goes on to a message that
+    is no joke or story. Quacks like the ``re.Pattern`` a FastPath holds,
+    as friend_houses._FriendLed does."""
+
+    def __init__(self, regex: str) -> None:
+        self._re = re.compile(regex)
+        self.pattern = regex
+        self.flags = self._re.flags
+        self.groupindex = self._re.groupindex
+
+    def _known(self, m: re.Match[str] | None) -> re.Match[str] | None:
+        if m is None:
+            return None
+        house_names.refresh_soon()
+        target = house_names.split_known(m.group("rest"))
+        if target is None:
+            return None
+        rest = _MESSAGE_LEAD_RE.sub("", target.rest, count=1).strip()
+        if not rest or _TALE_RE.match(rest) or re.match(rf"(?:{GENERIC_OBJECT})\Z", rest):
+            return None
+        return m
+
+    def match(self, string: str, *args) -> re.Match[str] | None:
+        return self._known(self._re.match(string, *args))
+
+    def fullmatch(self, string: str, *args) -> re.Match[str] | None:
+        return self._known(self._re.fullmatch(string, *args))
+
+    def search(self, string: str, *args) -> re.Match[str] | None:
+        return self._known(self._re.search(string, *args))
+
+    def __repr__(self) -> str:
+        return f"_KnownTarget({self.pattern!r})"
+
+
+#: "tell the kitchen dinner's ready", "tell Sam I'm home", "tell the
+#: Bassetts we're running late": a name the house knows, then a message.
+_TELL_KNOWN = _KnownTarget(rf"^tell {_NOT_A_NAME}(?P<rest>\S.*)\Z")
+
+# ─── "Tell everyone a joke" (owner, 2026-11-28) ───────────────────────────
+#
+# "tell everyone / the house / everyone at home a joke | a story | a fun
+# fact (about X)": asked first, the same by voice, typed and away ("Tell
+# everyone a joke? I'll say it in every room."), and only a yes makes one
+# (the Q&A model, as "tell me a joke" is) and says it in every room. AI off:
+# the house's answer for a joke with AI off, nothing announced. No, or no
+# answer: "Okay.". Off the announce paths (_NOT_A_TALE keeps it out of
+# _TELL_RE; _NOT_A_NAME keeps "everyone" out of the paths for a name).
+_TELL_HOUSE_TALE_RE = re.compile(
+    r"^tell (?:everyone|everybody|the house|the whole house|all rooms|all the rooms)(?: at home)? "
+    r"(?P<kind>(?:a|an|another|one more) (?:(?:funny|short|good|quick|bedtime) )?"
+    r"(?:joke|story|fun fact|tale))"
+    r"(?: (?P<about>(?:about|on) \S.*?))?(?:,? please)?\Z"
+)
+TALE_KIND = "core.intercom_tale"
+#: How long "Tell everyone a joke?" waits for its yes.
+TALE_TTL_SEC = 60.0
+#: The longest story said in every room, cut at a sentence.
+TALE_MAX_CHARS = 600
+CANT_MAKE_ONE_TEXT = "I can't make one up right now."
+OKAY_TEXT = "Okay."
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|\Z)")
+
+
+def _tale_words(kind: str, about: str | None) -> str:
+    """"a joke", "a story about dragons": what was asked for, as said."""
+    return f"{kind} {about}".strip() if about else kind
+
+
+def cap_tale(text_: str, limit: int = TALE_MAX_CHARS) -> str:
+    """``text_`` within ``limit`` characters, cut after its last whole
+    sentence that fits (at a word when no sentence ends in time)."""
+    said = " ".join((text_ or "").split())
+    if len(said) <= limit:
+        return said
+    head = said[:limit]
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
+    if ends and ends[-1] >= limit // 3:
+        return head[:ends[-1]].strip()
+    return head.rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+
+#: Said back when X is no friend house, room or person of the house.
+def cant_message(name: str, *, friend_houses: bool) -> str:
+    tail = ", or message a friend house." if friend_houses else "."
+    return f"I can't send messages to {name}. I can announce it at home{tail}"
+
+
+def _room_connected(ctx: Context, room_id: str) -> bool:
+    """Whether ``room_id``'s satellite is connected now: the room speaks
+    for itself in ``app.state.active_sessions``, the map every
+    announcement is delivered through (an offline room there gets
+    nothing). No live house to ask (a test, a tool): as before, True."""
+    sessions = getattr(getattr(getattr(ctx, "app", None), "state", None), "active_sessions", None)
+    if sessions is None:
+        return True
+    want = house_names.fold(room_id)
+    return any(house_names.fold(str(r)) == want for r in list(sessions))
+
+
+def _friend_houses_on() -> bool:
+    from domovoi.config import settings
+
+    return bool(getattr(settings, "friend_houses_enabled", False))
 #: "I am" said to the house is the speaker's "I'm".
 _I_AM_RE = re.compile(r"\b([Ii]) am\b")
 
@@ -312,7 +497,8 @@ def _announce_request(raw: str) -> tuple[str | None, str] | None:
     from domovoi.router import normalize_transcript, strip_leading_filler
 
     said = strip_leading_filler(normalize_transcript(raw or ""))
-    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE):
+    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE,
+               _LET_THEM_KNOW_RE, _TELL_THEM_RE):
         m = rx.match(said)
         if m is None:
             continue
@@ -403,7 +589,7 @@ class IntercomHandler(Handler):
     requires_network = "no"
     # "announce that" with nothing to point at: "What should I announce?",
     # and the next turn's words are the announcement.
-    confirmation_kinds = (WHAT_KIND, CONFIRM_KIND)
+    confirmation_kinds = (WHAT_KIND, CONFIRM_KIND, TALE_KIND)
     choice_kinds = (WHAT_KIND,)
 
     tool_schema = {
@@ -435,6 +621,9 @@ class IntercomHandler(Handler):
 
     def __init__(self) -> None:
         self.fast_paths = [
+            # "tell everyone a joke": asked first, made only on a yes. Ahead
+            # of every announce path, so none can take the words "a joke".
+            FastPath(_TELL_HOUSE_TALE_RE, IntercomHandler._offer_tale),
             # Try the explicit-recipient form first so its capture wins
             # when both could match (e.g. "announce in the kitchen: ...").
             FastPath(_ANNOUNCE_TO_RE, IntercomHandler._from_match),
@@ -446,6 +635,14 @@ class IntercomHandler(Handler):
             FastPath(_LET_KNOW_RE, IntercomHandler._from_request),
             FastPath(_LET_KNOW_BARE_RE, IntercomHandler._from_request),
             FastPath(_MAKE_ANNOUNCEMENT_RE, IntercomHandler._from_request),
+            FastPath(_LET_THEM_KNOW_RE, IntercomHandler._from_request),
+            FastPath(_TELL_THEM_RE, IntercomHandler._from_request),
+            # One room, a person or a friend house ("tell the kitchen …",
+            # "let Sam know …", "tell grandma that …"): _from_target. After
+            # the house's own words, so "let everyone know" stays theirs.
+            FastPath(_TELL_KNOWN, IntercomHandler._from_target),
+            FastPath(_LET_NAME_KNOW_RE, IntercomHandler._from_target),
+            FastPath(_TELL_THAT_RE, IntercomHandler._from_target),
         ]
 
     async def execute(
@@ -514,6 +711,248 @@ class IntercomHandler(Handler):
                 return await self._read_back(room_phrase, cleaned, ctx, session)
         return await self._announce(room_phrase, message, ctx, session)
 
+    async def _from_target(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession | None
+    ) -> Response:
+        """"Tell the kitchen …", "let Sam know …", "tell grandma that …":
+        a friend house, a room, a person of the household, or no one Domovoi
+        can reach (see the note above ``_KnownTarget``). Never declined: a
+        message for someone is never the model's to answer."""
+        groups = m.groupdict()
+        if "rest" in groups:
+            known = house_names.split_known(groups["rest"])
+            target = known.said if known is not None else ""
+            raw_message = known.rest if known is not None else ""
+        else:
+            target = (groups.get("target") or "").strip()
+            raw_message = groups.get("message") or ""
+        lead = _MESSAGE_LEAD_RE.match(raw_message)
+        is_to = bool(lead and lead.group("to"))
+        message: str | None = raw_message[lead.end():].strip() if lead else raw_message.strip()
+        if not message or _PLEASE_ONLY_RE.match(message) or _ABOUT_RE.match(message) \
+                or _pointer(message) is not None:
+            message = None
+        said = getattr(ctx, "said", None)
+        name = _recase(target, said)
+        cleaned = _clean_message(message, said) if message else None
+
+        # 1. A friend house: its message, read back before it is sent.
+        if _friend_houses_on() and session is not None:
+            from domovoi.handlers.friend_houses import offer_to_friend
+
+            try:
+                handed = await offer_to_friend(target, cleaned or "", ctx, session)
+            except Exception as e:  # noqa: BLE001 — then it is no friend we can reach
+                log.warning("intercom: couldn't check the friend houses: %s", type(e).__name__)
+                handed = None
+            if handed is not None:
+                return handed
+        # 2-3. A room, or a person of the household, by the names read now.
+        if session is not None:
+            try:
+                await house_names.refresh(session)
+            except Exception as e:  # noqa: BLE001 — the names it had still apply
+                log.warning("intercom: couldn't read the house's names: %s", type(e).__name__)
+        found = house_names.split_known(target)
+        if found is not None and not found.rest and found.kind == "room":
+            return await self._to_room(found.key, cleaned, ctx, session)
+        if found is not None and not found.rest and found.kind == "person":
+            pid, stored = found.key
+            # Said back, and put in front of the message, as the speaker
+            # named them ("Sam", for Sam Smith).
+            if name and name != name.lower():
+                person = name
+            elif house_names.fold(stored) == house_names.fold(name or ""):
+                person = stored
+            else:
+                person = (name or stored).title()
+            text_ = cleaned
+            if text_ is not None:
+                text_ = f"{person}, {text_[:1].lower() + text_[1:] if is_to else text_}"
+            return await self._to_person(pid, person, text_, ctx, session)
+        # 4. No one the house can reach.
+        return Response(
+            text=cant_message(name or target, friend_houses=_friend_houses_on()),
+            session_id=ctx.session_id, matched_handler=self.name,
+        )
+
+    # ─── "Tell everyone a joke" ───────────────────────────────────────
+    def _cant_make_one(self, kind: str, ctx: Context) -> Response:
+        """No joke can be made (AI off, or the model gave none): the house's
+        AI-off answer for one when it has it, else the plain line."""
+        from domovoi import ai_features
+
+        line = None
+        if ai_features.turned_off():
+            line = ai_features.off_request_line(
+                f"tell me {kind}", admin=bool(getattr(ctx, "proven_admin", False)))
+        return Response(text=line or CANT_MAKE_ONE_TEXT, session_id=ctx.session_id,
+                        matched_handler=self.name)
+
+    async def _offer_tale(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession | None
+    ) -> Response:
+        """"Tell everyone a joke": "Tell everyone a joke? I'll say it in every
+        room.", parked for a yes (voice, typed and away alike)."""
+        from domovoi import ai_features
+
+        kind = m.group("kind")
+        about = _recase(m.group("about") or "", getattr(ctx, "said", None)) or None
+        if ai_features.turned_off() or session is None or ctx.session_id is None or not ctx.answerable:
+            return self._cant_make_one(kind, ctx)
+        from domovoi.confirmations import request_confirmation
+
+        asked = f"Tell everyone {_tale_words(kind, about)}? I'll say it in every room."
+        await request_confirmation(
+            session, ctx.session_id, kind=TALE_KIND, handler=self.name, prompt=asked,
+            # "tale", not "kind": the parked payload's own "kind" is the
+            # question's (core.intercom_tale) and would overwrite it.
+            data={"tale": kind, "about": about, "expires_at": time.time() + TALE_TTL_SEC},
+        )
+        return Response(text=asked, session_id=ctx.session_id, matched_handler=self.name,
+                        expect_followup=True)
+
+    async def _make_tale(self, data: dict, ctx: Context, session: AsyncSession | None) -> Response:
+        """The yes: the joke made as "tell me a joke" is (the Q&A model),
+        capped, with every wake phrase taken out, then said in every room."""
+        from domovoi import ai_features
+        from domovoi.clients.ollama import get_ollama_client
+        from domovoi.friend_houses import messages
+
+        kind = str(data.get("tale") or "a joke")
+        about = data.get("about") if isinstance(data.get("about"), str) else None
+        if ai_features.turned_off():
+            return self._cant_make_one(kind, ctx)
+        try:
+            qa = await get_ollama_client().qa_with_uncertainty(f"tell me {_tale_words(kind, about)}")
+            made = "" if getattr(qa, "unreachable", False) else (qa.answer or "")
+        except Exception as e:  # noqa: BLE001 — then there is none to say
+            log.warning("intercom: couldn't make %s: %s", kind, type(e).__name__)
+            made = ""
+        text_ = cap_tale(made)
+        if text_:
+            try:
+                text_ = messages.speakable(text_, await messages.wake_phrases())
+            except Exception as e:  # noqa: BLE001 — never said unfiltered
+                log.warning("intercom: couldn't filter the wake phrases: %s", type(e).__name__)
+                text_ = ""
+        if not text_.strip():
+            return self._cant_make_one(kind, ctx)
+        response = self._build_response(None, text_.strip(), ctx)
+        await _remember_announcement(response, None, ctx, session)
+        return response
+
+    async def _to_room(
+        self, room_id: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """One room: announced there (typed: read back first); with nothing
+        to say, "What should I announce?" for that room."""
+        if _resolve_target_rooms(room_id) is None and _mpd._room_ports:
+            return Response(
+                text=f"The {house_names.room_name(room_id)} has no speaker connected, so I can't announce there.",
+                session_id=ctx.session_id, matched_handler=self.name,
+            )
+        if not _room_connected(ctx, room_id):
+            return await self._room_offline(room_id, message, ctx, session)
+        if message is None:
+            return await self._ask_what(room_id, ctx, session)
+        if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
+            return await self._read_back(room_id, message, ctx, session)
+        response = self._build_response(room_id, message, ctx)
+        await _remember_announcement(response, room_id, ctx, session)
+        return response
+
+    async def _offer_every_room(
+        self, lead: str, question: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """``lead`` (the room isn't connected), then ``question``, the offer
+        to tell every room instead, parked as a yes/no (yes broadcasts it,
+        no is "Okay, I won't announce anything."). With nothing to say yet:
+        "What should I announce?" for every room. Never an announcement into
+        a room no one can hear (N22)."""
+        if message is None:
+            return await self._ask_what(None, ctx, session, lead=f"{lead} I'd announce it to every room.")
+        if session is None or ctx.session_id is None or not ctx.answerable:
+            return Response(
+                text=f"{lead} To tell every room, say “announce” and the message.",
+                session_id=ctx.session_id, matched_handler=self.name,
+            )
+        return await self._read_back(None, message, ctx, session, text=f"{lead} {question}")
+
+    async def _room_offline(
+        self, room_id: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """A named room whose satellite isn't connected (N22)."""
+        return await self._offer_every_room(
+            f"The {house_names.room_name(room_id)} isn't connected right now.",
+            "Want me to announce it to every room instead?", message, ctx, session)
+
+    async def _person_offline(
+        self, person: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """A person last heard in a room whose satellite is offline now
+        (N22): which room is never said."""
+        return await self._offer_every_room(
+            f"I can't reach {person} right now.", "Want me to announce it to every room?",
+            message, ctx, session)
+
+    async def _to_person(
+        self, person_id: int, person: str, message: str | None, ctx: Context,
+        session: AsyncSession | None,
+    ) -> Response:
+        """A person of the household: announced in the room they were last
+        heard in. Not known: an offer to announce it to every room (a yes
+        broadcasts it).
+
+        Privacy (Core, 2026-11-28): where someone is is never said to
+        whoever asks, at home or from away. The room is chosen here and
+        kept in the parked question's data; every reply and read-back names
+        the person only ("Announcing to Sam.", "Announce "…" to Sam?"), and
+        the announcement isn't remembered for "announce that" (its repeat
+        would name the room)."""
+        room: str | None = None
+        if session is not None:
+            try:
+                room = await house_names.last_heard_room(session, person_id)
+            except Exception as e:  # noqa: BLE001 — then where they are isn't known
+                log.warning("intercom: couldn't read where someone was heard: %s", type(e).__name__)
+        if room is not None:
+            if not _room_connected(ctx, room):
+                # Heard there lately, but its satellite is offline now (N22).
+                return await self._person_offline(person, message, ctx, session)
+            if message is None:
+                return await self._ask_what(room, ctx, session, person=person)
+            if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
+                return await self._read_back(room, message, ctx, session, person=person)
+            return self._to_person_now(room, message, person, ctx)
+        unknown = f"I don't know which room {person} is in."
+        if message is None:
+            return await self._ask_what(
+                None, ctx, session, lead=f"{unknown} I'd announce it to every room.")
+        if session is None or ctx.session_id is None or not ctx.answerable:
+            return Response(
+                text=f"{unknown} To tell every room, say “announce” and the message.",
+                session_id=ctx.session_id, matched_handler=self.name,
+            )
+        what = f"“{message}”" if ctx.trigger == "typed" else "it"
+        return await self._read_back(
+            None, message, ctx, session,
+            text=f"{unknown} I can announce {what} to every room. Should I?",
+        )
+
+    def _to_person_now(self, room: str, message: str, person: str, ctx: Context) -> Response:
+        """Announced in ``room`` for ``person``; the reply names the person,
+        never the room (see :meth:`_to_person`). The caller has checked the
+        room is connected (:meth:`_deliver_parked`)."""
+        response = self._build_response(room, message, ctx)
+        if response.announce_to_rooms:
+            response.text = f"Announcing to {person}."
+        elif not response.text.startswith("This speaker"):
+            # The room went away since it was chosen ("I don't know which
+            # room you mean by 'office'" would name it).
+            response.text = f"I can't reach {person} right now."
+        return response
+
     async def _announce(
         self, room_phrase: str | None, message: str, ctx: Context, session: AsyncSession | None,
     ) -> Response:
@@ -533,22 +972,27 @@ class IntercomHandler(Handler):
         await _remember_announcement(response, room_phrase, ctx, session)
         return response
 
-    async def _ask_what(self, room_phrase: str | None, ctx: Context, session: AsyncSession | None) -> Response:
-        """ "What should I announce?", its reply parked as a choice."""
+    async def _ask_what(
+        self, room_phrase: str | None, ctx: Context, session: AsyncSession | None, *, lead: str = "",
+        person: str | None = None,
+    ) -> Response:
+        """ "What should I announce?", its reply parked as a choice;
+        ``lead`` said before it; ``person``: who it is for (the reply then
+        names them, never the room)."""
         asked = False
         if session is not None and ctx.session_id is not None and ctx.answerable:
             from domovoi.confirmations import request_confirmation
 
             await request_confirmation(
                 session, ctx.session_id, kind=WHAT_KIND, handler=self.name,
-                data={"room": (room_phrase or "").strip() or None,
+                data={"room": (room_phrase or "").strip() or None, "person": person,
                       "expires_at": time.time() + WHAT_TTL_SEC},
                 prompt=WHAT_TO_ANNOUNCE_TEXT,
             )
             asked = True
         return Response(
-            text=WHAT_TO_ANNOUNCE_TEXT, session_id=ctx.session_id, matched_handler=self.name,
-            expect_followup=asked,
+            text=f"{lead} {WHAT_TO_ANNOUNCE_TEXT}".strip(), session_id=ctx.session_id,
+            matched_handler=self.name, expect_followup=asked,
         )
 
     async def handle_confirmation(self, kind, data, affirmative, ctx, session) -> Response:
@@ -559,31 +1003,67 @@ class IntercomHandler(Handler):
         is nothing."""
         room = data.get("room") if isinstance(data.get("room"), str) else None
         fresh = float(data.get("expires_at") or 0) >= time.time()
+        if kind == TALE_KIND:
+            if not affirmative or not fresh:
+                return Response(text=OKAY_TEXT, session_id=ctx.session_id, matched_handler=self.name)
+            return await self._make_tale(data, ctx, session)
         if not affirmative or not fresh:
             return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
         if kind == CONFIRM_KIND:
             message = str(data.get("text") or "").strip()
             if not message:
                 return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
+            person = data.get("person") if isinstance(data.get("person"), str) else None
+            offline = await self._offline_offer(room, person, message, ctx, session)
+            if offline is not None:
+                return offline
+            if person and room:
+                return self._to_person_now(room, message, person, ctx)
             response = self._build_response(room, message, ctx)
             await _remember_announcement(response, room, ctx, session)
             return response
         return await self._ask_what(room, ctx, session)
 
-    async def _read_back(self, room: str | None, message: str, ctx: Context, session: AsyncSession) -> Response:
-        """Typed chat: "Announce "X" to every room?", parked for a yes, before
-        what was typed after "What should I announce?" is broadcast."""
+    async def _offline_offer(
+        self, room: str | None, person: str | None, message: str, ctx: Context, session: AsyncSession | None,
+    ) -> Response | None:
+        """At the yes (or the words after "What should I announce?"): a single
+        room gone offline since it was chosen gets the offer to tell every
+        room (N22), never an announcement no one hears. None: go ahead (a
+        broadcast, or a room still connected)."""
+        if room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS:
+            return None
+        targets = _resolve_target_rooms(room)
+        if not targets or len(targets) != 1 or _room_connected(ctx, targets[0]):
+            return None
+        if person:
+            return await self._person_offline(person, message, ctx, session)
+        return await self._room_offline(targets[0], message, ctx, session)
+
+    async def _read_back(
+        self, room: str | None, message: str, ctx: Context, session: AsyncSession, *,
+        text: str | None = None, person: str | None = None,
+    ) -> Response:
+        """Typed chat: "Announce "X" to every room?" (or "in the kitchen",
+        or "to Sam": a person's room is never said), parked for a yes,
+        before what was typed is broadcast. ``text``: the question asked
+        instead (an offer, :meth:`_to_person`)."""
         from domovoi.confirmations import request_confirmation
 
-        where = "to every room" if room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS \
-            else f"in the {_normalize_room_phrase(room)}"
+        if person and room:
+            where = f"to {person}"
+        elif room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS:
+            where = "to every room"
+        else:
+            where = f"in the {house_names.room_name(_normalize_room_phrase(room))}"
         await request_confirmation(
             session, ctx.session_id, kind=CONFIRM_KIND, handler=self.name,
-            data={"room": room, "text": message, "expires_at": time.time() + WHAT_TTL_SEC},
+            data={"room": room, "text": message, "person": person if room else None,
+                  "expires_at": time.time() + WHAT_TTL_SEC},
             prompt="announce read-back",
         )
         return Response(
-            text=f"Announce \u201c{message}\u201d {where}?", session_id=ctx.session_id,
+            text=text or f"Announce \u201c{message}\u201d {where}?", session_id=ctx.session_id,
             matched_handler=self.name, expect_followup=True,
         )
 
@@ -614,8 +1094,16 @@ class IntercomHandler(Handler):
         if not message:
             return None
         room = data.get("room") if isinstance(data.get("room"), str) else None
+        person = data.get("person") if isinstance(data.get("person"), str) and room else None
+        if person:
+            message = f"{person}, {message}"
+        offline = await self._offline_offer(room, person, message, ctx, session)
+        if offline is not None:
+            return offline
         if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
-            return await self._read_back(room, message, ctx, session)
+            return await self._read_back(room, message, ctx, session, person=person)
+        if person:
+            return self._to_person_now(room, message, person, ctx)
         response = self._build_response(room, message, ctx)
         await _remember_announcement(response, room, ctx, session)
         return response
@@ -670,7 +1158,7 @@ class IntercomHandler(Handler):
         if room_phrase is None or len(targets) == len(_mpd._room_ports):
             confirmation = "Broadcasting to the house."
         elif len(targets) == 1:
-            confirmation = f"Announcing in the {targets[0]}."
+            confirmation = f"Announcing in the {house_names.room_name(targets[0])}."
         else:
             confirmation = f"Announcing in {len(targets)} rooms."
 

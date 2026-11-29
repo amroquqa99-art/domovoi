@@ -420,6 +420,22 @@ def _not_shutting_down():
 
 
 @pytest.fixture(autouse=True)
+def _no_house_names():
+    """No test starts knowing another test's rooms or people by name (the
+    intercom's "tell <name> …", domovoi/handlers/shared/house_names.py),
+    and none reads them in the background: a test that wants names calls
+    ``house_names.remember`` (or the handler reads them on its turn)."""
+    from domovoi.handlers.shared import house_names
+
+    def _reset() -> None:
+        house_names._NAMES.update(rooms={}, people={}, at=float("inf"), task=None)
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _mpd_clients_rebound():
     """A test that REBINDS the MPD client cache (``mpd._clients = {...}``,
     common in the handler tests) never hands its fakes to the next test in

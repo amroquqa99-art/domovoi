@@ -1,0 +1,61 @@
+{
+  "extends": "base",
+  "note": "Names for 'tell X ...': an office, an attic with no speaker, a den whose satellite is offline; Wrenna last heard in the office, Pip in the den, Sam nowhere lately; two friend houses.",
+  "rooms": [
+    {
+      "id": "kitchen",
+      "online": true
+    },
+    {
+      "id": "garage",
+      "online": true
+    },
+    {
+      "id": "office",
+      "online": true
+    },
+    {
+      "id": "attic",
+      "online": false,
+      "speaker": false
+    },
+    {
+      "id": "den",
+      "online": false
+    }
+  ],
+  "people": [
+    {
+      "id": 1,
+      "name": "Alex"
+    },
+    {
+      "id": 2,
+      "name": "Ana"
+    },
+    {
+      "id": 5,
+      "name": "Wrenna Tellwell",
+      "last_room": "office"
+    },
+    {
+      "id": 6,
+      "name": "Sam"
+    },
+    {
+      "id": 7,
+      "name": "Pip",
+      "last_room": "den"
+    }
+  ],
+  "friends": [
+    {
+      "name": "the Bassetts",
+      "reachable": true
+    },
+    {
+      "name": "the Smiths",
+      "reachable": true
+    }
+  ]
+}
