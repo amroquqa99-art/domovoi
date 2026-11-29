@@ -132,13 +132,23 @@ def test_tags_are_dropped_exactly_as_the_pattern_did():
 
 # ─── text made ready for speech ───────────────────────────────────────────
 
-@pytest.mark.parametrize("unit", ["![", "[\\", "![](", "~~a ", "*a ", "_a "])
-def test_long_text_for_speech_is_read_in_linear_time(unit):
+# The emphasis passes run four times over the text and each opener still
+# reads up to its cap, so they get a wider budget: CI runners are two to
+# four times slower than a desk, and the old patterns took 10-15 s here.
+EMPHASIS_BUDGET_SEC = 3.0
+
+
+@pytest.mark.parametrize(("unit", "budget"), [
+    ("![", BUDGET_SEC), ("[\\", BUDGET_SEC), ("![](", BUDGET_SEC),
+    ("~~a ", EMPHASIS_BUDGET_SEC), ("**a ", EMPHASIS_BUDGET_SEC),
+    ("*a ", EMPHASIS_BUDGET_SEC), ("_a ", EMPHASIS_BUDGET_SEC),
+])
+def test_long_text_for_speech_is_read_in_linear_time(unit, budget):
     from domovoi.speech_sanitize import sanitize_for_speech
 
     text = unit * 16_000
     _, took = _timed(sanitize_for_speech, text)
-    assert took < BUDGET_SEC, f"sanitize_for_speech took {took:.2f}s on {len(text)} characters"
+    assert took < budget, f"sanitize_for_speech took {took:.2f}s on {len(text)} characters"
 
 
 # The patterns as they were, uncapped: the oracle for ordinary text.

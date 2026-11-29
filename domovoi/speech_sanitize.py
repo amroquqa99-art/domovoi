@@ -57,7 +57,7 @@ _BULLET_GLYPHS_RE = re.compile(r"[•◦▪▫●○‣⁃]")
 # longer than its cap is simply left as written.
 _LABEL_MAX = 500
 _TARGET_MAX = 2048
-_EMPH_MAX = 500
+_EMPH_MAX = 200  # runs synchronously inside TTS: kept short
 
 # Markdown image / link → keep the visible label, drop the target.
 _IMAGE_RE = re.compile(rf"!\[([^\]]{{0,{_LABEL_MAX}}})\]\([^)]{{0,{_TARGET_MAX}}}\)")

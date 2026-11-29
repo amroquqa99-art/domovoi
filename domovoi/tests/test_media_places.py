@@ -19,6 +19,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import text
 
@@ -26,6 +27,7 @@ from domovoi import ai_features, egress
 from domovoi.db.session import session_scope
 from domovoi.media_understanding import geocode as G
 from domovoi.media_understanding import photos, switches
+from domovoi.satellite_media.fetchers import PinnedFetchError
 from domovoi.tests.conftest import requires_db
 from domovoi.tests.test_media_photos import NIGHT, FakeOcr, FakeVision, _doc_matches, _drain, _jpeg, _put
 from domovoi.tests.test_media_understanding import _items, _runner, _sync, house  # noqa: F401
@@ -165,18 +167,27 @@ def test_the_fetch_checks_size_and_sha256(tmp_path, monkeypatch) -> None:
     assert "checksum" in (G.last_error() or "")
 
 
-def test_a_failed_fetch_names_the_kind_of_failure_only(tmp_path, monkeypatch) -> None:
-    """The household's status says what went wrong in kind; the error's
-    own text (a path on the server, say) stays in the log."""
+@pytest.mark.parametrize(("error", "said"), [
+    (OSError("disk full at /home/alex/.domovoi/place_names"), "couldn't save it on this server"),
+    (httpx.ConnectError("connection refused by 192.168.1.1"), "couldn't reach the download site"),
+    (PinnedFetchError("HTTP 503"), "HTTP 503"),
+])
+def test_a_failed_fetch_says_what_went_wrong_in_words(tmp_path, monkeypatch, error, said) -> None:
+    """The household's status says what went wrong in words (the fetcher's
+    own finding as it is); the error's own text stays in the log."""
     _tiny_pins(monkeypatch)
 
     def failing(url, dest, *, sha256, size):
-        raise OSError("disk full at /home/alex/.domovoi/place_names")
+        raise error
 
-    with egress.override_policy("always"), pytest.raises(G.TableUnavailable) as e:
-        G.download(tmp_path / "x", fetch=failing)
-    for said in (G.last_error() or "", str(e.value)):
-        assert "OSError" in said and "/home/alex" not in said
+    monkeypatch.setattr(G, "data_dir", lambda: tmp_path / "x")
+    with egress.override_policy("always"):
+        with pytest.raises(G.TableUnavailable) as e:
+            G.download(tmp_path / "x", fetch=failing)
+        problem = G.problem() or ""
+    for shown in (G.last_error() or "", str(e.value), problem):
+        assert said in shown, shown
+        assert "/home/alex" not in shown and "192.168.1.1" not in shown
 
 
 def test_no_fetch_when_internet_is_off(tmp_path, monkeypatch) -> None:

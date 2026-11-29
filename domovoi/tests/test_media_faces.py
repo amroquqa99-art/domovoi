@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 from sqlalchemy import text
@@ -25,6 +26,7 @@ from domovoi.media_understanding import face_models as M
 from domovoi.media_understanding import faces as F
 from domovoi.media_understanding import runner as R
 from domovoi.media_understanding import switches
+from domovoi.satellite_media.fetchers import PinnedFetchError
 from domovoi.tests.conftest import requires_db
 from domovoi.tests.test_media_understanding import (  # noqa: F401 — fixtures
     _count,
@@ -453,6 +455,29 @@ def test_the_fetch_checks_size_and_sha256(tmp_path, monkeypatch) -> None:
     assert not M.ready(bad_dir)
     assert not any(bad_dir.glob("*.onnx"))
     assert "checksum" in (M.last_error() or "")
+
+
+@pytest.mark.parametrize(("error", "said"), [
+    (OSError("disk full at /home/alex/.domovoi/face_models"), "couldn't save it on this server"),
+    (httpx.ConnectError("connection refused by 192.168.1.1"), "couldn't reach the download site"),
+    (PinnedFetchError("HTTP 503"), "HTTP 503"),
+])
+def test_a_failed_fetch_says_what_went_wrong_in_words(tmp_path, monkeypatch, error, said) -> None:
+    """/api/faces/status's fetch_error says what went wrong in words (the
+    fetcher's own finding as it is); the error's own text stays in the log."""
+    _tiny_pins(monkeypatch)
+
+    def failing(url, dest, *, sha256, size):
+        raise error
+
+    monkeypatch.setattr(M, "models_dir", lambda: tmp_path / "x")
+    with egress.override_policy("always"):
+        with pytest.raises(M.ModelsUnavailable) as e:
+            M.download(tmp_path / "x", fetch=failing)
+        problem = M.problem() or ""
+    for shown in (M.last_error() or "", str(e.value), problem):
+        assert said in shown, shown
+        assert "/home/alex" not in shown and "192.168.1.1" not in shown
 
 
 def test_no_fetch_when_internet_is_off(tmp_path, monkeypatch) -> None:
