@@ -210,9 +210,12 @@ def download(base: Path | None = None, *, fetch: Callable[..., None] | None = No
             except egress.InternetTurnedOff:
                 raise
             except Exception as e:  # noqa: BLE001 — said in the status, retried later
-                why = f"the {pin.role} list: {str(e) or type(e).__name__}"
+                # The status (read by every household device) names only the
+                # kind of failure; the error's own text, which can hold a
+                # path on this server, goes to the log.
+                why = f"the {pin.role} list: {type(e).__name__}"
                 _last_failure = (time.monotonic(), why)
-                log.warning("places: %s", why)
+                log.warning("places: %s (%s)", why, e)
                 raise TableUnavailable(why) from None
             if not on_disk(pin, base):
                 target.unlink(missing_ok=True)

@@ -165,6 +165,20 @@ def test_the_fetch_checks_size_and_sha256(tmp_path, monkeypatch) -> None:
     assert "checksum" in (G.last_error() or "")
 
 
+def test_a_failed_fetch_names_the_kind_of_failure_only(tmp_path, monkeypatch) -> None:
+    """The household's status says what went wrong in kind; the error's
+    own text (a path on the server, say) stays in the log."""
+    _tiny_pins(monkeypatch)
+
+    def failing(url, dest, *, sha256, size):
+        raise OSError("disk full at /home/alex/.domovoi/place_names")
+
+    with egress.override_policy("always"), pytest.raises(G.TableUnavailable) as e:
+        G.download(tmp_path / "x", fetch=failing)
+    for said in (G.last_error() or "", str(e.value)):
+        assert "OSError" in said and "/home/alex" not in said
+
+
 def test_no_fetch_when_internet_is_off(tmp_path, monkeypatch) -> None:
     _tiny_pins(monkeypatch)
     calls = []
