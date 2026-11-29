@@ -175,8 +175,10 @@ or in the cloud; they override your tool's defaults.
 - **Changes reach `main` only through pull requests** (owner decision
   2026-11-17). Work on your own branch; open one pull request per batch of
   related work, not one per small change, and turn on auto-merge
-  (`gh pr create` then `gh pr merge --auto --merge`). It merges itself once
-  the `ci passed` check is green; nobody needs to approve it. A small,
+  (`gh pr create` then `gh pr merge --auto --merge`). Every pull request
+  needs one approving review from a maintainer other than its author
+  (owner decision 2026-11-29); auto-merge then merges it once both that
+  review and the required `ci passed` check are in. A small,
   urgent fix may be its own pull request. A branch rule enforces this: a
   push straight to `main` is refused, with no bypass (the owner switches
   the rule off only while a release runs). docs/CONTRIBUTING.md,

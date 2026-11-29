@@ -304,10 +304,12 @@ async def _list(viewer: Viewer, request: wire.Request) -> str:
         threads = [t for t in threads if (str(t.get("updated_at") or ""), int(t["id"])) < after]
     page = threads[:request.limit]
     more = len(threads) > len(page)
-    while page and _size({"threads": page, "next": None}) > MAX_RESP:
+    # The AI-off notice, as the home route says it (chat_api.ai_off_fields).
+    off = {"ai_off": bool(out.get("ai_off")), "ai_off_notice": out.get("ai_off_notice")}
+    while page and _size({"threads": page, "next": None, **off}) > MAX_RESP:
         page = page[:-1]
         more = True
-    return line("resp", {"threads": page, "next": _cursor(page[-1]) if more and page else None}, end=True)
+    return line("resp", {"threads": page, "next": _cursor(page[-1]) if more and page else None, **off}, end=True)
 
 
 async def _history(viewer: Viewer, request: wire.Request, household: str | None) -> str:
@@ -319,10 +321,12 @@ async def _history(viewer: Viewer, request: wire.Request, household: str | None)
     messages = [m for m in out["messages"] if request.before_id is None or int(m["id"]) < request.before_id]
     page = [away_message(m) for m in messages[-request.limit:]]
     more = len(messages) > len(page)
-    body = {"thread": out["thread"], "messages": page, "more": more}
+    # The AI-off notice, as the home route says it (chat_api.ai_off_fields).
+    off = {"ai_off": bool(out.get("ai_off")), "ai_off_notice": out.get("ai_off_notice")}
+    body = {"thread": out["thread"], "messages": page, "more": more, **off}
     while page and _size(body) > MAX_RESP:
         page = page[1:]
-        body = {"thread": out["thread"], "messages": page, "more": True}
+        body = {"thread": out["thread"], "messages": page, "more": True, **off}
     return line("resp", body, end=True)
 
 

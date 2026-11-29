@@ -55,7 +55,9 @@ async def away_state(device: str | None = Query(None, max_length=64)) -> dict[st
     has had time to publish it, ``publishing`` while the onion's descriptor
     carrying ``device``'s key is probably still on its way to the Tor
     network, ``starting`` while it is coming up, null when it doesn't run
-    (:func:`domovoi.friend_houses.service.away_status`)."""
+    (:func:`domovoi.friend_houses.service.away_status`). ``seconds_left``:
+    while ``publishing``, about how many seconds of that window are left
+    (an int, never negative); null otherwise."""
     from domovoi.friend_houses import service
 
-    return {"state": service.away_status(device)}
+    return {"state": service.away_status(device), "seconds_left": service.away_seconds_left(device)}
