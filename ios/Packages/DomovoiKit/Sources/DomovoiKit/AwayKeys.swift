@@ -244,6 +244,9 @@ public final class AwayKeyStore: @unchecked Sendable {
         /// The house said this phone isn't enrolled any more (the keys are
         /// gone): the chat says so away, and Settings offers to set it up.
         var lapsed: String?
+        /// The house's last word on its onion for this phone wasn't `ready`
+        /// (B1): the chat says it is getting ready and keeps connecting.
+        var gettingReady: String?
     }
 
     func readFlags() -> Flags {
@@ -279,6 +282,25 @@ public final class AwayKeyStore: @unchecked Sendable {
     }
 
     public func lapsed(_ server: String) -> Bool { readFlags().lapsed == ServerCredentials.normalize(server) }
+
+    /// The house said its onion isn't ready for this phone yet (`state` not
+    /// `ready`), or that it is (`ready`, or a connection that worked). A nil
+    /// state says nothing and changes nothing.
+    public func noteState(_ state: String?, server: String) {
+        guard let state else { return }
+        var f = readFlags()
+        let want = AwayStatus.gettingReady(state) ? ServerCredentials.normalize(server) : nil
+        guard f.gettingReady != want else { return }
+        f.gettingReady = want
+        setFlags(f)
+    }
+
+    /// A connection to `server`'s onion worked: it is ready.
+    public func connected(_ server: String) { noteState("ready", server: server) }
+
+    public func gettingReady(_ server: String) -> Bool {
+        readFlags().gettingReady == ServerCredentials.normalize(server)
+    }
 }
 
 // MARK: - the three routes
@@ -288,12 +310,34 @@ public struct AwayStatus: Equatable, Sendable {
     /// `on`, `away_off` or `internet_off`.
     public let house: String
     public let enrolled: Bool
-    /// `ready`, `starting` or nil.
+    /// `ready`, `publishing`, `starting` (or a later one), or nil: no answer.
     public let state: String?
 
     public init(house: String, enrolled: Bool, state: String?) {
         self.house = house
         self.enrolled = enrolled
+        self.state = state
+    }
+
+    /// The house's onion isn't ready for this phone yet (B1, core-0078): any
+    /// state but `ready` — `starting`, `publishing` and any state this build
+    /// doesn't know — means "getting ready"; nil means the house didn't say.
+    public var gettingReady: Bool { AwayStatus.gettingReady(state) }
+
+    public static func gettingReady(_ state: String?) -> Bool {
+        guard let state else { return false }
+        return state != "ready"
+    }
+}
+
+/// An enrolment's answer: what to keep, and the onion's state for this phone
+/// (`ready`, `publishing`, `starting`, or nil when the house didn't say).
+public struct AwayEnrolled: Equatable, Sendable {
+    public let enrolment: AwayEnrolment
+    public let state: String?
+
+    public init(enrolment: AwayEnrolment, state: String?) {
+        self.enrolment = enrolment
         self.state = state
     }
 }
@@ -379,6 +423,12 @@ public struct AwayEnrolApi: Sendable {
     /// Make the two key pairs, enrol their public halves, and return what to
     /// keep (nothing is kept here: the caller keeps it once it has it).
     public func enroll(server: String) async throws(AwayEnrolRefusal) -> AwayEnrolment {
+        try await enrollment(server: server).enrolment
+    }
+
+    /// ``enroll(server:)`` with the answer's `state`, which the app keeps
+    /// showing ("getting ready") until the house says `ready`.
+    public func enrollment(server: String) async throws(AwayEnrolRefusal) -> AwayEnrolled {
         let tor = NoiseKeyPair.generate()
         var noise = NoiseKeyPair.generate()
         while noise.publicKey == tor.publicKey { noise = NoiseKeyPair.generate() }
@@ -405,8 +455,9 @@ public struct AwayEnrolApi: Sendable {
             throw .trouble("the house's answer made no sense")
         }
         guard proto == Int(AwayWire.proto) else { throw .trouble("the house speaks a newer away chat") }
-        return AwayEnrolment(server: server, torAuthPrivate: tor.privateKey, noisePrivate: noise.privateKey,
-                             onion: onion, port: port, houseNoisePublic: houseKey, proto: proto)
+        let enrolment = AwayEnrolment(server: server, torAuthPrivate: tor.privateKey, noisePrivate: noise.privateKey,
+                                      onion: onion, port: port, houseNoisePublic: houseKey, proto: proto)
+        return AwayEnrolled(enrolment: enrolment, state: object["state"] as? String)
     }
 
     /// A v3 onion address: 56 base32 characters and `.onion`.

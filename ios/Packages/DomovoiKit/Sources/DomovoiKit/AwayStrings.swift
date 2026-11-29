@@ -40,7 +40,9 @@ public enum AwayStrings {
     public static let deviceKeyNeeded = "This phone needs to reconnect to your house first. Try again in a moment."
     public static let houseNotSetUp = "Finish setting up your house on the dashboard first."
     public static let engineMissing = "This build can't reach your house from away yet."
-    public static let startingUp = "Your house is getting chat from away ready. It works in a few minutes."
+    /// Shared with Android (B1, core-0077): the house's onion isn't ready for
+    /// this phone yet (`starting`, `publishing` or any state but `ready`).
+    public static let gettingReady = "Your house is getting ready. This can take a minute or two."
     /// The away entry in the phone's own shell, when the house is out of reach.
     public static let openAwayChat = "Chat with your house"
     public static let stop = "stop"

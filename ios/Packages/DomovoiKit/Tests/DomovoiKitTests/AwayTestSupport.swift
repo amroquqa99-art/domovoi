@@ -176,6 +176,18 @@ final class FakeAwayTransport: AwayTransport, @unchecked Sendable {
     private var _opens = 0
     private var _stops = 0
     var phoneWriteDelay: Double = 0
+    /// How many opens fail (the onion not found yet) before one works.
+    private var _failOpens = 0
+    var failOpens: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _failOpens }
+        set { lock.lock(); _failOpens = newValue; lock.unlock() }
+    }
+    private func takeFailure() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard _failOpens > 0 else { return false }
+        _failOpens -= 1
+        return true
+    }
 
     init(house: FakeAwayHouse, available: Bool = true) {
         self.house = house
@@ -189,6 +201,7 @@ final class FakeAwayTransport: AwayTransport, @unchecked Sendable {
     func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
         guard available else { throw AwayTransportError.notAvailable }
         count(open: true)
+        if takeFailure() { throw AwayTransportError.unreachable("the house's onion wasn't found") }
         let (phone, houseEnd) = AwayPipeEnd.pair(phoneWriteDelay: phoneWriteDelay)
         await house.serve(houseEnd)
         return phone

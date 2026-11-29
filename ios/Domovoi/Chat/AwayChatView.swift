@@ -87,6 +87,7 @@ struct AwayChatView: View {
     private var phaseLine: String? {
         switch controller.phase {
         case .connecting: return AwayStrings.connecting
+        case .gettingReady: return AwayStrings.gettingReady
         case .failed(let line): return line
         case .off, .ready: return nil
         }

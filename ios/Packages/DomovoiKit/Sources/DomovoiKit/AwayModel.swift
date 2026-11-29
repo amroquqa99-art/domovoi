@@ -32,11 +32,17 @@ public final class AwayChatController {
         /// Not running.
         case off
         case connecting
+        /// The house's onion isn't ready for this phone yet (B1): said, and
+        /// the controller keeps connecting.
+        case gettingReady
         case ready
         case failed(String)
     }
 
     public static let stopDelaySec: Double = 15
+    /// How long the controller waits between connects while the house is
+    /// getting ready.
+    public static let readyRetrySec: Double = 15
 
     public private(set) var phase: Phase = .off
     /// The away link for ``ChatModel``, while a session exists.
@@ -57,6 +63,7 @@ public final class AwayChatController {
     private let clock: AwayClock
     private let stopDelay: Double
     private let directories: AwayTorDirectories?
+    private let readyRetry: Double
     private var session: AwaySession?
     private var sessionToken = 0
     private var stopping: Task<Void, Never>?
@@ -68,8 +75,10 @@ public final class AwayChatController {
         server: @MainActor @escaping () -> String,
         clock: AwayClock = .system,
         stopDelay: Double = AwayChatController.stopDelaySec,
-        directories: AwayTorDirectories? = nil
+        directories: AwayTorDirectories? = nil,
+        readyRetry: Double = AwayChatController.readyRetrySec
     ) {
+        self.readyRetry = readyRetry
         self.keys = keys
         self.transport = transport
         self.version = version
@@ -181,17 +190,47 @@ public final class AwayChatController {
                 return
             }
         }
-        phase = .connecting
+        connect(session, token: token, server: server)
+    }
+
+    /// Open the session's first connection. While the house is getting ready
+    /// (B1) a connect that fails is tried again every ``readyRetrySec``, as
+    /// long as this session is the one that is wanted.
+    private func connect(_ session: AwaySession, token: Int, server: String) {
+        let keys = keys
+        phase = keys.gettingReady(server) ? .gettingReady : .connecting
         Task { @MainActor [weak self] in
             do {
                 _ = try await session.connection()
                 guard let self, self.sessionToken == token else { return }
+                keys.connected(server)
                 self.phase = .ready
             } catch {
                 guard let self, self.sessionToken == token else { return }
+                if keys.gettingReady(server), self.retryable(error) {
+                    self.phase = .gettingReady
+                    let clock = self.clock
+                    let wait = self.readyRetry
+                    try? await clock.sleep(wait)
+                    guard self.sessionToken == token, self.wanted, self.session === session else { return }
+                    self.connect(session, token: token, server: server)
+                    return
+                }
                 if error as? AwayClosed == .silent { keys.markRecheck(server) }
                 self.phase = .failed(awayFailureLine(error))
             }
+        }
+    }
+
+    /// A connect that may work once the house's onion is published: not
+    /// found, timed out, silent. A goodbye with a reason is the house's word.
+    private func retryable(_ error: any Error) -> Bool {
+        switch error {
+        case let closed as AwayClosed:
+            if case .bye = closed { return false }
+            return closed != .closedHere && closed != .silent
+        case is AwayTransportError: return error as? AwayTransportError != .notAvailable
+        default: return false
         }
     }
 
@@ -218,7 +257,10 @@ public final class AwayChatController {
     /// A request on the link worked or failed: the header follows the last
     /// word (a reconnect that worked clears an old failure).
     public func linkAnswered() {
-        if session != nil, transport.available { phase = .ready }
+        if session != nil, transport.available {
+            keys.connected(server())
+            phase = .ready
+        }
     }
 
     private func stopNow() {
@@ -266,12 +308,14 @@ public final class AwayModel {
 
     public init(keys: AwayKeyStore, api: AwayEnrolApi, transport: any AwayTransport, version: String,
                 server: @MainActor @escaping () -> String, clock: AwayClock = .system,
-                stopDelay: Double = AwayChatController.stopDelaySec, directories: AwayTorDirectories? = nil) {
+                stopDelay: Double = AwayChatController.stopDelaySec, directories: AwayTorDirectories? = nil,
+                readyRetry: Double = AwayChatController.readyRetrySec) {
         self.keys = keys
         self.api = api
         self.server = server
         self.controller = AwayChatController(keys: keys, transport: transport, version: version, server: server,
-                                             clock: clock, stopDelay: stopDelay, directories: directories)
+                                             clock: clock, stopDelay: stopDelay, directories: directories,
+                                             readyRetry: readyRetry)
         self.engineAvailable = transport.available
     }
 
@@ -327,7 +371,8 @@ public final class AwayModel {
         line = nil
         defer { busy = false }
         do {
-            let enrolment = try await api.enroll(server: at)
+            let answer = try await api.enrollment(server: at)
+            let enrolment = answer.enrolment
             // The person moved to another house meanwhile: nothing is kept
             // (the house's copy is replaced by the next enrolment there).
             if enrolment.server != ServerCredentials.normalize(server()) { return }
@@ -335,9 +380,13 @@ public final class AwayModel {
                 line = AwayStrings.somethingWrong
                 return
             }
+            // The answer's own state (B1): the first "starting" or
+            // "publishing" window is said, here and in the chat away.
+            keys.noteState(answer.state, server: at)
+            let s = AwayStatus(house: "on", enrolled: true, state: answer.state)
+            status = s
             keysMoved()
-            line = engineAvailable ? nil : AwayStrings.engineMissing
-            status = AwayStatus(house: "on", enrolled: true, state: nil)
+            line = statusLine(s)
         } catch {
             line = error.line
             if error == .awayOff || error == .internetOff {
@@ -387,6 +436,7 @@ public final class AwayModel {
             guard ServerCredentials.normalize(server()) == ServerCredentials.normalize(at) else { return }
             status = s
             keys.clearRecheck()
+            if s.enrolled { keys.noteState(s.state, server: at) }
             if !s.enrolled && keys.enrolment(for: at) != nil {
                 keys.markLapsed(at)
                 keysMoved()
@@ -403,7 +453,9 @@ public final class AwayModel {
         case "internet_off": return AwayStrings.internetOff
         default:
             if !s.enrolled { return lapsed ? AwayStrings.notSetUpAnyMore : nil }
-            return s.state == "starting" ? AwayStrings.startingUp : (engineAvailable ? nil : AwayStrings.engineMissing)
+            // Anything but `ready` is "getting ready" (B1): `starting`,
+            // `publishing` and any state a later house adds.
+            return s.gettingReady ? AwayStrings.gettingReady : (engineAvailable ? nil : AwayStrings.engineMissing)
         }
     }
 
