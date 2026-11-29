@@ -255,7 +255,10 @@ def test_routes_take_the_tiers_chat_takes() -> None:
     send = gates("POST", "/api/chat/threads/{thread_id}/messages")
     up = gates("POST", "/api/chat/videos")
     assert admin_auth.require_device in up and admin_auth.require_device in send
-    assert "_require_ai" in calls(up) and "_require_ai" in calls(send)
+    # The upload needs AI on at the door. The send checks the switch itself,
+    # after the house's own steps (typed house commands run with AI off), and
+    # refuses a video before storing anything (test_chat_ai_off).
+    assert "_require_ai" in calls(up) and "_require_ai" not in calls(send)
     read = gates("GET", "/api/chat/threads/{thread_id}/messages")
     for path in ("/api/chat/video-jobs/{job_id}", "/api/chat/video-jobs/{job_id}/results"):
         g = gates("GET", path)
