@@ -249,6 +249,19 @@ class PlayerController(
     }
 
     /**
+     * Listening along starts (listenalong/ListenAlong.kt): the phone's own
+     * music stops here. Its player pauses (the queue stays), and a cast is
+     * let go of like [serverOutOfReach] does: the room plays on, and is sent
+     * nothing (it may be the very room the phone is joining). The media
+     * service is started, so the stream plays on in the background.
+     */
+    fun handOverForListening() {
+        serverOutOfReach()
+        if (exoPlayer.playWhenReady) exoPlayer.pause()
+        ensureService()
+    }
+
+    /**
      * Something in the queue could not be played (most often a song from
      * home, with the phone away from it): one line for a toast. The shell
      * shows it; the engine stops on that song as it always did.

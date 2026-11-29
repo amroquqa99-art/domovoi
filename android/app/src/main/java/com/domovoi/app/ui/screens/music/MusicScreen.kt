@@ -420,6 +420,7 @@ fun MusicScreen() {
                         transport = RoomTransport { action, room -> roomCtl(action, room, action) },
                         onFavorite = onFavoriteNp,
                         onOpenQueue = { queueRoom = it },
+                        listenAlong = { ListenAlongRow(it) },
                     )
                 }
             }

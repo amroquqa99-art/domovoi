@@ -98,6 +98,13 @@ import com.domovoi.app.ui.theme.Domovoi
 @Composable
 fun DockedPlayer() {
     var showSheet by remember { mutableStateOf(false) }
+    // Listening along (1.5.0): its bar takes the mini player's place; the
+    // phone's own queue waits underneath, paused.
+    val listen by LocalApp.current.listenAlong.state.collectAsState()
+    if (listen != com.domovoi.app.listenalong.ListenState.Off) {
+        ListenAlongBar(listen)
+        return
+    }
     MiniPlayer(onOpenPlayer = { showSheet = true })
     if (showSheet) {
         PlayerQueueSheet(onDismiss = { showSheet = false })
