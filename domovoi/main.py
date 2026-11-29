@@ -9776,7 +9776,8 @@ async def admin_stt_engine(body: _SttEngineBody) -> dict[str, Any]:
     try:
         write_env_values({"whisper_remote_enabled": bool(body.use_host)})
     except Exception as e:  # noqa: BLE001 - said, not raised
-        raise HTTPException(status_code=500, detail=f".env write failed: {e}") from e
+        log.error("speech recognition: couldn't save whisper_remote_enabled to .env: %s", e)
+        raise HTTPException(status_code=500, detail="Couldn't save the speech settings.") from e
     settings.whisper_remote_enabled = bool(body.use_host)
     log.info("speech recognition: the household %s the host's speech service",
              "turned on" if body.use_host else "turned off")
@@ -10024,9 +10025,16 @@ async def windows_media_open_result(body: _TrayOpenResultBody, request: Request)
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/v1/admin/hardware")
+@app.get("/v1/admin/hardware", dependencies=[Depends(require_device_read)])
 async def admin_hardware() -> dict[str, Any]:
     """Host hardware snapshot for the web Models page's fit badges.
+
+    A household read (``require_device_read``): the household token, an
+    admin Bearer or the dashboard cookie, and anyone before setup. Every
+    caller is the dashboard (Models; Home and Health for an admin), which
+    carries one of those; the speech-service reason in ``stt.engine`` names
+    the service's address and why it didn't answer, which is the
+    household's to read, not every device on the network's.
 
     GPUs come from the same ``nvidia-smi`` probe HomelabHandler uses
     (reused, not re-implemented); CPU / RAM / model-storage disk come from
