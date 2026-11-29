@@ -1,0 +1,30 @@
+# Domovoi
+
+> Domovoi is a self-hosted home system for music, movies, files, rooms and voice, with optional local AI. A central server (Linux or Windows) runs the core voice service (FastAPI: speech to text, intent routing, handlers, text to speech) and a web dashboard; satellites in each room (a Raspberry Pi, a spare PC, or a phone in the Android app's room mode) do wake word and audio; Android and iPhone apps bring the dashboard, a player and chat to a phone. It runs offline first, extends through a plugin SDK, and is MIT-licensed.
+
+## Start here
+
+- [README](README.md): what Domovoi is, installing it, and how the pieces fit together
+- [AGENTS.md](AGENTS.md): the repository's rules, layout and commands for coding agents
+- [Architecture](docs/ARCHITECTURE.md): the processes, how a voice turn flows, and where each part lives
+
+## Building on it
+
+- [Plugin development](docs/PLUGIN_DEVELOPMENT.md): the plugin manifest, the SDK, migrations and packaging; `plugins/radio/` is the worked example
+- [API reference](docs/API_REFERENCE.md): the HTTP and WebSocket surface of the core and the dashboard
+- [Contributing](docs/CONTRIBUTING.md): code standards, running the tests, CI and pull requests
+
+## Running it
+
+- [Setup runbook](docs/SETUP_RUNBOOK.md): bringing up a new system in order, from hardware to a house you can talk to
+- [Linux host](docs/LINUX_HOST.md): running the server on Linux, release channels and updates
+- [Windows host](docs/WINDOWS_HOST.md): the one-click Windows installer, which runs the Linux server in a private WSL2 distro
+- [Running without an NVIDIA GPU](docs/CPU_HOST.md): the speech and model settings for a CPU-only server
+- [Satellite hardware](docs/SATELLITE_HARDWARE.md): building a room satellite on a Raspberry Pi, with a parts list
+- [Spare-device satellites](docs/SPARE_DEVICE_SATELLITES.md): a spare Windows or Linux PC, or a phone, as a room
+
+## Optional
+
+- [Security and privacy](docs/SECURITY_PRIVACY.md): the security model, tiers and what stays in the house
+- [Troubleshooting](docs/TROUBLESHOOTING.md): common problems and fixes
+- [FAQ](docs/FAQ.md): common questions

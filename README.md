@@ -144,6 +144,7 @@ Then open the address it gives you, [claim the admin account](#2-claim-the-admin
 - [Install](#install)
 - [Status and roadmap](#status-and-roadmap)
 - [Who it's for](#who-its-for)
+- [Build on Domovoi](#build-on-domovoi)
 - [First install](#first-install)
 - [Returning users: moving or reinstalling](#returning-users-moving-or-reinstalling)
 - [How the pieces fit together](#how-the-pieces-fit-together)
@@ -298,6 +299,42 @@ Wi-Fi:
   in its Settings tab. More in the
   [FAQ](docs/FAQ.md#can-i-rename-the-assistant-or-change-the-wake-word) and
   [wake-word training](scripts/wake_word/README.md).
+
+---
+
+## Build on Domovoi
+
+Domovoi is also a base for your own voice assistant. It is MIT-licensed, it
+runs offline first (every feature declares whether it needs the network, and
+the ones that do have an offline answer), and the whole stack is in this
+repository, so you can fork it or extend it without asking anyone.
+
+- **The parts at a glance.** The core service (`domovoi/`, FastAPI, port
+  6370) turns speech into text, routes it to a handler, and speaks the
+  answer; the web dashboard (`web/`, port 6369) manages the house; satellites
+  (`satellite/`) are the rooms: a Raspberry Pi, a spare Windows or Linux PC,
+  or a phone in the Android app's room mode; and the phone apps (`android/`,
+  `ios/`) bring the dashboard, a player and chat to a phone. How they fit:
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Add skills with the plugin SDK.** A plugin adds voice commands, dashboard
+  pages and settings without touching the core. Start with
+  [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md); the radio
+  stations plugin in [plugins/radio/](plugins/radio/) is the worked example.
+  `domovoi plugin new <slug>` scaffolds one.
+- **Swap the models.** The conversational model (`OLLAMA_MODEL`) and the
+  tool-routing model (`OLLAMA_TOOL_MODEL`) are any models Ollama can run;
+  speech recognition is Whisper (`WHISPER_MODEL`, on CPU or an NVIDIA GPU);
+  speech is Piper by default (`TTS_ENGINE`). They are settings in the
+  server's `.env` (all of them, with defaults, in `domovoi/config.py`); the
+  two Ollama models are explained in
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the speech settings for
+  a server without a GPU in [docs/CPU_HOST.md](docs/CPU_HOST.md).
+- **The HTTP and WebSocket surface** is in
+  [docs/API_REFERENCE.md](docs/API_REFERENCE.md), and contribution rules and
+  how to run the tests are in [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+- **Coding agents** read [AGENTS.md](AGENTS.md): the repository's rules and
+  commands in one place, for any agent. There is also an
+  [llms.txt](llms.txt) index of the docs.
 
 ---
 
