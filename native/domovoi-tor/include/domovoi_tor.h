@@ -30,21 +30,42 @@ extern "C" {
 #define DTOR_ERR_TIMEOUT (-5)
 /* A panic inside Tor (caught). */
 #define DTOR_ERR_PANIC (-6)
+/*
+ * Not a failure: dtor_stop (or a newer dtor_start) came in while this
+ * dtor_start bootstrapped or this dtor_open connected, so it ended with no
+ * client or stream, as asked. Not something to show as an error.
+ */
+#define DTOR_ERR_STOPPED (-7)
 
 /*
+ * Any thread may call these, in any order (src/lib.rs, "Start, stop and
+ * open from several threads"): a dtor_stop during a dtor_start's bootstrap
+ * cancels it, and that dtor_start returns DTOR_ERR_STOPPED.
+ *
  * Start a Tor client and bootstrap it (blocking, up to two minutes); one
- * already running is stopped first. `state` and `cache` are kept between
- * sessions; `auth` is the 0700 folder holding `<onion56>.auth_private`
- * (`<onion56>:descriptor:x25519:<base32 private key>`, 0600).
+ * already running is stopped first, and a dtor_start still bootstrapping is
+ * cancelled (it returns DTOR_ERR_STOPPED). Returns DTOR_OK,
+ * DTOR_ERR_STOPPED, DTOR_ERR_TIMEOUT or DTOR_ERR_FAILED. `state` and
+ * `cache` are kept between sessions; `auth` is the 0700 folder holding
+ * `<onion56>.auth_private` (`<onion56>:descriptor:x25519:<base32 private
+ * key>`, 0600).
  * `trusted_prefix` may be NULL: Arti checks that nobody else can write the
  * folders, up the whole path, and stops checking at this folder if given.
  */
 int32_t dtor_start(const char *state, const char *cache, const char *auth, const char *trusted_prefix);
 
-/* Open one stream to `onion:port`: one end of a Unix socket pair, or DTOR_ERR_*. */
+/*
+ * Open one stream to `onion:port`: one end of a Unix socket pair (with
+ * SO_NOSIGPIPE: a write after the stream ended fails with EPIPE, it doesn't
+ * raise SIGPIPE), or DTOR_ERR_* (DTOR_ERR_STOPPED if dtor_stop came in while
+ * it connected).
+ */
 int32_t dtor_open(const char *onion, uint16_t port);
 
-/* Drop the client (its streams end). Harmless when none runs. */
+/*
+ * Drop the client (its streams end) and cancel a dtor_start in progress.
+ * Harmless when none runs.
+ */
 void dtor_stop(void);
 
 #ifdef __cplusplus

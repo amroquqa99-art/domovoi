@@ -976,6 +976,7 @@ dependencies = [
  "arti-client",
  "fs-mistrust",
  "jni",
+ "libc",
  "rustls",
  "tokio",
  "tor-keymgr",
