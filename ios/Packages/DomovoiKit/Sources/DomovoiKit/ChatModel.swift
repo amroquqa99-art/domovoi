@@ -62,6 +62,14 @@ public final class ChatModel {
     /// turned off on a house that has its models (``Capabilities/aiEnabled``).
     public private(set) var aiEnabled = true
 
+    /// The open thread's read said whether AI is off (`ai_off`,
+    /// core-0103), and its sentence. Nil: it didn't say.
+    private var threadAiOff: (off: Bool, notice: String?)?
+
+    /// Away chat was refused with ERR `ai_off` (the away list and history
+    /// don't carry the switch, so this is how away chat learns it).
+    var awayAiOff = false
+
     /// What is typed in the search field — which is also what makes the list a
     /// search, from the first keystroke rather than from the answer.
     ///
@@ -130,6 +138,11 @@ public final class ChatModel {
     /// picture the phone doesn't hold gets (v1: pictures aren't downloadable
     /// away).
     public private(set) var awayPictures: [Int64: Data] = [:]
+
+    /// Away sends that never reached the house, by their message's ordinal:
+    /// what "Tap to retry" sends again, with the same `client_id` (§8 item 3),
+    /// so a send the house did store isn't stored twice.
+    private var unsentAway: [Int: AwayUnsent] = [:]
 
     /// Told after each away request, with its failure (nil: it worked), so
     /// the header can follow (``AwayChatController/linkAnswered()``).
@@ -559,6 +572,7 @@ public final class ChatModel {
         newChat = false
         storedTitle = title
         storedAccess = nil
+        threadAiOff = nil
         unsharing = false
         transcript.clear()
         // Away, a reply still being written for this phone is picked up once
@@ -575,6 +589,7 @@ public final class ChatModel {
         newChat = true
         storedTitle = nil
         storedAccess = nil
+        threadAiOff = nil
         shareNew = false
         unsharing = false
         transcript.clear()
@@ -596,16 +611,16 @@ public final class ChatModel {
 
     /// Whether the composer is offered.
     ///
-    /// **Not while the house's AI is off**: the screen says so and offers no
-    /// composer, because a message box that cannot send is the thing
-    /// [[no-misleading-controls]] is about.
+    /// **Also while the house's AI is off** (1.5.0, core-0100): typed chat
+    /// still runs house commands, so the box stays and the screen says AI is
+    /// off at the top (``aiOffNotice``); only the model-only controls go
+    /// (``modelControlsOffered``). A turn that needs the model is refused by
+    /// the house with its own sentence, shown as the reply.
     ///
     /// A reply being written does **not** take the composer away — the box
     /// stays live so the next message can be typed while the last one
-    /// finishes. That is ``canSend``'s question, not this one, and the two
-    /// were conflated here: this comment used to claim the `sending` guard
-    /// (`ChatScreen.kt:736`) as well, which the expression has never carried.
-    public var composerOffered: Bool { aiEnabled && conversationOpen && openWritable }
+    /// finishes. That is ``canSend``'s question, not this one.
+    public var composerOffered: Bool { conversationOpen && openWritable }
 
     /// Whether a send would be taken **now**.
     ///
@@ -630,12 +645,41 @@ public final class ChatModel {
         transcript.showEarlier()
     }
 
-    /// What the screen says in place of the whole conversation when the house's
-    /// AI features are off (`RouteNotes.kt:10`, already ported as
-    /// ``ShellStrings/unavailableNote(label:isChat:aiEnabled:needsCapability:)``).
-    public var aiOffNote: (title: String, detail: String)? {
-        guard !aiEnabled else { return nil }
-        return ShellStrings.unavailableNote(label: ChatStrings.title, isChat: true, aiEnabled: false)
+    /// Whether the house's AI is off, by the newest word on it: the open
+    /// thread's read, the list's, the capabilities' `features.ai`, and away,
+    /// an ERR `ai_off` (core-0103).
+    public var aiOff: Bool {
+        if let threadAiOff { return threadAiOff.off }
+        if let listed = threads.data?.aiOff { return listed }
+        if onAway { return awayAiOff }
+        return !aiEnabled
+    }
+
+    /// The line at the top of every chat while the house's AI is off: the
+    /// house's own `ai_off_notice`, else the shared sentence. Nil while AI
+    /// is on. A new chat's first reply already starts with it
+    /// (`stats.ai_off_notice`) and is shown as it is.
+    public var aiOffNotice: String? {
+        guard aiOff else { return nil }
+        return threadAiOff?.notice ?? threads.data?.aiOffNotice ?? ChatStrings.aiOffNotice
+    }
+
+    /// Whether the controls that only the model can answer are drawn: a
+    /// picture, a video, the per-chat internet switch. Not while AI is off.
+    public var modelControlsOffered: Bool { !aiOff }
+
+    /// Whether Yes / No buttons go under `message` (core-0104): a reply that
+    /// asks a yes/no question (`stats.yes_no`), while it is the newest
+    /// message and nothing is being sent. They send "yes" / "no".
+    public func offersYesNo(_ message: ChatLiveMessage) -> Bool {
+        message.role == "assistant" && message.stats?.yesNo == true && !message.pending
+            && transcript.messages.last?.ordinal == message.ordinal && canSend
+    }
+
+    /// A Yes / No button: its word, as the reply.
+    @discardableResult
+    public func answerYesNo(_ yes: Bool) -> Bool {
+        send(yes ? ChatStrings.yesReply : ChatStrings.noReply)
     }
 
     /// Why a picture cannot be read here, when that is certain
@@ -670,6 +714,7 @@ public final class ChatModel {
                 // person has left when nothing at all is open.
                 guard let self, self.stillHome(epoch), self.openThread == id else { return }
                 if let thread = list.thread, thread.id == id { self.storedAccess = thread }
+                if let off = list.aiOff { self.threadAiOff = (off, list.aiOffNotice) }
                 self.transcript.load(list.messages, thisDeviceID: who)
             } catch let trouble as DomovoiError {
                 guard let self, self.stillHome(epoch), self.openThread == id else { return }
@@ -715,7 +760,8 @@ public final class ChatModel {
                 toast = AwayStrings.tooLong
                 return false
             }
-            sendAway(content, picture: picture, link: away)
+            sendAway(AwayUnsent(clientID: AwayRequest.newClientID(), content: content, picture: picture,
+                                chatID: openThread), link: away)
             return true
         }
         guard picture == nil else { return false }
@@ -737,12 +783,14 @@ public final class ChatModel {
                 // Nothing to say and nothing to settle: every caller that can
                 // overtake a send goes through `cancelStream()`, which has
                 // already put `sending` back.
+                let made = self.openThread == nil
                 guard let id = try await self.ensureThread(epoch) else { return }
                 await self.run(
                     path: ChatPath.messages(id),
                     body: ChatPath.sendBody(content: content, deviceID: who, videoToken: video),
                     verb: ChatStrings.verbSend,
-                    on: epoch
+                    on: epoch,
+                    madeThread: made ? id : nil
                 )
                 // **A video's chip hangs off the person's own row**, by its
                 // id (`message_id`), and the server never sends that row back
@@ -800,7 +848,12 @@ public final class ChatModel {
     }
 
     /// One streamed round trip: open it, apply every event, then settle.
-    private func run(path: String, body: Data?, verb: String, on epoch: Int) async {
+    ///
+    /// - Parameter madeThread: the thread this send made for itself, if it
+    ///   made one. An AI-off refusal deletes that thread at the house
+    ///   (core-0103), so the chat goes back to being a new one here rather
+    ///   than leaving a ghost.
+    private func run(path: String, body: Data?, verb: String, on epoch: Int, madeThread: Int64? = nil) async {
         let client = container.client
         do {
             let events = try await client.events(method: "POST", path: path, body: body)
@@ -810,6 +863,17 @@ public final class ChatModel {
                 // transcript of the new one.
                 guard !Task.isCancelled, stillHome(epoch) else { break }
                 react(to: transcript.apply(event))
+            }
+        } catch let trouble as DomovoiError where isAiOffRefusal(trouble) && !transcript.retrying {
+            // AI off (core-0103): the house's sentence is the reply, nothing
+            // was stored, and a chat made for this message is gone.
+            guard stillHome(epoch) else { return }
+            transcript.refusedReply(trouble.failure.flatMap { serverDetail(in: $0.body) } ?? ChatStrings.aiOffNotice)
+            threadAiOff = (true, threadAiOff?.notice)
+            if let madeThread, openThread == madeThread {
+                openThread = nil
+                newChat = true
+                storedAccess = nil
             }
         } catch let trouble as DomovoiError {
             guard stillHome(epoch) else { return }
@@ -1123,6 +1187,9 @@ public final class ChatModel {
         // A picture is keyed by the message id, which is the other house's
         // (core-0078: the wrong-key class).
         awayPictures = [:]
+        unsentAway = [:]
+        threadAiOff = nil
+        awayAiOff = false
         // The pins are **not** cleared: they are keyed by address, so the
         // other house's are simply not matched, and coming home finds them
         // where they were.
@@ -1167,6 +1234,14 @@ public struct ChatShare: Equatable, Sendable {
 
 // MARK: - away chat (1.5.0)
 
+/// An away send, kept as it went: what "Tap to retry" sends again.
+struct AwayUnsent: Sendable {
+    let clientID: String
+    let content: String
+    let picture: AwayPicture?
+    let chatID: Int64?
+}
+
 /// The away link, readable from the reads `init` builds (any thread).
 final class ChatAwayBox: Sendable {
     private let box = Mutex<(any ChatAwayLink)?>(nil)
@@ -1199,6 +1274,8 @@ extension ChatModel {
         allChats = false
         scope.showingAll = false
         unsharing = false
+        threadAiOff = nil
+        unsentAway = [:]
         refreshLists()
         if let openThread {
             transcript.clear()
@@ -1223,6 +1300,7 @@ extension ChatModel {
                 let list = try await link.messages(id)
                 guard let self, self.stillHome(epoch), self.openThread == id else { return }
                 if let thread = list.thread, thread.id == id { self.storedAccess = thread }
+                if let off = list.aiOff { self.threadAiOff = (off, list.aiOffNotice) }
                 self.transcript.load(list.messages, thisDeviceID: who)
                 self.awayAnswered?(nil)
                 if resume { self.resumeAway(id, link: link, epoch: epoch) }
@@ -1259,26 +1337,42 @@ extension ChatModel {
     /// reply streams in. When it has landed the chat is read again, so the
     /// rows are the house's own (a reply too large for one event is only
     /// whole there, §8 item 4).
-    fileprivate func sendAway(_ content: String, picture: AwayPicture?, link: any ChatAwayLink) {
+    ///
+    /// A send that never got the house's answer (the connection failed
+    /// first, or the house refused it) is marked "Not sent. Tap to retry"
+    /// under the message itself, with why (core-0098); the box isn't filled
+    /// again, the marked message is the way to send it again. An AI-off
+    /// refusal is the house's sentence as the reply (core-0103), nothing
+    /// stored.
+    fileprivate func sendAway(_ draft: AwayUnsent, link: any ChatAwayLink) {
+        let picture = draft.picture
         sending = true
-        transcript.beginSend(content: content, atISO: nowISO(), pictures: picture == nil ? 0 : 1)
+        transcript.beginSend(content: draft.content, atISO: nowISO(), pictures: picture == nil ? 0 : 1)
         let epoch = houseEpoch
-        let chatID = openThread
-        let clientID = AwayRequest.newClientID()
+        let chatID = draft.chatID
         stream = Task { @MainActor [weak self] in
             guard let self else { return }
             let start: AwaySendStart
             do {
-                start = try await link.send(chatID: chatID, clientID: clientID, text: content, picture: picture)
+                start = try await link.send(chatID: chatID, clientID: draft.clientID, text: draft.content, picture: picture)
             } catch {
                 guard self.stillHome(epoch) else { return }
                 self.awayAnswered?(error)
-                if (error as? AwayErr)?.code == "not_found" {
+                let err = error as? AwayErr
+                if err?.code == "not_found" {
                     self.endStream()
                     self.gone()
                     return
                 }
-                self.transcript.failLive(awayFailureLine(error, hadPicture: picture != nil))
+                if err?.code == "ai_off" {
+                    self.awayAiOff = true
+                    self.transcript.refusedReply(AwayStrings.line(for: err!))
+                    self.endStream()
+                    return
+                }
+                if let ordinal = self.transcript.failSend(awayFailureLine(error, hadPicture: picture != nil)) {
+                    self.unsentAway[ordinal] = draft
+                }
                 self.endStream()
                 return
             }
@@ -1297,6 +1391,18 @@ extension ChatModel {
             self.endStream()
             if ok, !Task.isCancelled, self.openThread == start.chatID { self.loadMessages(start.chatID) }
         }
+    }
+
+    /// "Not sent. Tap to retry": the same message again, with the same
+    /// `client_id` (§8 item 3), so a send the house stored before the
+    /// connection dropped is answered once and not stored twice.
+    @discardableResult
+    public func retryUnsent(_ message: ChatLiveMessage) -> Bool {
+        guard let link = awayBox.link, canSend, let draft = unsentAway[message.ordinal],
+              transcript.takeUnsent(message.ordinal) != nil else { return false }
+        unsentAway[message.ordinal] = nil
+        sendAway(draft, link: link)
+        return true
     }
 
     /// Apply a reply's events; false when the connection failed under it

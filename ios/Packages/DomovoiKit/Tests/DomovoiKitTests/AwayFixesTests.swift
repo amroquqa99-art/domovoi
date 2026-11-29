@@ -757,3 +757,130 @@ final class AwayOfferTests: XCTestCase {
         XCTAssertEqual(m.line, AwayStrings.gettingReady)
     }
 }
+
+// MARK: - core-0098: a failed send is marked under itself; retry reuses client_id
+
+@MainActor
+final class AwayFailedSendTests: XCTestCase {
+
+    private func model(_ link: AwaySendLockTests.ScriptedLink, newChat: Bool = false) -> ChatModel {
+        let store = InMemoryShellStore(serverURL: home, token: "household-abc")
+        let container = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock(),
+                                     clock: { 0 }, configuration: StubURLProtocol.session(timeout: 1))
+        let m = ChatModel(in: container, deviceID: "ios-1", pins: ChatPinBook(place: SavedStateBox()))
+        m.useAway(link)
+        if newChat { m.startNewChat() } else { m.open(thread: 5, title: "t") }
+        return m
+    }
+
+    func testTheFailureGoesUnderTheMessageWithTapToRetry() async {
+        XCTAssertEqual(AwayStrings.notSent, "Not sent. Tap to retry")
+        let link = AwaySendLockTests.ScriptedLink()
+        link.script = [{ throw AwayErr(code: "unavailable") }]
+        let m = model(link)
+        XCTAssertTrue(m.send("turn on the porch light"))
+        let ended = await awayEventually { !m.sending }
+        XCTAssertTrue(ended)
+        XCTAssertEqual(m.transcript.messages.count, 1, "no reply bubble for a message the house never got")
+        let mine = m.transcript.messages[0]
+        XCTAssertEqual(mine.content, "turn on the porch light")
+        XCTAssertEqual(mine.notSent, AwayStrings.unavailable, "why, directly under the message")
+        XCTAssertNil(m.toast, "nothing at the top of the chat")
+    }
+
+    func testTapToRetrySendsItAgainWithTheSameClientID() async {
+        let link = AwaySendLockTests.ScriptedLink()
+        link.script = [{ throw AwayClosed.lost }]
+        let m = model(link)
+        XCTAssertTrue(m.send("dim the kitchen"))
+        _ = await awayEventually { !m.sending }
+        let failed = m.transcript.messages[0]
+        XCTAssertNotNil(failed.notSent)
+        XCTAssertTrue(m.retryUnsent(failed))
+        let done = await awayEventually { !m.sending && link.sent.count == 2 }
+        XCTAssertTrue(done)
+        XCTAssertEqual(link.sent[0].0, link.sent[1].0, "the same client_id: the house answers it once")
+        XCTAssertEqual(link.sent[1].1, "dim the kitchen")
+        XCTAssertFalse(m.transcript.messages.contains { $0.notSent != nil }, "no marker left")
+        XCTAssertFalse(m.retryUnsent(failed), "sent now: nothing to retry")
+    }
+
+    func testANewChatsRetryIsStillANewChat() async {
+        let link = AwaySendLockTests.ScriptedLink()
+        link.script = [{ throw AwayTransportError.unreachable("the house's onion wasn't found") }]
+        let m = model(link, newChat: true)
+        XCTAssertTrue(m.send("hello"))
+        _ = await awayEventually { !m.sending }
+        XCTAssertTrue(m.newChat)
+        XCTAssertTrue(m.retryUnsent(m.transcript.messages[0]))
+        let done = await awayEventually { !m.sending && link.sent.count == 2 }
+        XCTAssertTrue(done)
+        XCTAssertEqual(m.openThread, 5, "the chat the house made")
+    }
+
+    func testAnUnsentMessageOutlivesAReloadOfTheChat() {
+        var t = ChatTranscript()
+        t.beginSend(content: "hello", atISO: "2026-11-29T10:00:00Z")
+        let ordinal = t.failSend("Can't reach your house.")
+        XCTAssertNotNil(ordinal)
+        t.load([ChatMessage(id: 1, role: "assistant", content: "earlier")], thisDeviceID: "ios-1")
+        XCTAssertEqual(t.messages.map(\.content), ["earlier", "hello"])
+        XCTAssertEqual(t.messages.last?.notSent, "Can't reach your house.")
+    }
+}
+
+// MARK: - core-0099, core-0103, core-0104 on the away path
+
+@MainActor
+final class AwayChatExtrasTests: XCTestCase {
+
+    func testALookupCardIsReadFromItsStats() throws {
+        let row = try DomovoiClient.decode(Data(#"""
+        {"id":3,"role":"assistant","content":"May I look this up online? I'd search Wikipedia for \"tides\".",
+         "stats":{"model_role":"lookup","lookup_card":{"id":"x","kind":"search","query":"tides","destination":"Wikipedia","state":"pending"}}}
+        """#.utf8), as: ChatMessage.self)
+        XCTAssertEqual(row.stats?.hasLookupCard, true)
+        let plain = try DomovoiClient.decode(Data(#"{"id":4,"role":"assistant","content":"hi","stats":{"lookup_card":null}}"#.utf8),
+                                             as: ChatMessage.self)
+        XCTAssertEqual(plain.stats?.hasLookupCard, false)
+        XCTAssertEqual(AwayStrings.lookupAtHome, "Looking things up online works when you're home.")
+    }
+
+    func testTheAiOffSentenceIsRecognisedInTheBodyToo() {
+        let sentence = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
+        XCTAssertTrue(isAiOffRefusal(status: 409, refusal: nil, body: #"{"detail":"\#(sentence)"}"#))
+        XCTAssertTrue(isAiOffRefusal(status: 409, refusal: nil,
+                                     body: #"{"detail":"The AI is turned off on this house, so I can only do house commands."}"#))
+        XCTAssertFalse(isAiOffRefusal(status: 409, refusal: nil, body: #"{"detail":"still answering"}"#))
+        XCTAssertEqual(ChatStrings.aiOffNotice, sentence)
+    }
+
+    func testAStreamedAiOffErrorIsTheReplyInWords() {
+        var t = ChatTranscript()
+        t.beginSend(content: "what's a tide?", atISO: "2026-11-29T10:00:00Z")
+        t.apply(ServerEvent(name: "error", data: #"{"detail":"AI is off on this house.","code":"ai_off"}"#))
+        t.finishStream(atISO: "2026-11-29T10:00:01Z")
+        XCTAssertEqual(t.messages.last?.content, "AI is off on this house.")
+        XCTAssertNil(t.messages.last?.error)
+    }
+
+    func testYesNoAwaySendsTheWord() async {
+        let link = AwaySendLockTests.ScriptedLink()
+        let store = InMemoryShellStore(serverURL: home, token: "household-abc")
+        let container = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock(),
+                                     clock: { 0 }, configuration: StubURLProtocol.session(timeout: 1))
+        let m = ChatModel(in: container, deviceID: "ios-1", pins: ChatPinBook(place: SavedStateBox()))
+        m.useAway(link)
+        m.open(thread: 5, title: "t")
+        XCTAssertTrue(m.send("announce dinner"))
+        _ = await awayEventually { !m.sending }
+        // A reply that asks.
+        var asked = ChatLiveMessage(role: "assistant", content: "Should I? Say yes or no.",
+                                    stats: ChatStats(yesNo: true))
+        asked.ordinal = m.transcript.messages.last?.ordinal ?? 0
+        XCTAssertTrue(m.offersYesNo(asked))
+        XCTAssertTrue(m.answerYesNo(false))
+        _ = await awayEventually { !m.sending }
+        XCTAssertEqual(link.sent.last?.1, "no")
+    }
+}

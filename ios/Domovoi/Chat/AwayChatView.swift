@@ -165,6 +165,7 @@ struct AwayChatView: View {
 
     private func conversation(_ chat: ChatModel) -> some View {
         VStack(spacing: 0) {
+            if let notice = chat.aiOffNotice { ChatAiOffNotice(text: notice) }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
@@ -179,6 +180,7 @@ struct AwayChatView: View {
                                     isLastRow: index == messages.count - 1,
                                     actions: ChatMoreRowActions(source: { _ in }, draft: { _, _ in }, report: { _ in })
                                 )
+                                if let why = message.notSent { notSent(why, message, chat) }
                             }
                             .frame(maxWidth: .infinity, alignment: message.role == "user" ? .trailing : .leading)
                             .id(message.ordinal)
@@ -192,6 +194,29 @@ struct AwayChatView: View {
             }
             composer(chat)
         }
+    }
+
+    /// Directly under a message that never reached the house (core-0098):
+    /// why, and "Not sent. Tap to retry", which sends it again with the same
+    /// `client_id`.
+    private func notSent(_ why: String, _ message: ChatLiveMessage, _ chat: ChatModel) -> some View {
+        Button {
+            chat.retryUnsent(message)
+        } label: {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(why)
+                    .font(.caption)
+                    .foregroundStyle(Color.errInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                Label(AwayStrings.notSent, systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!chat.canSend)
+        .accessibilityElement(children: .combine)
     }
 
     /// A picture this phone sent (it holds the bytes) or a placeholder.
@@ -240,15 +265,18 @@ struct AwayChatView: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    Button {
-                        pickingPhoto = true
-                    } label: {
-                        Image(systemName: "photo.badge.plus")
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                    // A picture is for the model: not while AI is off.
+                    if chat.modelControlsOffered {
+                        Button {
+                            pickingPhoto = true
+                        } label: {
+                            Image(systemName: "photo.badge.plus")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(AwayStrings.attachPicture)
+                        .disabled(chat.sending || preparing)
                     }
-                    .accessibilityLabel(AwayStrings.attachPicture)
-                    .disabled(chat.sending || preparing)
                     TextField(ChatStrings.composerHint, text: $typed, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(1...5)
@@ -291,8 +319,6 @@ struct AwayChatView: View {
                     }
                 }
             }
-        } else if let note = chat.aiOffNote {
-            Text(note.title).font(.footnote).padding(12)
         }
     }
 }

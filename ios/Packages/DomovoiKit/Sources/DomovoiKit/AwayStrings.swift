@@ -26,6 +26,12 @@ public enum AwayStrings {
     /// `unavailable`: the house couldn't answer this time.
     public static let unavailable = "Your house couldn't answer right now. Try again shortly."
     public static let somethingWrong = "Something went wrong."
+    /// Under a message that never reached the house (core-0098); tapping it
+    /// sends it again with the same `client_id`.
+    public static let notSent = "Not sent. Tap to retry"
+    /// Under a "May I look this up online?" card away (core-0099): its
+    /// buttons can't be answered over away chat in 1.5.0.
+    public static let lookupAtHome = "Looking things up online works when you're home."
     /// Over 32,000 code points (the home send's cap, core-0078).
     public static let tooLong = "That message is too long to send."
 

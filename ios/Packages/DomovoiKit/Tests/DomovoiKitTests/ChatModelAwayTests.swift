@@ -147,7 +147,7 @@ final class ChatModelAwayTests: XCTestCase {
         XCTAssertTrue(m.send(String(repeating: "ä", count: AwayWire.maxText)), "exactly the cap goes")
     }
 
-    func testAFailedSendSaysTheSharedLine() async {
+    func testAnAiOffRefusalIsTheReply() async {
         let m = model()
         let link = FakeLink()
         link.sendError = AwayErr(code: "ai_off", detail: "")
@@ -157,7 +157,11 @@ final class ChatModelAwayTests: XCTestCase {
         m.send("hello")
         let failed = await awayEventually { !m.sending }
         XCTAssertTrue(failed)
-        XCTAssertEqual(m.transcript.messages.last?.error, AwayStrings.aiOff)
+        // AI off (core-0103): the sentence is the reply, nothing stored, and
+        // the notice goes up.
+        XCTAssertEqual(m.transcript.messages.last?.content, AwayStrings.aiOff)
+        XCTAssertNil(m.transcript.messages.last?.error)
+        XCTAssertEqual(m.aiOffNotice, ChatStrings.aiOffNotice)
     }
 
     func testAwayOffersOnlyWhatTheFiveRequestsCanDo() async {
