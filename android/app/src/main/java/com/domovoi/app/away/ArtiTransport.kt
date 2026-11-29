@@ -16,7 +16,8 @@ import java.io.OutputStream
 /**
  * The JNI calls into native/domovoi-tor (libdomovoi_tor.so: Arti, an
  * embedded Tor onion client, MIT/Apache-2.0; built from source by its
- * build-android.sh, the libraries in android/native/domovoi-tor/jniLibs).
+ * build-android.sh; Gradle downloads them, or takes F-Droid's own build,
+ * and checks them against android/native/domovoi-tor/SHA256SUMS).
  * Results: `>= 0` ok (a file descriptor from [nativeOpen]), negative an
  * ERR_* code; [nativeLastError] says why in Arti's words.
  */
@@ -25,6 +26,10 @@ internal object ArtiTor {
     const val ERR_NOT_FOUND = -3
     const val ERR_CLIENT_AUTH = -4
     const val ERR_TIMEOUT = -5
+
+    /** DTOR_ERR_STOPPED: start or open was cancelled by a stop or a newer
+     *  start, as asked. Not a failure to tell anyone about. */
+    const val ERR_STOPPED = -7
 
     init {
         System.loadLibrary("domovoi_tor")
@@ -76,6 +81,8 @@ class ArtiTransport(context: Context) : AwayTransport {
         if (fd < 0) {
             Log.i(TAG, "onion connect failed ($fd): ${AwayText.scrub(ArtiTor.nativeLastError())}")
             when (fd) {
+                // Our own stop won the race (B3): quiet, not "can't reach".
+                ArtiTor.ERR_STOPPED -> throw kotlinx.coroutines.CancellationException("Tor was stopped")
                 ArtiTor.ERR_CLIENT_AUTH -> throw OnionRefused(0xF4)
                 ArtiTor.ERR_NOT_FOUND -> throw OnionRefused(0xF0)
                 ArtiTor.ERR_NOT_STARTED -> {
@@ -117,6 +124,7 @@ class ArtiTransport(context: Context) : AwayTransport {
             val why = AwayText.scrub(ArtiTor.nativeLastError())
             auth.deleteRecursively()
             runCatching { ArtiTor.nativeStop() }
+            if (r == ArtiTor.ERR_STOPPED) throw kotlinx.coroutines.CancellationException("Tor was stopped while starting")
             Log.w(TAG, "Tor didn't start ($r): $why")
             throw IOException("Tor didn't start")
         }
