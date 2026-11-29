@@ -1524,6 +1524,30 @@
         }
       }
     },
+    "/api/music/library/matching": {
+      "get": {
+        "tags": [
+          "music"
+        ],
+        "summary": "Library Matching",
+        "description": "What smart matching (song recognition, the library enricher) is\ndoing, for the Music page's \"Smart matching\" tab: whether it is\nswitched on (``library_enricher_enabled``) and allowed online, and\ncounts only: songs matched, disagreed, not recognized, named by hand,\nstill waiting, waiting in Needs review, and when it last answered for\na song. Open like ``/library/stats`` (no names, no person): the tab\nshows this summary to everyone and its actions to an admin only.",
+        "operationId": "library_matching_api_music_library_matching_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Library Matching Api Music Library Matching Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/music/library/{track_id}": {
       "get": {
         "tags": [

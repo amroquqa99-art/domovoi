@@ -2533,7 +2533,7 @@ const MUSIC_PAGE_TABS = [
   // No 'player' since 2026-11-12: #music/player opens the expanded player
   // over this page (player.jsx PLAYER_SHEET_ROUTE).
   { id: 'library' }, { id: 'artists' }, { id: 'genres' }, { id: 'queue' },
-  { id: 'playlists' }, { id: 'stats' }, { id: 'jobs' }, { id: 'tools' },
+  { id: 'playlists' }, { id: 'stats' }, { id: 'jobs' }, { id: 'tools' }, { id: 'matching' },
 ];
 
 const MusicPage = () => {
@@ -2626,6 +2626,11 @@ const MusicPage = () => {
   const lib = useLibraryPage();
   const { data: stats, refresh: refreshStats } =
     useApiObject('/api/music/library/stats', { eventTypes: ['library.indexer.changed'] });
+  // Smart matching (song recognition): its tab shows only while it is
+  // switched on; the summary is counts only, read by everyone.
+  const { data: matching } =
+    useApiObject('/api/music/library/matching', { eventTypes: ['library.indexer.changed'], quiet: true });
+  const matchingOn = !!(matching && matching.enabled);
   const { data: acqData, loading: acqLoading, refresh: refreshAcquisitions } =
     useApiObject('/api/acquisitions?limit=100', { eventTypes: ['acquisitions.changed'] });
   const acquisitions = acqData?.acquisitions || [];
@@ -3088,6 +3093,9 @@ const MusicPage = () => {
     // Duplicates, Needs review, Cover art, Trash (V058; library_tools.jsx):
     // they move and change files, so only a signed-in admin sees them.
     ...(adminSignedIn ? [{ id: 'tools', label: 'Tools' }] : []),
+    // Song recognition's status, and for an admin Check song names, Needs
+    // review and Undo (library_tools.jsx SmartMatchingTab).
+    ...(matchingOn ? [{ id: 'matching', label: 'Smart matching' }] : []),
   ];
 
   return (
@@ -3169,6 +3177,10 @@ const MusicPage = () => {
         {tab === 'tools'     && (adminSignedIn
           ? <LibraryToolsTab fire={fire}/>
           : <Empty glyph="sleeping" title="sign in as admin" sub="the library tools move and change files, so they need the admin sign-in"/>)}
+        {tab === 'matching'  && (matchingOn
+          ? <SmartMatchingTab summary={matching} admin={adminSignedIn} fire={fire} libraryTotal={libraryTotal}/>
+          : <Empty glyph="sleeping" title="smart matching is off"
+                   sub="song recognition is switched off in Settings → System → Advanced"/>)}
         {tab === 'jobs'      && <JobsTab jobs={acquisitions} availability={acqData} loading={acqLoading} rooms={rooms} onCancel={onCancelAcquisition} fire={fire} refresh={refreshAcquisitions}/>}
       </Card>
       </div>
