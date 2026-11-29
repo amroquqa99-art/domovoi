@@ -76,7 +76,13 @@ RETRY_AFTER_SEC = 600.0
 
 
 class ModelsUnavailable(RuntimeError):
-    """A face model isn't on disk and couldn't be fetched."""
+    """A face model isn't on disk and couldn't be fetched. ``why`` is the
+    household's words, built only from fixed phrases; the status reads it,
+    never ``str()`` of an exception."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(why)
+        self.why = why
 
 
 def models_dir() -> Path:

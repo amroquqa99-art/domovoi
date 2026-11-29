@@ -4,6 +4,29 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — Fixes from the code scan
+
+- **What changed.** GitHub's code scanning (CodeQL) flagged these; each
+  is fixed with a test, and nothing a household does changes.
+  - The text patterns that clean up speech and list names take time in
+    proportion to the text, however it's written.
+  - The download routes for room sounds, satellite code and wake-word
+    models serve only files inside their own folders, checked before a
+    file is opened.
+  - The places and face-model statuses say why a download failed in
+    fixed, plain words ("the size didn't match", "the checksum didn't
+    match", "the server answered 503"); the full error goes to the log.
+  - `GET /v1/admin/hardware` (the Models page's hardware and speech
+    status) needs a household credential once the server is set up: the
+    household token, an admin sign-in or the dashboard's cookie.
+  - A failed save of the speech-recognition setting
+    (`POST /v1/admin/stt-engine`) answers "Couldn't save the speech
+    settings." and logs the error itself.
+- **What to know.** Nothing to do; no migration. A script that reads
+  `/v1/admin/hardware` without the household token gets `401` after
+  setup. A script that matched the old status text ("HTTP 503",
+  "checksum mismatch: …") in `fetch_error` needs the new wording.
+
 ## 1.5.0 (unreleased) — Questions you can hear are questions
 
 - **What changed.** Every question the house waits on now ends on the
