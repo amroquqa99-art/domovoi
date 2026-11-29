@@ -56,8 +56,8 @@ speech recognition (Whisper, on a GPU or the CPU), language models (Ollama),
 and text-to-speech all run locally. The AI is your choice: setup asks whether
 to include AI chat and questions, and Settings → Chat & AI → Models turns them
 off or on later; with them off, voice commands for music, timers and the rest
-keep working, and so do the same commands typed in a chat. When your internet goes out, Domovoi keeps working: every skill
-declares up front whether it needs the network, and anything that can run
+keep working, and so do the same commands typed in a chat. When your
+internet goes out, Domovoi keeps working: every skill declares up front whether it needs the network, and anything that can run
 offline does. Whether it uses the internet at all is your choice:
 [Will your Domovoi have internet?](docs/INTERNET.md)
 
