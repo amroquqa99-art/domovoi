@@ -113,9 +113,10 @@ a way that would otherwise get reported as a bug.
   server's sentence as its reply. A new chat's first reply with AI off
   starts with the same sentence on its own line (stored in the reply, so
   phones and away chat show it too; once a chat). The thread list and a
-  chat's messages say `ai_off` and `ai_off_notice` for the apps' notice.
-  The phone apps' server chat still shows "chat is off" until they
-  follow.
+  chat's messages say `ai_off` and `ai_off_notice` for the apps' notice,
+  and so do away chat's `chat.list` and `chat.history`. Once updated to
+  the next app version, the phone apps show the notice and keep the
+  message box too; an older app may still say "chat is off".
 
 ## 1.5.0 (unreleased) — Recent problems on Health
 

@@ -835,9 +835,10 @@ see [Chat on the phone](#node:phone-chat).
 
 - "Pictures need the vision model": an admin can install it in [Settings
   → Chat & AI → Models](#settings/models).
-- Chat says "AI is off on this house", or the app says "chat is off": AI
-  chat and questions are off for your home, and typed house commands still
-  work on the dashboard. See [When AI is off](#node:ai-off).
+- Chat says "AI is off on this house" (an older app may still say "chat
+  is off"): AI chat and questions are off for your home, and typed house
+  commands still work, on the dashboard and in an up-to-date app. See
+  [When AI is off](#node:ai-off).
 - "I can't do that from chat yet": that command works only in a room (a
   room speaker's own settings), or the house's service wasn't answering,
   so nothing was done. Say it to a room, or try again in a moment.
@@ -1000,11 +1001,12 @@ the whole home. Off, nothing in Domovoi asks a language model.
   headlines, the Wi-Fi check, printing and scanning.
 - Hearing you, the voices, the wake word, and knowing who's speaking.
 - The calculator, for the phrasings it knows ("what's 15 percent of 80").
-- Every page of the dashboard and the app except the app's home-server
-  chats: music, files, documents, the calendar, people, settings.
-- Chat on the dashboard, for house commands typed the usual way ("set a
-  timer for 5 minutes", "announce dinner is ready"). A notice at the top of
-  every chat says so.
+- Every page of the dashboard and the app: music, files, documents, the
+  calendar, people, settings.
+- Chat on the dashboard and in an up-to-date app (at home or away), for
+  house commands typed the usual way ("set a timer for 5 minutes",
+  "announce dinner is ready"). A notice at the top of every chat says so.
+  An older app may still say "chat is off" instead.
 - Help: the **?** panel and "how do I …?" answer from this manual, with
   no model.
 - Chats on a phone that can run its own model: they don't use the
@@ -1022,8 +1024,8 @@ the whole home. Off, nothing in Domovoi asks a language model.
   AI turned off."
 - A command said an unusual way ("could you start a five minute countdown
   for me"). Say it the usual way: "set a timer for 5 minutes".
-- Questions in the dashboard's Chat (the answer says AI is off), and
-  home-server chats in the app. No pictures, screenshots, documents or
+- Questions in the dashboard's Chat and the app's home-server chats (the
+  answer says AI is off). No pictures, screenshots, documents or
   letters are read, so the paperclip isn't there. A long summary stops at
   its next part, keeping what it read.
 - The news briefing's summary (the headlines are still read), memory

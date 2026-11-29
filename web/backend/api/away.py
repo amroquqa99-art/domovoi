@@ -123,11 +123,13 @@ async def tell_core(request: Request | None) -> bool:
         return False
 
 
-async def core_state(device_id: str) -> str | None:
-    """The core's word on the away onion for this phone: ``ready``,
-    ``publishing`` (Tor has its key; the descriptor carrying it is probably
-    still on its way), ``starting``, or None (not running). ``starting``
-    when it doesn't answer."""
+async def core_state(device_id: str) -> tuple[str | None, int | None]:
+    """The core's word on the away onion for this phone, as ``(state,
+    seconds_left)``: ``ready``, ``publishing`` (Tor has its key; the
+    descriptor carrying it is probably still on its way), ``starting``, or
+    None (not running); ``starting`` when it doesn't answer.
+    ``seconds_left`` is the core's estimate of the publishing window left
+    (an int, never negative), only while ``publishing``; else None."""
     import httpx
 
     headers = await service_auth_headers()
@@ -136,11 +138,17 @@ async def core_state(device_id: str) -> str | None:
             r = await client.get(f"{domovoi_url().rstrip('/')}/v1/away/state",
                                  params={"device": device_id}, headers=headers)
         if r.status_code == 200:
-            state = r.json().get("state")
-            return state if state in STATES else None
+            said = r.json()
+            state = said.get("state")
+            if state not in STATES:
+                return None, None
+            left = said.get("seconds_left")
+            if state != "publishing" or not isinstance(left, int) or isinstance(left, bool):
+                return state, None
+            return state, max(0, left)
     except Exception as e:  # noqa: BLE001 — said as starting
         log.info("away chat: the core's state couldn't be read (%s)", type(e).__name__)
-    return "starting"
+    return "starting", None
 
 
 # ─── the phone's setup ───────────────────────────────────────────────────
@@ -174,7 +182,7 @@ async def enroll(body: EnrollBody, request: Request) -> Any:
     ``ready``, still ``starting`` (the first phone's enrolment restarts
     Tor; later ones ride a batched reload) or ``publishing`` (Tor has the
     new key, and the onion's descriptor carrying it is on its way: about a
-    minute)."""
+    minute; ``seconds_left`` then estimates how long, else null)."""
     if not lan_caller(request):
         return _refused(403, "lan_only", "away chat is set up on the home network only")
     tor_raw = away_store.tor_auth_raw(body.tor_auth_pub) if isinstance(body.tor_auth_pub, str) else None
@@ -199,13 +207,14 @@ async def enroll(body: EnrollBody, request: Request) -> Any:
     assert house_key is not None and seed is not None
     log.info("away chat: device %r enrolled", device_id)
     await tell_core(request)
-    state = await core_state(device_id)
+    state, left = await core_state(device_id)
     return {
         "onion": away_keys.onion_address(seed),
         "port": PORT,
         "house_noise_pub": away_keys.b64url(away_keys.noise_public(house_key)),
         "proto": wire.PROTO,
         "state": state if state in ("ready", "publishing") else "starting",
+        "seconds_left": left if state == "publishing" else None,
     }
 
 
@@ -233,19 +242,23 @@ async def status(request: Request) -> dict[str, Any]:
     (the onion itself never says): the house's state (``on``,
     ``away_off``, ``internet_off``), whether this phone is enrolled, and
     whether its onion is ``ready``, ``publishing`` or ``starting`` (null
-    when it isn't enrolled or the house has it off)."""
+    when it isn't enrolled or the house has it off). ``seconds_left``:
+    while ``publishing``, about how many seconds are left (an int, never
+    negative); null otherwise."""
     async with session_scope() as s:
         house = await away_store.house_state(s)
         found = await chat_access.device_for_key(s, chat_access.presented_device_key(request))
         enrolled = bool(found) and await away_store.is_enrolled(s, found[0])
     state: str | None = None
+    left: int | None = None
     if enrolled and house == "on":
         assert found is not None
-        state = await core_state(found[0])
+        state, left = await core_state(found[0])
         if state not in ("ready", "publishing"):
             await tell_core(request)  # nudge: a word that didn't arrive
             state = "starting"
-    return {"house": house, "enrolled": enrolled, "state": state}
+    return {"house": house, "enrolled": enrolled, "state": state,
+            "seconds_left": left if state == "publishing" else None}
 
 
 # ─── System → Chat from away ─────────────────────────────────────────────

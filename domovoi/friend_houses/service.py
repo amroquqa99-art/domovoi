@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -299,6 +300,20 @@ def away_status(device_id: str | None = None) -> str | None:
     if publishing is not None and time.monotonic() < publishing[0]:
         return "publishing"
     return "ready"
+
+
+def away_seconds_left(device_id: str | None) -> int | None:
+    """While :func:`away_status` says ``publishing`` for this phone: about
+    how many seconds are left of its window (an estimate: the descriptor
+    may land sooner), rounded up, never negative. None otherwise."""
+    if device_id is None or away_status(device_id) != "publishing":
+        return None
+    from domovoi.away.store import Phone
+
+    publishing = _AWAY["publishing"].get(Phone(device_id, "", b"").file_id)
+    if publishing is None:
+        return None
+    return max(0, math.ceil(publishing[0] - time.monotonic()))
 
 
 def away_reached(device_id: str, noise_hex: str) -> None:

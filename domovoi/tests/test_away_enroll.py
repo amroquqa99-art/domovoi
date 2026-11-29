@@ -49,7 +49,7 @@ def told(monkeypatch):
         return True
 
     async def state(_device):
-        return "starting"
+        return "starting", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -74,8 +74,9 @@ async def test_enrolling_answers_the_onion_and_the_house_key(away_db, told, tmp_
         base, _, _ = await claimed(c)
         p = await phone(c, base)
         out = await enroll(c, p)
-        assert set(out) == {"onion", "port", "house_noise_pub", "proto", "state"}
+        assert set(out) == {"onion", "port", "house_noise_pub", "proto", "state", "seconds_left"}
         assert out["port"] == 80 and out["proto"] == 1 and out["state"] == "starting"
+        assert out["seconds_left"] is None
         assert out["onion"].endswith(".onion") and len(out["onion"]) == 62
         assert out["onion"] == away_keys.onion_address(away_keys.onion_seed())
         house = away_keys.noise_key()
@@ -86,7 +87,7 @@ async def test_enrolling_answers_the_onion_and_the_house_key(away_db, told, tmp_
         assert fid.load() is None or fid.load().session_key != away_keys.noise_public(house)
         assert told == ["reconcile"]
         r = await c.get("/api/away/status", headers=p["headers"])
-        assert r.json() == {"house": "on", "enrolled": True, "state": "starting"}
+        assert r.json() == {"house": "on", "enrolled": True, "state": "starting", "seconds_left": None}
         listed = await _listed(tmp_path)
         assert listed == {"on": True, "phones": {public_bytes(p["noise"]).hex(): p["id"]}}
         # The same answer again for a second enrolment: one house key, one onion.
@@ -116,28 +117,29 @@ async def test_publishing_passes_through_enroll_and_status(away_db, told, monkey
     """Tor has the phone's key, its descriptor is on its way: said as is,
     and the status route doesn't nudge the core (it has applied it all)."""
     async def publishing(_device):
-        return "publishing"
+        return "publishing", 42
 
     monkeypatch.setattr(away_api, "core_state", publishing)
     async with web_client() as c:
         base, _, _ = await claimed(c)
         p = await phone(c, base)
-        assert (await enroll(c, p))["state"] == "publishing"
+        out = await enroll(c, p)
+        assert (out["state"], out["seconds_left"]) == ("publishing", 42)
         assert told == ["reconcile"]
         r = await c.get("/api/away/status", headers=p["headers"])
-        assert r.json() == {"house": "on", "enrolled": True, "state": "publishing"}
+        assert r.json() == {"house": "on", "enrolled": True, "state": "publishing", "seconds_left": 42}
         assert told == ["reconcile"]                                  # no nudge
 
 
-def _core_says(monkeypatch, said) -> None:
-    """The core's ``GET /v1/away/state`` answers ``{"state": said}``."""
+def _core_says(monkeypatch, said, **more) -> None:
+    """The core's ``GET /v1/away/state`` answers ``{"state": said, **more}``."""
     import httpx
 
     class Answer:
         status_code = 200
 
         def json(self):
-            return {"state": said}
+            return {"state": said, **more}
 
     class Client:
         def __init__(self, **_kw):
@@ -171,7 +173,7 @@ async def test_a_state_the_web_doesnt_know_is_starting(away_db, told, monkeypatc
         p = await phone(c, base)
         assert (await enroll(c, p))["state"] == "starting"
         r = await c.get("/api/away/status", headers=p["headers"])
-        assert r.json() == {"house": "on", "enrolled": True, "state": "starting"}
+        assert r.json() == {"house": "on", "enrolled": True, "state": "starting", "seconds_left": None}
         assert told == ["reconcile", "reconcile"]                     # enroll's, then the nudge
 
 
@@ -181,8 +183,43 @@ async def test_a_state_the_web_doesnt_know_is_starting(away_db, told, monkeypatc
 ])
 async def test_core_state_keeps_only_the_known_states(monkeypatch, said, heard) -> None:
     _core_says(monkeypatch, said)
-    assert await REAL_CORE_STATE("android-1") == heard
+    assert await REAL_CORE_STATE("android-1") == (heard, None)
     assert away_api.STATES == ("ready", "publishing", "starting")
+
+
+@pytest.mark.parametrize("said,left,heard", [
+    ("publishing", 37, 37), ("publishing", 0, 0),
+    ("publishing", -5, 0),                                     # never negative
+    ("publishing", None, None), ("publishing", 3.5, None), ("publishing", True, None),
+    ("publishing", "9", None),
+    ("ready", 37, None), ("starting", 37, None),               # only while publishing
+    ("uploading", 37, None),
+])
+async def test_core_state_keeps_seconds_left_only_while_publishing(monkeypatch, said, left, heard) -> None:
+    _core_says(monkeypatch, said, seconds_left=left)
+    state, got = await REAL_CORE_STATE("android-1")
+    assert got == heard and (got is None or (state == "publishing" and type(got) is int))
+
+
+async def test_an_older_core_without_seconds_left_says_null(monkeypatch) -> None:
+    _core_says(monkeypatch, "publishing")
+    assert await REAL_CORE_STATE("android-1") == ("publishing", None)
+
+
+async def test_seconds_left_is_null_outside_publishing_on_both_routes(away_db, told, monkeypatch) -> None:
+    """A stray estimate next to a state other than publishing never reaches
+    the phone."""
+    async def ready(_device):
+        return "ready", 12
+
+    monkeypatch.setattr(away_api, "core_state", ready)
+    async with web_client() as c:
+        base, _, _ = await claimed(c)
+        p = await phone(c, base)
+        out = await enroll(c, p)
+        assert (out["state"], out["seconds_left"]) == ("ready", None)
+        r = await c.get("/api/away/status", headers=p["headers"])
+        assert r.json() == {"house": "on", "enrolled": True, "state": "ready", "seconds_left": None}
 
 
 async def test_lan_only(away_db, told) -> None:
@@ -291,7 +328,7 @@ async def test_away_off_and_internet_off(away_db, told, monkeypatch) -> None:
         r = await c.post("/api/away/enroll", json=p["body"], headers=p["headers"])
         assert (r.status_code, r.json()["code"]) == (409, "away_off")
         assert (await c.get("/api/away/status", headers=p["headers"])).json() == {
-            "house": "away_off", "enrolled": False, "state": None}
+            "house": "away_off", "enrolled": False, "state": None, "seconds_left": None}
         await c.put("/api/away/setting", json={"on": True}, headers=admin)
         monkeypatch.setattr(egress, "policy", lambda: "never")
         r = await c.post("/api/away/enroll", json=p["body"], headers=p["headers"])

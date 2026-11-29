@@ -50,7 +50,7 @@ def house(away_db, monkeypatch, tmp_path):
         return True
 
     async def state(_device):
-        return "ready"
+        return "ready", None
 
     monkeypatch.setattr(away_api, "tell_core", tell)
     monkeypatch.setattr(away_api, "core_state", state)
@@ -294,6 +294,33 @@ async def test_list_pages_with_a_cursor(house) -> None:
         seen = [t["id"] for t in first["threads"] + rest["threads"]]
         assert sorted(seen) == sorted(ids) and rest["next"] is None
         assert (await _away(c, h, {"op": "chat.list", "cursor": "bm90LWpzb24"}))[-1]["b"]["code"] == "bad_request"
+
+
+async def test_a_trimmed_page_keeps_the_ai_off_notice_and_fits(house, monkeypatch) -> None:
+    """chat.list and chat.history say ``ai_off`` and ``ai_off_notice`` as
+    the home routes do, and the size trim counts them: a page cut down to
+    fit still carries both, and the whole answer stays under MAX_RESP."""
+    from domovoi import ai_features
+
+    async with web_client() as c:
+        h = await _setup(c)
+        chat_id = (await _away(c, h, _send("one " + "x" * 300)))[0]["b"]["chat_id"]
+        for word in ("two", "three"):
+            await _away(c, h, _send(word + " " + "x" * 300, chat_id=chat_id))
+        on = _final(await _away(c, h, {"op": "chat.list"}))
+        assert (on["ai_off"], on["ai_off_notice"]) == (False, None)
+        whole = _final(await _away(c, h, {"op": "chat.history", "chat_id": chat_id}))
+        assert (whole["ai_off"], whole["ai_off_notice"]) == (False, None)
+        limit = len(json.dumps(whole, separators=(",", ":"), ensure_ascii=False).encode()) - 200
+        monkeypatch.setattr(away_bridge, "MAX_RESP", limit)
+        with ai_features.override(False):
+            trimmed = _final(await _away(c, h, {"op": "chat.history", "chat_id": chat_id}))
+            listed = _final(await _away(c, h, {"op": "chat.list"}))
+    notice = chat_api.CHAT_AI_OFF_TEXT
+    assert trimmed["ai_off"] is True and trimmed["ai_off_notice"] == notice
+    assert listed["ai_off"] is True and listed["ai_off_notice"] == notice
+    assert trimmed["more"] is True and len(trimmed["messages"]) < len(whole["messages"])
+    assert len(json.dumps(trimmed, separators=(",", ":"), ensure_ascii=False).encode()) <= limit
 
 
 # ─── sends: idempotency, one at a time, stream, cancel ───────────────────
