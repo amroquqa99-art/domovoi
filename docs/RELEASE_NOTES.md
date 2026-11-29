@@ -4,6 +4,23 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — Typed house commands with AI off
+
+- **What changed.** With AI features off, a typed chat message (dashboard,
+  phone, away chat) that is a house command ("announce dinner is ready",
+  "set a timer for 5 minutes", the answer to the house's own question) is
+  done, as it is by voice. "Remember that …", house facts and "print it"
+  work too. Before, every typed message was refused.
+- **What to know.** A message only the chat model could answer (a
+  question, a joke, a lookup, help, a picture, a document) still answers
+  `409` with `X-Domovoi-Refusal: ai-off` (away chat: `ai_off`), and nothing
+  of it is kept. Its `detail` is now "The AI is turned off on this house,
+  so I can only do house commands, like timers, music and announcements."
+  instead of "AI features are turned off for this home (…)". The
+  dashboard's Chat page and the phone apps' server chat still show "chat
+  is off" in place of the message box while AI is off; this is the
+  server side for when they offer it.
+
 ## 1.5.0 (unreleased) — Recent problems on Health
 
 - **What changed.** Settings → System → Health has a **Recent problems**

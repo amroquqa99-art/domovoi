@@ -8,8 +8,9 @@
   their sizes); ``POST /api/models/ai`` saves the switch through the
   core's config path and, asked to, starts those downloads as ordinary
   pull jobs (progress on the page).
-* The chat refuses a send or a picture with 409 ai-off while it is off;
-  the threads already there stay readable.
+* The chat refuses a model send or a picture with 409 ai-off while it is
+  off (a house command is still done: test_chat_ai_off.py); the threads
+  already there stay readable.
 * The page half: the launchers drop Chat (the sidebar, the phone strip,
   Home's grid), #chat says why, and the Models card says what turning AI
   off does and what turning it on downloads — driven in the Node interact
@@ -189,7 +190,8 @@ def test_the_chat_refuses_a_send_with_ai_off(monkeypatch) -> None:
         with ai_features.override(False):
             r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "hello"})
             assert r.status_code == 409
-            assert r.json()["detail"] == ai_features.TURNED_OFF_REASON
+            # A model turn (a house command is still done: test_chat_ai_off).
+            assert r.json()["detail"] == chat_api.CHAT_AI_OFF_TEXT
             assert r.headers["X-Domovoi-Refusal"] == "ai-off"
             up = c.post("/api/chat/uploads", files={"file": ("a.png", b"x", "image/png")})
             assert up.status_code == 409

@@ -113,7 +113,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Optional
+from typing import Any, AsyncIterator, Literal, NoReturn, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Path as PathParam, Query, Request, UploadFile
@@ -178,7 +178,31 @@ def _require_ai() -> None:
         raise ai_features.http_exception("chat")
 
 
-# Sending to the model: device tier, and AI features on.
+#: The typed chat's answer, while AI is off, to a message only the chat
+#: model could answer (the 409 ai-off refusal's ``detail``). A house
+#: command (a router fast path, or the answer to the house's own question)
+#: is still done: :func:`send_message`.
+CHAT_AI_OFF_TEXT = ("The AI is turned off on this house, so I can only do house commands, "
+                    "like timers, music and announcements.")
+
+
+def refuse_ai_off() -> NoReturn:
+    """The typed chat's AI-off refusal: 409, ``X-Domovoi-Refusal: ai-off``
+    (what the apps and the away bridge's ``ai_off`` read), detail
+    :data:`CHAT_AI_OFF_TEXT`."""
+    raise ai_features.http_exception("chat", detail=CHAT_AI_OFF_TEXT)
+
+
+def is_ai_off_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` is an AI-off refusal (:func:`refuse_ai_off`, or any
+    ``ai_features.http_exception``)."""
+    return (isinstance(exc, HTTPException) and exc.status_code == 409
+            and (exc.headers or {}).get(ai_features.REFUSAL_HEADER) == ai_features.REFUSAL_VALUE)
+
+
+# Sending to the model: device tier, and AI features on. A typed message
+# (send_message) is DEVICE: it checks the switch itself, after the house's
+# own steps and its router hop.
 SEND = [Depends(require_device), Depends(_require_ai)]
 
 UPLOADS_DIR = Path.home() / ".domovoi" / "chat_uploads"
@@ -1165,7 +1189,7 @@ async def _memory_reply(
                                                       "memory": {"action": "failed"}})
 
 
-@router.post("/threads/{thread_id}/messages", dependencies=SEND)
+@router.post("/threads/{thread_id}/messages", dependencies=DEVICE)
 async def send_message(
     thread_id: int, body: SendBody, request: Request, viewer: Viewer = VIEWER,
 ) -> StreamingResponse:
@@ -1209,7 +1233,20 @@ async def send_message(
     is the house's (``stats.model_role: "action"``, not retryable). When
     the core can't be reached or refuses, the reply is a fixed line ("I
     can't do that from chat yet. …"), never the model's.
+
+    AI off (domovoi/ai_features.py; owner decision 2026-11-28): the house
+    still does what needs no model, as by voice: the memory step, house
+    facts, the owner joke, "print it", the photo search and the router hop
+    (a fast path, or the answer to the house's own question). A message
+    only the chat model could answer (the hop left it, or none was made: a
+    question, a lookup, help, a thread's documents), and any message with
+    pictures, documents, a video or a draft revision, is refused with the
+    409 ai-off refusal (:func:`refuse_ai_off`), and nothing of it is kept:
+    an attachment is refused before anything is stored; a plain message's
+    row (and the title it gave a new thread) is taken back.
     """
+    if _ai_turned_off() and (body.images or body.documents or body.videos or body.revise_draft is not None):
+        refuse_ai_off()
     images = [
         {"token": i.get("token", ""), "name": str(i.get("name", ""))[:200]}
         for i in body.images
@@ -1237,6 +1274,9 @@ async def send_message(
         # The model's attention is the reply's now: every title job stops
         # and waits for it (a refused request holds nothing up).
         stop_title_jobs()
+        # Whether this message names the thread (an AI-off refusal takes
+        # the name back with the row).
+        titles_it = getattr(thread, "title", None) is None
         user_row_id = (
             await s.execute(
                 text(
@@ -1272,7 +1312,40 @@ async def send_message(
     # Which row the user turn is, for a server caller that built the
     # request itself (away chat, web/backend/away_bridge.py).
     request.state.chat_user_message_id = int(user_row_id)
+    try:
+        return await _reply_to_send(thread_id, body, request, thread, user_row_id, images, documents,
+                                    video_jobs, device_id)
+    except HTTPException as e:
+        if is_ai_off_refusal(e):
+            # A model turn while AI is off: nothing of it is kept.
+            await _take_back(thread_id, user_row_id, titles_it)
+        raise
 
+
+async def _take_back(thread_id: int, user_row_id: int, titled: bool) -> None:
+    """Delete user row ``user_row_id`` (refused with AI off) while it has
+    no reply, and the title it gave its thread (``titled``)."""
+    async with session_scope() as s:
+        gone = (await s.execute(text(
+            "DELETE FROM chat_messages m WHERE m.id = :u AND m.thread_id = :t AND m.role = 'user' "
+            "AND NOT ({answered}) RETURNING m.id".format(answered=typed_chat.ANSWERED_SQL)
+        ), {"u": user_row_id, "t": thread_id})).first()
+        if gone is not None:
+            if titled:
+                await s.execute(text(
+                    "UPDATE chat_threads SET title = NULL WHERE id = :t AND NOT EXISTS "
+                    "(SELECT 1 FROM chat_messages WHERE thread_id = :t)"
+                ), {"t": thread_id})
+            await _notify_chat(s, "message")
+        await s.commit()
+
+
+async def _reply_to_send(
+    thread_id: int, body: SendBody, request: Request, thread: Any, user_row_id: int,
+    images: list[dict[str, Any]], documents: list[dict[str, Any]], video_jobs: list[Any],
+    device_id: str | None,
+) -> StreamingResponse:
+    """:func:`send_message`'s answer to the user turn it stored."""
     if video_jobs:
         # A video: the core watches it in the background; the reply says
         # so at once, and the core writes what it found when it's done.
@@ -1583,6 +1656,9 @@ async def _answer(
         dturn = await _drafts.plan_turn(thread_id, question, revise_draft=revise_draft, device_id=device_id)
         if dturn is not None:
             model_role = "draft"
+    if dturn is not None and dturn.immediate is None and _ai_turned_off():
+        # A draft the model would write ("print it" is the card alone).
+        refuse_ai_off()
     if dturn is None and not has_images and replace_id is None and not documents and revise_draft is None:
         # "show me photos of the dog" (chat_media.py, media slice 6): the
         # household's photos and videos, answered by the app with result
@@ -1608,7 +1684,19 @@ async def _answer(
                     heads_up=heads_up, revise_draft=revise_draft, device_id=device_id, no_router=True,
                 )
 
+            if _ai_turned_off():
+                # AI off: the house's hop runs before the reply starts, so a
+                # turn the house leaves to the chat model is refused like any
+                # other model turn (nothing kept), not answered in a stream.
+                hop = await _router_hop(thread_id, question, user_row_id, request, device_id)
+                if not await _house_has_it(kind, hop, thread_id, user_row_id):
+                    refuse_ai_off()
+                return _router_stream(kind, thread_id, question, user_row_id, request, device_id, rest, hop=hop)
             return _router_stream(kind, thread_id, question, user_row_id, request, device_id, rest)
+    if _ai_turned_off():
+        # Everything from here is the chat model's: documents, help,
+        # lookups, the model (a house command was the hop's, above).
+        refuse_ai_off()
     if not has_images and replace_id is None and dturn is None:
         previous = await _docs.previous_question(thread_id, before_id=user_row_id)
         plan = await _docs.plan_reply(thread_id, question, documents or [], previous, heads_up)
@@ -3251,23 +3339,57 @@ def _fixed_line(status: int, code: str) -> tuple[str, str]:
     return CHAT_CANT_TEXT, "core_refused"
 
 
+async def _house_has_it(kind: str, hop: tuple[str, Any], thread_id: int, user_row_id: int) -> bool:
+    """Whether a hop's outcome (:func:`_router_hop`) is the house's to say
+    (:func:`_router_stream` says it), rather than the chat model's: the
+    house replied, is still working on it, or refused a turn it knew was
+    a command ("fast", "followup"). A "maybe" the core couldn't answer is
+    the house's only when its reply landed anyway."""
+    outcome, detail = hop
+    if outcome in ("reply", "timeout"):
+        return True
+    if outcome == "deferred":
+        return False
+    status, code = detail
+    if kind != "maybe" or status == 404 or code == "message_not_found":
+        return True
+    return await _assistant_row(thread_id, after_id=user_row_id) is not None
+
+
+async def _rest_events(rest: Any) -> AsyncIterator[str]:
+    """The chat's own answer (``rest()``) as the stream's events; refused
+    with AI off (the switch turned while the hop ran), the refusal as the
+    stream's error event."""
+    try:
+        response = await rest()
+    except HTTPException as e:
+        if not is_ai_off_refusal(e):
+            raise
+        yield f"event: error\ndata: {json.dumps({'detail': e.detail, 'code': 'ai_off'})}\n\n"
+        return
+    async for chunk in response.body_iterator:
+        yield chunk
+
+
 def _router_stream(
     kind: str, thread_id: int, question: str, user_row_id: int, request: Request | None,
-    device_id: str | None, rest: Any,
+    device_id: str | None, rest: Any, *, hop: tuple[str, Any] | None = None,
 ) -> StreamingResponse:
     """The send's SSE for a message the house may take (see the section
-    above). ``rest()``: the chat's own answer, when the house leaves it."""
+    above). ``rest()``: the chat's own answer, when the house leaves it.
+    ``hop``: the hop already made (AI off: :func:`_answer`)."""
 
     async def sse() -> AsyncIterator[str]:
         if kind != "maybe":
             yield f"event: status\ndata: {json.dumps({'state': 'house_command'})}\n\n"
-        outcome, detail = await _router_hop(thread_id, question, user_row_id, request, device_id)
+        outcome, detail = hop if hop is not None else await _router_hop(
+            thread_id, question, user_row_id, request, device_id)
         if outcome == "reply":
             for event in _row_events(detail):
                 yield event
             return
         if outcome == "deferred":
-            async for chunk in (await rest()).body_iterator:
+            async for chunk in _rest_events(rest):
                 yield chunk
             return
         # The core may have written its reply before the hop failed here:
@@ -3293,7 +3415,7 @@ def _router_stream(
             return
         if kind == "maybe":
             # Never known to be a command: the chat answers it.
-            async for chunk in (await rest()).body_iterator:
+            async for chunk in _rest_events(rest):
                 yield chunk
             return
         text_, error_code = _fixed_line(status, code)

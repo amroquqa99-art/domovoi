@@ -572,21 +572,32 @@ async def _start_send(viewer: Viewer, request: wire.Request, picture_b64: str, h
             if request.admin_grant is not None:
                 admin_token = await _admin_session(device_id, request.admin_grant)
                 viewer = Viewer(device_id=device_id, admin=True)
-            chat_api._require_ai()
+            # AI off: a picture is refused before it is stored; words go to
+            # the home send, which does a house command and refuses the
+            # rest (chat.send_message), as at home.
+            if request.picture is not None and ai_features.turned_off():
+                chat_api.refuse_ai_off()
             images: list[dict[str, str]] = []
             if request.picture is not None:
                 images = await _store_picture(picture_b64, request.picture.type)
             req = build_request(device_id, household, admin_token)
             chat_id = request.chat_id
+            new_chat = chat_id is None
             if chat_id is None:
                 created = await chat_api.create_thread(chat_api.ThreadCreate(), viewer=viewer)
                 chat_id = int(created["id"])
             # The home send needs words; a picture sent with none asks what
             # the Android app asks for one (PhoneVision.DEFAULT_QUESTION).
             content = request.text if request.text.strip() or not images else PICTURE_QUESTION
-            response = await chat_api.send_message(
-                chat_id, chat_api.SendBody(content=content, images=images, device_id=device_id),
-                req, viewer=viewer)
+            try:
+                response = await chat_api.send_message(
+                    chat_id, chat_api.SendBody(content=content, images=images, device_id=device_id),
+                    req, viewer=viewer)
+            except HTTPException as e:
+                if new_chat and chat_api.is_ai_off_refusal(e):
+                    # Refused with AI off: the chat made for it goes too.
+                    await chat_api.delete_thread(chat_id, viewer=viewer)
+                raise
             # The id send_message stored the user turn under (it says so
             # in the request's state), never a look-up after the fact.
             message_id = getattr(req.state, "chat_user_message_id", None)

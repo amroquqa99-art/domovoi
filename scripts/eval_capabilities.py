@@ -1766,11 +1766,12 @@ async def run_chat_turn(
     model_url: str | None, model: str | None, away: bool = False,
 ) -> Turn:
     """The home-server chat as web/backend/api/chat.py send_message runs a
-    typed message: refused with AI off (before anything is stored); the
-    memory step (chat_memory.reply, for the device's person); the house's
-    own answer (house_facts.chat_reply); a help turn (an admin's job is
-    answered by who is asking: a proven admin is this house's asker
-    "proven_admin", a live admin sign-in); then the model."""
+    typed message: the memory step (chat_memory.reply, for the device's
+    person); the house's own answer (house_facts.chat_reply); the owner
+    joke; the router hop (a house command); then, with AI off, the
+    refusal (chat.CHAT_AI_OFF_TEXT, nothing stored); else a help turn (an
+    admin's job is answered by who is asking: a proven admin is this
+    house's asker "proven_admin", a live admin sign-in); then the model."""
     from domovoi import ai_features, house_facts
     from domovoi.clients import ollama as ollama_mod
     from domovoi.config import settings
@@ -1778,8 +1779,6 @@ async def run_chat_turn(
     from domovoi.help_desk import answer as help_answer
     from web.backend.api import chat_memory
 
-    if ai_features.turned_off():
-        return Turn("reply", ai_features.TURNED_OFF_REASON, None, "chat_refused")
     user_row = _chat_row(thread, "user")
     tid = STATE["thread_ids"][thread]
     # The fixture's phones and browsers are 1.5.0 clients: each proves
@@ -1848,6 +1847,13 @@ async def run_chat_turn(
             routed.detail = (routed.detail + "; " if routed.detail else "") + note
             return routed
         STATE["hop_note"] = note
+    if ai_features.turned_off():
+        # chat._answer: only the chat model could answer it, and AI is off.
+        from web.backend.api import chat as chat_api
+
+        STATE.pop("hop_note", None)
+        STATE["threads"][thread] = [r for r in STATE["threads"][thread] if r["id"] != user_row]
+        return Turn("reply", chat_api.CHAT_AI_OFF_TEXT, None, "chat_refused")
     system = ollama_mod.chat_system_prompt(None)
     if help_answer.looks_like_help(utterance) or admin_tasks.match(utterance) is not None:
         from web.backend.api import help as help_api
