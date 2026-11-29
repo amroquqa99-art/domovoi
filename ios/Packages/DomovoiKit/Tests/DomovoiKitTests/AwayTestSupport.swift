@@ -82,6 +82,9 @@ actor FakeAwayHouse {
     private var answer: @Sendable (PhoneMessage) -> [Reply]
     /// Close without a word after the first message (a refused phone).
     var silent = false
+    /// HOUSE_HELLO's max_picture.
+    var maxPicture: UInt32 = 1_048_576
+    func setMaxPicture(_ m: UInt32) { maxPicture = m }
     private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
     init(answer: @Sendable @escaping (PhoneMessage) -> [Reply] = { _ in [] }) {
@@ -131,7 +134,8 @@ actor FakeAwayHouse {
         guard let payload = try? hs.readMessage(first) else { await stream.close(); return }
         hello = payload
         phoneStatic = hs.remoteStatic
-        let second = try! hs.writeMessage(Data([0, 1, 0, 0x10, 0, 0]))
+        let m = maxPicture
+        let second = try! hs.writeMessage(Data([0, 1, UInt8(m >> 24), UInt8((m >> 16) & 0xFF), UInt8((m >> 8) & 0xFF), UInt8(m & 0xFF)]))
         try? await stream.write(try! AwayWire.frame(second))
         transport = try! hs.transport()
         while let f = await frame() {

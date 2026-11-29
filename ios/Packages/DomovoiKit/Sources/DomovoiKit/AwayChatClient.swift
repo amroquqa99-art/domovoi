@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // ===========================================================================
 // Away chat's five requests, typed for the chat screen (1.5.0, §4), over a
@@ -55,6 +56,9 @@ public actor AwaySession {
     private var current: AwayConnection?
     private var opening: Task<AwayConnection, Error>?
     private var stopped = false
+    /// The house asked for a pause (`retry_after`, §5): nothing is sent to it
+    /// before this (the clock's time).
+    private var notBefore: Double = 0
 
     public init(
         enrolment: AwayEnrolment,
@@ -100,6 +104,18 @@ public actor AwaySession {
         return connection
     }
 
+    /// The house said `retry_after` seconds (core-0078 follow-up): honour it.
+    public func holdOff(_ seconds: Int) {
+        guard seconds > 0 else { return }
+        notBefore = max(notBefore, clock.now() + Double(seconds))
+    }
+
+    /// Refused here, as the house would, while its `retry_after` runs.
+    public func checkHoldOff() throws {
+        let left = notBefore - clock.now()
+        if left > 0 { throw AwayErr(code: "rate", detail: "", retryAfter: Int(left.rounded(.up))) }
+    }
+
     /// Close the connection and stop the engine. The session opens nothing
     /// after this.
     public func stop() async {
@@ -125,17 +141,37 @@ public final class AwayChatClient: ChatAwayLink {
 
     // MARK: answers
 
-    private func answers(_ request: AwayRequest, picture: Data? = nil) async throws -> AsyncThrowingStream<AwayAnswer, Error> {
+    private func answers(_ request: AwayRequest, picture: AwayPicture? = nil) async throws -> AsyncThrowingStream<AwayAnswer, Error> {
+        try await session.checkHoldOff()
         let connection = try await session.connection()
-        return try await connection.request(request, picture: picture)
+        if let picture, let max = await connection.hello?.maxPicture, picture.jpeg.count > Int(max) {
+            // HOUSE_HELLO's max_picture: a picture the house would refuse
+            // isn't sent at all.
+            throw AwayErr(code: "too_large", detail: "")
+        }
+        return try await connection.request(request, picture: picture?.jpeg)
+    }
+
+    /// Note what the house refused (its code, logged; never the text), and
+    /// its `retry_after`.
+    private func noting<T>(_ work: () async throws -> T) async throws -> T {
+        do {
+            return try await work()
+        } catch let err as AwayErr {
+            AwayLog.refused(err.code)
+            if let wait = err.retryAfter { await session.holdOff(wait) }
+            throw err
+        }
     }
 
     /// A request that ends with its `RESP`.
     private func resp(_ request: AwayRequest) async throws -> [String: Any] {
-        for try await answer in try await answers(request) {
-            if case .resp(let body) = answer { return try AwayWire.houseObject(body) }
+        try await noting {
+            for try await answer in try await answers(request) {
+                if case .resp(let body) = answer { return try AwayWire.houseObject(body) }
+            }
+            throw AwayClosed.lost
         }
-        throw AwayClosed.lost
     }
 
     private static func data(_ object: Any) throws -> Data {
@@ -176,9 +212,10 @@ public final class AwayChatClient: ChatAwayLink {
 
     public func send(chatID: Int64?, clientID: String, text: String, picture: AwayPicture?) async throws -> AwaySendStart {
         let declared = picture.map { AwayPictureDeclaration(type: "jpeg", size: $0.jpeg.count, sha256: $0.sha256) }
-        let stream = try await answers(.send(chatID: chatID, clientID: clientID, text: text, picture: declared, adminGrant: nil),
-                                       picture: picture?.jpeg)
-        let (body, events) = try await Self.split(stream)
+        let (body, events) = try await noting {
+            try await Self.split(try await answers(
+                .send(chatID: chatID, clientID: clientID, text: text, picture: declared, adminGrant: nil), picture: picture))
+        }
         let resp = try AwayWire.houseObject(body)
         guard let chat = (resp["chat_id"] as? NSNumber)?.int64Value,
               let message = (resp["message_id"] as? NSNumber)?.int64Value else {
@@ -188,7 +225,7 @@ public final class AwayChatClient: ChatAwayLink {
     }
 
     public func resume(_ chatID: Int64) async throws -> AsyncThrowingStream<ServerEvent, Error>? {
-        let (body, events) = try await Self.split(try await answers(.stream(chatID: chatID)))
+        let (body, events) = try await noting { try await Self.split(try await answers(.stream(chatID: chatID))) }
         guard try AwayWire.houseObject(body)["streaming"] as? Bool == true else { return nil }
         return events
     }
@@ -253,12 +290,29 @@ public final class AwayChatClient: ChatAwayLink {
     }
 }
 
+/// What away chat logs: the house's refusal codes and nothing else (never a
+/// message's text, a name or the onion).
+enum AwayLog {
+    private static let logger = Logger(subsystem: "org.codersfarm.domovoi", category: "away")
+    private static let known: Set<String> = [
+        "busy", "rate", "unavailable", "internal", "ai_off", "not_found", "forbidden", "bad_request",
+        "too_large", "unsupported_picture",
+    ]
+
+    static func refused(_ code: String) {
+        let said = known.contains(code) ? code : "other"
+        logger.notice("away chat: the house answered ERR \(said, privacy: .public)")
+    }
+}
+
 /// The line the chat shows for anything away chat threw.
 public func awayFailureLine(_ error: any Error, hadPicture: Bool = false) -> String {
     switch error {
     case let err as AwayErr: return AwayStrings.line(for: err, hadPicture: hadPicture)
     case let closed as AwayClosed: return AwayStrings.line(for: closed)
-    case is AwayWireError: return hadPicture ? AwayStrings.pictureFailed : AwayStrings.somethingWrong
+    case let wire as AwayWireError:
+        if wire.reason == AwayRequest.tooLongReason { return AwayStrings.tooLong }
+        return hadPicture ? AwayStrings.pictureFailed : AwayStrings.somethingWrong
     case is DecodingError, is DomovoiError: return AwayStrings.somethingWrong
     default: return AwayStrings.unreachable
     }

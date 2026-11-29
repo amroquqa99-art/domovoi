@@ -179,12 +179,23 @@ public final class AwayKeyStore: @unchecked Sendable {
     }
 
     /// The enrolment, whichever server it is for.
+    ///
+    /// Only an answer is cached: the item, or "there is none". A Keychain
+    /// that can't be read right now (a locked phone,
+    /// `errSecInteractionNotAllowed`, core-0078 should-fix 2) is nil for
+    /// this read and asked again on the next one, never kept as "not
+    /// enrolled".
     public var enrolment: AwayEnrolment? {
         lock.lock()
         defer { lock.unlock() }
         if let cached { return cached }
-        let read = (try? items.get(account: Self.account)).flatMap { $0 }
-            .flatMap { try? JSONDecoder().decode(AwayEnrolment.self, from: $0) }
+        let data: Data?
+        do {
+            data = try items.get(account: Self.account)
+        } catch {
+            return nil
+        }
+        let read = data.flatMap { try? JSONDecoder().decode(AwayEnrolment.self, from: $0) }
         cached = .some(read)
         return read
     }

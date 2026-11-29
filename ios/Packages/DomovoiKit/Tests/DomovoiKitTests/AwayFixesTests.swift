@@ -284,3 +284,131 @@ final class AwayControllerOrderTests: XCTestCase {
         c.activeChanged(false)
     }
 }
+
+// MARK: - core-0078 should-fix (iOS)
+
+/// A Keychain that is locked for its first `lockedReads` reads.
+final class LockedKeychain: KeychainItems, @unchecked Sendable {
+    let inner = InMemoryKeychain()
+    private let lock = NSLock()
+    private var locked: Int
+    init(lockedReads: Int) { locked = lockedReads }
+    func set(_ secret: Data, account: String) throws { try inner.set(secret, account: account) }
+    func get(account: String) throws -> Data? {
+        lock.lock()
+        if locked > 0 {
+            locked -= 1
+            lock.unlock()
+            throw TokenVaultError.keychain(errSecInteractionNotAllowed)
+        }
+        lock.unlock()
+        return try inner.get(account: account)
+    }
+    func remove(account: String) throws { try inner.remove(account: account) }
+}
+
+final class AwayShouldFixTests: XCTestCase {
+
+    private func tempRoot() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("away-tor-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    func testTorsFoldersAreOutOfBackupsWithTheCacheApart() throws {
+        let root = tempRoot(), cacheRoot = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: cacheRoot) }
+        // What the first builds left: a cache beside the state.
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("cache"), withIntermediateDirectories: true)
+        let dirs = AwayTorDirectories(root: root, cache: cacheRoot)
+        try dirs.make()
+        for dir in [root, cacheRoot] {
+            let values = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            XCTAssertEqual(values.isExcludedFromBackup, true, dir.lastPathComponent)
+        }
+        XCTAssertEqual(dirs.cache, cacheRoot)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("cache").path),
+                       "the old cache beside the state is gone")
+        let app = try XCTUnwrap(AwayTorDirectories.forApp())
+        XCTAssertTrue(app.cache.path.contains("/Caches/"), app.cache.path)
+        XCTAssertFalse(app.root.path.contains("/Caches/"))
+    }
+
+    func testNoKeyFileOutlivesALaunch() throws {
+        let dirs = AwayTorDirectories(root: tempRoot())
+        defer { try? FileManager.default.removeItem(at: dirs.root) }
+        try dirs.writeAuth(onion: String(repeating: "d", count: 56) + ".onion",
+                           key: AwayClientAuthKey(privateKey: Data(count: 32)))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dirs.auth.path).count, 1)
+        let store = InMemoryShellStore(serverURL: home, token: "household-abc")
+        _ = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock(),
+                         awayDirectories: dirs)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dirs.auth.path), [])
+    }
+
+    func testALockedKeychainIsNeverCachedAsNotEnrolled() throws {
+        let items = LockedKeychain(lockedReads: 1)
+        let e = AwayEnrolment(server: home, torAuthPrivate: Data(count: 32), noisePrivate: Data(count: 32),
+                              onion: String(repeating: "f", count: 56) + ".onion", port: 80,
+                              houseNoisePublic: Data(count: 32), proto: 1)
+        try items.inner.set(try JSONEncoder().encode(e), account: "enrolment")
+        let keys = AwayKeyStore(items: items)
+        XCTAssertNil(keys.enrolment, "locked: no answer this time")
+        XCTAssertEqual(keys.enrolment, e, "asked again, and there it is")
+    }
+
+    func testTheOnionIsNeverPrinted() {
+        let endpoint = AwayEndpoint(onion: String(repeating: "g", count: 56) + ".onion", port: 80)
+        XCTAssertFalse("\(endpoint)".contains("ggg"))
+        XCTAssertFalse(String(describing: [endpoint]).contains("ggg"))
+    }
+
+    func testTextOverTheCapHasItsOwnLine() {
+        XCTAssertEqual(AwayStrings.tooLong, "That message is too long to send.")
+        let tooLong = String(repeating: "a", count: AwayWire.maxText + 1)
+        do {
+            _ = try AwayRequest.send(chatID: nil, clientID: AwayRequest.newClientID(), text: tooLong, picture: nil,
+                                     adminGrant: nil).json()
+            XCTFail("sent")
+        } catch {
+            XCTAssertEqual(awayFailureLine(error), AwayStrings.tooLong)
+        }
+    }
+
+    func testRetryAfterIsHonouredWithoutAskingTheHouse() async throws {
+        let house = FakeAwayHouse { m in [(.err, m.req, #"{"code":"rate","detail":"slow down","retry_after":30}"#, false)] }
+        let session = AwaySession(enrolment: await fakeEnrolment(house: house), transport: FakeAwayTransport(house: house),
+                                  version: "1.5.0")
+        let c = AwayChatClient(session: session)
+        do { _ = try await c.cancel(1); XCTFail("answered") } catch let e as AwayErr { XCTAssertEqual(e.code, "rate") }
+        let asked = await house.received.count
+        do {
+            _ = try await c.cancel(1)
+            XCTFail("answered")
+        } catch let e as AwayErr {
+            XCTAssertEqual(e.code, "rate")
+            XCTAssertGreaterThan(e.retryAfter ?? 0, 25)
+        }
+        let after = await house.received.count
+        XCTAssertEqual(after, asked, "the house wasn't asked again inside its retry_after")
+        await session.stop()
+    }
+
+    func testAPictureOverTheHousesMaxIsNotSent() async throws {
+        let house = FakeAwayHouse { m in [(.resp, m.req, #"{"chat_id":1,"message_id":2}"#, false)] }
+        await house.setMaxPicture(1000)
+        let session = AwaySession(enrolment: await fakeEnrolment(house: house), transport: FakeAwayTransport(house: house),
+                                  version: "1.5.0")
+        let c = AwayChatClient(session: session)
+        let big = AwayPicture(jpeg: Data(repeating: 1, count: 2000), sha256: String(repeating: "a", count: 64),
+                              width: 10, height: 10)
+        do {
+            _ = try await c.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "", picture: big)
+            XCTFail("sent")
+        } catch let e as AwayErr {
+            XCTAssertEqual(e.code, "too_large")
+            XCTAssertEqual(awayFailureLine(e, hadPicture: true), AwayStrings.pictureFailed)
+        }
+        let received = await house.received
+        XCTAssertTrue(received.isEmpty, "nothing reached the house")
+        await session.stop()
+    }
+}

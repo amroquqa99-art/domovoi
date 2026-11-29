@@ -310,7 +310,7 @@ public enum AwayRequest: Equatable, Sendable {
         case .send(let c, let clientID, let text, let picture, let grant):
             if let c { try id(c) }
             guard AwayRequest.isClientID(clientID) else { throw AwayWireError("client_id is a lower-case UUID") }
-            guard text.unicodeScalars.count <= AwayWire.maxText else { throw AwayWireError("the message is too long") }
+            guard text.unicodeScalars.count <= AwayWire.maxText else { throw AwayWireError(AwayRequest.tooLongReason) }
             guard !text.unicodeScalars.contains("\u{0}") else { throw AwayWireError("text isn't valid") }
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && picture == nil {
                 throw AwayWireError("a message needs some words or a picture")
@@ -329,6 +329,8 @@ public enum AwayRequest: Equatable, Sendable {
             }
         }
     }
+
+    static let tooLongReason = "the message is too long"
 
     static func isClientID(_ s: String) -> Bool {
         let parts = s.split(separator: "-", omittingEmptySubsequences: false)

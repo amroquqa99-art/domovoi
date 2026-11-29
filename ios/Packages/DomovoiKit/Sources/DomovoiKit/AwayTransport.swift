@@ -44,8 +44,9 @@ public protocol AwayByteStream: Sendable {
     func close() async
 }
 
-/// Where the house's away onion is (the enrolment's answer).
-public struct AwayEndpoint: Equatable, Sendable {
+/// Where the house's away onion is (the enrolment's answer). Its
+/// description never prints the onion (core-0078: it is never logged).
+public struct AwayEndpoint: Equatable, Sendable, CustomStringConvertible {
     public let onion: String
     public let port: Int
 
@@ -53,6 +54,8 @@ public struct AwayEndpoint: Equatable, Sendable {
         self.onion = onion
         self.port = port
     }
+
+    public var description: String { "AwayEndpoint(…:\(port))" }
 }
 
 /// The private half of the phone's Tor client-authorization key (X25519).
@@ -136,33 +139,65 @@ public protocol AwayTorEngine: Sendable {
     func stop()
 }
 
-/// Where Tor keeps its state, its cache and the client-authorization keys:
-/// under Application Support, each folder `0700`. State and cache are kept
-/// between chat sessions (a warm start is much faster); the auth key file is
-/// written when Tor starts and deleted when it stops, so the private key
-/// rests on disk only while the chat runs (the Keychain holds it otherwise).
+/// Where Tor keeps its state, its cache and the client-authorization keys.
+///
+/// **None of it is ever in a backup** (core-0078 should-fix 1): the state and
+/// the auth folder are under Application Support in `domovoi-tor/`, which is
+/// excluded from backup and, on the iPhone, protected `.complete` (unreadable
+/// while the phone is locked: Tor only runs on an open chat screen); the
+/// cache is under Caches, which iOS never backs up. Each folder is `0700`.
+/// State and cache are kept between chat sessions (a warm start is much
+/// faster); the auth key file is written when Tor starts and deleted when it
+/// stops, and at every launch (a crash can't leave it behind), so the private
+/// key rests on disk only while the chat runs (the Keychain holds it
+/// otherwise).
 public struct AwayTorDirectories: Sendable {
+    /// `state/` and `auth/`.
     public let root: URL
+    /// Tor's cache (consensus, descriptors): nothing secret, refetchable.
+    public let cache: URL
 
-    public init(root: URL) { self.root = root }
+    public init(root: URL, cache: URL? = nil) {
+        self.root = root
+        self.cache = cache ?? root.appendingPathComponent("cache", isDirectory: true)
+    }
 
-    /// The app's: `Application Support/domovoi-tor`.
+    /// The app's: `Application Support/domovoi-tor` and `Caches/domovoi-tor`.
     public static func forApp() -> AwayTorDirectories? {
-        guard let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                          appropriateFor: nil, create: true) else { return nil }
-        return AwayTorDirectories(root: support.appendingPathComponent("domovoi-tor", isDirectory: true))
+        let fm = FileManager.default
+        guard let support = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                        appropriateFor: nil, create: true),
+              let caches = try? fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        else { return nil }
+        return AwayTorDirectories(root: support.appendingPathComponent("domovoi-tor", isDirectory: true),
+                                  cache: caches.appendingPathComponent("domovoi-tor", isDirectory: true))
     }
 
     public var state: URL { root.appendingPathComponent("state", isDirectory: true) }
-    public var cache: URL { root.appendingPathComponent("cache", isDirectory: true) }
     public var auth: URL { root.appendingPathComponent("auth", isDirectory: true) }
 
-    /// The three folders, `0700`.
+    /// The folders, `0700`, out of backups, `.complete` on the iPhone.
     public func make() throws {
         let fm = FileManager.default
         for dir in [root, state, cache, auth] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        for dir in [root, cache] {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var url = dir
+            try url.setResourceValues(values)
+        }
+        #if os(iOS)
+        for dir in [root, state, auth] {
+            try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dir.path)
+        }
+        #endif
+        // The first builds kept the cache beside the state.
+        let oldCache = root.appendingPathComponent("cache", isDirectory: true)
+        if oldCache.standardizedFileURL != cache.standardizedFileURL, fm.fileExists(atPath: oldCache.path) {
+            try? fm.removeItem(at: oldCache)
         }
     }
 
@@ -180,7 +215,11 @@ public struct AwayTorDirectories: Sendable {
         removeAuth()
         let file = auth.appendingPathComponent(Self.authFileName(onion: onion))
         let line = Data((key.authPrivateLine(onion: onion) + "\n").utf8)
-        guard FileManager.default.createFile(atPath: file.path, contents: line, attributes: [.posixPermissions: 0o600]) else {
+        var attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+        #if os(iOS)
+        attributes[.protectionKey] = FileProtectionType.complete
+        #endif
+        guard FileManager.default.createFile(atPath: file.path, contents: line, attributes: attributes) else {
             throw AwayTransportError.unreachable("couldn't write the client-authorization key")
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)

@@ -596,6 +596,9 @@ public final class AppContainer: Sendable {
         self.awayKeys = awayKeys
         self.awayTransport = awayTransport
         self.awayDirectories = awayDirectories
+        // No client-authorization key on disk at launch: Tor isn't running,
+        // and a crash or a kill mid-chat mustn't leave one behind.
+        awayDirectories?.removeAuth()
         let observers = SinkRegistry()
         self.networkObservers = observers
         let healthSinks = SinkRegistry()

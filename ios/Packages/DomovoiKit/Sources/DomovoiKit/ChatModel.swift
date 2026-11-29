@@ -710,6 +710,11 @@ public final class ChatModel {
         if let away = awayBox.link {
             // Away (1.5.0): words and a picture; no video.
             guard video == nil, !content.isEmpty || picture != nil, canSend, conversationOpen else { return false }
+            if content.unicodeScalars.count > AwayWire.maxText {
+                // Kept in the box, and said: the house would refuse it.
+                toast = AwayStrings.tooLong
+                return false
+            }
             sendAway(content, picture: picture, link: away)
             return true
         }
@@ -1115,6 +1120,9 @@ public final class ChatModel {
         unsharing = false
         allChats = false
         scope.showingAll = false
+        // A picture is keyed by the message id, which is the other house's
+        // (core-0078: the wrong-key class).
+        awayPictures = [:]
         // The pins are **not** cleared: they are keyed by address, so the
         // other house's are simply not matched, and coming home finds them
         // where they were.

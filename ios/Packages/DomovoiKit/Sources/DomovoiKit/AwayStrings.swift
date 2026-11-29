@@ -17,6 +17,8 @@ public enum AwayStrings {
     public static let pictureFailed = "That picture couldn't be sent."
     public static let busy = "Your house is busy. Try again shortly."
     public static let somethingWrong = "Something went wrong."
+    /// Over 32,000 code points (the home send's cap, core-0078).
+    public static let tooLong = "That message is too long to send."
 
     /// The offer, right after pairing and in Settings (core-0070).
     public static let offer = "Chat with your house when you're away? You can turn this off any time."

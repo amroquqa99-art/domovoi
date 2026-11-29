@@ -121,6 +121,32 @@ final class ChatModelAwayTests: XCTestCase {
         XCTAssertEqual(m.awayPictures[10], picture.jpeg)
     }
 
+    func testAnotherHousesPicturesAreForgotten() async {
+        let m = model()
+        let link = FakeLink()
+        m.useAway(link)
+        m.open(thread: 7, title: "shopping")
+        _ = await awayEventually { !m.transcript.messages.isEmpty }
+        let picture = AwayPicture(jpeg: Data([0xFF, 0xD8, 0xFF, 0]), sha256: String(repeating: "0", count: 64), width: 1, height: 1)
+        XCTAssertTrue(m.send("", picture: picture))
+        _ = await awayEventually { !m.sending }
+        XCTAssertFalse(m.awayPictures.isEmpty)
+        m.serverChanged()
+        XCTAssertTrue(m.awayPictures.isEmpty, "message ids are the other house's")
+    }
+
+    func testTextOverTheCapIsSaidAndNotSent() async {
+        let m = model()
+        let link = FakeLink()
+        m.useAway(link)
+        m.open(thread: 7, title: "shopping")
+        _ = await awayEventually { !m.transcript.messages.isEmpty }
+        XCTAssertFalse(m.send(String(repeating: "ä", count: AwayWire.maxText + 1)))
+        XCTAssertEqual(m.toast, AwayStrings.tooLong)
+        XCTAssertFalse(link.seen.contains { $0.hasPrefix("send") })
+        XCTAssertTrue(m.send(String(repeating: "ä", count: AwayWire.maxText)), "exactly the cap goes")
+    }
+
     func testAFailedSendSaysTheSharedLine() async {
         let m = model()
         let link = FakeLink()
