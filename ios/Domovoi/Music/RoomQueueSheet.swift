@@ -37,8 +37,8 @@ struct RoomQueueSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                if let listen, let card, listen.model.mayJoin(card, paired: listen.paired) {
-                    ListenAlongJoinButton(model: listen.model, room: room)
+                if let card {
+                    ListenAlongRow(room: card, listen: listen)
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                         .frame(maxWidth: .infinity, alignment: .leading)

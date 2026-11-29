@@ -167,9 +167,8 @@ struct MusicRoomCard: View {
                     if let lyrics { MusicRoomLyricLine(lyrics: lyrics) }
                     progress(song)
                     transport
-                    if let listen, listen.model.mayJoin(room, paired: listen.paired) {
-                        ListenAlongJoinButton(model: listen.model, room: room.roomID)
-                    }
+                    // Who listens along, and Join / Leave (1.5.0).
+                    ListenAlongRow(room: room, listen: listen)
                 }
             } else {
                 idle

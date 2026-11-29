@@ -178,11 +178,31 @@ public enum ListenAlongRules {
 public enum ListenAlongStrings {
     /// The Join button on a room's now-playing.
     public static let join = "Listen along"
-    public static func joinHint(_ room: String) -> String { "Play the music in \(room) on this phone" }
+    /// VoiceOver's label for Join (Android's TalkBack `joinLabel`).
+    public static func joinLabel(_ room: String) -> String { "Listen along with \(room)" }
     /// The bar's line.
     public static func listeningWith(_ room: String) -> String { "Listening along with \(room)" }
     public static func joiningWith(_ room: String) -> String { "Joining \(room)…" }
     public static let leave = "Leave"
+    /// The bar while the stream is opened again after a drop.
+    public static let reconnecting = "Reconnecting…"
+    /// A listener the house names with nothing (`music_listeners.DEFAULT_NAME`).
+    public static let aPhone = "A phone"
+
+    /// The room card's line for the phones listening along — the web card's
+    /// words (`music.jsx`, Android's `listenersLine`); nil for none.
+    public static func listenersLine(_ listeners: [ListenAlongListener]) -> String? {
+        let names = listeners.map { row -> String in
+            let name = row.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? aPhone : name
+        }
+        switch names.count {
+        case 0: return nil
+        case 1: return "\(names[0]) is listening along"
+        case 2: return "\(names[0]) and \(names[1]) are listening along"
+        default: return "\(names[0]) and \(names.count - 1) more are listening along"
+        }
+    }
     public static let addToQueue = "add to queue"
     public static let paused = "paused"
     /// A join refused with no sentence of the house's.

@@ -53,10 +53,6 @@ struct MusicPlayerTabView: View {
     /// house isn't answering (``MusicPlayOn/rooms(_:failed:)``).
     let rooms: [String]
 
-    /// The phone is listening along to a room: its own queue isn't playing,
-    /// so "Play on…" has nothing of its own to send (``ListenAlongModel``).
-    var listeningAlong = false
-
     /// The panel tab picked **for one song** — its key
     /// (``MusicPlayerPanel/songKey(castingTo:lyricsTrackID:currentUID:)``)
     /// and the tab. The session's pick is ``MusicPlayerPanelMemory``.
@@ -76,7 +72,7 @@ struct MusicPlayerTabView: View {
                 if player.maySeek { seek }
                 transport
                 // "Play on…" by the transport, labelled (core-0087/0088).
-                MusicPlayOnButton(player: player, rooms: rooms, listeningAlong: listeningAlong)
+                MusicPlayOnButton(player: player, rooms: rooms)
                 if player.maySetSpeed { speeds }
                 sleep
                 if !player.chapters.isEmpty { chapters }

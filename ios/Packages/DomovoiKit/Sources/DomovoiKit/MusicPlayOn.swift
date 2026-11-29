@@ -12,10 +12,12 @@ import Observation
 // labelled button by the transport: "Play on…", or "Playing on <room>" while
 // casting. It opens the rooms plus "this phone".
 //
-// **No misleading controls.** It is drawn only when it can do something:
-// while casting (so the phone can be picked again), or when the queue holds
-// something a room can play and the house answered with at least one room.
-// A house that is not answering offers no rooms.
+// **No misleading controls.** It is drawn only while there is a room to
+// send the queue to, or while casting (so the phone can be picked again).
+// A house that is not answering offers no rooms. A queue nothing in which a
+// room can play still shows the button, with the rooms greyed and the reason
+// said in the menu (Android's `showsPlayOn` and `PlayOnButton`, word for
+// word in behaviour).
 
 /// The words (the Android app and the web say the same).
 public enum MusicPlayOnStrings {
@@ -36,9 +38,12 @@ public struct MusicPlayOnMenu: Equatable, Sendable {
     public let label: String
     /// The room the queue plays in now, nil for this phone.
     public let castingTo: String?
-    /// The rooms the menu offers, the house's order, without the one being
-    /// cast to (picking it again would do nothing).
+    /// The rooms the menu offers, in the house's order; the one being cast
+    /// to is ticked.
     public let rooms: [String]
+    /// Why no room can take this queue (``MusicCastPlanner/refusal(_:)``):
+    /// said in the menu, with the rooms greyed. Nil when they can.
+    public let refusal: String?
 
     public var isCasting: Bool { castingTo != nil }
 }
@@ -46,32 +51,22 @@ public struct MusicPlayOnMenu: Equatable, Sendable {
 public enum MusicPlayOn {
 
     /// The button for a player in this state, or nil when there is nothing it
-    /// could do.
+    /// could do (Android's `showsPlayOn`).
     ///
     /// - Parameters:
     ///   - castingTo: the room the phone's queue is cast to, nil while it
     ///     plays here.
-    ///   - mayCast: the queue holds something a room can play
-    ///     (``MusicLocalQueueModel/mayCast``).
     ///   - rooms: the rooms the house reported, already empty when the house
     ///     is not answering (``PlayOnRooms/rooms``).
-    ///   - listeningAlong: the phone is listening along to a room; its own
-    ///     queue isn't playing, so there is nothing of its own to send.
+    ///   - refusal: why no room can play this queue, or nil.
     public static func menu(
         castingTo: String?,
-        mayCast: Bool,
         rooms: [String],
-        listeningAlong: Bool = false
+        refusal: String? = nil
     ) -> MusicPlayOnMenu? {
-        if let room = castingTo {
-            return MusicPlayOnMenu(
-                label: MusicPlayOnStrings.playingOn(room),
-                castingTo: room,
-                rooms: mayCast ? rooms.filter { $0 != room } : []
-            )
-        }
-        guard mayCast, !listeningAlong, !rooms.isEmpty else { return nil }
-        return MusicPlayOnMenu(label: MusicPlayOnStrings.playOn, castingTo: nil, rooms: rooms)
+        guard castingTo != nil || !rooms.isEmpty else { return nil }
+        let label = castingTo.map(MusicPlayOnStrings.playingOn) ?? MusicPlayOnStrings.playOn
+        return MusicPlayOnMenu(label: label, castingTo: castingTo, rooms: rooms, refusal: refusal)
     }
 
     /// The rooms a now-playing read offers: its rooms when the newest read

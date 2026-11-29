@@ -2,29 +2,37 @@ import Foundation
 import XCTest
 @testable import DomovoiKit
 
-/// "Play on…" (core-0087/0088): when the button is drawn and what it says.
+/// "Play on…" (core-0087/0088): when the button is drawn and what it says —
+/// Android's `showsPlayOn` / `playOnLabel` / `PlayOnButton`.
 final class MusicPlayOnTests: XCTestCase {
 
-    func testPlayOnIsOfferedWithRoomsAndACastableQueue() {
-        let menu = MusicPlayOn.menu(castingTo: nil, mayCast: true, rooms: ["kitchen", "garage"])
+    func testPlayOnIsOfferedWithRooms() {
+        let menu = MusicPlayOn.menu(castingTo: nil, rooms: ["kitchen", "garage"])
         XCTAssertEqual("Play on…", menu?.label)
         XCTAssertEqual(["kitchen", "garage"], menu?.rooms)
         XCTAssertEqual(false, menu?.isCasting)
+        XCTAssertNil(menu?.refusal)
+        XCTAssertEqual("this phone", MusicPlayOnStrings.thisPhone)
     }
 
-    func testNoButtonWhenItCouldDoNothing() {
-        XCTAssertNil(MusicPlayOn.menu(castingTo: nil, mayCast: true, rooms: []), "no rooms, or the house isn't answering")
-        XCTAssertNil(MusicPlayOn.menu(castingTo: nil, mayCast: false, rooms: ["kitchen"]), "nothing a room can play")
-        XCTAssertNil(MusicPlayOn.menu(castingTo: nil, mayCast: true, rooms: ["kitchen"], listeningAlong: true))
+    func testNoButtonWithNoRoomsUnlessCasting() {
+        XCTAssertNil(MusicPlayOn.menu(castingTo: nil, rooms: []), "no rooms, or the house isn't answering")
+        // Still drawn with no rooms while casting: "this phone" is the way back.
+        XCTAssertEqual("Playing on kitchen", MusicPlayOn.menu(castingTo: "kitchen", rooms: [])?.label)
     }
 
-    func testWhileCastingItNamesTheRoomAndOffersTheOthers() {
-        let menu = MusicPlayOn.menu(castingTo: "dining room", mayCast: true, rooms: ["kitchen", "dining room"])
+    func testWhileCastingItNamesTheRoomAndListsEveryRoom() {
+        let menu = MusicPlayOn.menu(castingTo: "dining room", rooms: ["kitchen", "dining room"])
         XCTAssertEqual("Playing on dining room", menu?.label)
-        XCTAssertEqual(["kitchen"], menu?.rooms)
+        XCTAssertEqual(["kitchen", "dining room"], menu?.rooms, "the one cast to is ticked, not left out")
         XCTAssertEqual(true, menu?.isCasting)
-        // Still drawn with no rooms: "this phone" is the way back.
-        XCTAssertEqual("Playing on kitchen", MusicPlayOn.menu(castingTo: "kitchen", mayCast: true, rooms: [])?.label)
+        XCTAssertEqual("dining room", menu?.castingTo)
+    }
+
+    func testAQueueNoRoomCanPlayKeepsTheButtonAndSaysWhy() {
+        let menu = MusicPlayOn.menu(castingTo: nil, rooms: ["kitchen"], refusal: MusicMoreStrings.castLibraryOnly)
+        XCTAssertEqual("Play on…", menu?.label)
+        XCTAssertEqual(MusicMoreStrings.castLibraryOnly, menu?.refusal)
     }
 
     func testAHouseNotAnsweringOffersNoRooms() {

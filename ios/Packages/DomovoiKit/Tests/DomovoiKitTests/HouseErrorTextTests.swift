@@ -30,6 +30,17 @@ final class HouseErrorTextTests: XCTestCase {
         XCTAssertNil(houseDetail(in: nil))
     }
 
+    func testTheCodedQueueRefusalIsASentenceToo() {
+        XCTAssertEqual("the queue is full", houseDetail(in: #"{"detail":{"error":{"message":"the queue is full"}}}"#))
+    }
+
+    func testAFailedLoadSaysTheSentenceOrThePlainLine() {
+        XCTAssertEqual("the library is being rebuilt", loadErrorText(http(503, #"{"detail":"the library is being rebuilt"}"#)))
+        XCTAssertEqual("Couldn't load this. Try again.", loadErrorText(http(404, #"{"detail":"Not Found"}"#)))
+        XCTAssertEqual("Couldn't load this. Try again.", loadErrorText(http(500, "<html>")))
+        XCTAssertEqual("timed out", loadErrorText(.unreachable("timed out")), "a transport failure keeps its own words")
+    }
+
     func testFailureTextShowsOnlyTheSentence() {
         XCTAssertEqual("the calendar is read-only", failureText("save", http(409, #"{"detail":"the calendar is read-only"}"#)))
         XCTAssertEqual("save failed. Try again.", failureText("save", http(404, #"{"detail":"Not Found"}"#)))

@@ -157,6 +157,24 @@ public enum DomovoiError: Error, Equatable, Sendable {
 // The house's own words (core-0090/0091, 1.5.0)
 // ===========================================================================
 
+/// A failed **read** in words (Android's `loadErrorText`): the house's
+/// sentence for a refusal, "Only an admin…" for an admin-only one, else
+/// ``loadFailed``; a transport failure keeps its own message.
+public func loadErrorText(_ error: DomovoiError) -> String {
+    switch error {
+    case .refused(let f) where isAdminRefusal(status: f.status, body: f.body):
+        return adminOnly
+    case .refused, .rateLimited, .serverTrouble, .httpError:
+        return error.houseSentence ?? loadFailed
+    default:
+        let said = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return said.isEmpty ? "request failed" : said
+    }
+}
+
+/// A read the house refused without a sentence of its own.
+public let loadFailed = "Couldn't load this. Try again."
+
 /// The `detail` strings a framework writes on its own — FastAPI's, or a
 /// proxy's — that are a status name and not a sentence of the house's
 /// (Android's `GENERIC_DETAILS`, widened to the other status names).
@@ -168,7 +186,8 @@ let genericDetails: Set<String> = [
 
 /// The sentence the house put in an error body, as sent: `detail` when it is
 /// a string with words in it, or `detail.message` when it is the object the
-/// newer routes send (`{"detail": {"code", "message"}}`, listen along). Nil
+/// newer routes send (`{"detail": {"code", "message"}}`, listen along), or
+/// `detail.error.message` (the queue routes' coded refusals). Nil
 /// for no body, a body that is not JSON, a 422's validation list, or a bare
 /// status name (``genericDetails``).
 public func houseDetail(in body: String?) -> String? {
@@ -178,7 +197,7 @@ public func houseDetail(in body: String?) -> String? {
     if let text = object["detail"] as? String {
         raw = text
     } else if let inner = object["detail"] as? [String: Any] {
-        raw = inner["message"] as? String
+        raw = (inner["message"] as? String) ?? ((inner["error"] as? [String: Any])?["message"] as? String)
     } else {
         raw = nil
     }

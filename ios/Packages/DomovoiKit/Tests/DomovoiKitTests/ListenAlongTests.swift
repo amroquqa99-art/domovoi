@@ -161,6 +161,35 @@ final class ListenAlongTests: XCTestCase {
         XCTAssertEqual([], rooms[1].listeners)
     }
 
+    // MARK: - the words
+
+    func testTheCardsListenerLineIsTheWebsWords() {
+        func rows(_ names: String...) -> [ListenAlongListener] {
+            names.enumerated().map { ListenAlongListener(deviceID: "ios-\($0.offset)", name: $0.element) }
+        }
+        XCTAssertNil(ListenAlongStrings.listenersLine([]))
+        XCTAssertEqual("Sam's phone is listening along", ListenAlongStrings.listenersLine(rows("Sam's phone")))
+        XCTAssertEqual(
+            "Sam's phone and Ana's phone are listening along",
+            ListenAlongStrings.listenersLine(rows("Sam's phone", "Ana's phone"))
+        )
+        XCTAssertEqual(
+            "Sam's phone and 2 more are listening along",
+            ListenAlongStrings.listenersLine(rows("Sam's phone", "Ana's phone", "Lee's tablet"))
+        )
+        XCTAssertEqual("A phone is listening along", ListenAlongStrings.listenersLine(rows("  ")), "no name: A phone")
+    }
+
+    func testTheWordsMatchAndroid() {
+        XCTAssertEqual("Listen along", ListenAlongStrings.join)
+        XCTAssertEqual("Listen along with kitchen", ListenAlongStrings.joinLabel("kitchen"))
+        XCTAssertEqual("Listening along with kitchen", ListenAlongStrings.listeningWith("kitchen"))
+        XCTAssertEqual("Joining kitchen…", ListenAlongStrings.joiningWith("kitchen"))
+        XCTAssertEqual("Reconnecting…", ListenAlongStrings.reconnecting)
+        XCTAssertEqual("Leave", ListenAlongStrings.leave)
+        XCTAssertEqual("Couldn't listen along in kitchen.", ListenAlongStrings.couldNotJoin("kitchen"))
+    }
+
     func testTheBackoffAndTheHeartbeatPeriod() {
         XCTAssertEqual([1, 2, 4, 8, 8], (1...5).map { ListenAlongRules.reconnectDelaySec(attempt: $0) })
         XCTAssertEqual(15, ListenAlongRules.heartbeatSec(15))
@@ -344,12 +373,16 @@ final class ListenAlongTests: XCTestCase {
         house.on("/api/music/listen/join", joined())
         let r = rig(house)
         await r.model.joinNow("kitchen")
+        XCTAssertFalse(r.model.reconnecting)
         r.audio.drop()
+        XCTAssertTrue(r.model.reconnecting, "the bar says Reconnecting… at once")
         await settleUntil({ r.audio.started.count == 2 }, "the reconnect")
+        XCTAssertTrue(r.model.reconnecting, "until sound comes back")
         r.audio.drop()
         await settleUntil({ r.audio.started.count == 3 }, "the second reconnect")
         XCTAssertEqual([1, 2], r.waits.all.filter { $0 < 5 })
         r.audio.nowPlaying()
+        XCTAssertFalse(r.model.reconnecting, "sound came back")
         r.audio.drop()
         await settleUntil({ r.audio.started.count == 4 }, "after it played again")
         XCTAssertEqual([1, 2, 1], r.waits.all.filter { $0 < 5 }, "playing resets the backoff")
@@ -398,6 +431,22 @@ final class ListenAlongTests: XCTestCase {
         r.model.localPlaybackStarted()
         XCTAssertEqual(.idle, r.model.phase)
         await settleUntil({ !self.posted("/api/music/listen/leave").isEmpty }, "the leave")
+    }
+
+    func testTheRoomJoinedOffersLeaveFromTheRoomOrItsHost() async {
+        let house = House()
+        house.on("/api/music/listen/join", joined("den", host: "kitchen"))
+        let r = rig(house)
+        XCTAssertFalse(r.model.listeningTo("den"))
+        await r.model.joinNow("den")
+        XCTAssertTrue(r.model.listeningTo("den"), "the room tapped")
+        XCTAssertTrue(r.model.listeningTo("kitchen"), "the host it hears")
+        XCTAssertFalse(r.model.listeningTo("garage"))
+        r.audio.drop()
+        XCTAssertTrue(r.model.reconnecting)
+        _ = await r.model.leaveNow()
+        XCTAssertFalse(r.model.listeningTo("den"))
+        XCTAssertFalse(r.model.reconnecting, "leaving clears it")
     }
 
     func testJoinIsHiddenForTheRoomAlreadyJoined() async {

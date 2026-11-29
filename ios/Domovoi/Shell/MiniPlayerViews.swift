@@ -63,7 +63,6 @@ struct MiniPlayerDock: View {
                     queue: queue,
                     covers: covers,
                     container: model.container,
-                    listeningAlong: model.listenAlong?.isActive == true,
                     onDone: { sheetOpen = false }
                 )
             }
@@ -197,7 +196,6 @@ private struct MiniPlayerSheet: View {
     let queue: MusicLocalQueueModel
     let covers: MusicCoverStore?
     let container: AppContainer
-    let listeningAlong: Bool
     let onDone: () -> Void
 
     @State private var playOn: PlayOnRooms?
@@ -211,8 +209,7 @@ private struct MiniPlayerSheet: View {
                             player: queue,
                             covers: covers,
                             lyrics: nil,
-                            rooms: playOn?.rooms ?? [],
-                            listeningAlong: listeningAlong
+                            rooms: playOn?.rooms ?? []
                         )
                     }
                 }

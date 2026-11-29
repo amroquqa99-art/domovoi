@@ -35,8 +35,54 @@ struct ListenAlongJoinButton: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.brandInk)
-        .accessibilityHint(ListenAlongStrings.joinHint(room))
+        .accessibilityLabel(ListenAlongStrings.joinLabel(room))
         .accessibilityIdentifier(Self.identifier)
+    }
+}
+
+/// A playing room's listen-along row on its card (Android's
+/// `ListenAlongRow`): who listens along, in the web card's words, and this
+/// phone's Join — or Leave, while it listens to this room.
+struct ListenAlongRow: View {
+
+    let room: NowPlayingRoom
+    let listen: ListenAlongJoin?
+
+    static let leaveIdentifier = "music.listenAlong.leave"
+
+    var body: some View {
+        let line = ListenAlongStrings.listenersLine(room.listeners)
+        let model = listen?.model
+        let listening = model?.listeningTo(room.roomID) == true
+        let joins = listen.map { $0.model.mayJoin(room, paired: $0.paired) } ?? false
+        if line != nil || listening || joins {
+            HStack(spacing: 8) {
+                if let line {
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(Color.fgMuted)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("music.listenAlong.listeners")
+                }
+                Spacer(minLength: 0)
+                if listening, let model {
+                    Button {
+                        model.leave()
+                    } label: {
+                        Text(ListenAlongStrings.leave)
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.fgMuted)
+                    .accessibilityIdentifier(Self.leaveIdentifier)
+                } else if joins, let model {
+                    ListenAlongJoinButton(model: model, room: room.roomID)
+                }
+            }
+        }
     }
 }
 
@@ -57,12 +103,12 @@ struct ListenAlongBar: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "headphones")
-                    .foregroundStyle(Color.brandInk)
+                    .foregroundStyle(listen.reconnecting ? Color.fgMuted : Color.brandInk)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(headline)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.brandInk)
+                        .foregroundStyle(listen.reconnecting ? Color.fgMuted : Color.brandInk)
                         .fixedSize(horizontal: false, vertical: true)
                     if let title = listen.song?.title, !title.isEmpty {
                         Text(songLine(title))
@@ -124,9 +170,8 @@ struct ListenAlongBar: View {
 
     private var headline: String {
         let room = listen.shownRoom ?? ""
-        return listen.phase == .joining
-            ? ListenAlongStrings.joiningWith(room)
-            : ListenAlongStrings.listeningWith(room)
+        if listen.phase == .joining { return ListenAlongStrings.joiningWith(room) }
+        return listen.reconnecting ? ListenAlongStrings.reconnecting : ListenAlongStrings.listeningWith(room)
     }
 
     private func songLine(_ title: String) -> String {

@@ -270,8 +270,7 @@ struct MusicView: View {
                                 // now-playing read already named, so its
                                 // model is the one already synced.
                                 lyrics: player.lyricsRoom.flatMap { roomLyrics[$0] },
-                                rooms: MusicPlayOn.rooms(music.nowPlaying.data, failed: music.nowPlaying.error != nil),
-                                listeningAlong: model.listenAlong?.isActive == true
+                                rooms: MusicPlayOn.rooms(music.nowPlaying.data, failed: music.nowPlaying.error != nil)
                             )
                         }
                     }

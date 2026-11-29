@@ -118,6 +118,10 @@ public final class ListenAlongModel {
     /// The phones listening along to the host now.
     public private(set) var listeners: [ListenAlongListener] = []
 
+    /// The stream dropped and is being opened again (the bar says
+    /// "Reconnecting…" until sound comes back).
+    public private(set) var reconnecting = false
+
     /// A sentence for the person: why listening ended, a refused join, a
     /// control that failed. Taken by the screen (``takeToast()``).
     public private(set) var toast: String?
@@ -179,7 +183,10 @@ public final class ListenAlongModel {
         self.events = events
         self.wait = wait
         audio.onDropped = { [weak self] in self?.streamDropped() }
-        audio.onPlaying = { [weak self] in self?.reconnectAttempt = 0 }
+        audio.onPlaying = { [weak self] in
+            self?.reconnectAttempt = 0
+            self?.reconnecting = false
+        }
     }
 
     public func takeToast() -> String? {
@@ -187,10 +194,21 @@ public final class ListenAlongModel {
         return toast
     }
 
+    /// Whether this phone listens along to `roomID`'s music now (or is
+    /// joining it): the room it joined from, or the host it hears. That card
+    /// offers Leave instead of Join.
+    public func listeningTo(_ roomID: String) -> Bool {
+        switch phase {
+        case .idle: return false
+        case .joining: return room == roomID
+        case .listening: return room == roomID || hostRoom == roomID
+        }
+    }
+
     /// Whether Join is drawn for `room` (``ListenAlongRules``), with this
     /// phone's own state filled in. Hidden for the room already joined.
     public func mayJoin(_ room: NowPlayingRoom, paired: Bool, away: Bool = false) -> Bool {
-        if isActive, self.room == room.roomID || hostRoom == room.roomID { return false }
+        if listeningTo(room.roomID) { return false }
         return ListenAlongRules.mayJoin(room, paired: paired, away: away, canPlay: true)
     }
 
@@ -378,6 +396,7 @@ public final class ListenAlongModel {
     private func streamDropped() {
         guard phase == .listening, let raw = streamURL, let url = URL(string: raw) else { return }
         reconnectAttempt += 1
+        reconnecting = true
         let delay = ListenAlongRules.reconnectDelaySec(attempt: reconnectAttempt)
         let mine = generation
         let wait = self.wait
@@ -427,6 +446,7 @@ public final class ListenAlongModel {
         if let next, force || next.absoluteString != streamURL {
             streamURL = next.absoluteString
             reconnectAttempt = 0
+            reconnecting = false
             audio.start(next)
         }
         publishLockScreen()
@@ -459,6 +479,7 @@ public final class ListenAlongModel {
         trackID = nil
         elapsedSec = nil
         listeners = []
+        reconnecting = false
         joinedServer = nil
         if let message { toast = message }
     }
