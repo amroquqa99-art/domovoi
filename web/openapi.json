@@ -26304,6 +26304,60 @@
         }
       }
     },
+    "/api/health/recent-problems": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Recent",
+        "description": "The house's recent warnings and errors, newest first, each tagged\nwith the process that logged it.",
+        "operationId": "recent_api_health_recent_problems_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 400,
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Recent Api Health Recent Problems Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/models/catalog": {
       "get": {
         "tags": [
@@ -36219,6 +36273,11 @@
           "include_room_names": {
             "type": "boolean",
             "title": "Include Room Names",
+            "default": false
+          },
+          "include_recent_problems": {
+            "type": "boolean",
+            "title": "Include Recent Problems",
             "default": false
           }
         },
