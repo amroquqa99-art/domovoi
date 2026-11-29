@@ -715,6 +715,9 @@ class _Rows:
 
     fetchall = all
 
+    def __iter__(self):
+        return iter(self.all())
+
     def scalars(self) -> "_List":
         return _List([next(iter(r.values())) for r in self._rows])
 
@@ -1021,6 +1024,9 @@ ACTION_READS: list[tuple[str, re.Pattern[str], Any]] = [
     ("media search", re.compile(
         r"^\s*SELECT\b.*?\bFROM\s+(?:library_tracks|podcast_episodes|podcast_subscriptions|audiobook\w*|video\w*)\b",
         re.I | re.S), lambda h, p: []),
+    # Friend Houses: this house has no friends ("let the Bassetts know").
+    ("friend houses", re.compile(r"^\s*SELECT\b.*?\bFROM\s+friend_houses_friends\b", re.I | re.S),
+     lambda h, p: []),
 ]
 
 
