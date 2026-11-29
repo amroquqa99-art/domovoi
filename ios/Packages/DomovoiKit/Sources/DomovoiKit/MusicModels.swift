@@ -83,6 +83,14 @@ public struct NowPlayingRoom: Equatable, Sendable, Decodable {
     /// group. Its stop button names it (``groupStopLabel(_:plain:)``).
     public let group: NowPlayingGroup?
 
+    /// The room's live MP3 stream (the host's player when the room is in a
+    /// shared queue), what a satellite plays and a phone listening along
+    /// plays too (LISTEN-ALONG.md §3). Nil from an older house.
+    public let streamURL: String?
+
+    /// The phones listening along to this room's music (V089), by name.
+    public let listeners: [ListenAlongListener]
+
     public init(
         roomID: String = "",
         state: String? = nil,
@@ -92,8 +100,12 @@ public struct NowPlayingRoom: Equatable, Sendable, Decodable {
         source: String? = nil,
         sourceURL: String? = nil,
         trackID: Int64? = nil,
-        group: NowPlayingGroup? = nil
+        group: NowPlayingGroup? = nil,
+        streamURL: String? = nil,
+        listeners: [ListenAlongListener] = []
     ) {
+        self.streamURL = streamURL
+        self.listeners = listeners
         self.roomID = roomID
         self.state = state
         self.song = song
@@ -107,7 +119,8 @@ public struct NowPlayingRoom: Equatable, Sendable, Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case roomID = "room_id"
-        case state, song, favorited, source, group
+        case state, song, favorited, source, group, listeners
+        case streamURL = "stream_url"
         case elapsedSec = "elapsed_sec"
         case sourceURL = "source_url"
         case trackID = "track_id"
@@ -125,6 +138,8 @@ public struct NowPlayingRoom: Equatable, Sendable, Decodable {
         trackID = try values.decodeIfPresent(Int64.self, forKey: .trackID)
         // Lenient: an odd group must not throw the whole now-playing away.
         group = try? values.decodeIfPresent(NowPlayingGroup.self, forKey: .group)
+        streamURL = try? values.decodeIfPresent(String.self, forKey: .streamURL)
+        listeners = ((try? values.decodeIfPresent([ListenAlongListener].self, forKey: .listeners)) ?? nil) ?? []
     }
 
     /// Sound is coming out of this room now.
