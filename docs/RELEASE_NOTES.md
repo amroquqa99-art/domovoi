@@ -4,6 +4,39 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — "Tell them to …" is said as given
+
+- **What changed.** "Tell them to come down", "tell everyone to wash
+  their hands", "tell the house to keep it down, please" announce the
+  instruction in every room as it was said ("Come down.", "Keep it down,
+  please."), with the speaker in front when the house knows who asked
+  ("Alex says: come down."). By voice it is announced at once; typed in a
+  chat or from away it is read back first ("Announce “Come down.” to
+  every room?"). Before, the tool model wrote its own line and could name
+  a room the house doesn't have.
+- **What to know.** "Tell them a joke", "tell them about …", "tell them
+  what …" and "let him / her know …" still go to the model.
+
+## 1.5.0 (unreleased) — Typed house commands with AI off
+
+- **What changed.** With AI features off, a typed chat message (dashboard,
+  phone, away chat) that is a house command ("announce dinner is ready",
+  "set a timer for 5 minutes", the answer to the house's own question) is
+  done, as it is by voice. "Remember that …", house facts and "print it"
+  work too. Before, every typed message was refused.
+- **What to know.** A message only the chat model could answer (a
+  question, a joke, a lookup, help, a picture, a document) still answers
+  `409` with `X-Domovoi-Refusal: ai-off` (away chat: `ai_off`), and nothing
+  of it is kept. Its `detail` is now "The AI is turned off on this house,
+  so I can only do house commands, like timers, music and announcements."
+  instead of "AI features are turned off for this home (…)". The
+  dashboard's Chat stays on the menus with AI off and shows the message
+  box with a note ("AI is off on this house: chat can do house commands,
+  like timers, music and announcements."), without the paperclip, a
+  draft's Revise box or a lookup card's answers; a refused message gets
+  the server's sentence as its reply. The phone apps' server chat still
+  shows "chat is off" until they follow.
+
 ## 1.5.0 (unreleased) — Recent problems on Health
 
 - **What changed.** Settings → System → Health has a **Recent problems**

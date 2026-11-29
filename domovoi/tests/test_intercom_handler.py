@@ -500,6 +500,63 @@ def test_these_them_phrasings_are_not_every_room(said: str) -> None:
     assert _LET_THEM_KNOW_RE.match(plain) is None and _TELL_THEM_RE.match(plain) is None, said
 
 
+# ─── "tell them / everyone / the house to X" (Core, 2026-11-28) ──────────
+
+
+@pytest.mark.parametrize(("said", "plain_line", "alex_line"), [
+    ("tell them to come down", "Come down.", "Alex says: come down."),
+    ("Tell them to come down, please.", "Come down, please.", "Alex says: come down, please."),
+    ("tell everyone to wash their hands", "Wash their hands.", "Alex says: wash their hands."),
+    ("tell the house to keep it down please", "Keep it down, please.", "Alex says: keep it down, please."),
+    ("can you tell everyone at home to come to the kitchen", "Come to the kitchen.",
+     "Alex says: come to the kitchen."),
+    ("tell everybody to call Sam", "Call Sam.", "Alex says: call Sam."),
+    ("tell them to please hurry up", "Hurry up, please.", "Alex says: hurry up, please."),
+])
+def test_an_instruction_is_said_as_given(said: str, plain_line: str, alex_line: str) -> None:
+    from domovoi.handlers.intercom import _instruction
+
+    plain = _plain(said)
+    hits = [fp for fp in IntercomHandler().fast_paths if fp.pattern.match(plain)]
+    assert [fp.method.__name__ for fp in hits][:1] == ["_from_instruction"], said
+    message = hits[0].pattern.match(plain).group("message")
+    assert _instruction(message, said) == plain_line
+    assert _instruction(message, said, "Alex") == alex_line
+
+
+@pytest.mark.parametrize("said", [
+    "tell them a joke", "tell them about the party", "tell them what time it is", "tell everyone a joke",
+    "tell everyone the package is here", "let him know dinner's ready", "let her know I'm on my way",
+    "tell them that we're leaving", "tell sam to come down", "tell me to relax",
+])
+def test_these_are_not_instructions_for_every_room(said: str) -> None:
+    from domovoi.handlers.intercom import _TELL_TO_RE
+
+    assert _TELL_TO_RE.match(_plain(said)) is None, said
+
+
+def test_an_instruction_never_reaches_the_plain_tell_path() -> None:
+    """_TELL_RE alone would announce "to come down"; the instruction path is first."""
+    names = [fp.method.__name__ for fp in IntercomHandler().fast_paths]
+    pats = [fp.pattern for fp in IntercomHandler().fast_paths]
+    assert names.index("_from_instruction") < pats.index(_TELL_RE)
+
+
+@pytest.mark.asyncio
+async def test_an_instruction_by_voice_is_announced_at_once(monkeypatch) -> None:
+    from domovoi.clients import mpd as mpd_module
+    from domovoi.models import Context
+
+    monkeypatch.setattr(mpd_module, "_room_ports", {"kitchen": (6600, 8001), "office": (6601, 8002)})
+    h = IntercomHandler()
+    fp = next(fp for fp in h.fast_paths if fp.method.__name__ == "_from_instruction")
+    m = fp.pattern.match("tell them to come down")
+    resp = await fp.method(h, m, Context(room_id="kitchen", session_id=uuid4(), said="tell them to come down"),
+                           None)
+    assert resp.text == "Broadcasting to the house."
+    assert resp.announce_text == "Come down." and sorted(resp.announce_to_rooms) == ["kitchen", "office"]
+
+
 @pytest.mark.parametrize(("said", "kind", "about"), [
     ("tell everyone a joke", "a joke", None),
     ("can you tell everyone a story", "a story", None),

@@ -2359,12 +2359,14 @@ const CapabilitiesStore = (() => {
 })();
 
 /* The household's AI switch (Settings → Chat & AI → Models; features.ai in
- * /api/capabilities, domovoi/ai_features.py). Off hides Chat from every
- * launcher (navItemsFor) — a page that can't work is not offered. Until
+ * /api/capabilities, domovoi/ai_features.py). Chat stays on the launchers
+ * while it is off: typed house commands still work there (chat.jsx says
+ * so above its composer, owner 2026-11-28). AI_ONLY_ROUTES names a page
+ * that can't work at all with AI off, and is empty today. Until
  * the server answers, this browser's last answer (localStorage, a per-
  * device convenience) or on: a server too old to say has AI. */
 const AI_FEATURES_KEY = 'domovoi-ai-features';
-const AI_ONLY_ROUTES = new Set(['chat']);
+const AI_ONLY_ROUTES = new Set();
 const aiFeaturesOn = () => {
   const caps = CapabilitiesStore.get();
   const f = caps && caps.features;
@@ -2470,7 +2472,7 @@ const useFacesPage = () => {
 
 // buildNavItems as a launcher shows it: on a shared screen, without the
 // SHARED_SCREEN_HIDDEN pages; with the household's AI features off,
-// without Chat (`ai`: the caller's useAiFeatures(), so it re-renders);
+// without AI_ONLY_ROUTES (`ai`: the caller's useAiFeatures(), so it re-renders);
 // Faces only while faces are on here (`faces`: FacesPageStore, which the
 // caller's useFacesPage() keeps current), and never on a shared screen.
 const navItemsFor = (manifest, { shared = false, ai = aiFeaturesOn(), faces = facesPageOn() } = {}) =>

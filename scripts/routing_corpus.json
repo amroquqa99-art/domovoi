@@ -1872,6 +1872,12 @@
     {"utterance": "let the bassetts know that we're on our way", "handler": "intercom", "path": "fast", "tags": ["action", "intercom", "friend_houses"], "note": "2026-11-28: Friend Houses' own pattern when it knows the name; else intercom, which hands a friend house over"},
     {"utterance": "let them know dinner's ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: every room, as 'let everyone know'"},
     {"utterance": "tell them that we're leaving", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: every room"},
+    {"utterance": "tell them to come down", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction for every room, as given ('Come down.' / 'Alex says: come down.'); the tool model invented 'Please come down to the living room.'"},
+    {"utterance": "tell everyone to wash their hands", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction, never the words 'to wash their hands'"},
+    {"utterance": "tell the house to keep it down please", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction ('Keep it down, please.')"},
+    {"utterance": "tell them about the party", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: left to the model, never an instruction"},
+    {"utterance": "tell them what time it is", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: a question, left to the model"},
+    {"utterance": "let him know dinner's ready", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: 'him' points at no one the router keeps; left to the model"},
     {"utterance": "tell them a joke", "handler": null, "tags": ["intercom"], "note": "2026-11-28: a joke, never a message"},
     {"utterance": "tell sam a joke", "handler": null, "tags": ["intercom"], "note": "2026-11-28: a joke for Sam, never a message"},
     {"utterance": "tell the truth", "handler": null, "tags": ["intercom"], "note": "2026-11-28: an everyday 'tell' object, never a name"}

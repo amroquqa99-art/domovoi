@@ -802,7 +802,7 @@ const AiFeaturesCard = ({ ai, internetOff, onSet }) => {
     <Card title="AI chat and questions"
           sub={on
             ? 'On: Domovoi answers questions, understands commands said in your own words, summarises your news briefing, and the dashboard and app have Chat.'
-            : 'Off: nothing uses the AI models. Voice commands still work on their usual phrases (timers, reminders, music, the clock, intercom, notes, news headlines and more), and so do speech recognition, the voices and the wake word. A question gets “I’m set up for home commands”, and Chat is hidden.'}
+            : 'Off: nothing uses the AI models. Voice commands still work on their usual phrases (timers, reminders, music, the clock, intercom, notes, news headlines and more), and so do speech recognition, the voices and the wake word. A question gets “I’m set up for home commands”, and Chat does house commands only.'}
           action={ai.locked
             ? <Pill tone="idle">set on the server</Pill>
             : on
