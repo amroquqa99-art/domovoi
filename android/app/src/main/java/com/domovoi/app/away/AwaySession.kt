@@ -184,6 +184,10 @@ class AwaySession(
             if (!starting && (x.socksCode == 0xF4 || x.socksCode == 0xF5)) onSilence(null)
             _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)
+        } catch (x: TorStopped) {
+            // Our own stop (or a newer start) won: quiet, no "can't reach".
+            _link.value = AwayLink.Idle
+            throw AwayDropped(null)
         } catch (x: java.io.IOException) {
             _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)

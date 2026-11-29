@@ -82,7 +82,7 @@ class ArtiTransport(context: Context) : AwayTransport {
             Log.i(TAG, "onion connect failed ($fd): ${AwayText.scrub(ArtiTor.nativeLastError())}")
             when (fd) {
                 // Our own stop won the race (B3): quiet, not "can't reach".
-                ArtiTor.ERR_STOPPED -> throw kotlinx.coroutines.CancellationException("Tor was stopped")
+                ArtiTor.ERR_STOPPED -> throw TorStopped()
                 ArtiTor.ERR_CLIENT_AUTH -> throw OnionRefused(0xF4)
                 ArtiTor.ERR_NOT_FOUND -> throw OnionRefused(0xF0)
                 ArtiTor.ERR_NOT_STARTED -> {
@@ -124,7 +124,7 @@ class ArtiTransport(context: Context) : AwayTransport {
             val why = AwayText.scrub(ArtiTor.nativeLastError())
             auth.deleteRecursively()
             runCatching { ArtiTor.nativeStop() }
-            if (r == ArtiTor.ERR_STOPPED) throw kotlinx.coroutines.CancellationException("Tor was stopped while starting")
+            if (r == ArtiTor.ERR_STOPPED) throw TorStopped()
             Log.w(TAG, "Tor didn't start ($r): $why")
             throw IOException("Tor didn't start")
         }

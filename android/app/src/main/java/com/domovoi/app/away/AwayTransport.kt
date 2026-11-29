@@ -31,3 +31,9 @@ interface AwayTransport {
  *  holds a wrong one); Tor's extended SOCKS numbers, whichever Tor said
  *  it. To the person, "Can't reach your house." */
 class OnionRefused(val socksCode: Int) : IOException("onion refused (0x%02x)".format(socksCode))
+
+/** Tor's start or open was cut short by this app's own stop, or a newer
+ *  start (the crate's DTOR_ERR_STOPPED, review B3): nothing to tell the
+ *  person. An ordinary IOException, not a CancellationException, so a
+ *  send that was waiting on it ends as not sent instead of hanging. */
+class TorStopped : IOException("Tor was stopped")

@@ -229,6 +229,26 @@ class AwayReplyLockTest {
         }
     }
 
+    @Test fun torStoppedAsAskedIsQuietAndASendEndsInsteadOfHanging() = runBlocking {
+        // The crate's DTOR_ERR_STOPPED (-7): our own stop won the race. It
+        // must not read as "can't reach", and a send waiting on it must end
+        // (not sent) rather than leave the composer stuck.
+        FakeHouse { c -> while (c.next(3_000) != null) Unit }.use { house ->
+            val t = object : AwayTransport {
+                override suspend fun open(e: AwayEnrolment): AwayStream = throw TorStopped()
+                override fun stop() = Unit
+            }
+            val s = AwaySession(t, { enrolment(house) }, "1.5.0", scope)
+            s.acquire()
+            val client = AwayClient { s.connection() }
+            val updates = withTimeout(5_000) { client.send(1, "hi").toList() }
+            assertEquals(listOf(SendUpdate.Dropped(null)), updates)
+            assertTrue("a stop of our own read as a failure: ${s.link.value}", s.link.value is AwayLink.Idle)
+            assertFalse(client.replyHeld)
+            s.stopNow().join()
+        }
+    }
+
     @Test fun aGraceStopQueuedBehindASlowStartLeavesAChatThatCameBack() = runBlocking {
         // Seen on the emulator over real Tor: the chat went to the background
         // during a slow Tor start, its grace stop queued behind that start,
