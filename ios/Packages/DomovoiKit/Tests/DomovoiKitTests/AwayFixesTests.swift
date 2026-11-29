@@ -590,3 +590,83 @@ final class AwaySendLockTests: XCTestCase {
         XCTAssertTrue(done)
     }
 }
+
+// MARK: - core-0086: turning away chat off while away (away.leave, §4.7)
+
+@MainActor
+final class AwayLeaveTests: XCTestCase {
+
+    func testTheRequestIsTheOpAlone() throws {
+        let json = try JSONSerialization.jsonObject(with: try AwayRequest.leave.json()) as? [String: Any]
+        XCTAssertEqual(json?.count, 1)
+        XCTAssertEqual(json?["op"] as? String, "away.leave")
+    }
+
+    private func enrolledModel(_ house: FakeAwayHouse, calls: AwayCalls = AwayCalls()) async -> (AwayModel, AwayKeyStore, FakeAwayTransport) {
+        let keys = AwayKeyStore()
+        keys.keep(await fakeEnrolment(house: house, server: home))
+        let (m, t) = awayModel(house, keys: keys, calls: calls)
+        m.controller.homeChanged(atHome: false)
+        return (m, keys, t)
+    }
+
+    func testAwayOffIsLeaveThenTheKeysGo() async {
+        let house = FakeAwayHouse { m in
+            m.json["op"] as? String == "away.leave" ? [(.resp, m.req, "{}", false), (.houseBye, 0, #"{"code":"revoked"}"#, false)] : []
+        }
+        let calls = AwayCalls()
+        let (m, keys, transport) = await enrolledModel(house, calls: calls)
+        XCTAssertFalse(m.controller.running, "the chat isn't open: no engine")
+        await m.turnOff()
+        XCTAssertNil(keys.enrolment, "removed by the house: the keys and the onion go")
+        XCTAssertFalse(m.enrolled)
+        XCTAssertNil(m.line)
+        XCTAssertTrue(calls.seen.isEmpty, "no DELETE from away")
+        let ops = await house.received.compactMap { $0.json["op"] as? String }
+        XCTAssertEqual(ops, ["away.leave"])
+        XCTAssertEqual(transport.opens, 1, "the engine ran for it")
+        let stopped = await awayEventually { !m.controller.running }
+        XCTAssertTrue(stopped, "and stops again")
+    }
+
+    func testAByeRevokedBeforeTheAnswerIsLeftToo() async {
+        let house = FakeAwayHouse { m in
+            m.json["op"] as? String == "away.leave" ? [(.houseBye, 0, #"{"code":"revoked"}"#, false)] : []
+        }
+        let (m, keys, _) = await enrolledModel(house)
+        await m.turnOff()
+        XCTAssertNil(keys.enrolment)
+    }
+
+    func testUnavailableOrRateKeepsTheKeysAndSaysSo() async {
+        for (code, line) in [("unavailable", AwayStrings.unavailable), ("rate", AwayStrings.rate)] {
+            let house = FakeAwayHouse { m in [(.err, m.req, #"{"code":"\#(code)","detail":"x"}"#, false)] }
+            let (m, keys, _) = await enrolledModel(house)
+            await m.turnOff()
+            XCTAssertNotNil(keys.enrolment, "\(code): nothing happened, the keys stay")
+            XCTAssertTrue(m.enrolled)
+            XCTAssertEqual(m.line, line)
+        }
+    }
+
+    func testNotReachedKeepsTheKeys() async {
+        let house = FakeAwayHouse()
+        await house.setSilent(true)
+        let (m, keys, _) = await enrolledModel(house)
+        await m.turnOff()
+        XCTAssertNotNil(keys.enrolment)
+        XCTAssertEqual(m.line, AwayStrings.unreachable)
+    }
+
+    func testAtHomeItIsStillTheDelete() async {
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        let (m, keys, _) = await enrolledModel(house, calls: calls)
+        m.controller.homeChanged(atHome: true)
+        await m.turnOff()
+        XCTAssertEqual(calls.seen, ["DELETE /api/away/enroll"])
+        XCTAssertNil(keys.enrolment)
+        let received = await house.received
+        XCTAssertTrue(received.isEmpty)
+    }
+}

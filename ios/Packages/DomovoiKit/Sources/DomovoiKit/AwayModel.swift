@@ -55,6 +55,8 @@ public final class AwayChatController {
     public private(set) var chatOpen = false
     public private(set) var atHome = true
     public private(set) var active = true
+    /// An `away.leave` is on its way: the engine runs for it.
+    public private(set) var leaving = false
 
     private let keys: AwayKeyStore
     private let transport: any AwayTransport
@@ -65,6 +67,7 @@ public final class AwayChatController {
     private let directories: AwayTorDirectories?
     private let readyRetry: Double
     private var session: AwaySession?
+    private var client: AwayChatClient?
     private var sessionToken = 0
     private var stopping: Task<Void, Never>?
     /// The last session's stop, still running or done (B3): the next session
@@ -99,7 +102,7 @@ public final class AwayChatController {
     public var awayPath: Bool { !atHome && enrolment != nil }
 
     /// The engine may run now.
-    public var wanted: Bool { chatOpen && awayPath && active }
+    public var wanted: Bool { (chatOpen || leaving) && awayPath && active }
 
     /// Whether the engine is running (a session exists).
     public var running: Bool { session != nil }
@@ -149,7 +152,7 @@ public final class AwayChatController {
             return
         }
         guard session != nil else { return }
-        if chatOpen == false && active && !atHome && enrolment != nil {
+        if chatOpen == false && !leaving && active && !atHome && enrolment != nil {
             // Closed, still away and on screen: a short grace first.
             guard stopping == nil else { return }
             let delay = stopDelay
@@ -178,7 +181,9 @@ public final class AwayChatController {
             }
         )
         self.session = session
-        link = AwayChatClient(session: session)
+        let client = AwayChatClient(session: session)
+        self.client = client
+        link = client
         guard transport.available else {
             phase = .failed(AwayStrings.unreachable)
             return
@@ -257,6 +262,37 @@ public final class AwayChatController {
         }
     }
 
+    /// What an `away.leave` came to.
+    public enum LeaveOutcome: Equatable, Sendable {
+        /// The house removed this phone: wipe the keys.
+        case left
+        /// The house refused (`unavailable`, `rate`) or wasn't reached:
+        /// nothing happened, the keys stay; this is what to say.
+        case kept(String)
+    }
+
+    /// Turn away chat off for this phone from away (§4.7, core-0086): the
+    /// engine runs for it (the chat needn't be open), `away.leave` goes over
+    /// the Noise channel, and the engine stops again as usual afterwards.
+    public func leave() async -> LeaveOutcome {
+        guard !atHome, enrolment != nil else { return .kept(AwayStrings.homeNetworkOnly) }
+        leaving = true
+        reconcile()
+        defer {
+            leaving = false
+            reconcile()
+        }
+        guard transport.available, let client else { return .kept(AwayStrings.unreachable) }
+        do {
+            try await client.leave()
+            return .left
+        } catch let err as AwayErr {
+            return .kept(AwayStrings.line(for: err))
+        } catch {
+            return .kept(awayFailureLine(error))
+        }
+    }
+
     /// A request on the link worked or failed: the header follows the last
     /// word (a reconnect that worked clears an old failure).
     public func linkAnswered() {
@@ -272,6 +308,7 @@ public final class AwayChatController {
         sessionToken += 1
         let s = session
         session = nil
+        client = nil
         link = nil
         phase = .off
         let directories = directories
@@ -402,15 +439,30 @@ public final class AwayModel {
         }
     }
 
-    /// Off for this phone: the house revokes the keys, and they are wiped
-    /// here whatever the house answered (the private halves are what make
-    /// them work; without them the house's copy opens nothing).
+    /// Off for this phone. At home: the house's DELETE revokes the keys, and
+    /// they are wiped here whatever the house answered (the private halves
+    /// are what make them work; without them the house's copy opens
+    /// nothing). Away: `away.leave` (``AwayChatController/leave()``).
     public func turnOff() async {
         guard !busy else { return }
         busy = true
         line = nil
         defer { busy = false }
         let at = server()
+        if !atHome, keys.enrolment(for: at) != nil {
+            // Away (§4.7): the house is asked over the Noise channel, and the
+            // keys go only once it has removed this phone. Refused or not
+            // reached, nothing happened: the keys stay, and that is said.
+            switch await controller.leave() {
+            case .left:
+                keys.wipe(server: at)
+                keys.clearRecheck()
+                keysMoved()
+            case .kept(let why):
+                line = why
+            }
+            return
+        }
         do {
             try await api.unenroll()
         } catch {

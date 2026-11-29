@@ -264,14 +264,18 @@ public struct AwayPictureDeclaration: Equatable, Sendable {
     }
 }
 
-/// The five requests (§4), and nothing else: the house refuses an unknown
-/// op or key, so the request set is closed here too.
+/// The five chat requests (§4) and `away.leave` (§4.7), and nothing else:
+/// the house refuses an unknown op or key, so the request set is closed here
+/// too.
 public enum AwayRequest: Equatable, Sendable {
     case list(archived: Bool, limit: Int, cursor: String?)
     case history(chatID: Int64, beforeID: Int64?, limit: Int)
     case send(chatID: Int64?, clientID: String, text: String, picture: AwayPictureDeclaration?, adminGrant: String?)
     case stream(chatID: Int64)
     case cancel(chatID: Int64)
+    /// This phone turns away chat off for itself, from away (§4.7): no other
+    /// fields; RESP `{}` and then BYE `revoked`.
+    case leave
 
     public var op: String {
         switch self {
@@ -280,6 +284,7 @@ public enum AwayRequest: Equatable, Sendable {
         case .send: return "chat.send"
         case .stream: return "chat.stream"
         case .cancel: return "chat.cancel"
+        case .leave: return "away.leave"
         }
     }
 
@@ -307,6 +312,8 @@ public enum AwayRequest: Equatable, Sendable {
             try limit(l)
         case .stream(let c), .cancel(let c):
             try id(c)
+        case .leave:
+            break
         case .send(let c, let clientID, let text, let picture, let grant):
             if let c { try id(c) }
             guard AwayRequest.isClientID(clientID) else { throw AwayWireError("client_id is a lower-case UUID") }
@@ -361,6 +368,8 @@ public enum AwayRequest: Equatable, Sendable {
             if let grant { out["admin_grant"] = grant }
         case .stream(let chatID), .cancel(let chatID):
             out["chat_id"] = chatID
+        case .leave:
+            break
         }
         return try AwayWire.json(out)
     }

@@ -5,8 +5,10 @@ import SwiftUI
 ///
 /// The offer already-paired phones get (core-0070). It is set up at home
 /// only: the house refuses an enrolment from off the home network
-/// (`lan_only`), and this card is in the workspace, which is only drawn at
-/// home. Off is the house's DELETE and the keys wiped here.
+/// (`lan_only`). At home, off is the house's DELETE and the keys wiped here;
+/// away (this phone's own settings show the card while it is on), off is
+/// `away.leave` over the Noise channel, and the keys go once the house has
+/// removed the phone.
 struct AwayChatSettingsCard: View {
 
     let model: ShellModel

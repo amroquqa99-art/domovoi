@@ -234,6 +234,18 @@ public final class AwayChatClient: ChatAwayLink {
         try await resp(.cancel(chatID: chatID))["cancelled"] as? Bool ?? false
     }
 
+    /// Turn away chat off for this phone, from away (`away.leave`, §4.7):
+    /// returns once the house has removed it (RESP `{}`, or its BYE
+    /// `revoked` if that came first). Throws the house's ``AwayErr``
+    /// (`unavailable`, `rate`: nothing happened) or why it wasn't reached.
+    public func leave() async throws {
+        do {
+            _ = try await resp(.leave)
+        } catch let closed as AwayClosed where closed == .bye("revoked") {
+            return
+        }
+    }
+
     // MARK: events
 
     /// A request's `RESP`, and the `EVENT`s after it as the home stream's
