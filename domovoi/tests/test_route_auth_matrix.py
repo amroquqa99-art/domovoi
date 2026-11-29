@@ -453,6 +453,15 @@ SPEECH_READS_ADMIN: list[tuple[str, str]] = [
     ("web", "/api/satellites/{room_id}/logs"),
 ]
 
+# Recent problems (Settings → System → Health, 2026-11-28): the last
+# warnings and errors either process logged. A security-tier read at both
+# hops, like the library's tag changes: an admin Bearer, 501 before setup
+# (no pre-setup grace), never the cookie alone or the household token.
+RECENT_PROBLEMS_READS: list[tuple[str, str]] = [
+    ("core", "/v1/admin/health/recent-problems"),
+    ("web", "/api/health/recent-problems"),
+]
+
 # Speech gated at the SECURITY tier: the opt-in command recordings (owner
 # decision 2026-09-28) are raw audio of whoever spoke near a satellite an
 # admin opted in, kept to tune end-of-turn detection. An admin reads them
@@ -713,6 +722,21 @@ def test_command_recordings_are_security_tier_reads(label, path) -> None:
     calls = _get_gates((label, path))
     assert admin_auth.require_admin_security_read in calls, (
         f"{label} GET {path} serves command recordings — it must depend on "
+        f"require_admin_security_read (admin only, 501 before setup)"
+    )
+    for weaker in (admin_auth.require_device_read, admin_auth.require_device,
+                   admin_auth.require_admin_read):
+        assert weaker not in calls, f"{label} GET {path} must not drop to {weaker.__name__}"
+
+
+@pytest.mark.parametrize(
+    ("label", "path"), RECENT_PROBLEMS_READS,
+    ids=[f"{a} GET {p}" for a, p in RECENT_PROBLEMS_READS],
+)
+def test_recent_problems_are_security_tier_reads(label, path) -> None:
+    calls = _get_gates((label, path))
+    assert admin_auth.require_admin_security_read in calls, (
+        f"{label} GET {path} serves the house's warning lines — it must depend on "
         f"require_admin_security_read (admin only, 501 before setup)"
     )
     for weaker in (admin_auth.require_device_read, admin_auth.require_device,

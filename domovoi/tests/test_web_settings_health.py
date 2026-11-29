@@ -264,6 +264,31 @@ _LIMITS = r"""
            text: h.text().join(' '), fetched: h.hookCalls };
 """
 
+# Recent problems (GET /api/health/recent-problems, 2026-11-28): the web's
+# and the core's last warnings and errors, newest first.
+PROBLEMS = {"max": 200, "core": "unreachable", "lines": [
+    {"at": "2026-11-28T12:30:00.000+00:00", "process": "web", "level": "ERROR",
+     "logger": "web.backend.domovoi_client", "message": "admin GET /v1/admin/snapshot failed: refused"},
+    {"at": "2026-11-28T12:00:00.000+00:00", "process": "core", "level": "WARNING",
+     "logger": "domovoi.mpd", "message": "kitchen player restarted"},
+]}
+
+_PROBLEMS = r"""
+  h.render(); await h.settle(); h.rerender(); await h.settle(); h.rerender();
+  const card = h.find((e) => e.props && e.props['data-health-recent'] === 'card');
+  if (!card) return { card: false, fetched: h.hookCalls };
+  const rows = h.findAll((e) => e.props && e.props['data-process'])
+    .map((e) => [e.props['data-process'], e.props['data-level']]);
+  const buttons = h.findAll((e) => e.props && e.props['data-problems-action']).map((e) => e.props['data-problems-action']);
+  const core = h.find((e) => e.props && e.props['data-problems-core']);
+  const empty = !!h.find((e) => e.props && e.props['data-problems-empty']);
+  if (buttons.includes('copy')) {
+    h.click((e) => e.props && e.props['data-problems-action'] === 'copy'); await h.settle(); h.rerender();
+  }
+  return { card: true, rows, buttons, empty, core: core ? core.props['data-problems-core'] : null,
+           copied: h.global('__copied') || null, text: h.text().join(' '), fetched: h.hookCalls };
+"""
+
 API_GREEN = {
     "GET /api/config": {"internet_access": "always", "home_problems_visibility": "everyone"},
     "GET /api/health": HEALTH_OK,
@@ -329,6 +354,36 @@ SCENARIOS: dict[str, dict] = {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
         "api": {**API_GREEN, "GET /api/models/host-limits": {"available": False, "why": "x"}},
         "script": _LIMITS,
+    },
+    "problems_admin": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "navigator.clipboard = { writeText: async (t) => { globalThis.__copied = t; } };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
+    },
+    "problems_empty": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": {"lines": [], "max": 200, "core": "ok"}},
+        "script": _PROBLEMS,
+    },
+    "problems_unclaimed": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: false }, subscribe: () => () => {},"
+                 " isLoggedIn: () => false, isPaired: () => false, headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
+    },
+    "problems_cookie_only": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: true, authenticated: true },"
+                 " subscribe: () => () => {}, isLoggedIn: () => false, isPaired: () => true,"
+                 " headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": {"__error": {"status": 403, "message": "403"}}},
+        "script": _PROBLEMS,
+    },
+    "problems_household": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: true }, subscribe: () => () => {},"
+                 " isLoggedIn: () => false, isPaired: () => true, headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
     },
     "panel_household_admins_only": {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
@@ -546,6 +601,47 @@ def test_this_pc_card_sets_the_ceiling_inside_the_pcs_bounds(driven) -> None:
 def test_no_this_pc_card_off_the_windows_install(driven) -> None:
     assert driven["limits_off_windows"]["card"] is False
     assert driven["panel_admin"]["text"].count("This PC has") == 0
+
+
+def test_recent_problems_lists_both_processes_and_copies_them_as_text(driven) -> None:
+    o = driven["problems_admin"]
+    assert o["card"] is True and "/api/health/recent-problems" in o["fetched"]
+    assert o["rows"] == [["web", "ERROR"], ["core", "WARNING"]]
+    assert o["buttons"] == ["refresh", "copy"]
+    assert o["core"] == "unreachable" and "the core isn’t answering" in o["text"]
+    assert "domovoi.mpd: kitchen player restarted" in o["text"]
+    assert o["copied"] == (
+        "2026-11-28T12:30:00.000+00:00 web ERROR web.backend.domovoi_client: admin GET /v1/admin/snapshot failed: refused\n"
+        "2026-11-28T12:00:00.000+00:00 core WARNING domovoi.mpd: kitchen player restarted")
+    assert "copied" in o["text"]
+
+
+def test_recent_problems_says_nothing_to_show_and_offers_no_copy(driven) -> None:
+    o = driven["problems_empty"]
+    assert o["card"] is True and o["empty"] is True and o["rows"] == []
+    assert o["buttons"] == ["refresh"] and "nothing to show" in o["text"]
+    assert o["core"] is None
+
+
+def test_recent_problems_is_never_read_or_shown_for_a_household_member(driven) -> None:
+    o = driven["problems_household"]
+    assert o["card"] is False
+    assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_is_never_read_or_shown_before_setup(driven) -> None:
+    """A security-tier read (501 before setup): an unclaimed box, where
+    every other admin read is open, doesn't draw the panel at all."""
+    o = driven["problems_unclaimed"]
+    assert o["card"] is False
+    assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_on_the_cookie_alone_says_sign_in_again(driven) -> None:
+    o = driven["problems_cookie_only"]
+    assert o["card"] is True and o["rows"] == [] and o["buttons"] == ["refresh"]
+    assert "sign in again in this tab to read them" in o["text"]
+    assert "nothing to show" not in o["text"]
 
 
 def test_home_holds_no_rules_of_its_own() -> None:

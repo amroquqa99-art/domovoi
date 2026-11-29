@@ -154,6 +154,10 @@ SECURITY_TIER = [
 SECURITY_READ_TIER = [
     ("GET", "/v1/admin/library/tag-changes"),
     ("GET", "/v1/admin/library/enrich/rematch/status"),
+    # Recent problems (Settings → System → Health, 2026-11-28): the core's
+    # last warnings and errors. Redacted, but they name rooms and what
+    # failed, so nobody on the network reads them before an admin exists.
+    ("GET", "/v1/admin/health/recent-problems"),
 ]
 
 # ADD-1 — an admin READ: the dashboard cookie may render it, nothing less.
