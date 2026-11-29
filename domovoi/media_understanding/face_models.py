@@ -168,9 +168,14 @@ def download(base: Path | None = None, *,
             except egress.InternetTurnedOff:
                 raise
             except Exception as e:  # noqa: BLE001 — said in the status, retried later
-                why = f"the {pin.role} model: {str(e) or type(e).__name__}"
+                # The status (/api/faces/status) says what went wrong in
+                # words; the error's own text, which can hold a path on this
+                # server, goes to the log.
+                from domovoi.satellite_media.fetchers import fetch_failure_reason
+
+                why = f"the {pin.role} model: {fetch_failure_reason(e)}"
                 _last_failure = (time.monotonic(), why)
-                log.warning("faces: %s", why)
+                log.warning("faces: %s (%s: %s)", why, type(e).__name__, e)
                 raise ModelsUnavailable(why) from None
             if not on_disk(pin, base):
                 # Whatever the fetcher did, a file that doesn't match its pin

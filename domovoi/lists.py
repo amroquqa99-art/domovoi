@@ -49,7 +49,11 @@ _KEY_SYNONYMS = {
     "grocery": "shopping", "groceries": "shopping", "groceryshopping": "shopping",
     "foodshopping": "shopping", "shop": "shopping",
 }
-_TRAILING_LIST_RE = re.compile(r"(?:\s|-|_)+lists?\s*$", re.IGNORECASE)
+# The word "list" closing a name. The separators before it are trimmed in
+# :func:`_drop_trailing_list`, not by the pattern: a pattern for them was
+# rescanned from every "-" or "_" of a long run (CodeQL
+# py/polynomial-redos, 2026-11).
+_TRAILING_LIST_RE = re.compile(r"lists?\s*\Z", re.IGNORECASE)
 _LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the|some|my|our)\s+")
 
 
@@ -71,8 +75,21 @@ def clean_name(name: str) -> str:
     """The name as kept: whitespace collapsed, a trailing "list" dropped
     ("Camping list" is the Camping list, said "my camping list")."""
     n = " ".join(str(name or "").split())
-    stripped = _TRAILING_LIST_RE.sub("", n).strip()
+    stripped = _drop_trailing_list(n).strip()
     return stripped or n
+
+
+def _drop_trailing_list(n: str) -> str:
+    """``n`` without a closing "list"/"lists" and the spaces, "-" and "_"
+    before it; ``n`` itself when the word isn't there or nothing separates
+    it ("Checklist" stays). One pass, whatever the name holds."""
+    m = _TRAILING_LIST_RE.search(n)
+    if m is None:
+        return n
+    cut = m.start()
+    while cut and (n[cut - 1].isspace() or n[cut - 1] in "-_"):
+        cut -= 1
+    return n if cut == m.start() else n[:cut]
 
 
 def name_key(name: str) -> str:

@@ -549,6 +549,30 @@ def test_the_switch_endpoint_saves_and_applies(monkeypatch) -> None:
     assert out["use_host"] is False and out["engine"]["active"] == "local"
 
 
+def test_a_failed_save_answers_a_plain_sentence(monkeypatch, caplog) -> None:
+    """The error's own text (a path on the server) goes to the log, not
+    into the answer."""
+    from fastapi import HTTPException
+
+    from domovoi import config_env_writer
+    from domovoi import main as core_main
+
+    fb, _ = _pair(_Server(), _Local())
+    monkeypatch.setattr(whisper_mod, "_remote", fb)
+
+    def refuse(changes, env_path=None):
+        raise OSError("read-only file system: /home/alex/.domovoi/.env")
+
+    monkeypatch.setattr(config_env_writer, "write_env_values", refuse)
+    monkeypatch.setattr(settings, "whisper_remote_enabled", True)
+    with caplog.at_level("ERROR"), pytest.raises(HTTPException) as e:
+        asyncio.run(core_main.admin_stt_engine(core_main._SttEngineBody(use_host=False)))
+    assert e.value.status_code == 500
+    assert e.value.detail == "Couldn't save the speech settings."
+    assert "read-only file system" in caplog.text
+    assert settings.whisper_remote_enabled is True
+
+
 # ─── option C: a graphics chip shared with the language models ───────────
 #
 # whisper_remote_shares_gpu (the Mac writes true): a turn that starts while

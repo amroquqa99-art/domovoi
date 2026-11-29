@@ -186,8 +186,8 @@ async def get_active(request: Request) -> Any:
       carries only the dashboard cookie (CORE-6: a reloaded tab keeps the
       cookie and loses the in-memory Bearer). The STT row then takes the
       Whisper settings the core read at boot from ``/v1/admin/hardware``'s
-      ``stt`` block — the same open read the page's speech-recognition
-      banner shows — so ``startup``. A setting saved since the boot isn't
+      ``stt`` block — the same household read the page's speech-recognition
+      banner shows, which the cookie passes — so ``startup``. A setting saved since the boot isn't
       in that answer. ``None``: neither said, the model is unknown.
     * ``installed`` — Ollama roles: whether the model is in Ollama's
       installed list, compared the way the chat's vision check compares
