@@ -24,7 +24,7 @@ from domovoi.help_desk.facts import LiveFacts
 from domovoi.log_privacy import MASK, said
 from domovoi.main import app as core_app
 from domovoi.recent_problems import LINE_MAX, ProblemBuffer
-from domovoi.tests.auth_testkit import bearer, install_fake_db
+from domovoi.tests.auth_testkit import bearer, install_fake_db, make_request
 from web.backend.api import recent_problems as web_problems
 from web.backend.main import app as web_app
 
@@ -46,6 +46,18 @@ def _logger(buf: ProblemBuffer, name: str = "test.recent_problems") -> logging.L
     lg.handlers = [buf]
     lg.propagate = False
     lg.setLevel(logging.DEBUG)
+    return lg
+
+
+def _real_logger(name: str) -> logging.Logger:
+    """A logger on the process's real path (the record factory, then the
+    root's handlers, this process's buffer among them), at WARNING whatever
+    level the run set the root to. Never under ``test.recent_problems``,
+    which :func:`_logger` stops from propagating."""
+    lg = logging.getLogger(name)
+    lg.handlers = []
+    lg.propagate = True
+    lg.setLevel(logging.WARNING)
     return lg
 
 
@@ -165,14 +177,13 @@ def test_both_processes_install_it() -> None:
 def test_nothing_unredacted_gets_into_the_process_buffer() -> None:
     """Through the real logging path (the record factory, the root
     handler): every line the buffer holds is free of the token."""
-    lg = logging.getLogger("test.recent_problems.real")
-    lg.propagate = True
+    lg = _real_logger("test_real_path.privacy")
     for line in LEAKY:
         lg.warning(line)
         lg.warning("%s", line)
     lg.warning("pairing_token=%s", TOKEN)
     held = recent_problems.BUFFER.lines()
-    assert any(ln["logger"] == "test.recent_problems.real" for ln in held)
+    assert any(ln["logger"] == "test_real_path.privacy" for ln in held)
     assert all(TOKEN not in ln["message"] for ln in held)
 
 
@@ -190,7 +201,7 @@ def _web() -> AsyncClient:
 @pytest.mark.asyncio
 async def test_the_core_route_is_an_admin_read(monkeypatch) -> None:
     install_fake_db(monkeypatch, admin=True, sessions={ADMIN}, device_token="device-token")
-    logging.getLogger("test.recent_problems.core").warning("core route check")
+    _real_logger("test_real_path.core").warning("core route check")
     async with _core() as c:
         assert (await c.get("/v1/admin/health/recent-problems")).status_code == 401
         refused = await c.get("/v1/admin/health/recent-problems", headers={"X-Device-Token": "device-token"})
@@ -241,9 +252,8 @@ def test_both_routes_wear_the_admin_read_gate() -> None:
 # ─── The web's merge ──────────────────────────────────────────────────────
 
 
-class _Req:
-    headers: dict[str, str] = {}
-    cookies: dict[str, str] = {}
+def _Req():  # noqa: N802 — reads like the class it stands in for
+    return make_request()
 
 
 @pytest.mark.asyncio
