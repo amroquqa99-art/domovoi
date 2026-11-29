@@ -113,6 +113,31 @@ async def test_satellite_code_file_rejects_traversal() -> None:
     assert r.status_code == 404
 
 
+def test_file_channels_confine_the_path_before_touching_the_disk(tmp_path, monkeypatch) -> None:
+    """The sounds, satellite-code and wake-model channels share one guard:
+    a path that isn't plainly inside the folder is refused as text, so
+    nothing outside the folder is looked up; a plain one is served."""
+    import pathlib
+
+    from domovoi.main import _file_under
+
+    root = tmp_path.resolve()
+    (root / "a").mkdir()
+    (root / "a" / "b.onnx").write_bytes(b"x")
+    assert _file_under(root, "a/b.onnx") == root / "a" / "b.onnx"
+    assert _file_under(root, "a/./b.onnx") == root / "a" / "b.onnx"
+
+    looked_up: list[object] = []
+    real_resolve = pathlib.Path.resolve
+    monkeypatch.setattr(pathlib.Path, "resolve",
+                        lambda self, *a, **k: looked_up.append(self) or real_resolve(self, *a, **k))
+    for path in ["", "/etc/b.onnx", "../b.onnx", "a/../../b.onnx", "a\\b.onnx", "C:b.onnx",
+                 "a/b\x00.onnx", "//192.168.1.20/share/b.onnx"]:
+        assert _file_under(root, path) is None, path
+    assert looked_up == []
+    assert _file_under(root, ".") is None   # the folder itself is not a file
+
+
 @requires_db
 @pytest.mark.asyncio
 async def test_satellite_code_file_rejects_non_allowlisted_suffix() -> None:
