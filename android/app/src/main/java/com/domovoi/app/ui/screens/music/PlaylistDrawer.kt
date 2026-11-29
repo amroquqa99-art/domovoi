@@ -58,6 +58,9 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import com.domovoi.app.net.playFailedText
+import com.domovoi.app.net.houseErrorText
+import com.domovoi.app.net.failureText
 
 /** Playlist detail drawer — tracks in playback order, play/shuffle to a
  *  room, edit meta, up/down reorder, remove, delete. Virtual Favorites
@@ -106,7 +109,7 @@ internal fun PlaylistDrawer(
     // the list, whose row then carries the flag that hides these controls.
     fun failed(action: String, e: Throwable) {
         val conflict = playlistConflictText(e)
-        toast(conflict ?: "$action failed: ${e.message}")
+        toast(conflict ?: failureText(action, e))
         if (conflict != null) refreshPlaylists()
     }
 
@@ -118,7 +121,7 @@ internal fun PlaylistDrawer(
                 refreshPlaylists()
                 if (open()) onClose()
             },
-            onFailure = { toast("copy playlist failed: ${it.message}") },
+            onFailure = { toast(failureText("copy playlist", it)) },
         )
     }
 
@@ -129,7 +132,7 @@ internal fun PlaylistDrawer(
             // The whole playlist becomes the room's queue, Up next armed after it.
             action = { playPlaylistInRoom(app, room, playlist.id, shuffle) },
             onSuccess = { refreshNP() },
-            onFailure = { toast((if (shuffle) "shuffle" else "play") + " failed: ${it.message}") },
+            onFailure = { toast(houseErrorText(it, playFailedText(room))) },
         )
         onClose()
     }

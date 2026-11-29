@@ -78,18 +78,76 @@ class ApiException(
 fun apiErrorMessage(status: Int, reason: String, body: String): String =
     if (isAdminRefusal(status, body)) ADMIN_ONLY else "$status $reason: ${body.take(200)}"
 
+/** What a web framework says by itself for a status (FastAPI's default
+ *  `detail` for a bare HTTPException): not a word from the house. */
+private val GENERIC_DETAILS = setOf(
+    "Bad Request", "Unauthorized", "Forbidden", "Not Found", "Method Not Allowed", "Conflict",
+    "Unprocessable Entity", "Too Many Requests", "Internal Server Error", "Bad Gateway",
+    "Service Unavailable", "Gateway Timeout",
+)
+
+/**
+ * The house's own sentence for a failed call (core-0090/0091): the JSON
+ * `detail` of the error body, exactly as sent — a string, or the `message`
+ * of an error object (`{code, message}`, listen along; `{error: {message}}`,
+ * the room queue's coded errors). Null when there is
+ * none: not an [ApiException], no JSON body, a list (a validation error), or
+ * only the framework's own reason ("Not Found"). Never the status, the
+ * reason phrase or the raw body.
+ */
+fun houseDetail(e: Throwable): String? {
+    val api = e as? ApiException ?: return null
+    val text = api.body.ifBlank { api.message?.substringAfter(": ", "").orEmpty() }
+    val detail = runCatching { (DomovoiJson.parseToJsonElement(text) as? JsonObject)?.get("detail") }.getOrNull()
+    val sentence = when (detail) {
+        is JsonPrimitive -> detail.takeIf { it.isString }?.content
+        is JsonObject -> ((detail["message"] ?: (detail["error"] as? JsonObject)?.get("message")) as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content
+        else -> null
+    }?.trim()
+    return sentence?.takeIf { it.isNotEmpty() && it !in GENERIC_DETAILS }
+}
+
+/** The `code` of an error object `detail` (`{code, message}`): what the app
+ *  decides by, never the message text. Null for any other error. */
+fun houseErrorCode(e: Throwable): String? {
+    val api = e as? ApiException ?: return null
+    return runCatching {
+        ((DomovoiJson.parseToJsonElement(api.body) as? JsonObject)?.get("detail") as? JsonObject)
+            ?.get("code")?.let { it as? JsonPrimitive }?.takeIf { it.isString }?.content
+    }.getOrNull()
+}
+
+/**
+ * What to show for a failed call to the house (core-0090): the house's own
+ * sentence ([houseDetail]) as is, else [fallback], a plain line naming the
+ * action ("Couldn't play that in the garage."). An admin-only refusal says
+ * only that.
+ */
+fun houseErrorText(e: Throwable, fallback: String): String = when {
+    e is ApiException && isAdminRefusal(e.status, e.body) -> ADMIN_ONLY
+    else -> houseDetail(e) ?: fallback
+}
+
+/** core-0091's plain line for a play the house refused without a word of
+ *  its own: with the room when it is known. */
+fun playFailedText(room: String? = null): String =
+    room?.trim()?.takeIf { it.isNotEmpty() }?.let { "Couldn't play that in $it." } ?: "Couldn't play that here. Try again."
+
 /**
  * Toast text for a failed mutation (CONVENTIONS rule 4). A non-2xx response is
- * the backend's fault, not the network's, so it reports the server's own
- * "{status} {reason}: {body}" message; only a real transport failure is blamed
- * on the connection.
+ * the backend's fault, not the network's, so it shows the house's own
+ * sentence ([houseDetail]) and nothing else — never "{status} {reason}:
+ * {body}" (core-0090: a toast read 'play failed: 404 Not Found: {"detail":…'),
+ * with "<action> failed. Try again." when the house gave none. Only a real
+ * transport failure is blamed on the connection.
  */
 fun failureText(action: String, e: Throwable): String {
     val detail = e.message?.trim()?.takeIf { it.isNotEmpty() }
     return when {
         // Only an admin may do this, and a phone is never one: say that alone.
         e is ApiException && isAdminRefusal(e.status, e.body) -> ADMIN_ONLY
-        e is ApiException -> "$action failed: ${detail ?: "HTTP ${e.status}"}"
+        e is ApiException -> houseDetail(e) ?: "$action failed. Try again."
         // A cleartext refusal (CleartextPolicy or the platform) is not an
         // outage: say why, so the address can be corrected.
         e is UnknownServiceException -> "$action failed: ${detail ?: "not permitted"}"

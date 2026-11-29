@@ -61,6 +61,7 @@ import com.domovoi.app.ui.shell.provenFingerprint
 import com.domovoi.app.ui.theme.Domovoi
 import com.domovoi.app.ui.theme.ThemeMode
 import kotlinx.coroutines.launch
+import com.domovoi.app.net.failureText
 
 /**
  * Connection tab — Android-only. The browser gets the server URL for free
@@ -317,7 +318,7 @@ internal fun ConnectionPanel() {
                                             deviceNameDraft = it.name
                                             toast("this device is now \"${it.name}\"")
                                         }
-                                        .onFailure { toast("rename failed: ${it.message}") }
+                                        .onFailure { toast(failureText("rename", it)) }
                                 }
                             }
                         },
