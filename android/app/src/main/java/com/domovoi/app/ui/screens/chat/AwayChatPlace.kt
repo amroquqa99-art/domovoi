@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -102,7 +102,7 @@ const val AWAY_PICTURE_PLACEHOLDER = "picture"
 /** The list's line while away chat works: nothing to say. Otherwise what is in the way. */
 internal fun awayListLine(link: AwayLink, note: String?): String? = when (link) {
     is AwayLink.Failed -> link.line
-    AwayLink.Connecting -> AwayText.CONNECTING
+    is AwayLink.Connecting -> link.line
     else -> note
 }
 
@@ -200,8 +200,44 @@ private class AwayChatPlace(
 }
 
 /** A line of an away conversation: the home chat's message, and its pictures
- *  ([held]: the one this phone sent, still in memory). */
-private class AwayEntry(val m: LiveMessage, val pictures: Int = 0, val held: ByteArray? = null)
+ *  ([held]: the one this phone sent, still in memory). A message this phone
+ *  sent keeps what a retry needs: its [clientId] (a resend after a drop
+ *  passes the same one, so nothing posts twice: §8 item 3), its [text] and
+ *  [picture]. */
+private class AwayEntry(
+    val m: LiveMessage,
+    val pictures: Int = 0,
+    val held: ByteArray? = null,
+    val clientId: String? = null,
+    val text: String = "",
+    val picture: ByteArray? = null,
+) {
+    /** Not sent: why (core-0098), shown under it with "Not sent. Tap to retry". */
+    var failed by mutableStateOf<String?>(null)
+
+    /** Whether a retry could work (a message too long never will). */
+    var retryable by mutableStateOf(true)
+
+    /** A line under this message (a reply cut off by a drop). */
+    var note by mutableStateOf<String?>(null)
+}
+
+/** What a refused send says under its message, by the house's code
+ *  (core-0094; the code is logged by the away client, never the words). */
+internal fun awaySendRefusalLine(code: String, detail: String): String = AwayText.forErr(code, detail)
+
+/** Whether a send refused with [code] could go through if tried again as it is. */
+internal fun awayRetryable(code: String): Boolean = code !in setOf("too_long", "too_large", "picture_too_large", "unsupported_picture", "forbidden", "ai_off")
+
+/** The top line of an away conversation: the link while it connects or
+ *  can't ([link]), else a chat-wide [line] (a history that couldn't be
+ *  read). A failure that belongs to a message is said under that message
+ *  instead ([failedUnderMessage]: the newest message carries it). */
+internal fun awayTopLine(link: AwayLink, line: String?, failedUnderMessage: Boolean): String? = when (link) {
+    is AwayLink.Connecting -> link.line
+    is AwayLink.Failed -> if (failedUnderMessage) null else link.line
+    else -> null
+} ?: line
 
 @Composable
 private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: ChatFrame, onCreated: () -> Unit) {
@@ -221,6 +257,20 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
     var preparing by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var line by remember { mutableStateOf<String?>(null) }
+    // AI is off on the house: an ai_off refusal said so, or a reply marked
+    // as the first with AI off (the away requests carry no ai_off field).
+    val aiOff by session.aiOff.collectAsState()
+    // The house asked for a pause (ERR rate's retry_after): sending waits.
+    var waitUntil by remember { mutableStateOf(0L) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(waitUntil) {
+        while (System.currentTimeMillis() < waitUntil) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(500)
+        }
+        now = System.currentTimeMillis()
+    }
+    val waiting = now < waitUntil
 
     fun entryOf(o: JsonObject): AwayEntry {
         val r = awayMessageRow(o)
@@ -231,6 +281,7 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
             source = r.source, speakerPersonId = r.speaker_person_id, speakerName = r.speaker_name,
             speakerConfident = r.speaker_confident, documents = r.documents.orEmpty(), doc = r.doc,
         )
+        if (r.stats?.ai_off_notice == true) session.noteAiOff(true)
         return AwayEntry(m, awayPictures(o), r.id.takeIf { it > 0 }?.let { session.heldPicture(it) })
     }
 
@@ -245,8 +296,11 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
         val page = (h["messages"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::entryOf) }
         more = (h["more"] as? JsonPrimitive)?.booleanOrNull == true
         if (before == null) {
+            // Messages this phone couldn't send stay, after what the house has.
+            val unsent = entries.filter { it.failed != null }
             entries.clear()
             entries.addAll(page)
+            entries.addAll(unsent)
         } else {
             entries.addAll(0, page)
         }
@@ -277,12 +331,19 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
                     r.pending = false
                     r.doneAtMs = System.currentTimeMillis()
                     u.message?.takeIf { !u.tooLarge }?.let { r.finishWith(awayMessageRow(it)) }
+                    if (r.stats?.ai_off_notice == true) session.noteAiOff(true)
                 }
                 is SendUpdate.Failed -> reply()?.let { r ->
                     r.pending = false
-                    r.error = u.detail.ifBlank { AwayText.WRONG }
-                    r.errorCode = u.code
-                    u.message?.let { r.finishWith(awayMessageRow(it)) }
+                    if (u.code == "ai_off") {
+                        // The house's own sentence, as the reply (nothing stored).
+                        session.noteAiOff(true)
+                        r.content = u.detail.ifBlank { AwayText.AI_OFF }
+                    } else {
+                        r.error = u.detail.ifBlank { AwayText.WRONG }
+                        r.errorCode = u.code
+                        u.message?.takeIf { !u.tooLarge }?.let { r.finishWith(awayMessageRow(it)) }
+                    }
                 }
                 else -> Unit
             }
@@ -291,7 +352,7 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
     }
 
     /** Pick up this phone's reply still being written in this chat. */
-    suspend fun resume(id: Long) {
+    suspend fun resume(id: Long): SendUpdate? {
         var bubble: LiveMessage? = entries.lastOrNull()?.m?.takeIf { it.role != "user" && it.pending }
         val last = follow(session.client.stream(id), { bubble }) {
             if (bubble == null) {
@@ -302,11 +363,12 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
         }
         when (last) {
             is SendUpdate.Done -> if (last.tooLarge) loadHistory(id)
-            is SendUpdate.Failed -> if (last.detail.isBlank()) loadHistory(id)
-            is SendUpdate.Dropped -> line = AwayText.forBye(last.byeCode)
+            is SendUpdate.Failed -> if (last.tooLarge || last.detail.isBlank()) loadHistory(id)
+            is SendUpdate.Dropped -> entries.lastOrNull { it.m === bubble }?.note = AwayText.forBye(last.byeCode)
             else -> Unit
         }
         bubble?.pending = false
+        return last
     }
 
     // A chat opened from the list: its newest page, then any reply still running.
@@ -316,19 +378,34 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
     }
     LaunchedEffect(entries.size) { if (entries.isNotEmpty()) listState.animateScrollToItem(entries.lastIndex) }
 
-    fun send(text: String, pic: ByteArray?) {
-        if (sending || (text.isBlank() && pic == null)) return
+    /**
+     * Send [text] (and [pic]); [again]: a message that wasn't sent, tried
+     * again in its place with its own client_id. A failure is said under the
+     * message ("Not sent. Tap to retry" and why), never at the top, and the
+     * message box is left as it is (core-0098; the iPhone does the same).
+     */
+    fun send(text: String, pic: ByteArray?, again: AwayEntry? = null) {
+        if (sending || waiting || (text.isBlank() && pic == null)) return
         sending = true
         line = null
-        val user = LiveMessage("user", text, device = "this phone")
+        val entry = again ?: AwayEntry(
+            LiveMessage("user", text, device = "this phone"), if (pic != null) 1 else 0, pic,
+            clientId = com.domovoi.app.away.AwayWire.newClientId(), text = text, picture = pic,
+        ).also { entries.add(it) }
+        entry.failed = null
+        entry.retryable = true
+        // A retry goes back to the end, where its reply will be.
+        if (again != null && entries.lastOrNull() !== again) {
+            entries.remove(again)
+            entries.add(again)
+        }
+        val user = entry.m
         val reply = LiveMessage("assistant", "", pending = true).also { it.sentAtMs = System.currentTimeMillis() }
-        entries.add(AwayEntry(user, if (pic != null) 1 else 0, pic))
-        entries.add(AwayEntry(reply))
+        val replyEntry = AwayEntry(reply).also { entries.add(it) }
         frame.onSent()
         scope.launch {
-            val clientId = com.domovoi.app.away.AwayWire.newClientId()
             var stored = false
-            var last = follow(session.client.send(chatId, text, pic, clientId), { reply }) { s ->
+            var last = follow(session.client.send(chatId, text, pic, entry.clientId!!), { reply }) { s ->
                 stored = true
                 if (chatId == null && s.chatId != null) {
                     chatId = s.chatId
@@ -341,33 +418,53 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
             }
             // Dropped mid-reply: the house goes on; reconnect once and pick it up.
             // (Only once the house had stored the message: one that never got
-            // there is given back to the composer below.)
+            // there is marked "Not sent" below.)
             if (last is SendUpdate.Dropped && stored && chatId != null && last.byeCode == null) {
-                runCatching { resume(chatId!!) }
-                last = null
+                last = runCatching { resume(chatId!!) }.getOrNull() ?: last
+                if (last !is SendUpdate.Dropped) last = null
             }
             when (val l = last) {
                 is SendUpdate.Refused -> {
-                    entries.remove(entries.lastOrNull { it.m === reply })
-                    entries.remove(entries.lastOrNull { it.m === user })
-                    if (draft.isEmpty()) draft = text
-                    if (picture == null) picture = pic
-                    line = if (l.code == "not_found") CHAT_GONE_LINE else if (l.code == "forbidden") l.detail.ifBlank { AwayText.WRONG } else AwayText.forErr(l.code)
+                    entries.remove(replyEntry)
+                    when (l.code) {
+                        "not_found" -> {
+                            entries.remove(entry)
+                            toast(CHAT_GONE_LINE)
+                            frame.onBack()
+                        }
+                        // AI off: the house's sentence is the reply, and the
+                        // message stays as said (nothing is stored there).
+                        "ai_off" -> {
+                            session.noteAiOff(true)
+                            reply.pending = false
+                            reply.content = l.detail.ifBlank { AwayText.AI_OFF }
+                            entries.add(replyEntry)
+                        }
+                        else -> {
+                            entry.failed = awaySendRefusalLine(l.code, l.detail)
+                            entry.retryable = awayRetryable(l.code)
+                            // A message too long can't go as it is: back in the box to shorten.
+                            if (l.code == "too_long" && draft.isEmpty()) draft = text
+                            l.retryAfter?.takeIf { it > 0 }?.let { waitUntil = System.currentTimeMillis() + it * 1000 }
+                        }
+                    }
                 }
                 is SendUpdate.Dropped -> {
                     reply.pending = false
-                    if (reply.content.isEmpty()) entries.remove(entries.lastOrNull { it.m === reply })
                     if (!stored) {
-                        // It never reached the house: the words go back to the composer.
-                        entries.remove(entries.lastOrNull { it.m === user })
-                        if (draft.isEmpty()) draft = text
-                        if (picture == null) picture = pic
+                        // It may not have reached the house: a retry sends it
+                        // again with the same client_id, so it can't post twice.
+                        entries.remove(replyEntry)
+                        entry.failed = AwayText.forBye(l.byeCode)
+                        entry.retryable = l.byeCode == null
+                    } else {
+                        if (reply.content.isEmpty()) entries.remove(replyEntry)
+                        (if (reply.content.isEmpty()) entry else replyEntry).note = AwayText.forBye(l.byeCode)
                     }
-                    line = AwayText.forBye(l.byeCode)
                 }
-                is SendUpdate.Done -> if (l.tooLarge) chatId?.let { loadHistory(it) }
-                // An error with no detail is one whose row didn't fit (too_large): history has it.
-                is SendUpdate.Failed -> if (l.detail.isBlank()) chatId?.let { loadHistory(it) }
+                is SendUpdate.Done -> chatId?.let { if (l.tooLarge || again != null) loadHistory(it) }
+                // An error whose row didn't fit (too_large): history has it.
+                is SendUpdate.Failed -> chatId?.let { if (l.tooLarge || l.detail.isBlank()) loadHistory(it) }
                 else -> Unit
             }
             reply.pending = false
@@ -396,12 +493,9 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         ChatHeader(title, frame.chip, ChatPlaceKind.Server, frame.onBack, actions = { Pill(AWAY_MARKER, Tone.Brand) })
-        val shown = when (link) {
-            AwayLink.Connecting -> AwayText.CONNECTING
-            is AwayLink.Failed -> (link as AwayLink.Failed).line
-            else -> null
-        } ?: line
-        shown?.let {
+        if (aiOff) AiOffNotice(AwayText.AI_OFF)
+        val failedLast = entries.lastOrNull()?.let { it.failed != null || it.note != null } == true
+        awayTopLine(link, line, failedLast)?.let {
             Text(
                 it,
                 style = MaterialTheme.typography.bodySmall,
@@ -418,11 +512,24 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
                         scope.launch { loadHistory(id, first) }
                     }) { Text("earlier messages") }
                 }
-                items(entries) { e ->
+                itemsIndexed(entries) { i, e ->
                     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (e.m.role == "user") Alignment.End else Alignment.Start) {
                         if (e.pictures > 0) AwayPictures(e.pictures, e.held)
-                        if (e.m.content.isNotEmpty() || e.m.pending || e.m.error != null || e.pictures == 0) {
+                        val card = e.m.stats?.lookup_card
+                        if (card != null && e.m.role != "user") {
+                            // Its answers can't go over the away link (core-0099).
+                            com.domovoi.app.ui.screens.assistant.LookupCardView(card, enabled = false, unanswerable = AwayText.LOOKUP_AT_HOME) {}
+                        } else if (e.m.content.isNotEmpty() || e.m.pending || e.m.error != null || e.pictures == 0) {
                             MessageBubble(e.m, chatId ?: 0L)
+                        }
+                        e.failed?.let { why ->
+                            NotSentMarker(why, e.retryable && writable) { send(e.text, e.picture, again = e) }
+                        }
+                        e.note?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted, modifier = Modifier.padding(top = 3.dp))
+                        }
+                        if (writable && showsYesNo(e.m.role, e.m.stats, e.m.pending, newest = i == entries.lastIndex)) {
+                            YesNoButtons(enabled = !sending && !waiting) { answer -> send(answer, null) }
                         }
                     }
                 }
@@ -448,8 +555,11 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            IconButton(onClick = { picker.launch("image/*") }, enabled = !sending && !preparing && picture == null) {
-                Icon(Icons.Outlined.AttachFile, contentDescription = "attach a picture", tint = Domovoi.colors.fgMuted)
+            // A picture needs the house's AI: no attach while it is off.
+            if (!aiOff) {
+                IconButton(onClick = { picker.launch("image/*") }, enabled = !sending && !preparing && picture == null) {
+                    Icon(Icons.Outlined.AttachFile, contentDescription = "attach a picture", tint = Domovoi.colors.fgMuted)
+                }
             }
             OutlinedTextField(
                 value = draft, onValueChange = { draft = it },
@@ -465,7 +575,7 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
                     Icon(Icons.Outlined.Stop, contentDescription = "stop the reply", tint = Domovoi.colors.brand)
                 }
             } else {
-                val canSend = (draft.isNotBlank() || picture != null) && !sending && !preparing
+                val canSend = (draft.isNotBlank() || picture != null) && !sending && !preparing && !waiting
                 IconButton(onClick = {
                     val text = draft.trim()
                     val pic = picture

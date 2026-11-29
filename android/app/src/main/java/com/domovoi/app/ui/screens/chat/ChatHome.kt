@@ -103,7 +103,6 @@ import java.time.Instant
 @Composable
 fun ChatScreen(away: Boolean = false, awayLine: String? = null, awayChat: Boolean = false) {
     val app = LocalApp.current
-    val caps = LocalCapabilities.current
     val shared = LocalSharedScreen.current
     val phoneEngine = AssistantSupport.available
     // The controller is built only where the phone place can exist: never
@@ -118,7 +117,9 @@ fun ChatScreen(away: Boolean = false, awayLine: String? = null, awayChat: Boolea
     }
     val facts = PlaceFacts(
         away = away,
-        serverChatOn = caps.aiEnabled,
+        // With AI off the house's chat still does house commands (core-0100):
+        // listed and startable, with the notice at the top.
+        serverChatOn = true,
         phoneEngine = phoneEngine,
         phoneCapable = phoneTier != DeviceTier.Unsupported,
         shared = shared,
@@ -152,6 +153,9 @@ fun ChatScreen(away: Boolean = false, awayLine: String? = null, awayChat: Boolea
         ?.let { unsupportedText(it.marketedGb, it.lowRamDevice) }
     val pins by app.prefs.chatPins.collectAsState()
     val context = LocalContext.current
+    val awayTick by app.prefs.awayChanged.collectAsState()
+    val awayHeld = remember(serverUrl, awayTick) { app.prefs.holdsAway(serverUrl) }
+    var askAwayOff by remember { mutableStateOf(false) }
     val request by app.pendingChat.collectAsState()
     ChatHome(
         request = request,
@@ -181,7 +185,34 @@ fun ChatScreen(away: Boolean = false, awayLine: String? = null, awayChat: Boolea
         onThreadOpened = { app.pendingChatThread.value = null },
         openNewPhone = pendingPhone,
         onNewPhoneOpened = { app.pendingPhoneChat.value = false },
+        onAwayOff = if (away && server != null && awayHeld) ({ askAwayOff = true }) else null,
     )
+    if (askAwayOff) {
+        val toast = LocalToast.current
+        com.domovoi.app.ui.components.ConfirmDialog(
+            title = "turn off chat from away",
+            body = "This phone stops reaching your house from away, and its keys for it are deleted. You can turn it on again in Settings, at home.",
+            confirmLabel = "turn off",
+            destructive = true,
+            onConfirm = {
+                askAwayOff = false
+                app.scope.launch {
+                    val r = com.domovoi.app.away.AwayEnroll.leaveFromAway(app.away.client, app.prefs, serverUrl)
+                    toast(awayOffToast(r))
+                }
+            },
+            onDismiss = { askAwayOff = false },
+        )
+    }
+}
+
+/** "turn off chat from away", in Chat's list while away. */
+const val AWAY_OFF_ACTION = "turn off chat from away"
+
+/** What turning it off from away came to. */
+internal fun awayOffToast(r: com.domovoi.app.away.LeaveResult): String = when (r) {
+    com.domovoi.app.away.LeaveResult.Left -> "chat from away is off"
+    is com.domovoi.app.away.LeaveResult.Kept -> com.domovoi.app.away.AwayText.LEAVE_KEPT
 }
 
 /** The list's subtitle, by the places a chat can start in now ([startable]):
@@ -258,6 +289,9 @@ internal fun ChatHome(
     onNewPhoneOpened: () -> Unit = {},
     request: ChatOpenRequest? = null,
     onRequestTaken: () -> Unit = {},
+    /** Away with chat from away set up: "turn off chat from away" under
+     *  [awayLine] (away.leave, §4.7); null: not offered. */
+    onAwayOff: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf<OpenChat?>(null) }
     var visits by remember { mutableIntStateOf(0) }
@@ -407,6 +441,9 @@ internal fun ChatHome(
         awayLine?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted)
             Spacer(Modifier.height(8.dp))
+        }
+        onAwayOff?.let { off ->
+            TextButton(onClick = off) { Text(AWAY_OFF_ACTION, color = Domovoi.colors.fgMuted) }
         }
         // An admin's filter (1.5.0): this phone's and the shared chats, or
         // every chat in the house.

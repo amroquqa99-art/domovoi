@@ -114,13 +114,14 @@ internal var onDeviceAssistant: () -> Boolean = { AssistantSupport.phoneCanChat 
 
 /**
  * Whether Chat is offered: at least one place can start a chat. The home
- * server can while its AI features are on ([Capabilities.aiEnabled]; the
- * server is in reach wherever this is asked with its manifest); this phone
- * can where [phoneCanChat]. The AI switch governs the home-server place
- * only: with it off, Chat stays for this phone's own chats.
+ * server always can (the server is in reach wherever this is asked with its
+ * manifest): with its AI features off ([Capabilities.aiEnabled] false) its
+ * chat still runs house commands, like timers, music and announcements,
+ * and says AI is off at the top (core-0100/0103); this phone can where
+ * [phoneCanChat].
  */
-fun chatAvailable(caps: Capabilities, phoneCanChat: Boolean = onDeviceAssistant()): Boolean =
-    caps.aiEnabled || phoneCanChat
+@Suppress("UNUSED_PARAMETER")
+fun chatAvailable(caps: Capabilities, phoneCanChat: Boolean = onDeviceAssistant()): Boolean = true
 
 /** True when the server's capability manifest allows this route; Chat
  *  needs one place that can start a chat ([chatAvailable]); Friend houses
