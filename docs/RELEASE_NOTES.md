@@ -30,9 +30,12 @@ a way that would otherwise get reported as a bug.
   of it is kept. Its `detail` is now "The AI is turned off on this house,
   so I can only do house commands, like timers, music and announcements."
   instead of "AI features are turned off for this home (…)". The
-  dashboard's Chat page and the phone apps' server chat still show "chat
-  is off" in place of the message box while AI is off; this is the
-  server side for when they offer it.
+  dashboard's Chat stays on the menus with AI off and shows the message
+  box with a note ("AI is off on this house: chat can do house commands,
+  like timers, music and announcements."), without the paperclip, a
+  draft's Revise box or a lookup card's answers; a refused message gets
+  the server's sentence as its reply. The phone apps' server chat still
+  shows "chat is off" until they follow.
 
 ## 1.5.0 (unreleased) — Recent problems on Health
 

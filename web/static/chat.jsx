@@ -49,8 +49,12 @@ const chatUploadUrl = (token) => withDeviceToken(`${API_BASE}/api/chat/uploads/$
 // A reply carrying photo and video results (chat_media.jsx).
 const hasMediaCards = (m) => !!(m && m.media && Array.isArray(m.media.items) && m.media.items.length);
 
-/* What a send says when the household's AI features are off. */
+/* What a send says when the household's AI features are off and the
+ * server's refusal carries no sentence of its own. */
 const CHAT_AI_OFF_TEXT = 'AI chat is turned off on your home server';
+/* The note above the composer while AI is off (house commands still work:
+ * web/backend/api/chat.py send_message). */
+const CHAT_AI_OFF_NOTE = 'AI is off on this house: chat can do house commands, like timers, music and announcements.';
 
 /* SSE reader for the send endpoint: fetch + ReadableStream, calling
  * onDelta(text) per chunk and resolving with the final done payload. A
@@ -67,11 +71,17 @@ const chatSendStream = async (threadId, body, onDelta, onStatus, onJob, opts = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  // The household turned AI chat off (Settings → Chat & AI → Models): the server
-  // answers 409 with X-Domovoi-Refusal: ai-off before any reply; say so
-  // plainly instead of "409 Conflict" or an empty bubble.
+  // The household turned AI off (Settings → Chat & AI → Models) and only
+  // the chat model could answer this: the server answers 409 with
+  // X-Domovoi-Refusal: ai-off and its own sentence, before any reply and
+  // with nothing stored. The error carries that sentence (`aiOff`), which
+  // the page shows as the reply, never "409 Conflict" or a red line.
   if (r.status === 409 && r.headers && r.headers.get && r.headers.get('X-Domovoi-Refusal') === 'ai-off') {
-    throw new Error(CHAT_AI_OFF_TEXT);
+    let detail = null;
+    try { detail = (await r.json()).detail; } catch { /* not JSON */ }
+    const err = new Error(typeof detail === 'string' && detail ? detail : CHAT_AI_OFF_TEXT);
+    err.aiOff = true;
+    throw err;
   }
   // A refusal before any reply (a lookup card already answered): its words.
   if (!r.ok) {
@@ -559,46 +569,28 @@ const useChatNarrow = (ref) => {
   return narrow;
 };
 
-/* Chat while the household's AI features are off (Settings → Chat & AI → Models): the
- * page is off every launcher then (navItemsFor), and a link or an old
- * bookmark that still lands here says why instead of offering a composer
- * whose every send would be refused. */
-const ChatAiOff = () => {
-  // Drafts written before AI was turned off can still be saved, downloaded
-  // and printed (no drafting: chat_drafts.jsx's list, then its panel).
-  const Drafts = window.ChatDrafts || null;
-  const [open, setOpen] = React.useState(null);
-  const [fire, toastNode] = useToast();
-  const printing = (typeof usePrintingAvailability === 'function' ? usePrintingAvailability : () => ({}))();
-  const [printDraft, setPrintDraft] = React.useState(null);
-  return (
-    <div style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <Empty title="chat is off"
-             sub="AI chat and questions are turned off for this home. Voice commands still work. An admin can turn AI on in Settings → Chat & AI → Models."
-             action={<a href="#settings/models" className="home-link">Settings → Chat & AI → Models</a>}/>
-      {Drafts && !open && <Drafts.List onOpen={(id) => setOpen(id)}/>}
-      {Drafts && open && (
-        <Drafts.Canvas draftId={open} reloadKey={0} wide={false} fire={fire}
-                       canPrint={!!printing.hasPrinter} onClose={() => setOpen(null)}
-                       onPrint={(id, version) => setPrintDraft({ id, version })}/>
-      )}
-      {printDraft && typeof PrintDialog === 'function' && (
-        <PrintDialog name="draft" fire={fire} target={{ version: printDraft.version }}
-                     previewPath={`/api/chat/drafts/${printDraft.id}/print/preview`}
-                     submitPath={`/api/chat/drafts/${printDraft.id}/print/jobs`}
-                     onClose={() => setPrintDraft(null)}/>
-      )}
-      {toastNode}
-    </div>
-  );
-};
+/* Chat while the household's AI features are off (Settings → Chat & AI →
+ * Models): the same page, with a note above the composer, because house
+ * commands still work (web/backend/api/chat.py send_message, owner
+ * 2026-11-28). The controls only the model can answer are hidden (no
+ * misleading controls): the paperclip and a pasted picture, a draft's
+ * Revise box, a lookup card's answers, a heads-up card's picks and a
+ * stopped summary's "carry on". A message only the model could answer gets
+ * the server's sentence as its reply. */
+const ChatAiOffNote = () => (
+  <div className="chat-ai-off-note" role="note"
+       style={{ fontSize: 12, color: 'var(--fg-muted)', background: 'var(--sunken)',
+                border: '1px solid var(--border)', borderRadius: 'var(--r-sm)', padding: '6px 10px' }}>
+    {CHAT_AI_OFF_NOTE}
+  </div>
+);
 
 const ChatPage = () => {
   const ai = useAiFeatures();
-  return ai ? <ChatPageMain/> : <ChatAiOff/>;
+  return <ChatPageMain ai={ai}/>;
 };
 
-const ChatPageMain = () => {
+const ChatPageMain = ({ ai = true }) => {
   const [fire, toastNode] = useToast();
   const copyMessage = async (text) => fire((await chatCopyText(text || '')) ? 'copied' : 'copy failed');
   const { items: threads, error: threadsError, refresh: refreshThreads } =
@@ -1049,6 +1041,7 @@ const ChatPageMain = () => {
     const video = !revise && videoStaged && !videoStaged.uploading ? videoStaged : null;
     if ((!content && docs.length === 0 && !video) || sending || docBusy || (videoStaged && videoStaged.uploading)) return;
     let id = threadId;
+    const madeThread = id == null;
     if (id == null) {
       try {
         const t = await apiPost('/api/chat/threads', {});
@@ -1109,6 +1102,22 @@ const ChatPageMain = () => {
       const code = (done && done.stats && done.stats.error_code) || errorCode;
       if (code === 'vision_model_missing') refreshModels();
     } catch (e) {
+      if (e && e.aiOff) {
+        // Only the model could answer it and AI is off: the server's
+        // sentence is the reply, said here (the server stored neither
+        // message). A chat made for it is empty, so it goes too.
+        setMessages((cur) => cur.map((m) =>
+          m.id === 'pending' ? { ...m, id: `ai-off-${Date.now()}`, pending: false, content: e.message, ai_off: true } : m));
+        setSending(false);
+        sendingRef.current = false;
+        if (madeThread) {
+          try { await apiDelete(`/api/chat/threads/${id}`); } catch { /* left empty */ }
+          setThreadId(null);
+          setOpenThread(null);
+          refreshAll();
+        }
+        return;
+      }
       setMessages((cur) => cur.map((m) =>
         m.id === 'pending' ? { ...m, pending: false, error: String(e.message || e) } : m));
     }
@@ -1169,7 +1178,7 @@ const ChatPageMain = () => {
   const onPaste = (e) => {
     const files = Array.from((e.clipboardData && e.clipboardData.files) || [])
       .filter((f) => /^image\//.test(f.type));
-    if (!files.length) return;
+    if (!files.length || !ai) return;
     e.preventDefault();
     if (visionMissing) { setPictureNote(true); refreshModels(); return; }
     attach(files);
@@ -1308,7 +1317,19 @@ const ChatPageMain = () => {
         )}
         <div ref={scrollRef} className="chat-thread" onScroll={onThreadScroll}
              style={canvas && Drafts && !wideCanvas ? { display: 'none' } : undefined}>
-          {threadId == null && messages.length === 0 ? (
+          {threadId == null && messages.length === 0 && !ai ? (
+            <React.Fragment>
+              <Empty glyph="sleeping" title="house commands"
+                     sub="try “set a timer for 10 minutes”, “announce dinner is ready” or “play some jazz in the kitchen”"
+                     action={narrow && threads.length > 0
+                       ? <Button icon="panel-left-open" onClick={() => setRailOpen(true)}>
+                           your chats ({threads.length})
+                         </Button>
+                       : null}/>
+              {/* Drafts written while AI was on can still be saved and printed. */}
+              {Drafts && <Drafts.List onOpen={(id) => setCanvas({ id, version: null })}/>}
+            </React.Fragment>
+          ) : threadId == null && messages.length === 0 ? (
             <Empty glyph="sleeping" title="ask anything"
                    sub="chats run on your own hardware — attach a document to ask about it, or an image for the vision model"
                    action={narrow && threads.length > 0
@@ -1318,16 +1339,17 @@ const ChatPageMain = () => {
                      : null}/>
           ) : messages.map((m) => (
             <ChatMessage key={m.id} m={m} threadId={threadId} onCopy={copyMessage} admin={admin}
-                         onLookup={decideLookup} onHeadsUp={pickHeadsUp} busy={sending}
+                         onLookup={ai ? decideLookup : null} onHeadsUp={ai ? pickHeadsUp : null} busy={sending}
                          stoppedJob={m.doc && m.doc.job && carryOnAt[m.doc.job.id] === m.id
                            ? stoppedJobs.find((j) => j.id === m.doc.job.id) : null}
-                         onCarryOn={carryOn} draftHooks={draftHooks}
+                         onCarryOn={ai ? carryOn : null}
+                         draftHooks={draftHooks && !ai ? { ...draftHooks, revise: null } : draftHooks}
                          videoJobs={videosByMessage[m.id] || null} onStopVideo={Videos ? stopVideo : null}/>
           ))}
           {!sending && jobs.filter((j) => j.state === 'interrupted' || (j.line === 'stopped (AI is off)')).map((j) => (
             <div key={`int-${j.id}`} style={{ display: 'flex', gap: 10, maxWidth: '86%' }}>
               <span style={{ flexShrink: 0, marginTop: 3 }}><DomovoiGlyph size={14}/></span>
-              <ChatDocs.JobInterrupted job={j} onCarryOn={carryOn}/>
+              <ChatDocs.JobInterrupted job={j} onCarryOn={ai ? carryOn : null}/>
             </div>
           ))}
           {!sending && liveJobs.map((j) => (
@@ -1346,6 +1368,7 @@ const ChatPageMain = () => {
         {/* composer */}
         {!(threadId != null && openThread && openThread.can_write === false) && (
         <div className="chat-composer">
+          {!ai && <ChatAiOffNote/>}
           {attachments.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               {attachments.map((a) => (
@@ -1382,16 +1405,16 @@ const ChatPageMain = () => {
               }}/>
             </div>
           )}
-          <input ref={fileRef} type="file"
+          {ai && <input ref={fileRef} type="file"
                  accept={videoOffered ? `${ChatDocs.ACCEPT},${modelsInfo.video.accept}` : ChatDocs.ACCEPT} multiple hidden
-                 onChange={(e) => { attach(e.target.files); e.target.value = ''; }}/>
+                 onChange={(e) => { attach(e.target.files); e.target.value = ''; }}/>}
           {narrow ? (
-            <div className="chat-composer-row">{clip}{textarea}{sendButton}</div>
+            <div className="chat-composer-row">{ai && clip}{textarea}{sendButton}</div>
           ) : (
             <React.Fragment>
               {textarea}
               <div className="chat-composer-row">
-                {clip}
+                {ai && clip}
                 <div style={{ flex: 1 }}/>
                 {sendButton}
               </div>

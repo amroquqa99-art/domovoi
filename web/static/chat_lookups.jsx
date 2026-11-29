@@ -98,13 +98,13 @@ const ChatLookupCard = ({ m, busy, onDecide }) => {
       </div>
       <div className="chat-lookup-query mono">{page ? card.query : `“${card.query}”`}</div>
       <div className="chat-lookup-where">goes to {card.destination}</div>
-      {pending ? (
+      {pending && onDecide ? (
         <div className="chat-lookup-actions">
           <Button variant="primary" disabled={busy} onClick={() => onDecide(m, 'once')}>Allow once</Button>
           <Button disabled={busy} onClick={() => onDecide(m, 'chat')}>Allow in this chat</Button>
           <Button variant="ghost" disabled={busy} onClick={() => onDecide(m, 'no')}>Not now</Button>
         </div>
-      ) : (
+      ) : pending ? null : (
         <div className="chat-lookup-state mono">{CHAT_LOOKUP_STATES[card.state] || card.state}</div>
       )}
     </div>
