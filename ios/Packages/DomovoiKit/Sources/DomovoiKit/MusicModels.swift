@@ -529,7 +529,18 @@ public enum MusicStrings {
 
     public static func playingIn(room: String) -> String { "playing in \(room)" }
     public static func pausedIn(room: String) -> String { "paused in \(room)" }
-    public static func playFailed(_ reason: String) -> String { "play failed: \(reason)" }
+    /// A failed play in a room (core-0090/0091): the house's own `detail`
+    /// sentence as sent; a plain sentence naming the room when it sent none;
+    /// never a status code, "Not Found" or the raw body. A play that never
+    /// reached the house says so the way every other write does.
+    public static func playFailed(_ error: DomovoiError, room: String? = nil) -> String {
+        if let said = error.houseSentence { return said }
+        guard error.failure != nil else { return failureText("play", error) }
+        if let room, !room.isEmpty { return couldNotPlay(in: room) }
+        return couldNotPlayHere
+    }
+    public static func couldNotPlay(in room: String) -> String { "Couldn't play that in \(room)." }
+    public static let couldNotPlayHere = "Couldn't play that here. Try again."
     public static func favoriteFailed(_ reason: String) -> String { "favorite failed: \(reason)" }
 
     /// `TrackDrawer.kt:90`, ellipsis included: the request has gone and the

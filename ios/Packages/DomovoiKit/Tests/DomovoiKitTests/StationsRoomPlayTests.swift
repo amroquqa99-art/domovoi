@@ -113,7 +113,7 @@ final class StationsRoomPlayTests: XCTestCase {
 
     func testAnythingElseIsTheOrdinaryFailureLine() {
         XCTAssertEqual(StationsRoomPlay.failureLine(.unreachable("timed out")), "play failed (offline?)")
-        XCTAssertEqual(StationsRoomPlay.failureLine(http(418, "{}")), "play failed: 418: {}")
+        XCTAssertEqual(StationsRoomPlay.failureLine(http(418, "{}")), "play failed. Try again.")
     }
 
     /// A plugin older than the route: a bare 404 or 405, or the framework's
