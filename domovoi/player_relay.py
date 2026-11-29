@@ -65,6 +65,20 @@ that renews. The queue checks (domovoi/relay_queue.py) rewrite or remove
 what a record can't vouch for, and drop the records of entries a queue no
 longer holds.
 
+Local files (SDK 1.21): a plugin's own files, such as the sleep sounds
+it renders, reach a room's player the same way, as ``kind="local"``: the
+grant holds the absolute path of a file inside the plugin's data folder
+(``sdk.playback.relay_file`` checks that before minting) and the core
+reads the bytes from disk, with byte ranges, under every rule above but
+the remote fetch. So a plugin's media never has to live in the music
+library, where it would show up as music. Two rules differ, because a
+local file is a queue of things to play rather than one stream: minting
+one doesn't end the room's other grants (a story queues its next passage
+while the last one plays; at most :data:`MAX_LOCAL_PER_ROOM` per room,
+oldest ended first), and a local grant can be first opened any time in
+its 6 hours, since a queued entry is opened only when its turn comes (or
+just before, when the player reads ahead to play it without a gap).
+
 Stalls (M4, review 2026-11-23): the remote server has
 :data:`OPEN_DEADLINE_SEC` to answer with its headers and first bytes, or
 the player's request is answered 504 and nothing is held. While a stream
@@ -98,6 +112,9 @@ from domovoi.webkit import open_endpoint
 log = logging.getLogger(__name__)
 
 KINDS = ("file", "radio")
+#: A file on this server (SDK 1.21); not a ``relay_url`` kind.
+LOCAL = "local"
+_ALL_KINDS = KINDS + (LOCAL,)
 
 #: The core route the player is handed.
 ROUTE = "/v1/player-relay/{token}"
@@ -181,8 +198,11 @@ _GRANTS: dict[str, _Grant] = {}
 
 # ─── Records: what a queued relay URL stands for (L20) ────────────────────
 
+#: The most live local grants one room holds (oldest end first).
+MAX_LOCAL_PER_ROOM = 64
+
 #: The most records kept for one room, and in all (oldest go first).
-MAX_RECORDS_PER_ROOM = 8
+MAX_RECORDS_PER_ROOM = 72
 MAX_RECORDS = 1024
 
 
@@ -238,7 +258,7 @@ def _load_records() -> None:
             rec = Record(str(row["room_id"]), str(row["url"]), str(row["kind"]), str(row["digest"]))
         except (KeyError, TypeError):
             continue
-        if rec.kind in KINDS and rec.room_id and rec.digest:
+        if rec.kind in _ALL_KINDS and rec.room_id and rec.digest:
             _RECORDS[rec.digest] = rec
 
 
@@ -348,17 +368,27 @@ def _prune(now: float) -> None:
 def mint(room_id: str, url: str, route: Any, *, kind: str = "file") -> str:
     """A relay URL that plays ``url`` to ``room_id``'s player, which reaches
     the core by ``route`` (``player_route``). Replaces (and ends) the room's
-    previous one. ``ValueError`` for an unknown ``kind``, an empty room or a
-    URL that isn't http(s)."""
-    if kind not in KINDS:
-        raise ValueError(f"relay kind must be one of {KINDS}, not {kind!r}")
+    previous one. ``ValueError`` for an unknown ``kind``, an empty room, a
+    URL that isn't http(s), or for ``kind="local"`` a ``url`` that isn't
+    the absolute path of an existing file (the caller has already checked
+    where it lives)."""
+    if kind not in _ALL_KINDS:
+        raise ValueError(f"relay kind must be one of {_ALL_KINDS}, not {kind!r}")
     room_id = (room_id or "").strip()
     if not room_id:
         raise ValueError("relay needs a room")
-    parts = urlsplit(str(url or ""))
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("relay URL must be an http(s) URL with a host")
-    revoke_room(room_id)
+    if kind == LOCAL:
+        path = Path(str(url or ""))
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("a local relay needs the absolute path of a file")
+    else:
+        parts = urlsplit(str(url or ""))
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("relay URL must be an http(s) URL with a host")
+    if kind == LOCAL:
+        _make_room_for_local(room_id)
+    else:
+        revoke_room(room_id)
     now = _clock()
     _prune(now)
     token = secrets.token_urlsafe(32)
@@ -367,11 +397,24 @@ def mint(room_id: str, url: str, route: Any, *, kind: str = "file") -> str:
     return route.url(_PREFIX + token)
 
 
+def _make_room_for_local(room_id: str) -> None:
+    """Before a local mint: end the room's remote grant (the room is
+    playing something else now) and its oldest local ones past the cap."""
+    mine = [t for t, g in _GRANTS.items() if g.room_id == room_id]
+    for token in mine:
+        if _GRANTS[token].kind != LOCAL:
+            _end(token)
+    local = [t for t in mine if t in _GRANTS]
+    for token in local[: max(0, len(local) - MAX_LOCAL_PER_ROOM + 1)]:
+        _end(token)
+
+
 def _grant(token: str, room_id: str, url: str, kind: str, route: Any, now: float) -> _Grant:
+    ttl = FILE_TTL_SEC if kind in ("file", LOCAL) else MAX_DURATION_SEC
     grant = _Grant(
         room_id=room_id, url=url, kind=kind, route=route,
-        open_by=now + OPEN_WITHIN_SEC,
-        expires_at=now + (FILE_TTL_SEC if kind == "file" else MAX_DURATION_SEC),
+        open_by=now + (ttl if kind == LOCAL else OPEN_WITHIN_SEC),
+        expires_at=now + ttl,
     )
     _GRANTS[token] = grant
     return grant
@@ -426,7 +469,10 @@ async def _renew(token: str, caller: str | None) -> _Grant | None:
         return None
     if not await _plays_entry(rec.room_id, token):
         return None
-    revoke_room(rec.room_id)
+    if rec.kind == LOCAL:
+        _make_room_for_local(rec.room_id)
+    else:
+        revoke_room(rec.room_id)
     now = _clock()
     _prune(now)
     _grant(token, rec.room_id, rec.url, rec.kind, route, now)
@@ -648,6 +694,8 @@ async def serve(token: str, request: Any) -> StreamingResponse:
         grant = await _renew(token, caller)
     if grant is None:
         raise HTTPException(status_code=404, detail="not found")
+    if grant.kind == LOCAL:
+        return _serve_local(grant, request)
     if egress.check_destination(grant.url) is not None:
         egress.log_refusal(f"player relay {url_hash(grant.url)}")
         raise egress.http_exception("a room's stream")
@@ -723,6 +771,97 @@ async def serve(token: str, request: Any) -> StreamingResponse:
     except Exception:
         await up.aclose()
         raise
+
+
+#: What a local file may be served as, by extension (anything else: 415).
+_LOCAL_TYPES = {
+    ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg", ".flac": "audio/flac", ".wav": "audio/wav",
+    ".m4a": "audio/mp4", ".aac": "audio/aac",
+}
+
+
+def _local_range(value: str | None, size: int) -> tuple[int, int] | None:
+    """The inclusive byte span a ``Range`` header asks of a ``size``-byte
+    file: None for no (or an unusable) range, which serves it whole.
+    ``_Refused(416)`` for one that starts past the end."""
+    wanted = _range_header(value)
+    if wanted is None:
+        return None
+    first, _, last = wanted[len("bytes="):].partition("-")
+    if not first:                                   # bytes=-N: the last N
+        n = int(last)
+        if n == 0:
+            raise _Refused(416, "range not satisfiable")
+        return max(size - n, 0), size - 1
+    start = int(first)
+    if start >= size:
+        raise _Refused(416, "range not satisfiable")
+    end = min(int(last), size - 1) if last else size - 1
+    return start, end
+
+
+def _serve_local(grant: _Grant, request: Any) -> StreamingResponse:
+    """A local grant's file from disk: one plain byte range or the whole
+    file, at the same pace and under the same grant checks as a remote
+    file."""
+    path = Path(grant.url)
+    served = _LOCAL_TYPES.get(path.suffix.lower())
+    try:
+        size = path.stat().st_size if path.is_file() else -1
+    except OSError:
+        size = -1
+    if size < 0:
+        log.warning("player relay: room %s's file is gone", grant.room_id)
+        raise HTTPException(status_code=404, detail="not found")
+    if served is None:
+        raise HTTPException(status_code=415, detail="not a playable audio file")
+    try:
+        span = _local_range(request.headers.get("range"), size)
+    except _Refused as e:
+        raise HTTPException(status_code=e.status, detail=e.detail,
+                            headers={"content-range": f"bytes */{size}"}) from e
+    start, end = span if span is not None else (0, size - 1)
+    mine = grant.generation
+
+    def _still_good() -> bool:
+        return not grant.ended and grant.generation == mine
+
+    async def _gen():
+        began = _clock()
+        sent = 0
+        left = end - start + 1
+        f = await asyncio.to_thread(open, path, "rb")
+        try:
+            await asyncio.to_thread(f.seek, start)
+            while left > 0 and _still_good():
+                chunk = await asyncio.to_thread(f.read, min(_CHUNK, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                elapsed = _clock() - began
+                if elapsed > MAX_DURATION_SEC:
+                    log.info("player relay: room %s reached its time limit", grant.room_id)
+                    break
+                sent += len(chunk)
+                ahead = (sent - BURST_BYTES) / MAX_BYTES_PER_SEC - elapsed
+                if ahead > 0:
+                    await asyncio.sleep(ahead)
+                yield chunk
+        finally:
+            await asyncio.to_thread(f.close)
+
+    headers = {
+        "Cache-Control": "no-store",
+        "accept-ranges": "bytes",
+        "content-length": str(max(end - start + 1, 0)),
+    }
+    if span is not None:
+        headers["content-range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        _gen() if size else iter(()), status_code=206 if span is not None else 200,
+        media_type=served, headers=headers,
+    )
 
 
 async def _next_chunk(chunks: Any, still_good: Any) -> bytes | None:

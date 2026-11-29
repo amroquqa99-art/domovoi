@@ -236,7 +236,7 @@ class PluginSDK:
         self.sessions = SessionAPI(slug)
         self.connectivity = ConnectivityView()
         self.capabilities: CapabilityRegistry = CAPABILITIES
-        self.playback = PlaybackAPI(slug)
+        self.playback = PlaybackAPI(slug, data_dir=self.data_dir)
         self.speech = SpeechAPI(slug, friend_houses=friend_houses)
         self.library = LibraryAPI(slug)
         self.realtime = RealtimeAPI(slug)

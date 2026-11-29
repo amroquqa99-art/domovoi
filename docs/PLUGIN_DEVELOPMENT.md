@@ -387,7 +387,7 @@ runs in `domovoi plugin dev`, `pack`, and the install pipeline.
 | `publisher` | Shown on the install preview. Bundled radio declares `"Coders Farm"`. |
 | `license` | SPDX-style string. |
 | `description` | One or two sentences — shown on the install preview. |
-| `domovoi_api` | A comma-separated specifier set evaluated against the core SDK version (currently `1.20.0`). Supported operators: `>=`, `<=`, `==`, `!=`, `>`, `<`, `~=`. An unsatisfiable range fails the parse with a "targets a different Domovoi release" message. Recommended: `">=1.0,<2.0"`. |
+| `domovoi_api` | A comma-separated specifier set evaluated against the core SDK version (currently `1.21.0`). Supported operators: `>=`, `<=`, `==`, `!=`, `>`, `<`, `~=`. An unsatisfiable range fails the parse with a "targets a different Domovoi release" message. Recommended: `">=1.0,<2.0"`. |
 | `homepage` | Optional URL. |
 | `help` | Optional (SDK 1.8): a short Markdown help file inside the plugin, e.g. `"HELP.md"`. Domovoi's help desk indexes it with the manual (see [your plugin's help file](#your-plugins-help-file-sdk-18)). Optional for third-party plugins; **required for Coders Farm's own**. |
 | `accent` | Optional. Your dashboard page's colour, `"#rrggbb"` (or `"#rgb"`): its primary buttons, links, selection washes and the frame the dashboard draws around it. Checked for contrast at load; see [the frame and your accent](#the-frame-and-your-accent). Without it the page gets the neutral plugin slate. |
@@ -1183,7 +1183,7 @@ from domovoi.sdk import (
 
 `PluginSDK` instances are **injected** — your `register(ctx)` receives a
 `PluginContext` whose `ctx.sdk` is your facade. You never construct one.
-`domovoi.sdk.API_VERSION` (currently `"1.20.0"`) is the semver your
+`domovoi.sdk.API_VERSION` (currently `"1.21.0"`) is the semver your
 `domovoi_api` range is checked against. What each minor version added:
 
 | SDK | Added |
@@ -1206,6 +1206,7 @@ from domovoi.sdk import (
 | 1.18 | the event `core.voice_history_deleted` `{person_id}` and `core_config.voice_history_keep`: **the hook every plugin that stores person-linked data must honour** (§4.21) |
 | 1.19 | `sdk.friend_houses` (apps with friends: `friends()`, `send_mail`, `send_image`, `on_mail`, `on_friends_changed`), `FriendText`, `FriendImage`, `friend_sentence`, `friend_reply` and per-plugin friend ids (§4.22). A plugin holding the `friend_houses` permission has every handler reply filtered for speech, with a stand-in in the history |
 | 1.20 | `sdk.speech.interim(ctx, text)`: a short line said in the room now, as the opening of the turn's reply, while your handler keeps working (§4.17) |
+| 1.21 | `playback.relay_file(room_id, path)`: a room's music player plays a file from your plugin's own data folder through the core's relay, so your audio never has to live in the music library (§4.5, "Your own audio files") |
 
 Ask for the version whose names you use (`">=1.4"` for 1.4's), or
 feature-test so an older core still loads you: call `ctx.add_container` only
@@ -1483,6 +1484,32 @@ direct play, which those cores still take, or declare
 bundled radio plugin does). `domovoi.sdk.testing`'s recording playback
 mints real relay tokens on loopback, so a test can open them against
 `domovoi.player_relay.router`.
+
+**Your own audio files** (SDK 1.21). A room's music player can only open
+the music library by path, so a plugin that renders or keeps audio (sleep
+sounds, a recorded story, a file a person uploads to your page) used to
+have to write it into the music folder, where it shows up as music. Keep
+it in your data folder instead and hand the player a relay URL for it:
+
+```python
+relay_file = getattr(sdk.playback, "relay_file", None)   # None on a core before SDK 1.21
+path = sdk.ensure_data_dir() / "sounds" / "rain.ogg"
+play = await relay_file(room_id, path)                   # RelayUnavailable as above
+resp = await sdk.playback.play_url(room_id, play, title="Rain", source="mine")
+```
+
+The core reads the file from disk and serves it to that room's player only,
+with byte ranges, under the same token rules as `kind="file"` above (6
+hours, renewed while the queue still plays it, ended by a stop or a
+remote relay in that room), with two differences made for queues: minting
+one doesn't end the room's other local files (queue a story's next part
+while the last one plays; a room holds up to 64), and a local URL can be
+opened first any time in its 6 hours, when its turn in the queue comes. `path` must resolve, links followed, to an existing file
+inside `sdk.data_dir`; anything else is a `ValueError`. Served types: ogg,
+opus, mp3, flac, wav, m4a and aac (anything else is answered 415). Nothing
+needs `update_library_all_rooms()`: the player never indexes the file.
+`domovoi.sdk.testing`'s recording playback mints real local tokens and
+records each call as `{"action": "relay_file", ...}`.
 
 **Playing or stopping outside a voice turn** — your page's "play in the
 bedroom" route, a worker whose timer runs out — has no turn to carry the

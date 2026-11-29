@@ -134,7 +134,8 @@ async def _mint(room_id: str, url: str, kind: str, route: Any) -> str | None:
     from domovoi import net_safety
 
     try:
-        await net_safety.avet_outbound_url(url, require_resolution=False)
+        if kind != player_relay.LOCAL:      # a file on this server fetches nothing
+            await net_safety.avet_outbound_url(url, require_resolution=False)
         return player_relay.mint(room_id, url, route, kind=kind)
     except Exception as e:  # noqa: BLE001 - not relayable: the entry goes
         log.info("music queue: room=%s couldn't relay %s (%s)",

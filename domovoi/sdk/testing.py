@@ -66,6 +66,19 @@ class RecordingPlayback:
 
         return player_relay.mint(room_id, remote_url, await self.player_route(room_id), kind=kind)
 
+    async def relay_file(self, room_id: str, path: Any) -> str:
+        """SDK 1.21: a real local relay token for ``path`` (any existing
+        file: the stub has no data folder to hold it to). Recorded in
+        ``calls`` as ``relay_file`` so a test sees what was played."""
+        import os
+
+        from domovoi import player_relay
+
+        real = os.path.realpath(os.fspath(path))
+        self.calls.append({"action": "relay_file", "room_id": room_id, "path": real})
+        return player_relay.mint(room_id, real, await self.player_route(room_id),
+                                 kind=player_relay.LOCAL)
+
     def relay_target(self, player_url: str | None) -> str | None:
         from domovoi import player_relay
 
