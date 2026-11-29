@@ -1034,3 +1034,53 @@ async def test_timer_list_reads_four_then_counts_the_rest(db_session) -> None:
     r = await TimerHandler()._list_from_match(_LIST_RE.match("any timers"), _ctx(room), db_session)
     assert r.text.startswith("You have 6 timers: the t0 timer with 1 minute left, ")
     assert r.text.endswith("and the t3 timer with 4 minutes left. There are 2 more.")
+
+
+# ─── "Let me know when the pizza is ready": a timer instead (1.5.0) ─────────
+#
+# The house can't sense the pizza: never "I'll let you know". The offer is a
+# timer, and the reply sets one (test_chat_actions, by voice and typed).
+
+
+@pytest.mark.parametrize(("said", "ready"), [
+    ("let me know when the pizza is ready", True),
+    ("Let me know when the pizza's ready, please", True),
+    ("tell me when the pizza is ready", True),
+    ("tell me when dinner is ready", True),
+    ("let us know when the bread is ready", True),
+    ("let me know once the cookies are ready", True),
+    ("let me know when the laundry is done", False),
+    ("tell me when the laundry is done", False),
+    ("tell me when the water is boiling", False),
+    ("tell me when it's time to leave", False),
+    ("let me know when the guests arrive", False),
+    ("give me a shout when the kettle has boiled", False),
+    ("let me know as soon as the oven is hot", False),
+])
+async def test_let_me_know_when_offers_a_timer(said: str, ready: bool) -> None:
+    assert fast_path_winner(said) == "timer", said
+    from domovoi.router import normalize_transcript, strip_leading_filler
+
+    m = timer_mod._LET_ME_KNOW_WHEN_RE.match(strip_leading_filler(normalize_transcript(said)))
+    ctx = Context(session_id=None, room_id="kitchen", online=True)
+    r = await TimerHandler()._offer_timer(m, ctx, None)
+    assert r.text == (timer_mod.CANT_SENSE_READY_TEXT if ready else timer_mod.CANT_SENSE_TEXT)
+    assert "let you know" not in r.text
+
+
+@pytest.mark.parametrize("said", [
+    # A time already said: the reminder's grammar (or the model, as before).
+    "let me know when it's 5", "let me know when it is 5 pm", "let me know when it's noon",
+    "tell me in 20 minutes", "let me know in 20 minutes", "let me know when it's 3 o'clock",
+    "let me know when it is tomorrow",
+    # Talk to the assistant, chit-chat, a question.
+    "let me know when you're ready", "let me know when you are done", "let me know if you need anything",
+    "let me know if it rains", "tell me when the store opens", "tell me when the next bus is",
+    "tell me when daylight saving starts", "tell me when you were made",
+    # What the house does know.
+    "let me know when the timer is done", "let me know when my reminder goes off",
+])
+def test_these_are_not_a_timer_offer(said: str) -> None:
+    from domovoi.router import normalize_transcript, strip_leading_filler
+
+    assert timer_mod._LET_ME_KNOW_WHEN_RE.match(strip_leading_filler(normalize_transcript(said))) is None, said

@@ -178,15 +178,25 @@ Music in target rooms is auto-resumed after the announcement plays
 | "let everyone know dinner's ready" / "let the house know that …" | Broadcast |
 | "make an announcement" / "can I make an announcement" | Asks "What should I announce?"; the next words are the announcement |
 | "can you make an announcement please? need to tell everyone at home that I am on my way" | Broadcasts "I'm on my way" |
+| "let them know dinner's ready" / "tell them that …" | Broadcast, as "let everyone know" ("let them know" alone asks what) |
+| "tell the kitchen dinner's ready" / "let the garage know …" | One room, when the house has a room by that name ("Announcing in the kitchen."); its satellite offline: "The kitchen isn't connected right now. Want me to announce it to every room instead?" (yes broadcasts) |
+| "let Sam know dinner's ready" / "tell Sam that …" | A person of the household: announced ("Sam, dinner's ready") in the room Sam was last heard in, within 15 minutes, and answered "Announcing to Sam." (typed: "Announce "…" to Sam?"): no reply ever says which room someone is in. Not known: "I don't know which room Sam is in. I can announce it to every room. Should I?" |
+| "let the Bassetts know …" / "tell the Bassetts …" | A friend house: Friend Houses reads the message back and sends it on "yes" |
+| "tell everyone a joke" / "tell the house a story about …" / "… a fun fact" | Asks first: "Tell everyone a joke? I'll say it in every room."; on "yes" the Q&A model makes one (a story cut at about 600 characters, wake phrases taken out) and it is broadcast; "no": "Okay.". AI off: the house's AI-off line, nothing announced |
+| "tell grandma that …" / "let grandma know …" | No one the house can reach: "I can't send messages to grandma. I can announce it at home, or message a friend house." |
 
 Typed in a chat (at home or away), the "tell …", "let … know" and "make an
-announcement" forms are read back first ("Announce "…" to every room?") and
-go out on "yes"; "announce …" goes out at once, as by voice.
+announcement" forms are read back first ("Announce "…" to every room?", or
+"in the kitchen?") and go out on "yes"; "announce …" goes out at once, as by
+voice.
 
-The TELL pattern is intentionally restricted to clear broadcast phrases
-("the house" / "everyone" / "all rooms") — single-room "tell the kitchen
-X" goes through "announce in the kitchen: X" instead, so we don't
-accidentally hijack QA phrasings like "tell me a joke" or "tell the time."
+"Tell X …" takes a room, a person or a friend house only by a name the
+house knows (`domovoi/handlers/shared/house_names.py`), so QA phrasings
+like "tell me a joke", "tell Sam a joke" or "tell the time" are never
+hijacked; "let X know …" and "tell X that …" are a message for X whoever X
+is. "Let me know when the pizza is ready" is no announcement: the house
+can't sense the pizza, so it offers a timer ("I can't tell when it's
+ready, but I can set a timer. How long?"), and the reply sets one.
 
 LLM tool routing handles the natural-language variants the regex doesn't
 catch via `{room: <id|"all">, message: <body>}`.

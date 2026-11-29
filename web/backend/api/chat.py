@@ -136,6 +136,7 @@ from domovoi.profile_context import build_profile_prefix
 # import guard (plugin_host) refuses a domovoi.* import made later.
 from domovoi import router as core_router
 from domovoi import typed_chat
+from domovoi.handlers.shared import house_names
 from domovoi.away import keys as away_keys
 from domovoi.voice_identifier import speaker_is_confident
 from domovoi.doc_qa import headsup as _headsup
@@ -2011,6 +2012,17 @@ async def _answer(
             # had written was never checked, so none of it is kept or sent
             # (review round 2); the error says what happened.
             content = ""
+        claimed: str | None = None
+        if (error is None and content and refusal is None and fixed_reply is None and plan is None
+                and dturn is None and media_card is None and help_turn is None
+                and typed_chat.claims_house_action(content, house_names.known_names())):
+            # The backstop (Core, 2026-11-28): the model's reply says a house
+            # action was done, or will be, and none ran this turn (a house
+            # command is the router hop's, above). The honest line instead,
+            # replacing what streamed; the original stays in the stats.
+            claimed, content = content, typed_chat.NO_CLAIM_TEXT
+            log.info("chat reply claimed a house action (thread %s); replaced", thread_id)
+            yield f"event: replace\ndata: {json.dumps({'text': content})}\n\n"
         if refusal is not None:
             # No reply was attempted, so there are no reply figures.
             stats: dict[str, Any] = {"model_role": model_role}
@@ -2030,6 +2042,9 @@ async def _answer(
                 stats["window_from_id"] = window["from_id"]
         if code is not None:
             stats["error_code"] = code
+        if claimed is not None:
+            stats["claim_replaced"] = True
+            stats["claimed_text"] = claimed
         if media_card is not None:
             stats["model_role"] = "media"
             stats["media"] = media_card

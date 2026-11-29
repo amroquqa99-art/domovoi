@@ -57,6 +57,34 @@ _ASK_RE = re.compile(
 ASK_DURATION_KIND = "core.timer_how_long"
 ASK_DURATION_TEXT = "Sure. How long should it be?"
 
+# "Let me know when the pizza is ready", "tell me when the laundry is
+# done" (1.5.0): the house can't sense the pizza, so it never says "I'll let
+# you know". It offers what it can do, a timer, and the reply ("20
+# minutes") sets one, as after "set a timer" (ask_detail). The same by
+# voice and typed. Not taken: a time already said ("let me know when it's
+# 5", "tell me in 20 minutes": the reminder's grammar, or the model as
+# before), "you" ("let me know when you're ready": talk to the assistant),
+# a timer, alarm or reminder (the house does know those), "let me know if
+# …". "tell me when …" is a question as often as not ("tell me when the
+# store opens"), so it is taken only for something getting ready or done.
+_EVENT_STATE = (
+    r"(?:is|are|'s|'re|gets?|has|have) (?:ready|done|finished|cooked|baked|over|boiling|dry|charged"
+    r"|cooled down|cool|warmed up|full|empty|been \S+)"
+)
+_LET_ME_KNOW_WHEN_RE = re.compile(
+    r"^(?:let (?:me|us) know|give (?:me|us) a (?:shout|heads up|heads-up)|ping me"
+    rf"|tell (?:me|us)(?= when (?:\S+ ){{1,5}}{_EVENT_STATE}(?:,? please)?\Z| when it(?:'s| is) time\b))"
+    r" (?:when|once|as soon as) "
+    r"(?!(?:you|you're|youre|you are|ya|u)\b)"
+    r"(?!.*\d)(?!.*\b(?:o'?clock|noon|midnight|[ap]\.?m\.?|today|tonight|tomorrow|morning|afternoon"
+    r"|evening|minutes?|hours?|seconds?|timers?|alarms?|reminders?)(?!\w))"
+    r"(?P<event>\S.*?)(?:,? please)?\Z"
+)
+#: The offer: "ready" only when the event says so.
+CANT_SENSE_READY_TEXT = "I can't tell when it's ready, but I can set a timer. How long?"
+CANT_SENSE_TEXT = "I can't tell when that happens, but I can set a timer. How long?"
+_READY_RE = re.compile(r"\bready\b")
+
 # "timer for 10 minutes for the pasta" stores the label "the pasta". Every
 # line that puts its own word in front of the label ("the pasta timer",
 # "Your pasta timer is done") speaks it without the user's article, or it
@@ -160,6 +188,7 @@ class TimerHandler(Handler):
             FastPath(_STATUS_RE, TimerHandler._status_from_match, early_commit="A"),
             FastPath(_LIST_RE, TimerHandler._list_from_match, early_commit="A"),
             FastPath(_ASK_RE, TimerHandler._ask_duration),
+            FastPath(_LET_ME_KNOW_WHEN_RE, TimerHandler._offer_timer),
         ]
 
     def offers_tool(self, transcript: str) -> bool:
@@ -219,6 +248,16 @@ class TimerHandler(Handler):
         return await ask_detail.ask(
             self, ctx, session, kind=ASK_DURATION_KIND, question=ASK_DURATION_TEXT,
             prefixes=("timer for ",),
+        )
+
+    async def _offer_timer(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession
+    ) -> Response:
+        """"Let me know when the pizza is ready": a timer instead, asked
+        for as "set a timer" asks (the reply is the duration)."""
+        question = CANT_SENSE_READY_TEXT if _READY_RE.search(m.group("event")) else CANT_SENSE_TEXT
+        return await ask_detail.ask(
+            self, ctx, session, kind=ASK_DURATION_KIND, question=question, prefixes=("timer for ",),
         )
 
     async def handle_choice_reply(

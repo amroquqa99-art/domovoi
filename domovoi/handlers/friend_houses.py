@@ -11,8 +11,9 @@ house already does with its friends.
   pattern that knows the friends' names, :class:`_FriendLed`), so "ask
   Google …" and "let me know …" never stop here. Domovoi reads it back and sends only on
   "yes" (a message can't be unsent). "Tell the Smiths …" works too, through
-  the router: it is intercom's shape, and intercom hands a target that is
-  no room but a friend house to :func:`offer_to_friend`. There is no "tell"
+  the router: it is intercom's shape (its "tell <a name the house knows>"
+  and "let X know" fast paths, and its tool), and intercom hands a target
+  that is a friend house to :func:`offer_to_friend` first. There is no "tell"
   fast path here on purpose: a pattern that matched every "tell X …" would
   change how every such turn is planned (router.plan_route), not just ours.
 * **Check:** "any messages?", "do we have any new messages from friends?"
