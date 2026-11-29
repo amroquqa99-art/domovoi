@@ -185,7 +185,7 @@ final class AwayEngineOrderTests: XCTestCase {
             _ = try await opening.value
             XCTFail("a start that was stopped opened a stream")
         } catch {
-            XCTAssertEqual(error as? AwayTransportError, .unreachable("Tor was stopped while starting"))
+            XCTAssertEqual(error as? AwayTransportError, .stopped, "stopped as asked, not a failure")
         }
         XCTAssertEqual(engine.log, ["start", "stop", "started", "stop"],
                        "what the bootstrap started is stopped once it returns")
@@ -214,6 +214,32 @@ final class AwayEngineOrderTests: XCTestCase {
         await s1.close()
         await s2.close()
         await transport.stop()
+    }
+
+    /// The crate's DTOR_ERR_STOPPED (-7) from start or open: stopped as
+    /// asked, never "Can't reach your house.".
+    func testErrStoppedIsAQuietStop() async {
+        final class Stopping: AwayTorEngine, @unchecked Sendable {
+            var startCode: Int32 = 0
+            var openCode: Int32 = 0
+            func start(stateDir: String, cacheDir: String, authDir: String) -> Int32 { startCode }
+            func open(onion: String, port: Int32) -> Int32 { openCode }
+            func stop() {}
+        }
+        XCTAssertEqual(EngineAwayTransport.stoppedCode, -7)
+        for (start, open) in [(Int32(-7), Int32(0)), (0, -7)] {
+            let engine = Stopping()
+            engine.startCode = start
+            engine.openCode = open
+            let d = dirs()
+            defer { try? FileManager.default.removeItem(at: d.root) }
+            do {
+                _ = try await EngineAwayTransport(engine: engine, directories: d).open(endpoint, clientAuth: key)
+                XCTFail("opened")
+            } catch {
+                XCTAssertEqual(error as? AwayTransportError, .stopped)
+            }
+        }
     }
 
     func testAnyNonZeroStartIsAFailure() async {
@@ -263,6 +289,26 @@ final class OrderedTransport: AwayTransport, @unchecked Sendable {
 
 @MainActor
 final class AwayControllerOrderTests: XCTestCase {
+
+    func testAStopAsAskedIsQuiet() async {
+        final class StoppedTransport: AwayTransport, @unchecked Sendable {
+            var available: Bool { true }
+            func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
+                throw AwayTransportError.stopped
+            }
+            func stop() async {}
+        }
+        let house = FakeAwayHouse()
+        let keys = AwayKeyStore()
+        keys.keep(await fakeEnrolment(house: house, server: home))
+        let c = AwayChatController(keys: keys, transport: StoppedTransport(), version: "1.5.0", server: { home })
+        c.homeChanged(atHome: false)
+        c.chatOpened()
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertNotEqual(c.phase, .failed(AwayStrings.unreachable), "no \"Can't reach your house.\" for our own stop")
+        XCTAssertFalse(keys.needsRecheck(home))
+        c.activeChanged(false)
+    }
 
     func testBackgroundThenForegroundTheOldStopFinishesBeforeTheNewOpen() async {
         let house = FakeAwayHouse()
@@ -511,9 +557,10 @@ final class AwaySendLockTests: XCTestCase {
         let lock = NSLock()
         var script: [@Sendable () async throws -> AwaySendStart] = []
         var sent: [(String, String)] = []
+        var history = #"{"messages":[]}"#
         func threads(archived: Bool) async throws -> ChatThreadList { ChatThreadList() }
         func messages(_ chatID: Int64) async throws -> ChatMessageList {
-            try DomovoiClient.decode(Data(#"{"messages":[]}"#.utf8), as: ChatMessageList.self)
+            try DomovoiClient.decode(Data(history.utf8), as: ChatMessageList.self)
         }
         func send(chatID: Int64?, clientID: String, text: String, picture: AwayPicture?) async throws -> AwaySendStart {
             let next = take(clientID, text)
@@ -639,7 +686,9 @@ final class AwayLeaveTests: XCTestCase {
     }
 
     func testUnavailableOrRateKeepsTheKeysAndSaysSo() async {
-        for (code, line) in [("unavailable", AwayStrings.unavailable), ("rate", AwayStrings.rate)] {
+        XCTAssertEqual(AwayStrings.leaveKept,
+                       "Your house couldn't turn chat from away off just now, so it's still on. Try again shortly.")
+        for (code, line) in [("unavailable", AwayStrings.leaveKept), ("rate", AwayStrings.leaveKept)] {
             let house = FakeAwayHouse { m in [(.err, m.req, #"{"code":"\#(code)","detail":"x"}"#, false)] }
             let (m, keys, _) = await enrolledModel(house)
             await m.turnOff()
@@ -655,7 +704,27 @@ final class AwayLeaveTests: XCTestCase {
         let (m, keys, _) = await enrolledModel(house)
         await m.turnOff()
         XCTAssertNotNil(keys.enrolment)
-        XCTAssertEqual(m.line, AwayStrings.unreachable)
+        XCTAssertEqual(m.line, AwayStrings.leaveKept)
+    }
+
+    func testSettingsFollowsTheHouseUntilItIsReady() async {
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        calls.answer("GET /api/away/status", #"{"house":"on","enrolled":true,"state":"publishing"}"#)
+        let keys = AwayKeyStore()
+        keys.keep(await fakeEnrolment(house: house, server: home))
+        let (m, _) = awayModel(house, keys: keys, calls: calls)
+        let follow = Task { await m.followStatus(every: 0.05) }
+        _ = await awayEventually { calls.seen.count >= 3 }
+        XCTAssertEqual(m.line, AwayStrings.gettingReady)
+        calls.answer("GET /api/away/status", #"{"house":"on","enrolled":true,"state":"ready"}"#)
+        let ready = await awayEventually { m.status?.state == "ready" }
+        XCTAssertTrue(ready)
+        await follow.value
+        XCTAssertNil(m.line)
+        let asked = calls.seen.count
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(calls.seen.count, asked, "ready: no more asking")
     }
 
     func testAtHomeItIsStillTheDelete() async {
@@ -818,6 +887,42 @@ final class AwayFailedSendTests: XCTestCase {
         XCTAssertEqual(m.openThread, 5, "the chat the house made")
     }
 
+    func testTapToRetryOnlyWhereARetryCanWork() async {
+        for (error, retryable) in [
+            (AwayErr(code: "busy") as any Error, true), (AwayErr(code: "rate"), true),
+            (AwayErr(code: "unavailable"), true), (AwayErr(code: "internal"), true),
+            (AwayClosed.lost, true), (AwayClosed.timedOut, true), (AwayTransportError.unreachable("x"), true),
+            (AwayErr(code: "too_large"), false), (AwayErr(code: "unsupported_picture"), false),
+            (AwayErr(code: "forbidden"), false), (AwayErr(code: "too_long"), false),
+            (AwayClosed.bye("revoked"), false),
+        ] {
+            XCTAssertEqual(AwayStrings.retryable(error), retryable, "\(error)")
+        }
+        let link = AwaySendLockTests.ScriptedLink()
+        link.script = [{ throw AwayErr(code: "forbidden", detail: "This chat isn't yours to write in.") }]
+        let m = model(link)
+        XCTAssertTrue(m.send("hello"))
+        _ = await awayEventually { !m.sending }
+        let failed = m.transcript.messages[0]
+        XCTAssertEqual(failed.notSent, "This chat isn't yours to write in.")
+        XCTAssertFalse(failed.notSentRetryable)
+        XCTAssertFalse(m.retryUnsent(failed), "no retry that can't work")
+    }
+
+    func testTheSendWaitsOutRetryAfter() async {
+        let link = AwaySendLockTests.ScriptedLink()
+        link.script = [{ throw AwayErr(code: "rate", detail: "", retryAfter: 1) }]
+        let m = model(link)
+        XCTAssertTrue(m.send("one"))
+        _ = await awayEventually { !m.sending }
+        XCTAssertTrue(m.awayWaiting)
+        XCTAssertFalse(m.canSend, "the send button waits")
+        XCTAssertFalse(m.send("two"))
+        let free = await awayEventually(3) { !m.awayWaiting }
+        XCTAssertTrue(free)
+        XCTAssertTrue(m.canSend)
+    }
+
     func testAnUnsentMessageOutlivesAReloadOfTheChat() {
         var t = ChatTranscript()
         t.beginSend(content: "hello", atISO: "2026-11-29T10:00:00Z")
@@ -870,15 +975,16 @@ final class AwayChatExtrasTests: XCTestCase {
         let container = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock(),
                                      clock: { 0 }, configuration: StubURLProtocol.session(timeout: 1))
         let m = ChatModel(in: container, deviceID: "ios-1", pins: ChatPinBook(place: SavedStateBox()))
+        link.history = #"""
+        {"messages":[{"id":1,"role":"user","content":"announce dinner"},
+                     {"id":2,"role":"assistant","content":"Should I? Say yes or no.","stats":{"yes_no":true}}]}
+        """#
         m.useAway(link)
         m.open(thread: 5, title: "t")
-        XCTAssertTrue(m.send("announce dinner"))
-        _ = await awayEventually { !m.sending }
-        // A reply that asks.
-        var asked = ChatLiveMessage(role: "assistant", content: "Should I? Say yes or no.",
-                                    stats: ChatStats(yesNo: true))
-        asked.ordinal = m.transcript.messages.last?.ordinal ?? 0
-        XCTAssertTrue(m.offersYesNo(asked))
+        let asked = await awayEventually { m.transcript.messages.last?.stats?.yesNo == true }
+        XCTAssertTrue(asked)
+        guard asked, let question = m.transcript.messages.last else { return }
+        XCTAssertTrue(m.offersYesNo(question))
         XCTAssertTrue(m.answerYesNo(false))
         _ = await awayEventually { !m.sending }
         XCTAssertEqual(link.sent.last?.1, "no")

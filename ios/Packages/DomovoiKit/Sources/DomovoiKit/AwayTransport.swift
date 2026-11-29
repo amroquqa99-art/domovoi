@@ -81,6 +81,10 @@ public struct AwayClientAuthKey: Equatable, Sendable, CustomStringConvertible {
 public enum AwayTransportError: Error, Equatable, Sendable {
     /// This build has no engine that can reach an onion.
     case notAvailable
+    /// The engine was stopped as asked while this start or open ran (the
+    /// crate's `DTOR_ERR_STOPPED`, or a stop that came during the
+    /// bootstrap): a quiet end, never "Can't reach your house.".
+    case stopped
     /// The engine ran, and the onion (or the host) could not be reached.
     case unreachable(String)
 }
@@ -277,6 +281,7 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
     private enum Opened: Sendable {
         case fd(Int32)
         case failed(String)
+        case stopped
     }
 
     public func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
@@ -290,6 +295,7 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
         switch outcome {
         case .fd(let fd): return FdAwayByteStream(fileDescriptor: fd)
         case .failed(let why): throw AwayTransportError.unreachable(why)
+        case .stopped: throw AwayTransportError.stopped
         }
     }
 
@@ -303,15 +309,17 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
             }
             let rc = engine.start(stateDir: dirs.state.path, cacheDir: dirs.cache.path, authDir: dirs.auth.path)
             let kept = markStarted(ifStill: rc == 0 ? asked : -1)
+            if rc == Self.stoppedCode { return .stopped }
             guard rc == 0 else { return .failed("Tor didn't start (\(rc))") }
             guard kept else {
                 // A stop came while Tor was bootstrapping: it may have found
                 // nothing to stop yet, so this start's Tor is stopped here.
                 engine.stop()
-                return .failed("Tor was stopped while starting")
+                return .stopped
             }
         }
         let fd = engine.open(onion: endpoint.onion, port: Int32(endpoint.port))
+        if fd == Self.stoppedCode { return .stopped }
         guard fd >= 0 else {
             // Tor isn't running after all (stopped under us): start it next time.
             if fd == Self.notStarted { _ = markStopped() }
@@ -329,6 +337,10 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
 
     /// The crate's `ERR_NOT_STARTED`.
     static let notStarted: Int32 = -2
+    /// The crate's `DTOR_ERR_STOPPED` (`ERR_STOPPED`, -7): start or open was
+    /// cancelled by a stop or a newer start. Stopped as asked; every other
+    /// non-zero code is a failure.
+    static let stoppedCode: Int32 = -7
 
     /// Why `open` failed, by the crate's code (no key, no onion, no traffic
     /// in it: these lines may be logged).

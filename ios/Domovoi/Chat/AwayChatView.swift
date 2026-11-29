@@ -148,6 +148,23 @@ struct AwayChatView: View {
                     .frame(minHeight: 44)
             }
             .buttonStyle(.plain)
+            // Turning it off from here sends away.leave (§4.7), as Android's
+            // list offers it.
+            if model.away.enrolled {
+                Button {
+                    Task {
+                        await model.away.turnOff()
+                        model.showToast(model.away.enrolled ? (model.away.line ?? AwayStrings.leaveKept)
+                                                            : AwayStrings.turnedOff)
+                    }
+                } label: {
+                    Label(AwayStrings.turnOffFromAway, systemImage: "wifi.slash")
+                        .font(.subheadline)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.away.busy)
+            }
             switch chat.content {
             case .waiting:
                 EmptyView()
@@ -197,26 +214,36 @@ struct AwayChatView: View {
     }
 
     /// Directly under a message that never reached the house (core-0098):
-    /// why, and "Not sent. Tap to retry", which sends it again with the same
-    /// `client_id`.
+    /// why, and, where sending it again could work, "Not sent. Tap to
+    /// retry", which sends it again with the same `client_id`.
+    @ViewBuilder
     private func notSent(_ why: String, _ message: ChatLiveMessage, _ chat: ChatModel) -> some View {
-        Button {
-            chat.retryUnsent(message)
-        } label: {
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(why)
-                    .font(.caption)
-                    .foregroundStyle(Color.errInk)
-                    .fixedSize(horizontal: false, vertical: true)
-                Label(AwayStrings.notSent, systemImage: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
+        if message.notSentRetryable {
+            Button {
+                chat.retryUnsent(message)
+            } label: {
+                VStack(alignment: .trailing, spacing: 2) {
+                    if !why.isEmpty {
+                        Text(why)
+                            .font(.caption)
+                            .foregroundStyle(Color.errInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Label(AwayStrings.notSent, systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(!chat.canSend)
+            .accessibilityElement(children: .combine)
+        } else {
+            Text(why)
+                .font(.caption)
+                .foregroundStyle(Color.errInk)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .buttonStyle(.plain)
-        .disabled(!chat.canSend)
-        .accessibilityElement(children: .combine)
     }
 
     /// A picture this phone sent (it holds the bytes) or a placeholder.

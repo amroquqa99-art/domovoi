@@ -45,7 +45,9 @@ struct AwayChatSettingsCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.fgMuted.opacity(0.06)))
-        // The house's word on it, every time the card is looked at.
-        .task { await away.checkAtHome(force: true) }
+        // The house's word on it, every time the card is looked at, and
+        // every 10 s while its onion is getting ready (restarted when the
+        // state moves, e.g. right after turning it on).
+        .task(id: away.status?.state) { await away.followStatus() }
     }
 }

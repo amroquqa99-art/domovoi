@@ -215,6 +215,11 @@ public final class AwayChatController {
                 self.phase = .ready
             } catch {
                 guard let self, self.sessionToken == token else { return }
+                // Stopped as asked (DTOR_ERR_STOPPED, or our own stop): quiet.
+                if error as? AwayTransportError == .stopped || error as? AwayClosed == .closedHere {
+                    if self.phase != .ready { self.phase = self.wanted ? .connecting : .off }
+                    return
+                }
                 if keys.gettingReady(server), self.retryable(error) {
                     self.phase = .gettingReady
                     let clock = self.clock
@@ -237,7 +242,7 @@ public final class AwayChatController {
         case let closed as AwayClosed:
             if case .bye = closed { return false }
             return closed != .closedHere && closed != .silent
-        case is AwayTransportError: return error as? AwayTransportError != .notAvailable
+        case let t as AwayTransportError: return t != .notAvailable && t != .stopped
         default: return false
         }
     }
@@ -337,6 +342,7 @@ public final class AwayModel {
     private let keys: AwayKeyStore
     private let api: AwayEnrolApi
     private let server: @MainActor () -> String
+    private let clock: AwayClock
 
     /// A turn on or off is on its way.
     public private(set) var busy = false
@@ -357,6 +363,7 @@ public final class AwayModel {
         self.keys = keys
         self.api = api
         self.server = server
+        self.clock = clock
         self.controller = AwayChatController(keys: keys, transport: transport, version: version, server: server,
                                              clock: clock, stopDelay: stopDelay, directories: directories,
                                              readyRetry: readyRetry)
@@ -485,8 +492,8 @@ public final class AwayModel {
                 keys.wipe(server: at)
                 keys.clearRecheck()
                 keysMoved()
-            case .kept(let why):
-                line = why
+            case .kept:
+                line = AwayStrings.leaveKept
             }
             return
         }
@@ -530,6 +537,18 @@ public final class AwayModel {
             line = statusLine(s)
         } catch {
             // Not answered: asked again next time.
+        }
+    }
+
+    /// What Settings runs while it is on screen: the house's word now, and
+    /// again every `every` seconds while the onion is getting ready, so the
+    /// line follows it to ready (as Android's card).
+    public func followStatus(every: Double = 10) async {
+        await checkAtHome(force: true)
+        while !Task.isCancelled, atHome, status?.gettingReady == true {
+            do { try await clock.sleep(every) } catch { return }
+            guard !Task.isCancelled else { return }
+            await checkAtHome(force: true)
         }
     }
 

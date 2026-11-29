@@ -66,6 +66,11 @@ public final class ChatModel {
     /// core-0103), and its sentence. Nil: it didn't say.
     private var threadAiOff: (off: Bool, notice: String?)?
 
+    /// The house asked away chat to wait (`retry_after`): no send until it
+    /// has run out.
+    public private(set) var awayWaiting = false
+    @ObservationIgnored private var awayHold: Task<Void, Never>?
+
     /// Away chat was refused with ERR `ai_off` (the away list and history
     /// don't carry the switch, so this is how away chat learns it).
     var awayAiOff = false
@@ -634,7 +639,7 @@ public final class ChatModel {
     /// ``composerOffered`` is that composer's precondition, so
     /// `.disabled(!canSend)` there says *a reply is being written* and nothing
     /// else. The views carry the rest of the reasoning.
-    public var canSend: Bool { composerOffered && !sending }
+    public var canSend: Bool { composerOffered && !sending && !awayWaiting }
 
     /// Show one page more of the open thread (``ChatTranscriptWindow``, D64).
     ///
@@ -1190,6 +1195,8 @@ public final class ChatModel {
         unsentAway = [:]
         threadAiOff = nil
         awayAiOff = false
+        awayHold?.cancel()
+        awayWaiting = false
         // The pins are **not** cleared: they are keyed by address, so the
         // other house's are simply not matched, and coming home finds them
         // where they were.
@@ -1370,9 +1377,16 @@ extension ChatModel {
                     self.endStream()
                     return
                 }
-                if let ordinal = self.transcript.failSend(awayFailureLine(error, hadPicture: picture != nil)) {
+                let retryable = AwayStrings.retryable(error)
+                // Stopped as asked (DTOR_ERR_STOPPED): no reason to give,
+                // only the way to send it again.
+                let why = error as? AwayTransportError == .stopped ? "" : awayFailureLine(error, hadPicture: picture != nil)
+                if let ordinal = self.transcript.failSend(why,
+                                                          retryable: retryable), retryable {
                     self.unsentAway[ordinal] = draft
                 }
+                // The house's retry_after: the send button waits it out.
+                if let wait = err?.retryAfter, wait > 0 { self.holdAwaySends(seconds: wait) }
                 self.endStream()
                 return
             }
@@ -1390,6 +1404,18 @@ extension ChatModel {
             guard self.stillHome(epoch) else { return }
             self.endStream()
             if ok, !Task.isCancelled, self.openThread == start.chatID { self.loadMessages(start.chatID) }
+        }
+    }
+
+    /// Hold sends for `seconds` (the house's `retry_after`).
+    private func holdAwaySends(seconds: Int) {
+        awayWaiting = true
+        awayHold?.cancel()
+        let wait = self.wait
+        awayHold = Task { @MainActor [weak self] in
+            try? await wait(Int64(seconds) * 1000)
+            guard !Task.isCancelled else { return }
+            self?.awayWaiting = false
         }
     }
 

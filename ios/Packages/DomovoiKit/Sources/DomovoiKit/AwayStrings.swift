@@ -32,6 +32,12 @@ public enum AwayStrings {
     /// Under a "May I look this up online?" card away (core-0099): its
     /// buttons can't be answered over away chat in 1.5.0.
     public static let lookupAtHome = "Looking things up online works when you're home."
+    /// Turning it off from away when nothing changed (ERR unavailable or
+    /// rate on `away.leave`, or the house not reached). Shared with Android.
+    public static let leaveKept = "Your house couldn't turn chat from away off just now, so it's still on. Try again shortly."
+    /// Away, in Chat's list (Android's twin), and what it says once done.
+    public static let turnOffFromAway = "turn off chat from away"
+    public static let turnedOff = "chat from away is off"
     /// Over 32,000 code points (the home send's cap, core-0078).
     public static let tooLong = "That message is too long to send."
 
@@ -82,6 +88,25 @@ public enum AwayStrings {
         case "ai_off": return err.detail.isEmpty ? aiOff : err.detail
         case "forbidden": return err.detail.isEmpty ? somethingWrong : err.detail
         default: return somethingWrong
+        }
+    }
+
+    /// Whether sending a refused or dropped message again could work (the
+    /// "Tap to retry" marker), as Android's `awayRetryable`: not for a
+    /// message too long, a picture refused, a forbidden chat or AI off, and
+    /// not after the house's goodbye with a reason.
+    public static func retryable(_ error: any Error) -> Bool {
+        switch error {
+        case let err as AwayErr:
+            return !["too_long", "too_large", "picture_too_large", "unsupported_picture", "forbidden", "ai_off"]
+                .contains(err.code)
+        case let closed as AwayClosed:
+            if case .bye = closed { return false }
+            return true
+        case is AwayWireError:
+            return false
+        default:
+            return true
         }
     }
 

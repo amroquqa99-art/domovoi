@@ -69,6 +69,9 @@ public struct ChatLiveMessage: Equatable, Sendable {
     /// core-0098): why, said directly under it, with "Not sent. Tap to
     /// retry". Nil for every message the house has.
     public var notSent: String?
+    /// Whether sending it again could work (a dropped connection, busy,
+    /// rate, unavailable): "Not sent. Tap to retry" is offered only then.
+    public var notSentRetryable: Bool = false
 
     /// The list's identity, assigned once when the message joins the
     /// transcript and never reused.
@@ -556,7 +559,7 @@ public struct ChatTranscript: Equatable, Sendable {
     /// pending reply goes, and the person's own message is marked not sent,
     /// with `line` directly under it. Returns that message's ordinal.
     @discardableResult
-    public mutating func failSend(_ line: String) -> Int? {
+    public mutating func failSend(_ line: String, retryable: Bool = true) -> Int? {
         guard let index = liveIndex, messages.indices.contains(index) else { return nil }
         messages.remove(at: index)
         liveIndex = nil
@@ -565,6 +568,7 @@ public struct ChatTranscript: Equatable, Sendable {
         let mine = index - 1
         guard messages.indices.contains(mine), messages[mine].role == "user" else { return nil }
         messages[mine].notSent = line
+        messages[mine].notSentRetryable = retryable
         return messages[mine].ordinal
     }
 
@@ -572,7 +576,8 @@ public struct ChatTranscript: Equatable, Sendable {
     /// end, with its reply under it). Nil while a reply is running.
     public mutating func takeUnsent(_ ordinal: Int) -> ChatLiveMessage? {
         guard liveIndex == nil,
-              let i = messages.firstIndex(where: { $0.ordinal == ordinal && $0.notSent != nil }) else { return nil }
+              let i = messages.firstIndex(where: { $0.ordinal == ordinal && $0.notSent != nil && $0.notSentRetryable })
+        else { return nil }
         return messages.remove(at: i)
     }
 

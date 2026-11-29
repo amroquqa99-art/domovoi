@@ -23,6 +23,10 @@ public struct DomovoiTorEngine: AwayTorEngine {
         case clientAuth = -4
         case timeout = -5
         case panic = -6
+        /// `DTOR_ERR_STOPPED`: start or open was cancelled because a stop
+        /// or a newer start came in. Stopped as asked, not an error
+        /// (``EngineAwayTransport/stoppedCode``).
+        case stopped = -7
     }
 
     /// Where Arti stops checking folder permissions. It checks that nobody
