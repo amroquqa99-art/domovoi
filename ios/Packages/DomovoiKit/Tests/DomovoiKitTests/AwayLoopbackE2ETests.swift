@@ -107,12 +107,13 @@ final class AwayLoopbackE2ETests: XCTestCase {
         let transport = DirectAwayTransport(host: "127.0.0.1", port: c.listener_port)
         let session = AwaySession(enrolment: enrolment, transport: transport, version: "1.5.0", handshakeTimeout: 10)
         let client = AwayChatClient(session: session)
+        // Words no house command claims, so the house's echoing model answers.
         let start = try await client.send(chatID: nil, clientID: AwayRequest.newClientID(),
-                                          text: "What's on the shopping list?", picture: nil)
+                                          text: "Write me a short poem about the sea.", picture: nil)
         let events = try await drain(start.events)
         XCTAssertEqual(events.last?.name, "done")
         let done: ChatMessage? = events.last?.payload()
-        XCTAssertEqual(done?.content, "you said: What's on the shopping list?")
+        XCTAssertEqual(done?.content, "you said: Write me a short poem about the sea.")
         let deltas = events.filter { $0.name == "delta" }.count
         said.append("chat.send: new chat \(start.chatID), \(deltas) deltas, done")
         let readyNow = try await api.status()
@@ -242,8 +243,10 @@ final class AwayLoopbackE2ETests: XCTestCase {
         let model = await Self.chatModel(c, link)
         await MainActor.run { model.open(thread: chat, title: "e2e") }
         _ = await awayEventually(10) { !model.transcript.messages.isEmpty }
-        let words = "Please remember this one, which went out just before the line dropped. "
-            + String(repeating: "It is a long message so its request is easy to spot. ", count: 6)
+        // Long, so its request is the one big write; no trailing space (the
+        // app trims what it sends).
+        let words = "Tell me a story about this one, which went out just before the line dropped."
+            + String(repeating: " It is a long message so its request is easy to spot.", count: 6)
         let sent = await MainActor.run { model.send(words) }
         XCTAssertTrue(sent)
         let marked = await awayEventually(15) { model.transcript.messages.contains { $0.notSent != nil } && !model.sending }
