@@ -91,10 +91,9 @@ class VoiceSessionTest {
         clock = clock.read,
     ).also { s ->
         // Subscribed before this returns: [VoiceSession.problems] keeps no
-        // replay, so a problem said before the collector had started was
-        // lost. A 30 ms sleep stood in for that, and on a loaded runner the
-        // collector sometimes started later (problems.single() on an empty
-        // list, the full suite 2026-11-29).
+        // replay, so a problem said before the collector had started would
+        // be lost. A 30 ms sleep stood in for that, which a loaded runner
+        // can outlast.
         scope.launch(start = CoroutineStart.UNDISPATCHED) { s.problems.collect { problems += it } }
     }
 
@@ -280,7 +279,10 @@ class VoiceSessionTest {
         voiceFails = IllegalStateException("this phone has no working text-to-speech engine")
         val s = session()
         s.tap()
-        until("answered") { asked.size == 1 && s.phase.value == VoicePhase.Idle && timings.size == 1 }
+        // The problem reaches [problems] through the collector, on another
+        // thread: waited for, not read the moment the turn is over (that
+        // read raced the collector: 9 of 25 runs failed under load).
+        until("answered") { asked.size == 1 && s.phase.value == VoicePhase.Idle && timings.size == 1 && problems.isNotEmpty() }
         assertTrue(problems.single().startsWith("the voice could not start"))
         assertNull(timings.single().toFirstWordMs)
     }
@@ -296,8 +298,12 @@ class VoiceSessionTest {
         assertTrue("no mic for a typed turn", focus.none { it == "capture" })
         out.gate!!.complete(Unit)
         until("spoken") { out.spoken.isNotEmpty() && s.phase.value == VoicePhase.Idle }
-        // The whole reply was written before the voice started: one go.
-        assertEquals(listOf("Typed question's answer. Second part."), out.spoken.toList())
+        // All of it, in order. Whether the voice takes it in one go or a
+        // sentence at a time depends on whether its coroutine starts before
+        // the second delta, which nothing here orders: this asserted one go
+        // and held only while a 30 ms sleep in session() left the pool's
+        // threads parked (1 in 3 runs failed once the sleep went).
+        assertEquals("Typed question's answer. Second part.", out.spoken.joinToString(" "))
         assertTrue(asked.isEmpty())
     }
 
