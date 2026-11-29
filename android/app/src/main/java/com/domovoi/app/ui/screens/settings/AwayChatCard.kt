@@ -53,14 +53,21 @@ internal fun awayUnavailable(paired: Boolean, hasDeviceKey: Boolean, shared: Boo
 
 /** What the card says under its switch. [state]: the house's away link as
  *  last heard (the status read, else the enrolment's own answer): anything
- *  but `ready` is still coming up (core-0078 B1). */
-internal fun awayCardLine(enrolled: Boolean, status: AwayHouseStatus?, note: String?, state: String? = status?.state): String = when {
+ *  but `ready` is still coming up (core-0078 B1). [secondsLeft]: the house's
+ *  countdown for that (core-0107), counted down here; null: it didn't say. */
+internal fun awayCardLine(
+    enrolled: Boolean,
+    status: AwayHouseStatus?,
+    note: String?,
+    state: String? = status?.state,
+    secondsLeft: Long? = null,
+): String = when {
     status?.line != null && enrolled -> status.line!!
     // The house no longer has this phone (a re-check at home): said here
     // as the iPhone says it; Chat away says it needs setting up again.
     !enrolled && note == AwayText.SET_UP_AGAIN -> AwayText.NOT_SET_UP
     note != null -> note
-    enrolled && AwayText.starting(state) -> AwayText.STARTING
+    enrolled && AwayText.starting(state) -> AwayText.startingLine(secondsLeft)
     enrolled -> "On. Away from home, Chat reaches your house over Tor while it's open."
     else -> "Off."
 }
@@ -80,11 +87,20 @@ internal const val AWAY_STATUS_POLL_MS = 10_000L
 /** At most this many reads in one go (about five minutes). */
 private const val AWAY_STATUS_POLLS = 30
 
+/** A status read's state, kept for Chat away too, and its countdown
+ *  (`seconds_left`, core-0107; none clears it). No answer changes nothing. */
+private fun noteStatus(app: AppContainer, server: String, st: AwayHouseStatus?) {
+    st ?: return
+    if (st.enrolled && st.state != null) app.prefs.setAwayState(server, st.state)
+    app.away.noteSecondsLeft(st.secondsLeft.takeIf { st.enrolled && AwayText.starting(st.state) })
+}
+
 /** Set away chat up for the active server, now, on the home network. */
 internal suspend fun enrollAway(app: AppContainer): EnrollResult {
     val server = app.prefs.serverUrl.value
     val r = AwayEnroll.enroll(app.awayHttp(), app.prefs, server)
     app.prefs.setAwayOffered(server, true)
+    if (r is EnrollResult.Ok) app.away.noteSecondsLeft(r.secondsLeft.takeIf { AwayText.starting(r.enrolment.state) })
     return r
 }
 
@@ -115,6 +131,8 @@ internal fun AwayChatCard() {
     // The enrolment's own state until the house has been asked (B1: the
     // first "starting" window shows from the enrol answer).
     val keptState = remember(server, awayTick) { app.prefs.awayEnrolmentFor(server)?.state }
+    val readyAt by app.away.readyAt.collectAsState()
+    val secondsLeft = com.domovoi.app.ui.screens.chat.awaySecondsLeft(readyAt)
     LaunchedEffect(server, awayTick) {
         if (!enrolled) return@LaunchedEffect
         // While it is still coming up, ask again now and then, so the line
@@ -122,7 +140,7 @@ internal fun AwayChatCard() {
         while (true) {
             val st = AwayEnroll.status(app.awayHttp())
             status = st
-            if (st != null && st.enrolled && st.state != null) app.prefs.setAwayState(server, st.state)
+            noteStatus(app, server, st)
             if (st == null || !AwayText.starting(st.state)) break
             kotlinx.coroutines.delay(AWAY_STATUS_POLL_MS)
         }
@@ -154,7 +172,7 @@ internal fun AwayChatCard() {
         Text(
             blocked?.takeIf { !enrolled } ?: awayCardLine(
                 enrolled, status, notes[com.domovoi.app.data.ServerCredentials.normalize(server)],
-                state = status?.state ?: keptState,
+                state = status?.state ?: keptState, secondsLeft = secondsLeft,
             ),
             style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted, modifier = Modifier.padding(top = 6.dp),
         )
@@ -226,7 +244,7 @@ internal fun AwayHomeHost(atHome: Boolean) {
         if (!atHome || !AwayText.starting(keptState)) return@LaunchedEffect
         repeat(AWAY_STATUS_POLLS) {
             val st = AwayEnroll.status(app.awayHttp())
-            if (st != null && st.enrolled && st.state != null) app.prefs.setAwayState(clean, st.state)
+            noteStatus(app, clean, st)
             if (st != null && !AwayText.starting(st.state)) return@LaunchedEffect
             kotlinx.coroutines.delay(AWAY_STATUS_POLL_MS)
         }

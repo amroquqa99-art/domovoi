@@ -67,18 +67,41 @@ class AwaySession(
      *  connection waits for it, so an old stop never ends a new Tor. */
     @Volatile private var stopping: Job? = null
 
-    val client = AwayClient { connection() }
+    val client = AwayClient(heardAiOff = { noteAiOff(it.off, it.notice) }) { connection() }
 
     private val _aiOff = MutableStateFlow(false)
+    private val _aiOffNotice = MutableStateFlow<String?>(null)
 
-    /** The house said its AI is off (an `ai_off` refusal, or a reply marked
-     *  as the first with AI off): away chat shows the notice and no attach.
-     *  The away requests carry no `ai_off` field, so this is what was heard
-     *  on this link; it starts over when the link stops. */
+    /** The house said its AI is off: a `chat.list` / `chat.history` answer's
+     *  `ai_off` (core-0107; an older house doesn't send it), an `ai_off`
+     *  refusal, or a reply marked as the first with AI off. Away chat shows
+     *  the notice and no attach. The newest word wins (an answer with
+     *  `ai_off: false` takes it down); it starts over when the link stops. */
     val aiOff: StateFlow<Boolean> = _aiOff
 
-    fun noteAiOff(off: Boolean) {
+    /** The house's own sentence for the notice (`ai_off_notice`), or null:
+     *  [AwayText.AI_OFF] ([awayAiOffNotice]). */
+    val aiOffNotice: StateFlow<String?> = _aiOffNotice
+
+    /** [notice]: the house's sentence, when it sent one (a refusal or a
+     *  marked reply keeps the one heard before). */
+    fun noteAiOff(off: Boolean, notice: String? = null) {
         _aiOff.value = off
+        if (!off) _aiOffNotice.value = null else if (notice != null) _aiOffNotice.value = notice
+    }
+
+    private val _readyAt = MutableStateFlow<Long?>(null)
+
+    /** When the house expects its away link to be up (wall-clock ms): the
+     *  last home-network answer's `seconds_left` (core-0107) from when it
+     *  came. Null: it didn't say (ready, or an older house). In memory only;
+     *  the "getting ready" lines count down to it ([AwayText.startingLine]). */
+    val readyAt: StateFlow<Long?> = _readyAt
+
+    /** A status or enrolment answer's `seconds_left` ([secondsLeft] null:
+     *  none, which clears the countdown). */
+    fun noteSecondsLeft(secondsLeft: Long?, nowMs: Long = System.currentTimeMillis()) {
+        _readyAt.value = secondsLeft?.let { nowMs + it.coerceAtLeast(0) * 1000 }
     }
 
     init {
@@ -146,6 +169,7 @@ class AwaySession(
         }
         _link.value = AwayLink.Idle
         _aiOff.value = false
+        _aiOffNotice.value = null
         val previous = stopping
         val job = scope.launch(Dispatchers.IO + NonCancellable) {
             previous?.join()
@@ -202,7 +226,10 @@ class AwaySession(
         }
         current = conn
         _link.value = AwayLink.Connected
-        if (starting) runCatching { onReady() }
+        if (starting) {
+            _readyAt.value = null
+            runCatching { onReady() }
+        }
         scope.launch {
             val c = conn.closed.first { it != null } ?: return@launch
             if (current === conn) current = null

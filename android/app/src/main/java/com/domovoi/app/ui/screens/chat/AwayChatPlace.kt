@@ -106,6 +106,23 @@ internal fun awayListLine(link: AwayLink, note: String?): String? = when (link) 
     else -> note
 }
 
+/** Seconds until [readyAt] (the house's `seconds_left`, AwaySession.readyAt),
+ *  counting down on screen each second and never below 0; null when the
+ *  house didn't say. */
+@Composable
+internal fun awaySecondsLeft(readyAt: Long?): Long? {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(readyAt) {
+        now = System.currentTimeMillis()
+        while (readyAt != null && now < readyAt) {
+            val part = (readyAt - now) % 1000
+            kotlinx.coroutines.delay(if (part == 0L) 1000 else part)
+            now = System.currentTimeMillis()
+        }
+    }
+    return AwayText.secondsLeft(readyAt, now)
+}
+
 /** A thread row from `chat.list` as a row of Chat's list: away there is no
  *  rename, archive or delete (the request set has none). */
 internal fun awayRow(t: ThreadRow): ChatRow = t.toChatRow().copy(canWrite = false, canDelete = false)
@@ -257,9 +274,13 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
     var preparing by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var line by remember { mutableStateOf<String?>(null) }
-    // AI is off on the house: an ai_off refusal said so, or a reply marked
-    // as the first with AI off (the away requests carry no ai_off field).
+    // AI is off on the house: the list's or history's ai_off (core-0107),
+    // an ai_off refusal, or a reply marked as the first with AI off.
     val aiOff by session.aiOff.collectAsState()
+    val aiOffNotice by session.aiOffNotice.collectAsState()
+    // The house's countdown while its away link is still coming up.
+    val readyAt by session.readyAt.collectAsState()
+    val secondsLeft = awaySecondsLeft(readyAt)
     // The house asked for a pause (ERR rate's retry_after): sending waits.
     var waitUntil by remember { mutableStateOf(0L) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -272,7 +293,10 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
     }
     val waiting = now < waitUntil
 
-    fun entryOf(o: JsonObject): AwayEntry {
+    /** [marked]: a reply marked as the first with AI off says AI is off;
+     *  only when the answer itself didn't say (an older house), since an
+     *  old marker in the history isn't the house's state now. */
+    fun entryOf(o: JsonObject, marked: Boolean = true): AwayEntry {
         val r = awayMessageRow(o)
         val m = LiveMessage(
             r.role, r.content, emptyList(), r.model, r.error,
@@ -281,7 +305,7 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
             source = r.source, speakerPersonId = r.speaker_person_id, speakerName = r.speaker_name,
             speakerConfident = r.speaker_confident, documents = r.documents.orEmpty(), doc = r.doc,
         )
-        if (r.stats?.ai_off_notice == true) session.noteAiOff(true)
+        if (marked && r.stats?.ai_off_notice == true) session.noteAiOff(true)
         return AwayEntry(m, awayPictures(o), r.id.takeIf { it > 0 }?.let { session.heldPicture(it) })
     }
 
@@ -293,7 +317,8 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
                 writable = it.can_write != false
             }
         }
-        val page = (h["messages"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::entryOf) }
+        val told = com.domovoi.app.away.AwayAiOff.of(h) != null
+        val page = (h["messages"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let { o -> entryOf(o, marked = !told) } }
         more = (h["more"] as? JsonPrimitive)?.booleanOrNull == true
         if (before == null) {
             // Messages this phone couldn't send stay, after what the house has.
@@ -493,9 +518,9 @@ private fun AwayConversation(session: AwaySession, thread: ThreadRow?, frame: Ch
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         ChatHeader(title, frame.chip, ChatPlaceKind.Server, frame.onBack, actions = { Pill(AWAY_MARKER, Tone.Brand) })
-        if (aiOff) AiOffNotice(AwayText.AI_OFF)
+        com.domovoi.app.away.awayAiOffNotice(aiOff, aiOffNotice)?.let { AiOffNotice(it) }
         val failedLast = entries.lastOrNull()?.let { it.failed != null || it.note != null } == true
-        awayTopLine(link, line, failedLast)?.let {
+        AwayText.withCountdown(awayTopLine(link, line, failedLast), secondsLeft)?.let {
             Text(
                 it,
                 style = MaterialTheme.typography.bodySmall,

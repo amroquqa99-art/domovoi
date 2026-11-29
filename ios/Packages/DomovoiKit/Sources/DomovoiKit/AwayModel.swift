@@ -57,6 +57,11 @@ public final class AwayChatController {
     public private(set) var active = true
     /// An `away.leave` is on its way: the engine runs for it.
     public private(set) var leaving = false
+    /// When the house expects its onion to be out, on ``AwayClock``'s clock:
+    /// the last home-network answer's `seconds_left` (core-0107) from when
+    /// it came. Nil: it didn't say (ready, or an older house). In memory
+    /// only; the "getting ready" lines count down to it.
+    public private(set) var readyBy: Double?
 
     private let keys: AwayKeyStore
     private let transport: any AwayTransport
@@ -111,6 +116,18 @@ public final class AwayChatController {
     /// house is why (§8 item 8): the chat says so rather than offering a
     /// composer that can't send.
     public var lapsed: Bool { !atHome && enrolment == nil && keys.lapsed(server()) }
+
+    /// A status or enrolment answer's `seconds_left` (nil: none, which
+    /// clears the countdown).
+    public func noteSecondsLeft(_ secondsLeft: Int?) {
+        readyBy = secondsLeft.map { clock.now() + Double(max(0, $0)) }
+    }
+
+    /// Seconds left of the house's countdown now (never below 0), or nil.
+    public var secondsLeft: Int? { AwayStrings.secondsLeft(until: readyBy, now: clock.now()) }
+
+    /// The header's "getting ready" line, with the countdown when there is one.
+    public var gettingReadyLine: String { AwayStrings.gettingReady(secondsLeft: secondsLeft) }
 
     // MARK: inputs
 
@@ -212,6 +229,7 @@ public final class AwayChatController {
                 _ = try await session.connection()
                 guard let self, self.sessionToken == token else { return }
                 keys.connected(server)
+                self.readyBy = nil
                 self.phase = .ready
             } catch {
                 guard let self, self.sessionToken == token else { return }
@@ -303,6 +321,7 @@ public final class AwayChatController {
     public func linkAnswered() {
         if session != nil, transport.available {
             keys.connected(server())
+            readyBy = nil
             phase = .ready
         }
     }
@@ -349,6 +368,12 @@ public final class AwayModel {
     /// The last thing Settings has to say (a refusal, "starting", the house's
     /// reason it can't work). Nil: nothing.
     public private(set) var line: String?
+
+    /// ``line`` as Settings shows it now: "getting ready" with the house's
+    /// countdown (core-0107), when it gave one.
+    public var shownLine: String? {
+        AwayStrings.withCountdown(line, secondsLeft: controller.secondsLeft)
+    }
     /// The offer right after pairing is up.
     public private(set) var offerUp = false
     /// The house's last answer to `GET /api/away/status`.
@@ -461,7 +486,8 @@ public final class AwayModel {
             // The answer's own state (B1): the first "starting" or
             // "publishing" window is said, here and in the chat away.
             keys.noteState(answer.state, server: at)
-            let s = AwayStatus(house: "on", enrolled: true, state: answer.state)
+            let s = AwayStatus(house: "on", enrolled: true, state: answer.state, secondsLeft: answer.secondsLeft)
+            controller.noteSecondsLeft(s.gettingReady ? s.secondsLeft : nil)
             status = s
             keysMoved()
             line = statusLine(s)
@@ -530,6 +556,7 @@ public final class AwayModel {
             status = s
             keys.clearRecheck()
             if s.enrolled { keys.noteState(s.state, server: at) }
+            controller.noteSecondsLeft(s.enrolled && s.gettingReady ? s.secondsLeft : nil)
             if !s.enrolled && keys.enrolment(for: at) != nil {
                 keys.markLapsed(at)
                 keysMoved()

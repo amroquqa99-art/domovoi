@@ -34,6 +34,27 @@ object AwayText {
      *  `publishing`, or one this phone doesn't know): keep connecting. */
     const val STARTING = "Your house is getting ready. This can take a minute or two."
 
+    /** [STARTING] once the house said how long (`seconds_left`, core-0107)
+     *  and that time has run out. */
+    const val STARTING_ALMOST = "Your house is getting ready. Almost there."
+
+    /** The "getting ready" line, with the house's countdown when it gave one
+     *  ([secondsLeft]: null keeps [STARTING] as it is). */
+    fun startingLine(secondsLeft: Long?): String = when {
+        secondsLeft == null -> STARTING
+        secondsLeft > 0 -> "Your house is getting ready. About $secondsLeft s left."
+        else -> STARTING_ALMOST
+    }
+
+    /** [line] with the countdown, when it is the "getting ready" line. */
+    fun withCountdown(line: String?, secondsLeft: Long?): String? =
+        if (line == STARTING) startingLine(secondsLeft) else line
+
+    /** Whole seconds from [nowMs] until [readyAtMs] (rounded up, never below
+     *  0), or null when the house didn't say. */
+    fun secondsLeft(readyAtMs: Long?, nowMs: Long): Long? =
+        readyAtMs?.let { ((it - nowMs + 999) / 1000).coerceAtLeast(0) }
+
     /** AI is off on the house (core-0103): the notice at the top of a chat,
      *  and an `ai_off` refusal's words when it came without its own. */
     const val AI_OFF = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
@@ -82,6 +103,22 @@ object AwayText {
 
     private val ONION_IN_TEXT = Regex("[a-z2-7]{56}(\\.onion)?", RegexOption.IGNORE_CASE)
 }
+
+/** The house's AI switch on a `chat.list` or `chat.history` answer
+ *  (core-0107): [off], and the house's own sentence for the notice. */
+data class AwayAiOff(val off: Boolean, val notice: String?) {
+    companion object {
+        /** Null when the answer doesn't say (a house from before core-0107). */
+        fun of(answer: JsonObject): AwayAiOff? {
+            val off = (answer["ai_off"] as? JsonPrimitive)?.booleanOrNull ?: return null
+            return AwayAiOff(off, (answer["ai_off_notice"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() })
+        }
+    }
+}
+
+/** The notice at the top of an away chat: the house's own sentence, else
+ *  [AwayText.AI_OFF]; null while AI is on (or the house didn't say). */
+fun awayAiOffNotice(aiOff: Boolean, notice: String?): String? = if (aiOff) notice ?: AwayText.AI_OFF else null
 
 /** A request the house refused, or a connection that ended under it. */
 class AwayRefused(val code: String, val detail: String, val retryAfter: Long? = null) :
@@ -150,6 +187,9 @@ sealed interface SendUpdate {
 class AwayClient(
     /** Where a refusal's code goes (logcat; a test's list). */
     private val log: (String) -> Unit = { android.util.Log.i(TAG, it) },
+    /** What a `chat.list` or `chat.history` answer said about the house's
+     *  AI (core-0107); not called when it didn't say. */
+    private val heardAiOff: (AwayAiOff) -> Unit = {},
     private val connection: suspend () -> AwayConnection,
 ) {
     private val replyLock = Mutex()
@@ -172,9 +212,14 @@ class AwayClient(
         throw AwayDropped(null)
     }
 
-    /** `chat.list`: `{threads, next}`, newest first. */
+    /** `chat.list`: `{threads, next}`, newest first (and, from a newer
+     *  house, `ai_off` / `ai_off_notice`: [heardAiOff]). */
     suspend fun list(archived: Boolean = false, cursor: String? = null): JsonObject =
-        single(AwayWire.list(archived = archived, cursor = cursor))
+        single(AwayWire.list(archived = archived, cursor = cursor)).also(::hearAiOff)
+
+    private fun hearAiOff(answer: JsonObject) {
+        AwayAiOff.of(answer)?.let(heardAiOff)
+    }
 
     /** Every page of `chat.list`, joined (at most [maxPages]). */
     suspend fun listAll(archived: Boolean = false, maxPages: Int = 10): List<JsonObject> {
@@ -189,8 +234,10 @@ class AwayClient(
         return out
     }
 
-    /** `chat.history`: `{thread, messages, more}`, oldest first in the page. */
-    suspend fun history(chatId: Long, beforeId: Long? = null): JsonObject = single(AwayWire.history(chatId, beforeId))
+    /** `chat.history`: `{thread, messages, more}`, oldest first in the page
+     *  (and `ai_off` / `ai_off_notice` from a newer house: [heardAiOff]). */
+    suspend fun history(chatId: Long, beforeId: Long? = null): JsonObject =
+        single(AwayWire.history(chatId, beforeId)).also(::hearAiOff)
 
     /** `chat.cancel`: whether a running reply was stopped. */
     suspend fun cancel(chatId: Long): Boolean =

@@ -15,6 +15,14 @@ struct AwayChatSettingsCard: View {
 
     private var away: AwayModel { model.away }
 
+    @ViewBuilder private var lineText: some View {
+        if let line = away.shownLine {
+            Text(line)
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(AwayStrings.settingsTitle)
@@ -24,10 +32,11 @@ struct AwayChatSettingsCard: View {
                 .font(.footnote)
                 .foregroundStyle(Color.fgMuted)
                 .fixedSize(horizontal: false, vertical: true)
-            if let line = away.line {
-                Text(line)
-                    .font(.footnote)
-                    .fixedSize(horizontal: false, vertical: true)
+            if away.controller.readyBy != nil {
+                // The house's countdown (core-0107), a second at a time.
+                TimelineView(.periodic(from: .now, by: 1)) { _ in lineText }
+            } else {
+                lineText
             }
             if away.busy {
                 HStack(spacing: 8) {

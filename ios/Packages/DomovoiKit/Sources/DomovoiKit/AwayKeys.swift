@@ -323,11 +323,22 @@ public struct AwayStatus: Equatable, Sendable {
     public let enrolled: Bool
     /// `ready`, `publishing`, `starting` (or a later one), or nil: no answer.
     public let state: String?
+    /// Whole seconds until the onion should be out, while `publishing`
+    /// (core-0107): nil otherwise, and from a house before that.
+    public let secondsLeft: Int?
 
-    public init(house: String, enrolled: Bool, state: String?) {
+    public init(house: String, enrolled: Bool, state: String?, secondsLeft: Int? = nil) {
         self.house = house
         self.enrolled = enrolled
         self.state = state
+        self.secondsLeft = secondsLeft
+    }
+
+    /// An answer's `seconds_left`: a whole number, never below 0; nil when it
+    /// is null or missing.
+    static func secondsLeft(in object: [String: Any]) -> Int? {
+        guard let n = object["seconds_left"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return max(0, n.intValue)
     }
 
     /// The house's onion isn't ready for this phone yet (B1, core-0078): any
@@ -346,10 +357,13 @@ public struct AwayStatus: Equatable, Sendable {
 public struct AwayEnrolled: Equatable, Sendable {
     public let enrolment: AwayEnrolment
     public let state: String?
+    /// The answer's `seconds_left` (core-0107), as ``AwayStatus/secondsLeft``.
+    public let secondsLeft: Int?
 
-    public init(enrolment: AwayEnrolment, state: String?) {
+    public init(enrolment: AwayEnrolment, state: String?, secondsLeft: Int? = nil) {
         self.enrolment = enrolment
         self.state = state
+        self.secondsLeft = secondsLeft
     }
 }
 
@@ -468,7 +482,8 @@ public struct AwayEnrolApi: Sendable {
         guard proto == Int(AwayWire.proto) else { throw .trouble("the house speaks a newer away chat") }
         let enrolment = AwayEnrolment(server: server, torAuthPrivate: tor.privateKey, noisePrivate: noise.privateKey,
                                       onion: onion, port: port, houseNoisePublic: houseKey, proto: proto)
-        return AwayEnrolled(enrolment: enrolment, state: object["state"] as? String)
+        return AwayEnrolled(enrolment: enrolment, state: object["state"] as? String,
+                            secondsLeft: AwayStatus.secondsLeft(in: object))
     }
 
     /// A v3 onion address: 56 base32 characters and `.onion`.
@@ -498,6 +513,7 @@ public struct AwayEnrolApi: Sendable {
               let house = object["house"] as? String, let enrolled = object["enrolled"] as? Bool else {
             throw .trouble("the house's answer made no sense")
         }
-        return AwayStatus(house: house, enrolled: enrolled, state: object["state"] as? String)
+        return AwayStatus(house: house, enrolled: enrolled, state: object["state"] as? String,
+                          secondsLeft: AwayStatus.secondsLeft(in: object))
     }
 }

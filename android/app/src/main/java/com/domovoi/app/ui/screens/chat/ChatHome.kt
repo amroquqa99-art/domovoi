@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.text.style.TextAlign
+import com.domovoi.app.away.AwayText
 import com.domovoi.app.data.ServerCredentials
 import com.domovoi.app.ui.components.shareText
 import kotlinx.coroutines.delay
@@ -171,7 +172,8 @@ fun ChatScreen(away: Boolean = false, awayLine: String? = null, awayChat: Boolea
         awayLine = if (away && server != null) {
             val link by app.away.link.collectAsState()
             val notes by app.prefs.awayNotes.collectAsState()
-            awayListLine(link, notes[ServerCredentials.normalize(serverUrl)])
+            val readyAt by app.away.readyAt.collectAsState()
+            AwayText.withCountdown(awayListLine(link, notes[ServerCredentials.normalize(serverUrl)]), awaySecondsLeft(readyAt))
         } else {
             awayLine?.takeIf { away }
         },

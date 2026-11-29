@@ -69,6 +69,28 @@ public enum AwayStrings {
     /// Shared with Android (B1, core-0077): the house's onion isn't ready for
     /// this phone yet (`starting`, `publishing` or any state but `ready`).
     public static let gettingReady = "Your house is getting ready. This can take a minute or two."
+    /// Shared with Android (core-0107): ``gettingReady`` once the house said
+    /// how long (`seconds_left`) and that time has run out.
+    public static let gettingReadyAlmost = "Your house is getting ready. Almost there."
+
+    /// The "getting ready" line with the house's countdown, shared with
+    /// Android (core-0107). Nil `secondsLeft` keeps ``gettingReady`` as it is.
+    public static func gettingReady(secondsLeft: Int?) -> String {
+        guard let secondsLeft else { return gettingReady }
+        return secondsLeft > 0 ? "Your house is getting ready. About \(secondsLeft) s left." : gettingReadyAlmost
+    }
+
+    /// `line` with the countdown, when it is the "getting ready" line.
+    public static func withCountdown(_ line: String?, secondsLeft: Int?) -> String? {
+        line == gettingReady ? gettingReady(secondsLeft: secondsLeft) : line
+    }
+
+    /// Whole seconds from `now` until `readyBy` (rounded up, never below 0),
+    /// or nil when the house didn't say. Both in the same clock's seconds.
+    public static func secondsLeft(until readyBy: Double?, now: Double) -> Int? {
+        guard let readyBy else { return nil }
+        return max(0, Int((readyBy - now).rounded(.up)))
+    }
     /// The away entry in the phone's own shell, when the house is out of reach.
     public static let openAwayChat = "Chat with your house"
     public static let stop = "stop"

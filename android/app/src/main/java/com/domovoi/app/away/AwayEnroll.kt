@@ -7,6 +7,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.Base64
 
@@ -43,6 +44,9 @@ data class AwayHouseStatus(
     /** `ready`, `starting`, `publishing` (any but `ready`: still coming
      *  up, [AwayText.starting]), or null. */
     val state: String?,
+    /** Whole seconds until it should be up, while `publishing` (core-0107):
+     *  null otherwise, and from a house before that. */
+    val secondsLeft: Long? = null,
 ) {
     /** What the app says about it, or null when all is well. */
     val line: String?
@@ -56,7 +60,8 @@ data class AwayHouseStatus(
 
 /** How setting away chat up went. */
 sealed interface EnrollResult {
-    data class Ok(val enrolment: AwayEnrolment) : EnrollResult
+    /** [secondsLeft]: the answer's `seconds_left` (core-0107), or null. */
+    data class Ok(val enrolment: AwayEnrolment, val secondsLeft: Long? = null) : EnrollResult
 
     /** The house said no: its [code] (`away_off`, `internet_off`, `guest`,
      *  `lan_only`, `bad_key`, `device_key_required`, …) and the plain [line]. */
@@ -120,7 +125,7 @@ object AwayEnroll {
         val e = enrolmentOf(answer, keys) ?: return EnrollResult.Refused(200, null, AwayText.WRONG)
         if (e.proto != AwayWire.PROTO) return EnrollResult.Refused(200, "proto", AwayText.WRONG)
         if (!book.rememberAwayEnrolment(server, e)) return EnrollResult.Refused(200, "storage", AwayText.WRONG)
-        return EnrollResult.Ok(e)
+        return EnrollResult.Ok(e, secondsLeftOf(answer))
     }
 
     /** Turn away chat off for this phone: the house revokes its keys
@@ -144,6 +149,11 @@ object AwayEnroll {
         return r
     }
 
+    /** An answer's `seconds_left` (core-0107): a whole number, never below 0;
+     *  null when it is null or missing (not `publishing`, or an older house). */
+    fun secondsLeftOf(answer: JsonObject): Long? =
+        (answer["seconds_left"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.coerceAtLeast(0)
+
     /** `GET /api/away/status`, or null when it couldn't be read. */
     suspend fun status(http: AwayHttp): AwayHouseStatus? = runCatching {
         val o = http.get(STATUS) as JsonObject
@@ -151,6 +161,7 @@ object AwayEnroll {
             house = (o["house"] as? JsonPrimitive)?.contentOrNull ?: "on",
             enrolled = (o["enrolled"] as? JsonPrimitive)?.booleanOrNull == true,
             state = (o["state"] as? JsonPrimitive)?.contentOrNull,
+            secondsLeft = secondsLeftOf(o),
         )
     }.getOrNull()
 }

@@ -183,29 +183,44 @@ public final class AwayChatClient: ChatAwayLink {
     public func threads(archived: Bool) async throws -> ChatThreadList {
         var all: [Any] = []
         var cursor: String?
+        var body: [String: Any] = [:]
         for _ in 0..<Self.maxListPages {
             let page = try await resp(.list(archived: archived, limit: AwayWire.maxLimit, cursor: cursor))
             all += page["threads"] as? [Any] ?? []
+            Self.keepAiOff(of: page, in: &body)
             guard let next = page["next"] as? String, !next.isEmpty else { break }
             cursor = next
         }
-        return try DomovoiClient.decode(try Self.data(["threads": all]), as: ChatThreadList.self)
+        body["threads"] = all
+        return try DomovoiClient.decode(try Self.data(body), as: ChatThreadList.self)
+    }
+
+    /// The house's AI switch on a `chat.list` / `chat.history` page
+    /// (core-0107: `ai_off`, `ai_off_notice`), passed on as the home chat
+    /// reads it; the first page that says it counts (the newest answer). A
+    /// house from before says nothing, and nothing is passed.
+    static func keepAiOff(of page: [String: Any], in body: inout [String: Any]) {
+        guard body["ai_off"] == nil, let off = page["ai_off"], !(off is NSNull) else { return }
+        body["ai_off"] = off
+        if let notice = page["ai_off_notice"] { body["ai_off_notice"] = notice }
     }
 
     public func messages(_ chatID: Int64) async throws -> ChatMessageList {
         var pages: [[Any]] = []
+        var body: [String: Any] = [:]
         var thread: Any?
         var before: Int64?
         for _ in 0..<Self.maxHistoryPages {
             let page = try await resp(.history(chatID: chatID, beforeID: before, limit: AwayWire.maxLimit))
             thread = thread ?? page["thread"]
+            Self.keepAiOff(of: page, in: &body)
             let messages = page["messages"] as? [Any] ?? []
             pages.insert(messages, at: 0)
             guard page["more"] as? Bool == true,
                   let oldest = (messages.first as? [String: Any])?["id"] as? NSNumber else { break }
             before = oldest.int64Value
         }
-        var body: [String: Any] = ["messages": pages.flatMap { $0 }]
+        body["messages"] = pages.flatMap { $0 }
         if let thread, !(thread is NSNull) { body["thread"] = thread }
         return try DomovoiClient.decode(try Self.data(body), as: ChatMessageList.self)
     }

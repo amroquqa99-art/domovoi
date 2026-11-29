@@ -71,8 +71,9 @@ public final class ChatModel {
     public private(set) var awayWaiting = false
     @ObservationIgnored private var awayHold: Task<Void, Never>?
 
-    /// Away chat was refused with ERR `ai_off` (the away list and history
-    /// don't carry the switch, so this is how away chat learns it).
+    /// Away chat was refused with ERR `ai_off`: how away chat learns it
+    /// from a house whose away list and history don't carry the switch
+    /// (before core-0107; a newer one's `ai_off` is read as at home).
     var awayAiOff = false
 
     /// What is typed in the search field — which is also what makes the list a
@@ -1373,6 +1374,8 @@ extension ChatModel {
                 }
                 if err?.code == "ai_off" {
                     self.awayAiOff = true
+                    // The newest word, over an earlier read's `ai_off: false`.
+                    self.threadAiOff = (true, self.threadAiOff?.notice)
                     self.transcript.refusedReply(AwayStrings.line(for: err!))
                     self.endStream()
                     return

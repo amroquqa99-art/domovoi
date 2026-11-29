@@ -87,9 +87,18 @@ struct AwayChatView: View {
     private var phaseLine: String? {
         switch controller.phase {
         case .connecting: return AwayStrings.connecting
-        case .gettingReady: return AwayStrings.gettingReady
+        case .gettingReady: return controller.gettingReadyLine
         case .failed(let line): return line
         case .off, .ready: return nil
+        }
+    }
+
+    @ViewBuilder private var phaseText: some View {
+        if let line = phaseLine {
+            Text(line)
+                .font(.footnote)
+                .foregroundStyle(Color.fgMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -117,11 +126,11 @@ struct AwayChatView: View {
                     .accessibilityLabel(AwayStrings.markerLabel)
                 Spacer(minLength: 0)
             }
-            if let line = phaseLine {
-                Text(line)
-                    .font(.footnote)
-                    .foregroundStyle(Color.fgMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+            if controller.phase == .gettingReady, controller.readyBy != nil {
+                // The house's countdown (core-0107), a second at a time.
+                TimelineView(.periodic(from: .now, by: 1)) { _ in phaseText }
+            } else {
+                phaseText
             }
         }
         .padding(.horizontal, 12)
