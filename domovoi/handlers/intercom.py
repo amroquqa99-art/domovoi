@@ -47,6 +47,7 @@ _BROADCAST_TARGETS = frozenset(
     {
         "house",
         "the house",
+        "whole house",
         "everyone",
         "everywhere",
         "every room",
@@ -68,6 +69,9 @@ def _normalize_room_phrase(phrase: str) -> str:
     cleaned = phrase.strip().lower()
     if cleaned.startswith("the "):
         cleaned = cleaned[4:]
+    if cleaned.endswith(" at home"):
+        # "everyone at home" is everyone.
+        cleaned = cleaned[: -len(" at home")]
     return cleaned
 
 
@@ -135,10 +139,58 @@ _ANNOUNCE_BARE_RE = re.compile(
 # Per-room "tell the kitchen X" intentionally isn't here: users can say
 # "announce in the kitchen X" instead, which is unambiguously intercom
 # and avoids the "tell the time" / "tell the truth" overlap.
+#
+# "Tell everyone a joke" / "a story" is a request for one, never an
+# announcement of the words "a joke".
+_NOT_A_TALE = r"(?!(?:a |an |another |some |us a |them a )?(?:joke|story|riddle|fun fact|tale)s?\b)"
 _TELL_RE = re.compile(
     r"^tell (?P<room>everyone|everybody|everywhere|the house|the whole house|all rooms|all the rooms)"
-    rf"(?:\s*[:,]\s*|\s+){_NOT_GENERIC}(?P<message>.+)$"
+    rf"(?: at home)?(?:\s*[:,]\s*|\s+){_NOT_GENERIC}{_NOT_A_TALE}(?P<message>.+)$"
 )
+
+# Who a "let … know" or "make an announcement to …" is for: the whole
+# house only. "Let me know when …" is never one (a reminder's), and "let
+# the Smiths know …" is Friend Houses' (205, a friend's name), before this.
+_HOUSE_TARGET = (
+    r"(?:everyone|everybody|the house|the whole house|every room|all rooms|all the rooms)(?: at home)?"
+)
+# "let everyone know dinner's ready", "let the house know that we're
+# leaving", "let everyone at home know: I'm on my way".
+_LET_KNOW_RE = re.compile(
+    rf"^let (?P<room>{_HOUSE_TARGET}) know(?:\s*[:,]\s*|\s+){_NOT_GENERIC}(?P<message>\S.*)\Z"
+)
+# "let everyone know" with nothing to say: "What should I announce?".
+_LET_KNOW_BARE_RE = re.compile(rf"^let (?P<room>{_HOUSE_TARGET}) know(?:,? please)?\Z")
+# A request to make one ("can you make an announcement please", "I need to
+# make an announcement", "can I make an announcement"), with what to say
+# after it or not: "can you make an announcement please? need to tell
+# everyone at home that I am on my way". The polite "can you" is already
+# off (router.strip_leading_filler); "can I" and "I need to" are kept.
+_MAKE_LEAD = (
+    r"(?:(?:i|we)(?: really)? (?:need|want|have|got|would like) to |(?:i|we)'d like to "
+    r"|(?:can|could|may) (?:i|we) |let me |i wanna |i gotta )?"
+)
+# What a request's own words put before the message: "need to tell
+# everyone at home that …", "I want to let everyone know …".
+_TAIL_LEAD = (
+    r"(?:(?:i|we)(?: really)? )?(?:(?:need|want|have|got|would like|'d like) to |wanna |gotta )?"
+    rf"(?:tell {_HOUSE_TARGET}|let {_HOUSE_TARGET} know)"
+)
+_TAIL_LEAD_RE = re.compile(rf"^{_TAIL_LEAD}(?:\s*[:,]\s*|\s+)")
+# The message after the request: after a stop or a comma ("…, please? need
+# to tell …", "…: dinner's ready"), after "please", or, run on as speech
+# often is, only when it starts as a message does ("that …", "need to tell
+# everyone …"): "make an announcement sound better" is no request.
+_MAKE_ANNOUNCEMENT_RE = re.compile(
+    rf"^{_MAKE_LEAD}make an announcement(?: (?:to|for) (?P<room>{_HOUSE_TARGET}))?"
+    r"(?:(?:,? please)?(?:\s*[?.!,;:]+\s*(?P<message>\S.*))?"
+    r"|,? please\s+(?P<after_please>\S.*)"
+    rf"|\s+(?P<run_on>(?:that |about |{_TAIL_LEAD}\s)\S.*))\Z"
+)
+#: The words of a request about the announcement, not the announcement.
+_ABOUT_RE = re.compile(r"^(?:about|regarding|for)\b")
+#: "I am" said to the house is the speaker's "I'm".
+_I_AM_RE = re.compile(r"\b([Ii]) am\b")
 
 
 # ─── What to announce ─────────────────────────────────────────────────────
@@ -223,7 +275,30 @@ def _clean_message(message: str, said: str | None = None) -> str:
         msg = m.group("clause").strip()
     msg = _LEADING_ROUTE_RE.sub("", msg)
     msg = _TRAILING_ROUTE_RE.sub("", msg).strip()
-    return _recase(msg, said)
+    return _I_AM_RE.sub(r"\1'm", _recase(msg, said))
+
+
+def _tail_message(tail: str | None) -> str | None:
+    """What to announce in the words after "make an announcement": "need
+    to tell everyone at home that I am on my way" says "that I am on my
+    way". None when there is nothing to say yet ("… about the party")."""
+    msg = (tail or "").strip()
+    if not msg or _TAIL_LEAD_RE.fullmatch(msg + " "):
+        return None   # "… need to tell everyone": who, but not what
+    msg = _TAIL_LEAD_RE.sub("", msg, count=1).strip()
+    if not msg or _ABOUT_RE.match(msg) or _pointer(msg) is not None:
+        return None
+    return msg
+
+
+def _match_message(m: re.Match[str]) -> str | None:
+    """The message a fast-path match carries, before cleaning: a "make an
+    announcement" request's from its tail (:func:`_tail_message`), None
+    for one with nothing to say."""
+    if m.re is _MAKE_ANNOUNCEMENT_RE:
+        return _tail_message(m.group("message") or m.group("after_please") or m.group("run_on"))
+    message = m.groupdict().get("message")
+    return message.strip() if message else None
 
 
 def _pointer(message: str) -> re.Match[str] | None:
@@ -237,12 +312,12 @@ def _announce_request(raw: str) -> tuple[str | None, str] | None:
     from domovoi.router import normalize_transcript, strip_leading_filler
 
     said = strip_leading_filler(normalize_transcript(raw or ""))
-    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE):
+    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE):
         m = rx.match(said)
         if m is None:
             continue
-        message = m.group("message").strip()
-        if _pointer(message) is not None:
+        message = _match_message(m)
+        if message is None or _pointer(message) is not None:
             return None
         room = (m.groupdict().get("room") or "").strip() or None
         cleaned = _clean_message(message, raw)
@@ -364,7 +439,13 @@ class IntercomHandler(Handler):
             # when both could match (e.g. "announce in the kitchen: ...").
             FastPath(_ANNOUNCE_TO_RE, IntercomHandler._from_match),
             FastPath(_ANNOUNCE_BARE_RE, IntercomHandler._from_match),
-            FastPath(_TELL_RE, IntercomHandler._from_match),
+            # The house's own words for one ("tell everyone …", "let the
+            # house know …", "can you make an announcement please? …"):
+            # typed chat reads the message back first (_from_request).
+            FastPath(_TELL_RE, IntercomHandler._from_request),
+            FastPath(_LET_KNOW_RE, IntercomHandler._from_request),
+            FastPath(_LET_KNOW_BARE_RE, IntercomHandler._from_request),
+            FastPath(_MAKE_ANNOUNCEMENT_RE, IntercomHandler._from_request),
         ]
 
     async def execute(
@@ -410,6 +491,27 @@ class IntercomHandler(Handler):
     ) -> Response:
         room_phrase = (m.groupdict().get("room") or "").strip() or None
         message = m.group("message").strip()
+        return await self._announce(room_phrase, message, ctx, session)
+
+    async def _from_request(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession
+    ) -> Response:
+        """"Tell everyone …", "let the house know …", "make an announcement
+        …": by voice, announced at once, as "announce …" is; typed, read
+        back first ("Announce "X" to every room?", then a yes), since these
+        are also everyday prose. With nothing to say ("can you make an
+        announcement please"): "What should I announce?". A pointer ("tell
+        everyone that") repeats, as for "announce that"."""
+        room_phrase = (m.groupdict().get("room") or "").strip() or None
+        message = _match_message(m)
+        if message is None:
+            return await self._ask_what(room_phrase, ctx, session)
+        if _pointer(message) is not None:
+            return await self._announce(room_phrase, message, ctx, session)
+        if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
+            cleaned = _clean_message(message, getattr(ctx, "said", None))
+            if cleaned:
+                return await self._read_back(room_phrase, cleaned, ctx, session)
         return await self._announce(room_phrase, message, ctx, session)
 
     async def _announce(

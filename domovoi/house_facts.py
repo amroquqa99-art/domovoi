@@ -839,8 +839,10 @@ CAPABILITIES: tuple[Capability, ...] = (
                "core", "music", "play some music in the garage"),
     Capability("drop_in", r"drop in on (?:another|other|a different|the other) rooms?", "core",
                "dropin", "drop in on the kitchen"),
+    # "make announcements" is the ability; "make an announcement" is a
+    # request, intercom's ("What should I announce?"), typed and by voice.
     Capability("announce",
-               r"make (?:an )?announcements?(?: to (?:the whole house|everyone|every room))?"
+               r"make announcements(?: to (?:the whole house|everyone|every room))?"
                r"|announce things|broadcast (?:messages|to the (?:whole )?house)",
                "core", "intercom", "tell everyone dinner's ready"),
     Capability("print", r"print(?: things| stuff| something| documents| pages)?", "print",

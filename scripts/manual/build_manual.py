@@ -304,6 +304,8 @@ PHRASES: dict[str, tuple] = {
     "play something like this": ("music", "fast", {}),
     "more like this": ("music", "fast", {}),
     "when I say Gramps I mean Hearth Ensemble": ("music_alias", "fast", {}),
+    "let everyone know I'm on my way": ("intercom", "fast", {}),
+    "make an announcement": ("intercom", "fast", {}),
     "tell the kitchen dinner's ready": ("intercom", "llm", {}),
     "drop in on the kitchen": ("dropin", "fast", {}),
     "any messages": ("friend_houses", "fast", {}),

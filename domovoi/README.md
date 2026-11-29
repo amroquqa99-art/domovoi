@@ -175,6 +175,13 @@ Music in target rooms is auto-resumed after the announcement plays
 | "broadcast: ..." | Alias for "announce" |
 | "tell everyone the package is here" | Broadcast — bare-form alias |
 | "tell the house pizza arrived" | Broadcast |
+| "let everyone know dinner's ready" / "let the house know that …" | Broadcast |
+| "make an announcement" / "can I make an announcement" | Asks "What should I announce?"; the next words are the announcement |
+| "can you make an announcement please? need to tell everyone at home that I am on my way" | Broadcasts "I'm on my way" |
+
+Typed in a chat (at home or away), the "tell …", "let … know" and "make an
+announcement" forms are read back first ("Announce "…" to every room?") and
+go out on "yes"; "announce …" goes out at once, as by voice.
 
 The TELL pattern is intentionally restricted to clear broadcast phrases
 ("the house" / "everyone" / "all rooms") — single-room "tell the kitchen

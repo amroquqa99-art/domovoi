@@ -1847,6 +1847,16 @@
     {"utterance": "search my photos for snow", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6"},
     {"utterance": "find photos in my library", "handler": "library", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: '... in my library' stays library's"},
     {"utterance": "play the video of the beach", "handler": "music", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: 'play' is never media_search's"},
-    {"utterance": "print the photos of the beach", "handler": "printing", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: 'print' stays printing's"}
+    {"utterance": "print the photos of the beach", "handler": "printing", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: 'print' stays printing's"},
+    {"utterance": "can you make an announcement please? need to tell everyone at home that I am on my way", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 owner's away chat: the announcement is 'I'm on my way'"},
+    {"utterance": "can you make an announcement please", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks 'What should I announce?'"},
+    {"utterance": "I need to make an announcement", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks"},
+    {"utterance": "can I make an announcement", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks"},
+    {"utterance": "let everyone know dinner's ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "let the house know that we're leaving", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "tell the house Sam is home", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "tell everyone a joke", "handler": null, "tags": ["intercom"], "note": "2026-11-28: a joke for everyone, never the words 'a joke' in every room"},
+    {"utterance": "tell everyone a story", "handler": null, "tags": ["intercom"], "note": "2026-11-28: as 'tell everyone a joke'"},
+    {"utterance": "let me know when the pizza is ready", "handler": "reminder", "tags": ["intercom", "reminder"], "note": "2026-11-28: 'let me know' is never intercom's"}
   ]
 }
