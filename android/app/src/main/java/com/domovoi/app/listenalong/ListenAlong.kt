@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -295,12 +296,14 @@ class ListenAlong(
             val url = answer.streamUrl
             val before = _state.value as? ListenState.On ?: return
             val moved = !url.isNullOrBlank() && url != before.streamUrl
-            _state.value = before.copy(
-                hostRoom = answer.hostRoom ?: before.hostRoom,
-                streamUrl = url?.takeIf { it.isNotBlank() } ?: before.streamUrl,
-                state = answer.state ?: before.state,
-                listeners = answer.listeners,
-            )
+            update {
+                it.copy(
+                    hostRoom = answer.hostRoom ?: it.hostRoom,
+                    streamUrl = url?.takeIf { u -> u.isNotBlank() } ?: it.streamUrl,
+                    state = answer.state ?: it.state,
+                    listeners = answer.listeners,
+                )
+            }
             // The music moved to another room's player (a hand-off): play
             // that one's stream.
             if (moved) {
@@ -321,12 +324,14 @@ class ListenAlong(
                 if (gen != generation) return
                 if (again != null && !again.streamUrl.isNullOrBlank()) {
                     val before = _state.value as? ListenState.On ?: return
-                    _state.value = before.copy(
-                        hostRoom = again.hostRoom ?: before.hostRoom,
-                        streamUrl = again.streamUrl,
-                        state = again.state ?: before.state,
-                        listeners = again.listeners,
-                    )
+                    update {
+                        it.copy(
+                            hostRoom = again.hostRoom ?: it.hostRoom,
+                            streamUrl = again.streamUrl,
+                            state = again.state ?: it.state,
+                            listeners = again.listeners,
+                        )
+                    }
                     if (again.streamUrl != before.streamUrl) engine.play(again.streamUrl)
                     return
                 }
@@ -386,9 +391,15 @@ class ListenAlong(
         log("stream dropped while listening with ${on.room}")
     }
 
+    /**
+     * Changes the listening state, atomically: the heartbeat, the bar's
+     * now-playing read and the controls each change it from their own
+     * coroutine, and a read-then-write lost the others' changes (the bar's
+     * read wrote back the old host room over a hand-off; ListenAlongTest
+     * caught it once in 26 runs under load). Nothing when not listening.
+     */
     private fun update(change: (ListenState.On) -> ListenState.On) {
-        val on = _state.value as? ListenState.On ?: return
-        _state.value = change(on)
+        _state.update { s -> (s as? ListenState.On)?.let(change) ?: s }
     }
 
     private fun stopHere() {
