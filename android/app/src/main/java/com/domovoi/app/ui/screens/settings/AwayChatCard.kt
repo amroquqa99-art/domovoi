@@ -51,17 +51,34 @@ internal fun awayUnavailable(paired: Boolean, hasDeviceKey: Boolean, shared: Boo
     else -> null
 }
 
-/** What the card says under its switch. */
-internal fun awayCardLine(enrolled: Boolean, status: AwayHouseStatus?, note: String?): String = when {
+/** What the card says under its switch. [state]: the house's away link as
+ *  last heard (the status read, else the enrolment's own answer): anything
+ *  but `ready` is still coming up (core-0078 B1). */
+internal fun awayCardLine(enrolled: Boolean, status: AwayHouseStatus?, note: String?, state: String? = status?.state): String = when {
     status?.line != null && enrolled -> status.line!!
     // The house no longer has this phone (a re-check at home): said here
     // as the iPhone says it; Chat away says it needs setting up again.
     !enrolled && note == AwayText.SET_UP_AGAIN -> AwayText.NOT_SET_UP
     note != null -> note
-    enrolled && status?.state == "starting" -> "On. Your house is still bringing it up; it works in a few minutes."
+    enrolled && AwayText.starting(state) -> AwayText.STARTING
     enrolled -> "On. Away from home, Chat reaches your house over Tor while it's open."
     else -> "Off."
 }
+
+/** Whether to offer away chat now (core-0092): at home with the house
+ *  answering, on a household member's phone that holds its device key and
+ *  isn't set up for away chat yet, and only while the house says away chat
+ *  is on (`GET /api/away/status` house `on`; not `away_off` or
+ *  `internet_off`, nor no answer). */
+internal fun awayOfferShown(atHome: Boolean, shared: Boolean, roomMode: Boolean, hasKey: Boolean, enrolled: Boolean, house: String?): Boolean =
+    atHome && !shared && !roomMode && hasKey && !enrolled && house == "on"
+
+/** How often the card re-reads the status while the house's away link is
+ *  still coming up. */
+internal const val AWAY_STATUS_POLL_MS = 10_000L
+
+/** At most this many reads in one go (about five minutes). */
+private const val AWAY_STATUS_POLLS = 30
 
 /** Set away chat up for the active server, now, on the home network. */
 internal suspend fun enrollAway(app: AppContainer): EnrollResult {
@@ -95,8 +112,20 @@ internal fun AwayChatCard() {
     var status by remember(server) { mutableStateOf<AwayHouseStatus?>(null) }
     var busy by remember { mutableStateOf(false) }
     var askOff by remember { mutableStateOf(false) }
+    // The enrolment's own state until the house has been asked (B1: the
+    // first "starting" window shows from the enrol answer).
+    val keptState = remember(server, awayTick) { app.prefs.awayEnrolmentFor(server)?.state }
     LaunchedEffect(server, awayTick) {
-        if (enrolled) status = AwayEnroll.status(app.awayHttp())
+        if (!enrolled) return@LaunchedEffect
+        // While it is still coming up, ask again now and then, so the line
+        // turns to "On" by itself; the state is kept for Chat away too.
+        while (true) {
+            val st = AwayEnroll.status(app.awayHttp())
+            status = st
+            if (st != null && st.enrolled && st.state != null) app.prefs.setAwayState(server, st.state)
+            if (st == null || !AwayText.starting(st.state)) break
+            kotlinx.coroutines.delay(AWAY_STATUS_POLL_MS)
+        }
     }
     PanelCard(
         "Chat from away",
@@ -123,7 +152,10 @@ internal fun AwayChatCard() {
                 color = Domovoi.colors.fg, modifier = Modifier.padding(start = 10.dp))
         }
         Text(
-            blocked?.takeIf { !enrolled } ?: awayCardLine(enrolled, status, notes[com.domovoi.app.data.ServerCredentials.normalize(server)]),
+            blocked?.takeIf { !enrolled } ?: awayCardLine(
+                enrolled, status, notes[com.domovoi.app.data.ServerCredentials.normalize(server)],
+                state = status?.state ?: keptState,
+            ),
             style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted, modifier = Modifier.padding(top = 6.dp),
         )
     }
@@ -149,9 +181,12 @@ internal fun AwayChatCard() {
 
 /**
  * The shell's part, at home with the server answering: the offer right
- * after pairing (once per server), and the status re-check after the away
- * link went quiet (§8 item 8: enrolled:false means "needs setting up again
- * at home", and the offer comes back).
+ * after pairing and when someone claims this phone as theirs (core-0092:
+ * "this is me", the person picked in Settings), once each time, and only
+ * while the house says away chat is on there ([awayOfferShown]); and the
+ * status re-check after the away link went quiet (§8 item 8: enrolled:false
+ * means "needs setting up again at home", and the offer comes back). "Not
+ * now" leaves the Settings switch as the way in.
  */
 @Composable
 internal fun AwayHomeHost(atHome: Boolean) {
@@ -162,6 +197,7 @@ internal fun AwayHomeHost(atHome: Boolean) {
     val offer by app.awayOffer.collectAsState()
     val recheck by app.prefs.awayRecheck.collectAsState()
     val keysTick by app.prefs.deviceKeysChanged.collectAsState()
+    val awayTick by app.prefs.awayChanged.collectAsState()
     val shared = LocalSharedScreen.current
     var again by remember { mutableStateOf<String?>(null) }
     val clean = com.domovoi.app.data.ServerCredentials.normalize(server)
@@ -181,12 +217,41 @@ internal fun AwayHomeHost(atHome: Boolean) {
     }
     val asking = (offer?.let { com.domovoi.app.data.ServerCredentials.normalize(it) } ?: again)?.takeIf { it == clean }
     val hasKey = remember(clean, keysTick) { app.prefs.holdsDeviceKey(clean) }
-    if (asking != null && atHome && !shared && !HouseholdLock.roomModeActive && hasKey) {
-        val dismiss = {
-            app.awayOffer.value = null
-            again = null
-            app.prefs.setAwayOffered(clean, true)
+    val enrolled = remember(clean, awayTick) { app.prefs.holdsAway(clean) }
+    // Set up while the house's away link was still coming up: while home,
+    // ask now and then until it says ready, so Chat away doesn't keep
+    // saying "getting ready" about a house that is ready by now (B1).
+    val keptState = remember(clean, awayTick) { app.prefs.awayEnrolmentFor(clean)?.state }
+    LaunchedEffect(clean, atHome, AwayText.starting(keptState)) {
+        if (!atHome || !AwayText.starting(keptState)) return@LaunchedEffect
+        repeat(AWAY_STATUS_POLLS) {
+            val st = AwayEnroll.status(app.awayHttp())
+            if (st != null && st.enrolled && st.state != null) app.prefs.setAwayState(clean, st.state)
+            if (st != null && !AwayText.starting(st.state)) return@LaunchedEffect
+            kotlinx.coroutines.delay(AWAY_STATUS_POLL_MS)
         }
+    }
+    // The house's answer for this offer (null until it is in, or none).
+    var house by remember(asking) { mutableStateOf<String?>(null) }
+    LaunchedEffect(asking, atHome, hasKey) {
+        if (asking == null || !atHome || !hasKey) return@LaunchedEffect
+        house = AwayEnroll.status(app.awayHttp())?.house
+        android.util.Log.i("AwayChat", "offer for a ${if (again != null) "re-check" else "pairing or claim"}: house ${house ?: "no answer"}")
+    }
+    val dismiss = {
+        app.awayOffer.value = null
+        again = null
+        app.prefs.setAwayOffered(clean, true)
+    }
+    // Set up already (on the switch meanwhile): nothing to offer. Nor when
+    // the house has away chat off, or its internet setting doesn't allow it
+    // (no misleading offer); the next pairing or claim asks again.
+    LaunchedEffect(asking, enrolled, house) {
+        if (asking == null) return@LaunchedEffect
+        if (enrolled) dismiss()
+        else if (house != null && house != "on") { app.awayOffer.value = null; again = null }
+    }
+    if (asking != null && awayOfferShown(atHome, shared, HouseholdLock.roomModeActive, hasKey, enrolled, house)) {
         AlertDialog(
             onDismissRequest = dismiss,
             containerColor = Domovoi.colors.raised,
@@ -201,9 +266,9 @@ internal fun AwayHomeHost(atHome: Boolean) {
                 TextButton(onClick = {
                     dismiss()
                     scope.launch { toast(enrollToast(enrollAway(app))) }
-                }) { Text("yes, turn it on") }
+                }) { Text("Yes") }
             },
-            dismissButton = { TextButton(onClick = dismiss) { Text("not now") } },
+            dismissButton = { TextButton(onClick = dismiss) { Text("Not now") } },
         )
     }
 }
