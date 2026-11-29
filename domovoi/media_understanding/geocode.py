@@ -120,7 +120,13 @@ EARTH_KM = 6371.0088
 
 
 class TableUnavailable(RuntimeError):
-    """A file of the town table isn't here and couldn't be fetched."""
+    """A file of the town table isn't here and couldn't be fetched. ``why``
+    is the household's words, built only from fixed phrases; the status
+    reads it, never ``str()`` of an exception."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(why)
+        self.why = why
 
 
 def data_dir() -> Path:
@@ -531,7 +537,7 @@ async def _fetch_table() -> None:
     except egress.InternetTurnedOff:
         err = "internet access is turned off"
     except TableUnavailable as e:
-        err = str(e)
+        err = e.why
     except Exception as e:  # noqa: BLE001
         err = type(e).__name__
     async with session_scope() as s:

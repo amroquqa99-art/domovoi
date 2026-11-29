@@ -170,11 +170,15 @@ def test_the_fetch_checks_size_and_sha256(tmp_path, monkeypatch) -> None:
 @pytest.mark.parametrize(("error", "said"), [
     (OSError("disk full at /home/alex/.domovoi/place_names"), "couldn't save it on this server"),
     (httpx.ConnectError("connection refused by 192.168.1.1"), "couldn't reach the download site"),
-    (PinnedFetchError("HTTP 503"), "HTTP 503"),
+    (PinnedFetchError("HTTP 503", reason=PinnedFetchError.server_answered(503)), "the server answered 503"),
+    (PinnedFetchError("checksum mismatch: pinned ab12, got cd34", reason=PinnedFetchError.CHECKSUM_MISMATCH),
+     "the checksum didn't match"),
 ])
 def test_a_failed_fetch_says_what_went_wrong_in_words(tmp_path, monkeypatch, error, said) -> None:
-    """The household's status says what went wrong in words (the fetcher's
-    own finding as it is); the error's own text stays in the log."""
+    """The household's status says what went wrong in fixed words (the
+    fetcher's ``reason``); the error's own text stays in the log, and the
+    stored fetch_error is the exception's ``why``, never ``str()`` of the
+    fetch error."""
     _tiny_pins(monkeypatch)
 
     def failing(url, dest, *, sha256, size):
@@ -185,9 +189,46 @@ def test_a_failed_fetch_says_what_went_wrong_in_words(tmp_path, monkeypatch, err
         with pytest.raises(G.TableUnavailable) as e:
             G.download(tmp_path / "x", fetch=failing)
         problem = G.problem() or ""
-    for shown in (G.last_error() or "", str(e.value), problem):
+    assert e.value.why == str(e.value)
+    for shown in (G.last_error() or "", e.value.why, problem):
         assert said in shown, shown
+        assert shown != str(error) and str(error) not in shown, shown
         assert "/home/alex" not in shown and "192.168.1.1" not in shown
+
+
+async def test_the_stored_fetch_error_is_the_fixed_why(tmp_path, monkeypatch) -> None:
+    """_fetch_table stores ``why`` (fixed phrases), not ``str()`` of the
+    fetch error the download met."""
+    raw = PinnedFetchError("checksum mismatch: pinned ab12, got cd34",
+                           reason=PinnedFetchError.CHECKSUM_MISMATCH)
+    _tiny_pins(monkeypatch)
+
+    def failing(url, dest, *, sha256, size):
+        raise raw
+
+    real_download = G.download
+    monkeypatch.setattr(G, "download", lambda: real_download(tmp_path / "x", fetch=failing))
+    stored: list[Any] = []
+
+    async def fake_write_state(s, **kw):
+        stored.append(kw)
+
+    class _Scope:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *a):
+            return False
+
+    import domovoi.db.session as dbs
+
+    monkeypatch.setattr(dbs, "session_scope", lambda: _Scope())
+    monkeypatch.setattr(G, "write_state", fake_write_state)
+    with egress.override_policy("always"):
+        await G._fetch_table()
+    err = stored[-1]["fetch_error"]
+    assert "the checksum didn't match" in err
+    assert err != str(raw) and str(raw) not in err
 
 
 def test_no_fetch_when_internet_is_off(tmp_path, monkeypatch) -> None:

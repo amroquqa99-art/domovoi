@@ -1131,7 +1131,7 @@ async def _fetch_models() -> None:
     except egress.InternetTurnedOff:
         err = "internet access is turned off"
     except face_models.ModelsUnavailable as e:
-        err = str(e)
+        err = e.why
     except Exception as e:  # noqa: BLE001
         err = type(e).__name__
     async with session_scope() as s:
