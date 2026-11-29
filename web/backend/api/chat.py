@@ -181,8 +181,10 @@ def _require_ai() -> None:
 #: The typed chat's answer, while AI is off, to a message only the chat
 #: model could answer (the 409 ai-off refusal's ``detail``). A house
 #: command (a router fast path, or the answer to the house's own question)
-#: is still done: :func:`send_message`.
-CHAT_AI_OFF_TEXT = ("The AI is turned off on this house, so I can only do house commands, "
+#: is still done: :func:`send_message`. The same sentence is the notice
+#: every chat view shows while AI is off (web/static/chat.jsx), and the
+#: first line of a new chat's first reply (:func:`_ai_off_first_reply`).
+CHAT_AI_OFF_TEXT = ("AI is off on this house, so I can only do house commands, "
                     "like timers, music and announcements.")
 
 
@@ -191,6 +193,14 @@ def refuse_ai_off() -> NoReturn:
     (what the apps and the away bridge's ``ai_off`` read), detail
     :data:`CHAT_AI_OFF_TEXT`."""
     raise ai_features.http_exception("chat", detail=CHAT_AI_OFF_TEXT)
+
+
+def ai_off_fields() -> dict[str, Any]:
+    """What the thread list and a thread's messages say about the AI
+    switch, for the apps' notice: ``ai_off`` (bool) and ``ai_off_notice``
+    (:data:`CHAT_AI_OFF_TEXT` while AI is off, else null)."""
+    off = ai_features.turned_off()
+    return {"ai_off": off, "ai_off_notice": CHAT_AI_OFF_TEXT if off else None}
 
 
 def is_ai_off_refusal(exc: BaseException) -> bool:
@@ -365,7 +375,9 @@ async def list_threads(
     """The threads this caller may see (domovoi/chat_access.py), newest
     first, each with ``shared``, ``mine``, ``can_write``, ``can_share``,
     ``can_delete``, ``admin_view`` and ``owner_name`` (the owning device's
-    name, for an admin; else null)."""
+    name, for an admin; else null). Also ``ai_off`` and ``ai_off_notice``
+    (:func:`ai_off_fields`): the line the apps show at the top of a chat
+    while AI is off."""
     if scope == "all" and not viewer.admin:
         raise chat_access.ADMIN_REQUIRED.http()
     query = (q or "").strip()
@@ -400,7 +412,7 @@ async def list_threads(
         if query:
             d["match_snippet"] = match_snippet(match, query)
         out.append(d)
-    return {"threads": out}
+    return {"threads": out, **ai_off_fields()}
 
 
 @router.post("/threads", dependencies=DEVICE)
@@ -764,7 +776,8 @@ async def list_messages(
     """The thread's messages, oldest first, and ``thread``: the thread as
     the list gives it (its access fields: ``can_write``, ``admin_view``…).
     No device ids: a user row says ``mine`` (sent from this caller's
-    device, by its device key) and ``device_name``."""
+    device, by its device key) and ``device_name``. Also ``ai_off`` and
+    ``ai_off_notice`` (:func:`ai_off_fields`), as the thread list says."""
     me = viewer.device_id
     async with session_scope() as s:
         await chat_access.thread_for(s, thread_id, viewer, Action.READ)
@@ -797,7 +810,8 @@ async def list_messages(
     except Exception as e:  # noqa: BLE001 — the messages still show
         log.warning("chat: the videos of thread %s are unreadable: %s", thread_id, type(e).__name__)
         videos = []
-    return {"messages": [_msg_dict(r, me) for r in rows], "jobs": jobs, "videos": videos, "thread": thread_json}
+    return {"messages": [_msg_dict(r, me) for r in rows], "jobs": jobs, "videos": videos, "thread": thread_json,
+            **ai_off_fields()}
 
 
 class SendBody(BaseModel):
@@ -2257,11 +2271,15 @@ async def _answer(
 
 async def _immediate_reply(thread_id: int, content: str, stats: dict[str, Any]) -> StreamingResponse:
     """A reply the app says itself (no model asked), as the send's SSE:
-    one ``delta`` with the whole text, then ``done`` with the row."""
+    one ``delta`` with the whole text, then ``done`` with the row. With AI
+    off, a new chat's first reply carries the AI-off line
+    (:func:`_ai_off_first_reply`)."""
     row = await _insert_assistant_row(thread_id, content=content, model=None, error=None, stats=stats)
+    row = await _ai_off_first_reply(thread_id, row)
+    said = row["content"] if row is not None and row["content"] is not None else content
 
     async def sse() -> AsyncIterator[str]:
-        yield f"event: delta\ndata: {json.dumps({'text': content})}\n\n"
+        yield f"event: delta\ndata: {json.dumps({'text': said})}\n\n"
         yield f"event: done\ndata: {json.dumps(_msg_dict(row), default=str)}\n\n"
 
     return StreamingResponse(sse(), media_type="text/event-stream",
@@ -3253,6 +3271,34 @@ async def _insert_reply_once(thread_id: int, user_row_id: int, content: str, sta
     return row if row is not None else await _assistant_row(thread_id, after_id=user_row_id)
 
 
+async def _ai_off_first_reply(thread_id: int, row: Any) -> Any:
+    """With AI off, a new chat's first reply (a house command's, or one the
+    app says itself) starts with :data:`CHAT_AI_OFF_TEXT` as its own first
+    line, stored in the row (``stats.ai_off_notice: true``) so the phone
+    apps and away chat read it too. Once a thread: only the thread's first
+    assistant row, and never twice. Returns the row as it reads now."""
+    if row is None or not _ai_turned_off():
+        return row
+    async with session_scope() as s:
+        marked = (await s.execute(text(
+            """
+            UPDATE chat_messages AS m
+               SET content = :prefix || COALESCE(m.content, ''),
+                   stats = COALESCE(m.stats, CAST('{{}}' AS JSONB)) || CAST(:flag AS JSONB)
+             WHERE m.id = :id AND m.thread_id = :t AND m.role = 'assistant'
+               AND COALESCE(m.stats->>'ai_off_notice', '') <> 'true'
+               AND NOT EXISTS (SELECT 1 FROM chat_messages o
+                                WHERE o.thread_id = :t AND o.role = 'assistant' AND o.id < m.id)
+            RETURNING {cols}, NULL::text AS device_name, NULL::text AS speaker_name
+            """.format(cols=_MSG_COLUMNS)
+        ), {"prefix": CHAT_AI_OFF_TEXT + "\n\n", "flag": json.dumps({"ai_off_notice": True}),
+            "id": row["id"], "t": thread_id})).mappings().first()
+        if marked is not None:
+            await _notify_chat(s, "message")
+        await s.commit()
+    return marked if marked is not None else row
+
+
 def _row_events(row: Any) -> list[str]:
     """A reply already in the thread, as the send's SSE events."""
     msg = _msg_dict(row)
@@ -3385,7 +3431,7 @@ def _router_stream(
         outcome, detail = hop if hop is not None else await _router_hop(
             thread_id, question, user_row_id, request, device_id)
         if outcome == "reply":
-            for event in _row_events(detail):
+            for event in _row_events(await _ai_off_first_reply(thread_id, detail)):
                 yield event
             return
         if outcome == "deferred":
@@ -3405,7 +3451,7 @@ def _router_stream(
                 yield f"event: error\ndata: {json.dumps(payload)}\n\n"
                 return
         if late is not None:
-            for event in _row_events(late):
+            for event in _row_events(await _ai_off_first_reply(thread_id, late)):
                 yield event
             return
         status, code = detail
@@ -3428,7 +3474,7 @@ def _router_stream(
             payload = {"detail": "this chat isn't here any more", "code": "thread_not_found"}
             yield f"event: error\ndata: {json.dumps(payload)}\n\n"
             return
-        for event in _row_events(row):
+        for event in _row_events(await _ai_off_first_reply(thread_id, row)):
             yield event
 
     return StreamingResponse(sse(), media_type="text/event-stream",

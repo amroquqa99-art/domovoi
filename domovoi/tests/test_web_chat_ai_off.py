@@ -5,15 +5,17 @@ send_message; test_chat_ai_off.py), so the page no longer says "chat is
 off" in place of the conversation. Driven here (jsx_interact_harness.js,
 no DB):
 
-* the composer is there, with the note above it ("AI is off on this
-  house: chat can do house commands, …");
+* the composer is there, and every chat view (the empty page, a new
+  chat, an old thread) has the notice at the top of the thread ("AI is
+  off on this house, so I can only do house commands, …"), once: not
+  again by the composer;
 * the controls only the model can answer are not: the paperclip and its
   file picker, a draft card's Revise box, a pending lookup card's answers;
 * a message only the model could answer (409 ai-off) gets the server's
   sentence as its reply, never a red error, and the empty chat made for it
   is deleted;
 * the thread list and a thread's history show as with AI on;
-* with AI on nothing changes (the paperclip, no note).
+* with AI on nothing changes (the paperclip, no notice).
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ FILES = ["web/static/components.jsx", "web/static/chat_markdown.js", "web/static
          "web/static/chat_documents.jsx", "web/static/chat_lookups.jsx", "web/static/chat_drafts.jsx",
          "web/static/chat.jsx"]
 
-NOTE = "AI is off on this house: chat can do house commands, like timers, music and announcements."
-REFUSAL = "The AI is turned off on this house, so I can only do house commands, like timers, music and announcements."
+NOTICE = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
+# The server's refusal is the same sentence (chat.CHAT_AI_OFF_TEXT).
+REFUSAL = NOTICE
 
 
 def _setup(ai: bool) -> str:
@@ -98,7 +101,12 @@ const look = () => ({
   composer: !!h.find({ type: 'textarea' }),
   clip: h.findAll((el) => el.type === 'button' && el.props['aria-label'] === 'attach pictures or documents').length,
   picker: h.findAll((el) => el.type === 'input' && el.props.type === 'file').length,
-  note: h.findAll((el) => el.props.className === 'chat-ai-off-note').map((el) => el.text),
+  note: h.findAll((el) => el.props.className === 'chat-ai-off-notice-text').map((el) => el.text),
+  notices: h.findAll((el) => el.props.className === 'chat-ai-off-notice').length,
+  oldNote: h.findAll((el) => el.props.className === 'chat-ai-off-note').length,
+  // The notice sits above the thread, not inside the composer.
+  inComposer: h.findAll((el) => el.props.className === 'chat-composer')
+                .some((c) => c.text.includes('AI is off on this house')),
   revise: h.findAll((el) => el.props.className === 'chat-draft-revise').length,
   lookupButtons: h.findAll({ type: 'button', text: 'Allow once' }).length,
   rail: h.findAll({ text: 'Cover letter' }).length > 0,
@@ -149,9 +157,16 @@ def driven(tmp_path_factory) -> dict:
 
 def test_ai_off_shows_the_composer_with_the_note(driven) -> None:
     e = driven["off"]["empty"]
-    assert e["composer"] and e["note"] == [NOTE]
+    assert e["composer"]
     assert "chat is off" not in e["text"]
     assert "house commands" in e["text"]
+
+
+def test_every_chat_view_has_the_notice_once_at_the_top(driven) -> None:
+    for state in ("empty", "refused", "thread"):
+        s = driven["off"][state]
+        assert s["note"] == [NOTICE], state
+        assert s["notices"] == 1 and s["oldNote"] == 0 and not s["inComposer"], state
 
 
 def test_ai_off_hides_the_model_only_controls(driven) -> None:
@@ -185,7 +200,7 @@ def test_the_list_and_history_show_as_with_ai_on(driven) -> None:
 def test_with_ai_on_nothing_changes(driven) -> None:
     for state in ("empty", "thread"):
         s = driven["on"][state]
-        assert s["note"] == [] and s["clip"] == 1 and s["picker"] == 1, state
+        assert s["note"] == [] and s["notices"] == 0 and s["clip"] == 1 and s["picker"] == 1, state
     t = driven["on"]["thread"]
     assert t["revise"] == 1 and t["lookupButtons"] == 1
     assert "ask anything" in driven["on"]["empty"]["text"]

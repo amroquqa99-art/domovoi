@@ -978,8 +978,8 @@ the whole home. Off, nothing in Domovoi asks a language model.
 - Every page of the dashboard and the app except the app's home-server
   chats: music, files, documents, the calendar, people, settings.
 - Chat on the dashboard, for house commands typed the usual way ("set a
-  timer for 5 minutes", "announce dinner is ready"). A note above the
-  message box says so.
+  timer for 5 minutes", "announce dinner is ready"). A notice at the top of
+  every chat says so.
 - Help: the **?** panel and "how do I …?" answer from this manual, with
   no model.
 - Chats on a phone that can run its own model: they don't use the

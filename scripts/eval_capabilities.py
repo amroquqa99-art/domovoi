@@ -1768,6 +1768,26 @@ async def run_chat_turn(
     utterance: str, house: dict, *, device: str | None, thread: str,
     model_url: str | None, model: str | None, away: bool = False,
 ) -> Turn:
+    """:func:`_chat_turn`, and with AI off a new chat's first reply starts
+    with the AI-off line (chat._ai_off_first_reply; the refusal is the line
+    itself and keeps nothing)."""
+    from domovoi import ai_features
+
+    first = not any(r["role"] == "assistant" for r in STATE["threads"].get(thread, []))
+    t = await _chat_turn(utterance, house, device=device, thread=thread, model_url=model_url,
+                         model=model, away=away)
+    if (first and t.outcome == "reply" and t.path != "chat_refused" and ai_features.turned_off()
+            and any(r["role"] == "assistant" for r in STATE["threads"].get(thread, []))):
+        from web.backend.api import chat as chat_api
+
+        t.text = chat_api.CHAT_AI_OFF_TEXT + "\n\n" + (t.text or "")
+    return t
+
+
+async def _chat_turn(
+    utterance: str, house: dict, *, device: str | None, thread: str,
+    model_url: str | None, model: str | None, away: bool = False,
+) -> Turn:
     """The home-server chat as web/backend/api/chat.py send_message runs a
     typed message: the memory step (chat_memory.reply, for the device's
     person); the house's own answer (house_facts.chat_reply); the owner

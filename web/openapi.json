@@ -23959,7 +23959,7 @@
           "chat"
         ],
         "summary": "List Threads",
-        "description": "The threads this caller may see (domovoi/chat_access.py), newest\nfirst, each with ``shared``, ``mine``, ``can_write``, ``can_share``,\n``can_delete``, ``admin_view`` and ``owner_name`` (the owning device's\nname, for an admin; else null).",
+        "description": "The threads this caller may see (domovoi/chat_access.py), newest\nfirst, each with ``shared``, ``mine``, ``can_write``, ``can_share``,\n``can_delete``, ``admin_view`` and ``owner_name`` (the owning device's\nname, for an admin; else null). Also ``ai_off`` and ``ai_off_notice``\n(:func:`ai_off_fields`): the line the apps show at the top of a chat\nwhile AI is off.",
         "operationId": "list_threads_api_chat_threads_get",
         "parameters": [
           {
@@ -24187,7 +24187,7 @@
           "chat"
         ],
         "summary": "List Messages",
-        "description": "The thread's messages, oldest first, and ``thread``: the thread as\nthe list gives it (its access fields: ``can_write``, ``admin_view``\u2026).\nNo device ids: a user row says ``mine`` (sent from this caller's\ndevice, by its device key) and ``device_name``.",
+        "description": "The thread's messages, oldest first, and ``thread``: the thread as\nthe list gives it (its access fields: ``can_write``, ``admin_view``\u2026).\nNo device ids: a user row says ``mine`` (sent from this caller's\ndevice, by its device key) and ``device_name``. Also ``ai_off`` and\n``ai_off_notice`` (:func:`ai_off_fields`), as the thread list says.",
         "operationId": "list_messages_api_chat_threads__thread_id__messages_get",
         "parameters": [
           {
