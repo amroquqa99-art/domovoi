@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,7 +44,7 @@ import com.domovoi.app.LocalApp
 import com.domovoi.app.LocalToast
 import com.domovoi.app.listenalong.ListenState
 import com.domovoi.app.listenalong.ListenText
-import com.domovoi.app.ui.components.Pill
+import com.domovoi.app.ui.components.StatusDot
 import com.domovoi.app.ui.components.SectionLabel
 import com.domovoi.app.ui.components.Tone
 import com.domovoi.app.ui.screens.music.QueueAddBox
@@ -75,32 +77,47 @@ internal fun ListenAlongBar(state: ListenState) {
             Box(Modifier.fillMaxWidth().height(2.dp).background(Domovoi.colors.border)) {
                 Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).fillMaxHeight().background(Domovoi.colors.brand))
             }
+            // What this bar is, on a line of its own across the bar:
+            // "Listening along with <room>" (or joining / reconnecting).
             Row(
-                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val (line, tone) = when (state) {
+                    is ListenState.Joining -> ListenText.joining(state.room) to Tone.Idle
+                    is ListenState.On ->
+                        if (state.reconnecting) ListenText.RECONNECTING to Tone.Idle else ListenText.bar(state.room) to Tone.Brand
+                    ListenState.Off -> "" to Tone.Idle
+                }
+                StatusDot(tone, live = on?.playing == true && on.reconnecting.not())
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    line,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (tone == Tone.Brand) Domovoi.colors.brand else Domovoi.colors.fgMuted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    when (state) {
-                        is ListenState.Joining -> Text(
-                            ListenText.joining(state.room),
+                    if (on != null) {
+                        Text(
+                            on.title?.takeIf { it.isNotBlank() } ?: ListenText.bar(on.room),
                             style = MaterialTheme.typography.titleSmall,
                             color = Domovoi.colors.fg,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                        is ListenState.On -> {
+                        on.artist?.takeIf { it.isNotBlank() }?.let {
                             Text(
-                                state.title?.takeIf { it.isNotBlank() } ?: ListenText.bar(state.room),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Domovoi.colors.fg,
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Domovoi.colors.fgMuted,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
-                            Pill(
-                                if (state.reconnecting) ListenText.RECONNECTING else ListenText.bar(state.room),
-                                if (state.reconnecting) Tone.Idle else Tone.Brand,
-                                live = state.playing && !state.reconnecting,
-                            )
                         }
-                        ListenState.Off -> {}
                     }
                 }
                 if (on != null) {
