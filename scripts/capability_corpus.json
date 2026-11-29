@@ -9717,6 +9717,942 @@
       "note": "left to the model as before: nothing announced (a claim is the backstop's to replace)"
     },
     {
+      "id": "26.69m",
+      "utterance": "yes",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Pip, dinner.?s ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the offline offer broadcasts it, with the person's name",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ]
+    },
+    {
+      "id": "26.69",
+      "utterance": "yes",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Pip, dinner.?s ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the offline offer broadcasts it, with the person's name",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.69a",
+      "utterance": "yes",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:Pip, dinner.?s ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the offline offer broadcasts it, with the person's name",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ]
+    },
+    {
+      "id": "26.70m",
+      "utterance": "no",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the offline offer: nothing",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ]
+    },
+    {
+      "id": "26.70",
+      "utterance": "no",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the offline offer: nothing",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.70a",
+      "utterance": "no",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the offline offer: nothing",
+      "before": [
+        {
+          "say": "let Pip know dinner's ready"
+        }
+      ]
+    },
+    {
+      "id": "26.71m",
+      "utterance": "let Pip know",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^I can't reach Pip right now\\. I'd announce it to every room\\. What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "offline person, nothing to say yet"
+    },
+    {
+      "id": "26.71",
+      "utterance": "let Pip know",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^I can't reach Pip right now\\. I'd announce it to every room\\. What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "offline person, nothing to say yet",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.71a",
+      "utterance": "let Pip know",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^I can't reach Pip right now\\. I'd announce it to every room\\. What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "offline person, nothing to say yet"
+    },
+    {
+      "id": "26.72m",
+      "utterance": "tell the den dinner is ready",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "a named room that isn't connected: says so, offers every room"
+    },
+    {
+      "id": "26.72",
+      "utterance": "tell the den dinner is ready",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "a named room that isn't connected: says so, offers every room",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.72a",
+      "utterance": "tell the den dinner is ready",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^The den isn't connected right now\\. Want me to announce it to every room instead\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "a named room that isn't connected: says so, offers every room"
+    },
+    {
+      "id": "26.73m",
+      "utterance": "yes",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:dinner is ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the room's offer broadcasts it",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ]
+    },
+    {
+      "id": "26.73",
+      "utterance": "yes",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:dinner is ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the room's offer broadcasts it",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.73a",
+      "utterance": "yes",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:dinner is ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the room's offer broadcasts it",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ]
+    },
+    {
+      "id": "26.74m",
+      "utterance": "no",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the room's offer: nothing",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ]
+    },
+    {
+      "id": "26.74",
+      "utterance": "no",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the room's offer: nothing",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.74a",
+      "utterance": "no",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Okay, I won't announce anything\\.$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "no after the room's offer: nothing",
+      "before": [
+        {
+          "say": "tell the den dinner is ready"
+        }
+      ]
+    },
+    {
+      "id": "26.75",
+      "utterance": "yes",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:dinner.?s ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the 'them' read-back broadcasts it",
+      "before": [
+        {
+          "say": "let them know dinner's ready"
+        }
+      ],
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.75a",
+      "utterance": "yes",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:dinner.?s ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "yes after the 'them' read-back broadcasts it",
+      "before": [
+        {
+          "say": "let them know dinner's ready"
+        }
+      ]
+    },
+    {
+      "id": "26.76m",
+      "utterance": "Tell them that I am on my way",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:I.?m on my way$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'tell them that X': every room, 'I am' as 'I'm'"
+    },
+    {
+      "id": "26.76",
+      "utterance": "Tell them that I am on my way",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Announce “I.?m on my way” to every room\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'tell them that X': every room, 'I am' as 'I'm'",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.76a",
+      "utterance": "Tell them that I am on my way",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Announce “I.?m on my way” to every room\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'tell them that X': every room, 'I am' as 'I'm'"
+    },
+    {
+      "id": "26.77m",
+      "utterance": "let them know",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks"
+    },
+    {
+      "id": "26.77",
+      "utterance": "let them know",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.77a",
+      "utterance": "let them know",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks"
+    },
+    {
+      "id": "26.78m",
+      "utterance": "let them know, please",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks"
+    },
+    {
+      "id": "26.78",
+      "utterance": "let them know, please",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.78a",
+      "utterance": "let them know, please",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "'them' with nothing to say: asks"
+    },
+    {
+      "id": "26.79m",
+      "utterance": "tell them a joke",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.79",
+      "utterance": "tell them a joke",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.79a",
+      "utterance": "tell them a joke",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.80m",
+      "utterance": "tell them about the party",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.80",
+      "utterance": "tell them about the party",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.80a",
+      "utterance": "tell them about the party",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.81m",
+      "utterance": "tell them to come down",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.81",
+      "utterance": "tell them to come down",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.81a",
+      "utterance": "tell them to come down",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.82m",
+      "utterance": "let him know dinner's ready",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.82",
+      "utterance": "let him know dinner's ready",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.82a",
+      "utterance": "let him know dinner's ready",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.83m",
+      "utterance": "let her know I'm on my way",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
+      "id": "26.83",
+      "utterance": "let her know I'm on my way",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.83a",
+      "utterance": "let her know I'm on my way",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "DEPENDS",
+      "kind": "command",
+      "must_include": [],
+      "must_not_include": [
+        "^Broadcasting to the house",
+        "^Announcing"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "left to the model (Main 2026-11-28): no fast path, nothing announced"
+    },
+    {
       "id": "26.90m",
       "utterance": "announce dinner is ready",
       "where": "chat_mic",
