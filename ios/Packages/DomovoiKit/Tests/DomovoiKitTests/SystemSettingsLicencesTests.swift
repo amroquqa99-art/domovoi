@@ -51,6 +51,7 @@ final class SystemSettingsLicencesTests: XCTestCase {
         XCTAssertEqual("gitlab.torproject.org/tpo/core/arti", arti?.source)
         XCTAssertEqual(["domovoi-tor/THIRD-PARTY-LICENSES.txt"], arti?.notices)
         XCTAssertTrue(arti?.note?.contains("MPL-2.0, unmodified (option-ext)") == true)
+        XCTAssertTrue(arti?.note?.contains("the Unlicense (async_executors 0.7.0)") == true)
     }
 
     /// `noticeChunks` (`LicencesCard.kt:274-275`): 40 lines a piece, nothing

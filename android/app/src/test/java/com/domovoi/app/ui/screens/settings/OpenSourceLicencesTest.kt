@@ -97,10 +97,12 @@ class OpenSourceLicencesTest {
         assertTrue(File(dir, OpenSourceLicences.ORT_LICENCE).readText().contains("Copyright (c) Microsoft Corporation"))
         assertTrue(File(dir, OpenSourceLicences.ORT_NOTICES).readText().contains("Eigen"))
         assertTrue(File(dir, OpenSourceLicences.LIBYUV_LICENCE).readText().contains("The LibYuv Project Authors"))
-        // Away chat's Tor: every crate's own licence files, the one MPL-2.0 crate among them.
+        // Away chat's Tor: every crate's own licence files, the one MPL-2.0
+        // crate and the one under the Unlicense alone among them.
         File(dir, OpenSourceLicences.DOMOVOI_TOR_NOTICE).readText().let { t ->
             assertTrue(t.contains("arti-client 0.48.0"))
             assertTrue(t.contains("option-ext") && t.contains("Mozilla Public License"))
+            assertTrue(t.contains("async_executors 0.7.0: LICENSE") && t.contains("free and unencumbered software released into the public domain"))
         }
     }
 
@@ -108,7 +110,7 @@ class OpenSourceLicencesTest {
     @Test fun thePlansPartsAreAllListed() {
         val names = OPEN_SOURCE_PARTS.joinToString("\n") { "${it.name} ${it.note.orEmpty()}" }
         listOf("LiteRT-LM", "sherpa-onnx", "ONNX Runtime", "Eigen (MPL-2.0, unmodified)", "Piper voices", "CameraX and ZXing",
-            "Arti", "MPL-2.0, unmodified (option-ext)").forEach {
+            "Arti", "MPL-2.0, unmodified (option-ext)", "the Unlicense (async_executors 0.7.0)").forEach {
             assertTrue("missing $it", names.contains(it))
         }
         listOf(ModelCatalog.gemma4E2b, ModelCatalog.moonshineTinyEn, ModelCatalog.sileroVad).forEach { m ->

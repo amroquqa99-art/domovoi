@@ -116,7 +116,8 @@ public enum Licences {
         // native/domovoi-tor/third_party_licences.py --ios (the same
         // generator as Android's). One crate is MPL-2.0, option-ext,
         // unmodified and compiled in, which the policy allows as a shipped
-        // notice, as Eigen's is.
+        // notice, as Eigen's is; one is under the Unlicense alone,
+        // async_executors 0.7.0 (the owner's yes, 2026-11-28), credited beside it.
         LicenceRule(
             title: "Arti 2.8 (arti-client 0.48.0), the Tor Project's Tor in Rust",
             identities: ["domovoi-tor"],
@@ -125,8 +126,9 @@ public enum Licences {
             note: "Chat from away: reaches your house's onion over Tor, only while that chat is open "
                 + "(native/domovoi-tor). Built in: 430 Rust crates, nearly all MIT or Apache-2.0; ring "
                 + "(Apache-2.0 AND ISC), SQLite (public domain), Zstandard (BSD-3-Clause), the Unicode tables "
-                + "(Unicode-3.0), a few under ISC, Zlib, BSD, CC0 or the Unlicense, and one under MPL-2.0, "
-                + "unmodified (option-ext). Each crate's own licence files are in the notice.",
+                + "(Unicode-3.0), a few under ISC, Zlib, BSD or CC0, one under the Unlicense "
+                + "(async_executors 0.7.0), and one under MPL-2.0, unmodified (option-ext). Each crate's own "
+                + "licence files are in the notice.",
             notices: ["domovoi-tor/THIRD-PARTY-LICENSES.txt"]
         ),
         LicenceRule(
