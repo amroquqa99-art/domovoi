@@ -185,7 +185,7 @@ async def test_greedy_catchall_below_900_rejected(tmp_path: Path) -> None:
 
 async def test_greedy_catchall_at_900_allowed(tmp_path: Path) -> None:
     root = make_plugin(tmp_path, "greedyok", band=900, pattern=r"^fetch (.+)$")
-    lp = await _load(root, "greedyok")
+    await _load(root, "greedyok")
     try:
         assert "greedyok" in HANDLER_BY_NAME
     finally:
@@ -226,7 +226,7 @@ async def test_foreign_plugin_corpus_protected(tmp_path: Path) -> None:
         tmp_path, "earlier", band=400, pattern=r"^zap the widget$",
         corpus=("zap the widget",),
     )
-    lp = await _load(first, "earlier")
+    await _load(first, "earlier")
     try:
         poacher = make_plugin(
             tmp_path, "latecomer", band=280, pattern=r"^zap the widget$"
@@ -532,7 +532,7 @@ async def test_discovery_loads_in_slug_order_and_honors_tombstone(
         assert row is not None and row.status == "uninstalled"
 
         # An unregistered hand-copied dir is flagged, never loaded.
-        stray = make_plugin(installed, "straycopy")
+        make_plugin(installed, "straycopy")
         await LOADER.discover_and_load_all()
         assert any("straycopy" in d for d in LOADER.unregistered_dirs)
         assert "straycopy" not in LOADER.loaded
@@ -545,3 +545,43 @@ async def test_discovery_loads_in_slug_order_and_honors_tombstone(
         await LOADER.shutdown()
         for slug in slugs:
             await reg.delete_plugin(slug)
+
+
+# ─── The household's AI switch reaches a loaded plugin (main 1.4.1 + 1.5.0) ─
+
+async def test_a_loaded_needs_ai_plugin_is_off_with_the_ai_switch(tmp_path: Path) -> None:
+    """Pre-merge review B1: after main (SDK 1.14 needs_ai) merged into 1.5.0,
+    a plugin loaded through the real loader with ``[ai]`` and a
+    ``needs_ai`` handler is still answered by core while AI is off; its
+    code never runs. The manifest/code cross-check still holds too."""
+    from domovoi import ai_features
+    from domovoi.models import Context
+    from domovoi.router import run_fast_path
+
+    slug = "aipaint"
+    root = make_plugin(tmp_path, slug, pattern=r"^aipaint (.+) please$")
+    toml = root / "domovoi-plugin.toml"
+    toml.write_text(
+        toml.read_text(encoding="utf-8").replace('label = "aipaint"', 'label = "aipaint"\nneeds_ai = true')
+        + '\n[ai]\ndoes = "paint pictures"\n',
+        encoding="utf-8",
+    )
+    core = root / f"domovoi_plugin_{slug}" / "core.py"
+    core.write_text(re.sub(r'(?m)^(\s+)requires_network = "no"$', r'\g<0>\n\1needs_ai = True',
+                           core.read_text(encoding="utf-8"), count=1), encoding="utf-8")
+    await _load(root, slug)
+    try:
+        h = HANDLER_BY_NAME[slug]
+        assert h.needs_ai is True
+        assert ai_features.plugin_ai(slug) is not None and ai_features.plugin_ai(slug).does == "paint pictures"
+        fp = h.fast_paths[0]
+        m = fp.pattern.match("aipaint a dog please")
+        with ai_features.override(False):
+            off = await run_fast_path(h, fp, m, Context(room_id="kitchen"), None)
+        assert off.text.startswith("AI is off on this house, so I can't paint pictures.")
+        with ai_features.override(True):
+            on = await run_fast_path(h, fp, m, Context(room_id="kitchen"), None)
+        assert on.text == "ok"
+    finally:
+        await LOADER.unload_plugin(slug)
+    assert ai_features.plugin_ai(slug) is None

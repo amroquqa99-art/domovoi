@@ -6,7 +6,8 @@ Checks:
 1. Handler contract: ``name == tool_schema["name"]``; band in a
    plugin-usable range; unanchored greedy catch-all ⇒ band ≥ 900;
    ``requires_network != "no"`` ⇒ ``fallback_offline`` overridden;
-   ``confirmation_kinds`` all ``<slug>.``-prefixed; ``display`` present;
+   ``confirmation_kinds`` all ``<slug>.``-prefixed; ``choice_kinds`` a
+   subset of them, with ``handle_choice_reply`` overridden; ``display`` present;
    ``offline_ok`` only set on degraded handlers' paths.
 2. **Utterance-corpus collision test**: the core-owned corpus merged with
    every currently-enabled plugin's manifest-declared ``corpus`` phrases,
@@ -27,7 +28,7 @@ Checks:
    every route must be one FastAPI runs the plugin gate for — a plain
    Starlette ``Route`` / ``Mount`` would mount with no gate at all. A
    websocket route must be a ``@device_endpoint`` FastAPI websocket route
-   (the gate's websocket form is device tier only). Each is a load failure
+   (the gate's websocket form is the device tier only). Each is a load failure
    (:func:`check_route_tiers`).
 7. Web page routes: every ``[[web.pages]].route`` is a valid hash slug
    and collides with neither a core dashboard route nor another enabled
@@ -149,6 +150,10 @@ class ContractError(RuntimeError):
 class ContractReport:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # Soft: the core entry module imported slowly. Never a failure (a busy
+    # box at boot is not the plugin's fault); the loader shows it on the
+    # plugin's card as a note while the plugin stays enabled.
+    slow_import: str | None = None
 
     def ok(self) -> bool:
         return not self.errors
@@ -226,6 +231,22 @@ def check_handlers(
                 report.errors.append(
                     f"handler {name!r}: confirmation kind {kind!r} must be "
                     f"namespaced {prefix}<kind>"
+                )
+        choice = tuple(getattr(h, "choice_kinds", ()) or ())
+        if choice:
+            # SDK 1.10: a plugin's free-text question. Every reply to it
+            # reaches handle_choice_reply first, so it must be one of the
+            # handler's own (namespaced) kinds and have a reader.
+            stray = [k for k in choice if k not in getattr(h, "confirmation_kinds", ())]
+            if stray:
+                report.errors.append(
+                    f"handler {name!r}: choice_kinds {stray!r} are not in its "
+                    f"confirmation_kinds"
+                )
+            if type(h).handle_choice_reply is Handler.handle_choice_reply:
+                report.errors.append(
+                    f"handler {name!r}: declares choice_kinds but does not "
+                    f"override handle_choice_reply"
                 )
         rn = getattr(h, "requires_network", "no")
         if rn != "no" and type(h).fallback_offline is Handler.fallback_offline:
@@ -330,6 +351,12 @@ def check_manifest_drift(
                 f"{decl.chat_exposed}, code registers "
                 f"{bool(getattr(h, 'chat_exposed', False))}"
             )
+        if bool(getattr(h, "needs_ai", False)) != decl.needs_ai:
+            report.errors.append(
+                f"handler {decl.name!r}: manifest says needs_ai="
+                f"{decl.needs_ai}, code registers "
+                f"{bool(getattr(h, 'needs_ai', False))}"
+            )
         display = getattr(h, "display", None)
         if display is not None and decl.label and display.label != decl.label:
             report.errors.append(
@@ -410,13 +437,26 @@ def check_import_budget(
     import_seconds: float,
     cuda_initialized: bool,
     report: ContractReport,
+    import_cpu_seconds: float | None = None,
 ) -> None:
-    if import_seconds > IMPORT_TIME_BUDGET_SEC:
-        report.errors.append(
-            f"importing the core entry module took {import_seconds:.1f}s "
-            f"(budget {IMPORT_TIME_BUDGET_SEC:.0f}s) — load heavy libraries "
+    """A slow import is SOFT (a warning + ``report.slow_import``): it is
+    judged on CPU time when the loader measured it, so a box busy with
+    other work does not count against the plugin. CUDA initialized at
+    import stays a hard error."""
+    judged = import_seconds if import_cpu_seconds is None else import_cpu_seconds
+    if judged > IMPORT_TIME_BUDGET_SEC:
+        msg = (
+            f"loaded slowly: importing the core entry module took "
+            f"{import_seconds:.1f}s"
+        )
+        if import_cpu_seconds is not None:
+            msg += f" ({import_cpu_seconds:.1f}s of CPU)"
+        msg += (
+            f", budget {IMPORT_TIME_BUDGET_SEC:.0f}s — load heavy libraries "
             f"lazily inside worker/handler bodies (design §4.1)"
         )
+        report.warnings.append(msg)
+        report.slow_import = msg
     if cuda_initialized:
         report.errors.append(
             "importing the core entry module initialized CUDA — this breaks "
@@ -516,7 +556,7 @@ def check_route_tiers(
     dependency (a plain Starlette ``Route``, ``Mount`` or ``Host``) fails
     it too, as does a websocket route that is not a ``@device_endpoint``
     FastAPI websocket route (:func:`domovoi.webkit.refused_websocket_routes`
-    — the gate's websocket form is the device tier only). Nested
+    — the gate's websocket form is the device tier only, SDK 1.11). Nested
     routers are walked (:func:`domovoi.webkit.iter_plugin_routes`). The
     web process refuses the same routes when it mounts them."""
     from domovoi.webkit import (
@@ -552,6 +592,34 @@ def check_route_tiers(
             "put @device_endpoint / @open_endpoint directly on the route "
             "function (under the router decorator) so the trust screen shows it"
         )
+
+
+FRIEND_HOUSES_OPEN_ROUTES = (
+    "it holds permissions.friend_houses and has open routes (no sign-in at "
+    "all): never let one reach friends() or send_mail; those belong on "
+    "device-tier or admin routes (docs/PLUGIN_DEVELOPMENT.md, \"Apps with friends\")"
+)
+
+
+def friend_houses_open_routes(manifest: PluginManifest, open_routes: list[Any]) -> bool:
+    """The trust screen's flag (review D13): a ``friend_houses`` plugin that
+    also answers with no credential at all."""
+    return bool(manifest.permissions.get("friend_houses")) and bool(open_routes)
+
+
+def check_friend_houses_routes(
+    manifest: PluginManifest, routers: list[Any], report: ContractReport
+) -> None:
+    """A warning, never an error: a ``friend_houses`` plugin with open
+    routes (SDK 1.19). The trust screen flags the same."""
+    if not manifest.permissions.get("friend_houses"):
+        return
+    from domovoi.webkit import endpoint_tier, iter_plugin_routes
+
+    open_routes = [r for r in iter_plugin_routes(routers)
+                   if endpoint_tier(getattr(r, "endpoint", None)) == "open"]
+    if friend_houses_open_routes(manifest, open_routes):
+        report.warnings.append(FRIEND_HOUSES_OPEN_ROUTES)
 
 
 def check_containers(
@@ -592,6 +660,7 @@ def run_contract_checks(
     foreign_corpus: list[tuple[str, str]] | None = None,
     foreign_web_routes: list[tuple[str, str]] | None = None,
     import_seconds: float = 0.0,
+    import_cpu_seconds: float | None = None,
     cuda_initialized: bool = False,
     routers: list[Any] | None = None,
     package_dir: Path | None = None,
@@ -603,6 +672,7 @@ def run_contract_checks(
     report = ContractReport()
     check_handlers(slug, handlers, report)
     check_route_tiers(list(routers or []), report, package_dir)
+    check_friend_houses_routes(manifest, list(routers or []), report)
     check_consumes(manifest, report)
     check_manifest_drift(
         slug, manifest, handlers, worker_names, hook_names,
@@ -625,7 +695,9 @@ def run_contract_checks(
         slug, handlers, merged_registry,
         list(foreign_corpus or []) + own_corpus, report,
     )
-    check_import_budget(slug, import_seconds, cuda_initialized, report)
+    check_import_budget(
+        slug, import_seconds, cuda_initialized, report, import_cpu_seconds
+    )
     return report
 
 

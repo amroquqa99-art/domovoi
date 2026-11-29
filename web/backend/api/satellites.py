@@ -43,6 +43,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import text
 
+from domovoi.room_ids import require_room_id_path
 from domovoi.admin_auth import (
     AuthCheckUnavailable,
     check_admin_request,
@@ -53,7 +54,14 @@ from domovoi.admin_auth import (
     require_device,
     require_device_read,
 )
-from domovoi import command_captures, egress, quiet_hours, room_battery
+from domovoi import (
+    command_captures,
+    egress,
+    quiet_hours,
+    room_battery,
+    satellite_health,
+    wake_default,
+)
 from domovoi.db.repositories import notify_timers_changed
 from domovoi.satellite_abilities import BOARDS_WITHOUT_VOICE
 
@@ -77,6 +85,8 @@ from web.backend.schemas import (
     AdoptRequest,
     AnnounceRequest,
     ConfigUpdateRequest,
+    MicDspMarkRequest,
+    MicDspRequest,
     ConversationTurn,
     DisplayRequest,
     DropInStartRequest,
@@ -88,12 +98,14 @@ from web.backend.schemas import (
     RoomBatteryAlertsUpdate,
     RoomBatteryWarning,
     RoomBatteryWarnings,
+    RoomWakeWord,
     RoomQuietHours,
     RoomQuietHoursUpdate,
     RoomLabelRequest,
     RoomVoiceRequest,
     Satellite,
     SatelliteApproveRequest,
+    SatelliteDevice,
     SatelliteDisplay,
     SpareDeviceEnrolRequest,
     SatellitePairing,
@@ -112,7 +124,10 @@ from web.backend.schemas import (
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/satellites", tags=["satellites"])
+router = APIRouter(
+    prefix="/api/satellites", tags=["satellites"],
+    dependencies=[Depends(require_room_id_path)],
+)
 
 # Every timer in the house, whatever room it was set in — including the
 # ones set with no room at all, which no per-room route can name. Beside
@@ -147,9 +162,11 @@ async def list_satellites() -> list[Satellite]:
     heard = await _last_heard_or_empty()
     wake_phrases = await _wake_phrases_or_empty()
     batteries = await _batteries_or_empty()
+    wake_facts = await _room_wake_facts_or_empty()
     return [
         await _satellite_for(r, snapshot, pairings, meta, captures, own_only=own_only, heard=heard,
-                             wake_phrases=wake_phrases, batteries=batteries)
+                             wake_phrases=wake_phrases, batteries=batteries,
+                             wake_facts=wake_facts)
         for r in rooms
     ]
 
@@ -163,7 +180,7 @@ async def list_satellites() -> list[Satellite]:
 async def list_battery_warnings() -> RoomBatteryWarnings:
     """The open low-battery warnings of the phone rooms whose "Notify when
     the battery is low" is on, oldest first: what the phones' notification
-    and the dashboard's notice say ("Pako is at 15%. Plug it in."). A
+    and the dashboard's notice say ("Den is at 15%. Plug it in."). A
     warning closes when its room goes on its charger. Household tier, like
     the room list it summarises. Empty when V040 is missing."""
     try:
@@ -341,6 +358,25 @@ async def list_approvals(request: Request):
     )
 
 
+@router.get(
+    "/join-problems",
+    # Admin READ at both hops: the lines name rooms and the addresses
+    # devices dialled. Declared BEFORE /{room_id}, like /approvals.
+    dependencies=[Depends(require_admin_read)],
+)
+async def list_join_problems(request: Request):
+    """Why room devices could not join lately, in plain words, newest first
+    (``{"problems": [{kind, subject, text, count, at}]}``): the reasons only
+    the server knows, so Settings → Rooms can say them instead of the
+    room's ring just staying red."""
+    return bridge_response(
+        *await get_admin(
+            "/v1/admin/satellites/join-problems",
+            headers=auth_forward_headers(request),
+        )
+    )
+
+
 # ─── spare devices: the enrolment payload and the install command ─────────
 #
 # Settings → Rooms → "Add a spare device" (S1, 2026-10-13). One payload,
@@ -495,8 +531,24 @@ async def _enrolment_for(body: SpareDeviceEnrolRequest, request: Request):
     if status != 200 or not isinstance(digest, dict) or not digest.get("sha256"):
         return bridge_response(status if status != 200 else 503, digest)
     core = (body.core or "").strip() or _advertised_core_http()
+    name = (body.room or "").strip()
+    in_room: str | None = None
+    if body.in_room:
+        # One more satellite for an existing room: the core picks a device
+        # name no other device has ("Kitchen 2") and remembers the
+        # invitation, so even an app that ignores `in=` lands in the room
+        # on approval (domovoi/room_invites.py).
+        status, made = await post_admin(
+            f"/v1/admin/rooms/{body.in_room}/invite", {"name": name or None},
+            headers=auth_forward_headers(request))
+        if status != 200 or not isinstance(made, dict) or not made.get("name"):
+            return bridge_response(status if status != 200 else 503, made)
+        name, in_room = made["name"], body.in_room
+    if not name:
+        raise HTTPException(status_code=422, detail={"reason": "missing_room",
+                                                     "message": "name the room"})
     try:
-        payload = enrolment.build(core, fingerprint, body.room)
+        payload = enrolment.build(core, fingerprint, name, in_room=in_room)
         parsed = enrolment.parse(payload)
     except enrolment.EnrolmentError as e:
         raise HTTPException(status_code=422, detail={"reason": e.reason, "message": str(e)}) from None
@@ -535,6 +587,8 @@ async def spare_device_enrolment(body: SpareDeviceEnrolRequest, request: Request
         "join_url": enrolment.join_link(payload),
         "room": parsed.room,
         "room_id": parsed.room_id,
+        # The existing room it joins (`in=`), None for a room of its own.
+        "in_room": parsed.in_room,
         "core": parsed.core,
         "fingerprint": parsed.fp,
         "bundle_sha256": digest["sha256"],
@@ -546,7 +600,8 @@ async def spare_device_enrolment(body: SpareDeviceEnrolRequest, request: Request
         "android_app": await _android_app_for_a_phone(request),
         "linux_runtime": await _linux_runtime(request),
         "usb_stick": await _usb_stick_for_the_card(request),
-        "conflict": await _room_in_use(parsed.room_id),
+        # A fresh device name for an existing room is never in use.
+        "conflict": None if parsed.in_room else await _room_in_use(parsed.room_id),
     }
 
 
@@ -558,10 +613,10 @@ async def spare_device_enrolment(body: SpareDeviceEnrolRequest, request: Request
 
 async def _android_app_for_a_phone(request: Request) -> dict[str, Any] | None:
     """The admin view of the app on the core, for the card's phone column,
-    or None from a core that doesn't say. Read only: the server downloads
-    the app the first time only when an admin presses the card's button
-    (owner decision 2026-10-15), never because a code was made; the card
-    offers the phone's QR code only once ``ready`` says a phone can install
+    or None from a core that doesn't say. Read only: the app comes at
+    install (owner decision 2026-11-15, scripts/linux/provision.sh), else
+    when an admin presses the card's button, never because a code was made;
+    the card offers the phone's QR code only once ``ready`` says a phone can install
     it from here."""
     status, doc = await get_admin("/v1/admin/android-app", headers=auth_forward_headers(request))
     return doc if status == 200 and isinstance(doc, dict) else None
@@ -582,11 +637,12 @@ async def android_app_status(request: Request):
 
 @router.post(
     "/android-app/fetch",
-    # The server downloads the release's APKs from GitHub only on an
-    # admin's button press, each held to android/release.json and its
-    # signature. Nothing else starts a first download (owner decision
-    # 2026-10-15); the core's own refresh after an update only keeps a
-    # release an admin put there current (domovoi/android_app.py).
+    # An admin's button press downloads the release's APKs from GitHub,
+    # each held to android/release.json and its signature. The only other
+    # first download is the install's (owner decision 2026-11-15:
+    # scripts/linux/provision.sh, the phone-app step); the core's own
+    # refresh after an update only keeps the release on the server current
+    # (domovoi/android_app.py).
     dependencies=[Depends(require_admin_mutation)],
 )
 async def android_app_fetch(request: Request):
@@ -794,7 +850,8 @@ async def approve_satellite(
     return bridge_response(
         *await post_admin(
             f"/v1/admin/satellites/approvals/{room_id}/approve",
-            {"code": body.code},
+            {"code": body.code, "room_id": body.room_id,
+             "new_room_name": body.new_room_name},
             headers=auth_forward_headers(request),
         )
     )
@@ -830,8 +887,10 @@ async def delete_satellite(room_id: str, request: Request, purge: bool = False):
     any pending approval, and its MPD instance, which is what frees the name
     for reuse. The core refuses to purge a room whose satellite is connected
     right now."""
+    from urllib.parse import quote
+
     status, payload = await delete_admin(
-        f"/v1/admin/satellites/{room_id}" + ("?purge=true" if purge else ""),
+        f"/v1/admin/satellites/{quote(room_id, safe='')}" + ("?purge=true" if purge else ""),
         headers=auth_forward_headers(request),
     )
     return bridge_response(status, payload)
@@ -870,7 +929,28 @@ async def get_satellite(room_id: str) -> Satellite:
     heard = await _last_heard_or_empty(room_id)
     return await _satellite_for(match, snapshot, pairings, meta, captures, own_only=own_only,
                                 heard=heard, wake_phrases=await _wake_phrases_or_empty(),
-                                batteries=await _batteries_or_empty(room_id))
+                                batteries=await _batteries_or_empty(room_id),
+                                wake_facts=await _room_wake_facts_or_empty(room_id))
+
+
+@router.get("/{room_id}/media", dependencies=READ)
+async def get_room_media(room_id: str, request: Request) -> dict[str, Any]:
+    """Photo and video results asked for by voice in this room, while its
+    screen shows them (1.5.0, domovoi/room_media.py): ``{"media": null |
+    {id, said, count, more, expires_in_ms, items: [{kind, thumb, caption,
+    date, at_s}]}}``. For the video satellite's kiosk page
+    (web/static/display.html); ``thumb`` is this dashboard's thumbnail or
+    poster route. Read from the Domovoi server's device-read
+    ``GET /v1/admin/room-media/{room_id}`` with the caller's credentials
+    (the open snapshot carries only which results are up); null when the
+    room shows none or the server isn't answering. A caption is a picture
+    model's words: draw it as text."""
+    from urllib.parse import quote
+
+    status, doc = await get_admin(f"/v1/admin/room-media/{quote(room_id, safe='')}",
+                                  headers=auth_forward_headers(request))
+    m = doc.get("media") if status == 200 and isinstance(doc, dict) else None
+    return {"media": m if isinstance(m, dict) else None}
 
 
 # ─── Sessions / conversations / notes / timers (per room) ─────────────────
@@ -938,6 +1018,7 @@ async def list_conversations(
     async with session_scope() as s:
         with_status = await _has_turn_status(s)
         with_score = with_status and await _has_wake_score(s)
+        with_word = with_status and await _has_wake_word(s)
         with_voice = (
             await voice_match.caller_sees_scores(request) and await voice_match.has_columns(s)
         )
@@ -945,7 +1026,7 @@ async def list_conversations(
             ", turn_status, no_answer_reason, audio_ms, "
             "(at < NOW() - make_interval(secs => :stale))"
             if with_status else ""
-        ) + (", wake_score" if with_score else "") + (
+        ) + (", wake_score" if with_score else "") + (", wake_word" if with_word else "") + (
             voice_match.SELECT_TAIL if with_voice else ""
         )
         rows = await s.execute(
@@ -964,9 +1045,14 @@ async def list_conversations(
              **({"stale": PENDING_STALE_SEC} if with_status else {})},
         )
         out: list[ConversationTurn] = []
-        for r in rows.all():
+        rows = rows.all()
+        heard = await _turn_devices(s, room_id, [int(r[0]) for r in rows])
+        names = (await wake_default.word_names(s)
+                 if with_word and any(r[13 + int(with_score)] for r in rows) else {})
+        for r in rows:
             status, reason, audio_ms = "answered", None, None
             score = r[13] if with_score else None
+            fired = r[13 + int(with_score)] if with_word else None
             heard_as = (
                 voice_match.from_row(r[-voice_match.SELECT_TAIL_WIDTH:]) if with_voice else None
             )
@@ -991,9 +1077,57 @@ async def list_conversations(
                 no_answer_reason=reason,
                 audio_ms=int(audio_ms) if audio_ms is not None else None,
                 wake_score=round(float(score), 3) if score is not None else None,
+                wake_word=fired[:64] if isinstance(fired, str) and fired else None,
+                wake_word_name=(wake_default.word_name(fired, names)
+                                if isinstance(fired, str) and fired else None),
                 voice_match=heard_as,
+                **heard.get(int(r[0]), {}),
             ))
         return out
+
+
+# Whether conversation_log has V073's satellite_id / mic_satellite_id.
+_HAS_TURN_DEVICES: bool | None = None
+
+
+async def _turn_devices(s: Any, room_id: str, ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Per turn: which satellite owned it and whose mic was transcribed,
+    and, in a room with several satellites (or when the mic was another
+    device), the room's name and that mic's name for the drawer's
+    "Heard best by …" line."""
+    global _HAS_TURN_DEVICES
+    if not ids:
+        return {}
+    if _HAS_TURN_DEVICES is None:
+        row = (await s.execute(text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'conversation_log' AND column_name = 'mic_satellite_id'"
+        ))).first()
+        _HAS_TURN_DEVICES = row is not None
+    if not _HAS_TURN_DEVICES:
+        return {}
+    turns = (await s.execute(text(
+        "SELECT id, satellite_id, mic_satellite_id FROM conversation_log WHERE id = ANY(:ids)"
+    ), {"ids": ids})).all()
+    if not any(t[2] for t in turns):
+        return {t[0]: {"satellite_id": t[1]} for t in turns if t[1]}
+    room = (await s.execute(text("SELECT name FROM rooms WHERE room_id = :r"),
+                            {"r": room_id})).first()
+    room_name = room[0] if room is not None else room_id
+    sats = {r[0]: r[1] for r in (await s.execute(text(
+        "SELECT satellite_id, name FROM satellites WHERE room_id = :r "
+        "OR satellite_id = ANY(:m)"
+    ), {"r": room_id, "m": list({t[2] for t in turns if t[2]})})).all()}
+    in_room = (await s.execute(text(
+        "SELECT count(*) FROM satellites WHERE room_id = :r"), {"r": room_id})).scalar() or 0
+    out: dict[int, dict[str, Any]] = {}
+    for tid, owner, mic in turns:
+        d: dict[str, Any] = {"satellite_id": owner, "mic_satellite_id": mic}
+        if mic and (in_room > 1 or (owner and mic != owner)):
+            d["room_name"] = room_name
+            d["heard_by"] = sats.get(mic) or f"Satellite for the {room_name}"
+        out[tid] = d
+    return out
 
 
 # A pending turn older than this has outlived every limit the core puts on
@@ -1008,6 +1142,21 @@ _HAS_TURN_STATUS: bool | None = None
 
 # Whether conversation_log has V044's wake_score; probed once, likewise.
 _HAS_WAKE_SCORE: bool | None = None
+
+
+# Whether conversation_log has V063's wake_word; probed once, likewise.
+_HAS_WAKE_WORD: bool | None = None
+
+
+async def _has_wake_word(s: Any) -> bool:
+    global _HAS_WAKE_WORD
+    if _HAS_WAKE_WORD is None:
+        row = (await s.execute(text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'conversation_log' AND column_name = 'wake_word'"
+        ))).first()
+        _HAS_WAKE_WORD = row is not None
+    return _HAS_WAKE_WORD
 
 
 async def _has_wake_score(s: Any) -> bool:
@@ -1150,8 +1299,8 @@ async def list_recently_played(
     ``POST /v1/acquisitions/url-allowed``, batched over the page's URLs,
     added for this decision — and a URL the installed provider does not
     recognise gets no button rather than a button whose press returns the
-    core's 403 ("adding by URL requires an admin session, or a URL
-    matching an installed media provider"). An admin session skips that
+    core's 403 ("This link can't be added here. No installed plugin
+    handles it, ..."). An admin session skips that
     question, because its add passes whatever the matchers say: gating it
     on the allowlist would have withdrawn the dashboard's add on a house
     whose fulfiller registered no matcher at all.
@@ -1171,6 +1320,8 @@ async def list_recently_played(
                 """
                 SELECT mp.id, mp.room_id, mp.source, mp.title, mp.artist,
                        mp.channel, mp.video_id, mp.url, mp.started_at,
+                       (SELECT lt.id FROM library_tracks lt
+                        WHERE lt.id = mp.library_track_id) AS track_id,
                        EXISTS (
                            SELECT 1 FROM library_tracks lt
                            WHERE lt.source = mp.source
@@ -1258,6 +1409,7 @@ async def list_recently_played(
             started_at=r.started_at,
             in_library=bool(r.in_library),
             can_add=_can_add(r),
+            track_id=getattr(r, "track_id", None),
         )
         for r in raw
     ]
@@ -1927,11 +2079,47 @@ async def get_satellite_logs(
     return bridge_response(status, payload)
 
 
+@router.post(
+    "/{room_id}/diagnostics",
+    # Admin tier at both hops: the read-only probes (domovoi/
+    # satellite_diagnostics.py) include the satellite's recent log lines.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def run_satellite_diagnostics(room_id: str, request: Request):
+    """Run every read-only diagnostics probe on a connected satellite that
+    declared ``diagnostics``. Passes the core's answer through (404 offline,
+    409 not declared, 429 rate-limited)."""
+    status, payload = await post_admin(
+        f"/v1/admin/satellite/{room_id}/diagnostics",
+        timeout=40.0,
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.post(
+    "/{room_id}/diagnostics/{probe}",
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def run_satellite_diagnostic(room_id: str, probe: str, request: Request):
+    """Run one probe by name (a name not in the core's allowlist is 404
+    there, and nothing reaches the satellite)."""
+    if not probe.replace("_", "").isalnum() or len(probe) > 32:
+        raise HTTPException(status_code=404, detail="unknown probe")
+    status, payload = await post_admin(
+        f"/v1/admin/satellite/{room_id}/diagnostics/{probe}",
+        timeout=40.0,
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
 @router.patch(
     "/{room_id}/config",
-    # Admin tier at both hops: /v1/admin/satellite/{room}/config is
-    # admin-gated — it rewrites the Pi's config.toml and restarts it.
-    dependencies=[Depends(require_admin_mutation)],
+    # Security tier at both hops: /v1/admin/satellite/{room}/config
+    # rewrites the Pi's config.toml (how its microphone listens) and
+    # restarts it; 501 until an admin exists.
+    dependencies=[Depends(require_admin_security)],
 )
 async def patch_satellite_config(
     room_id: str, body: ConfigUpdateRequest, request: Request
@@ -1942,6 +2130,54 @@ async def patch_satellite_config(
     status, payload = await post_admin(
         f"/v1/admin/satellite/{room_id}/config",
         {"changes": body.changes},
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.get(
+    "/{room_id}/mic_dsp",
+    # Admin tier at both hops, as the room's other settings.
+    dependencies=[Depends(require_admin_read)],
+)
+async def get_mic_dsp(room_id: str, request: Request):
+    """An XVF3800 satellite's DSP preset and what the chip read back
+    (1.4.1). Proxies to the core: {room_id, presets, state}; 404 offline,
+    409 a satellite that didn't declare mic_dsp."""
+    status, payload = await get_admin(
+        f"/v1/admin/satellite/{room_id}/mic_dsp",
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.post(
+    "/{room_id}/mic_dsp",
+    # Admin tier at both hops: it changes how the room's microphone hears.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def set_mic_dsp(room_id: str, body: MicDspRequest, request: Request):
+    """Pick an XVF3800 DSP preset by name (factory, B, C, D). The satellite
+    applies it at runtime and reports the read-back; GET shows it."""
+    status, payload = await post_admin(
+        f"/v1/admin/satellite/{room_id}/mic_dsp",
+        {"preset": body.preset},
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.post(
+    "/{room_id}/mic_dsp/mark",
+    # Admin tier at both hops: it writes into two logs.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def mark_mic_dsp(room_id: str, body: MicDspMarkRequest, request: Request):
+    """Stamp a test marker ("block 2, 1m") into the satellite's log and the
+    Domovoi server's, with a timestamp. {room_id, text, at}."""
+    status, payload = await post_admin(
+        f"/v1/admin/satellite/{room_id}/mic_dsp/mark",
+        {"text": body.text},
         headers=auth_forward_headers(request),
     )
     return bridge_response(status, payload)
@@ -2013,10 +2249,10 @@ async def _list_rooms() -> list[dict[str, Any]]:
     but-never-connected ones (satellites rows only → null ports, rendered
     as `waiting`). Falls back to mpd_rooms alone when V003 isn't applied."""
     query_full = """
-        SELECT COALESCE(m.room_id, s.room_id) AS room_id,
+        SELECT COALESCE(m.room_id, s.satellite_id) AS room_id,
                m.control_port, m.http_port, m.last_connected_at
         FROM mpd_rooms m
-        FULL OUTER JOIN satellites s ON s.room_id = m.room_id
+        FULL OUTER JOIN satellites s ON s.satellite_id = m.room_id
         ORDER BY 1
         """
     query_legacy = """
@@ -2050,7 +2286,7 @@ async def _list_pairings() -> dict[str, dict[str, Any]]:
     async with session_scope() as s:
         rows = await s.execute(
             text(
-                "SELECT room_id, paired_at, last_seen_at FROM satellite_pairings"
+                "SELECT satellite_id, paired_at, last_seen_at FROM satellite_pairings"
             )
         )
     return {
@@ -2067,8 +2303,10 @@ async def _list_satellite_meta() -> dict[str, dict[str, Any]]:
         async with session_scope() as s:
             rows = await s.execute(
                 text(
-                    "SELECT room_id, sat_type, room_label, hardware, board, "
-                    "mac, adopted_at, voice FROM satellites"
+                    "SELECT s.satellite_id, s.sat_type, NULLIF(r.name, r.room_id), "
+                    "s.hardware, s.board, s.mac, s.adopted_at, r.voice, s.support_allowed, "
+                    "s.support_key IS NOT NULL, s.room_id, s.name "
+                    "FROM satellites s JOIN rooms r ON r.room_id = s.room_id"
                 )
             )
         return {
@@ -2080,6 +2318,10 @@ async def _list_satellite_meta() -> dict[str, dict[str, Any]]:
                 "mac": r[5],
                 "adopted_at": r[6],
                 "voice": r[7],
+                "support_allowed": bool(r[8]),
+                "support_key_pinned": bool(r[9]),
+                "room_id": r[10],
+                "name": r[11],
             }
             for r in rows.all()
         }
@@ -2097,11 +2339,12 @@ async def _last_heard_or_empty(room_id: str | None = None) -> dict[str, Any]:
         async with session_scope() as s:
             if room_id is None:
                 rows = await s.execute(text(
-                    "SELECT room_id, max(received_at) FROM satellite_health GROUP BY room_id"))
+                    "SELECT satellite_id, max(received_at) FROM satellite_health "
+                    "GROUP BY satellite_id"))
             else:
                 rows = await s.execute(text(
-                    "SELECT room_id, max(received_at) FROM satellite_health "
-                    "WHERE room_id = :r GROUP BY room_id"), {"r": room_id})
+                    "SELECT satellite_id, max(received_at) FROM satellite_health "
+                    "WHERE satellite_id = :r GROUP BY satellite_id"), {"r": room_id})
             return {r[0]: r[1] for r in rows.all() if r[1] is not None}
     except Exception as e:  # noqa: BLE001
         log.debug("satellite health times unavailable: %s", e)
@@ -2110,15 +2353,67 @@ async def _last_heard_or_empty(room_id: str | None = None) -> dict[str, Any]:
 
 async def _wake_phrases_or_empty() -> dict[str, str]:
     """slug → phrase of the trained wake words (the ``wake_words``
-    registry), for each room's ``wake_phrase``. {} on any failure: the
+    registry) and Domovoi's published ones, for each room's ``wake_phrase``. {} on any failure: the
     roster must not fail over a phrase."""
     try:
         async with session_scope() as s:
             rows = await s.execute(text("SELECT slug, phrase FROM wake_words"))
-            return {r[0]: r[1] for r in rows.all() if r[0] and r[1]}
+            # Domovoi's published words aren't rows; their phrase is known.
+            from domovoi.wake_default import PUBLISHED
+
+            out = {w.slug: w.phrase for w in PUBLISHED.values()}
+            out.update({r[0]: r[1] for r in rows.all() if r[0] and r[1]})
+            return out
     except Exception as e:  # noqa: BLE001
         log.debug("wake word phrases unavailable: %s", e)
         return {}
+
+
+async def _room_wake_facts_or_empty(room_id: str | None = None) -> dict[str, Any]:
+    """What each room's ``wakes_on`` is made from: ``names`` (trained words'
+    slug -> name), ``states`` (room -> its ``room_wake_words`` row) and
+    ``samples`` (room -> (``wake_word``, received_at) of its LATEST health
+    sample; the word is None when that sample didn't carry one). {} on any
+    failure: the roster must not fail over a wake word."""
+    try:
+        async with session_scope() as s:
+            names = await wake_default.word_names(s)
+            states = await wake_default.room_states(s, room_id)
+            where = "" if room_id is None else "WHERE satellite_id = :r "
+            rows = (await s.execute(text(
+                "SELECT DISTINCT ON (satellite_id) satellite_id, sample->>'wake_word', "
+                f"received_at FROM satellite_health {where}"
+                "ORDER BY satellite_id, received_at DESC"),
+                {} if room_id is None else {"r": room_id})).all()
+        return {"names": names, "states": states,
+                "samples": {r[0]: (r[1], r[2]) for r in rows}}
+    except Exception as e:  # noqa: BLE001
+        log.debug("room wake words unavailable: %s", e)
+        return {}
+
+
+def _reported_wake_word(sample: tuple[Any, Any] | None, hello_word: str | None,
+                        connected_at: Any) -> str | None:
+    """The word the room device itself reported: its latest health
+    sample's (the model it loaded) when that sample came since it last
+    connected, else what its hello said, else an older sample's."""
+    word, at = sample if sample else (None, None)
+    word = satellite_health.wake_slug(word)
+    if word and (connected_at is None or (at is not None and at >= connected_at)):
+        return word
+    return hello_word or word
+
+
+def _wakes_on(room_id: str, hello_word: str | None, connected_at: Any,
+              facts: dict[str, Any] | None, *, hello_words: Any = None,
+              hello_max: Any = None) -> RoomWakeWord:
+    facts = facts or {}
+    reported = _reported_wake_word((facts.get("samples") or {}).get(room_id), hello_word,
+                                   connected_at)
+    return RoomWakeWord(**wake_default.room_word(
+        reported, (facts.get("states") or {}).get(room_id), facts.get("names"),
+        reported_list=wake_default.reported_words(hello_words),
+        declared_max=wake_default.device_max(hello_max)))
 
 
 def _latest(*times: Any) -> Any:
@@ -2171,6 +2466,38 @@ def _battery_for(room_id: str, board: str | None, online: bool,
     )
 
 
+def _room_devices(room_id: str, online: bool, snapshot: dict[str, Any],
+                  meta: dict[str, dict[str, Any]] | None) -> list[SatelliteDevice]:
+    """The room's satellites from the inventory (``meta`` carries each
+    one's room), with what the snapshot says of each by its own id (1.5.0).
+    A snapshot from an older server has no ``active_satellites``: then the
+    device whose id is the room's counts as connected while the room is."""
+    sats = sorted(sid for sid, row in (meta or {}).items()
+                  if (row or {}).get("room_id") == room_id)
+    if "active_satellites" in snapshot:
+        live = set(snapshot.get("active_satellites") or ())
+    else:
+        live = {room_id} if online else set()
+    diag = set(snapshot.get("satellite_diagnostics") or ())
+    shell = set(snapshot.get("satellite_support_shell") or ())
+    changed = set(snapshot.get("satellite_support_key_changed") or ())
+    out = []
+    for sid in sats:
+        row = (meta or {}).get(sid) or {}
+        on = sid in live
+        out.append(SatelliteDevice(
+            satellite_id=sid,
+            name=row.get("name"),
+            connected=on,
+            diagnostics=on and sid in diag,
+            support_allowed=bool(row.get("support_allowed")),
+            support_shell=on and sid in shell,
+            support_key_pinned=bool(row.get("support_key_pinned")),
+            support_key_changed=on and sid in changed,
+        ))
+    return out
+
+
 async def _satellite_for(
     room: dict[str, Any],
     snapshot: dict[str, Any],
@@ -2182,12 +2509,21 @@ async def _satellite_for(
     heard: dict[str, Any] | None = None,
     wake_phrases: dict[str, str] | None = None,
     batteries: dict[str, Any] | None = None,
+    wake_facts: dict[str, Any] | None = None,
 ) -> Satellite:
     room_id = room["room_id"]
     active_rooms = set(snapshot.get("active_rooms") or [])
     wifi_dict = (snapshot.get("wifi_status") or {}).get(room_id) if snapshot else None
 
     online = room_id in active_rooms
+    # The room's connected XVF3800s (1.5.0): the snapshot names satellites,
+    # and a room may hold several, each with its own mic presets. A device
+    # from before 1.5.0 has its room's id.
+    mic_dsp_satellites = sorted(
+        sid for sid in (snapshot.get("satellite_mic_dsp") or ())
+        if sid == room_id or ((meta or {}).get(sid) or {}).get("room_id") == room_id
+    ) if online else []
+    devices = _room_devices(room_id, online, snapshot, meta)
     # Null ports = adopted but never connected ("waiting"): no MPD instance
     # exists yet, so there's nothing to read now-playing from.
     waiting = room["control_port"] is None or room["http_port"] is None
@@ -2333,10 +2669,25 @@ async def _satellite_for(
         timers_own_only=room_id in (own_only or {}),
         board=board,
         supports=[str(x) for x in supports] if supports is not None else None,
+        diagnostics=online and (
+            room_id in (snapshot.get("satellite_diagnostics") or ())
+            or any(d.diagnostics for d in devices)),
+        devices=devices,
+        mic_dsp=bool(mic_dsp_satellites),
+        mic_dsp_satellites=mic_dsp_satellites,
+        support_allowed=bool(meta_row.get("support_allowed")),
+        support_shell=online and room_id in (snapshot.get("satellite_support_shell") or ()),
+        support_key_pinned=bool(meta_row.get("support_key_pinned")),
+        support_key_changed=online and room_id in (
+            snapshot.get("satellite_support_key_changed") or ()),
         upgrade=upgrade,
         settings_ignored=ignored,
         wake_word=wake_word,
         wake_phrase=(wake_phrases or {}).get(wake_word) if wake_word else None,
+        wakes_on=_wakes_on(
+            room_id, wake_word, room["last_connected_at"], wake_facts,
+            hello_words=(snapshot.get("satellite_wake_words") or {}).get(room_id),
+            hello_max=(snapshot.get("satellite_wake_max") or {}).get(room_id)),
         battery=_battery_for(room_id, board, online, batteries),
     )
 

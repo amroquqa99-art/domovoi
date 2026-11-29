@@ -30,8 +30,47 @@ public enum ShellStrings {
 
     // MARK: - §7.1 chrome (ui/shell/AppShell.kt)
 
-    /// The local shell's top bar. **Two leading spaces.**
-    public static let localTopbar = "  domovoi / local media"
+    /// The local shell's top-bar title, by why it is showing
+    /// (``ServerChoice/localTitle``). It was `  domovoi / local media` until
+    /// 2026-11-19, when the owner opened the app away from home, found no
+    /// Home and no word that said why, and got lost. Drawn after the chrome's
+    /// two leading spaces (``localTitleSpacing``).
+    public static let awayTitle = "Away from home"
+    public static let lookingTitle = "Looking for home…"
+    public static let onThisPhoneTitle = "On this phone"
+
+    /// The chrome's spacing in front of the local shell's title, as
+    /// `AppShell.kt` writes it (`"  " + choice.localTitle()`).
+    public static let localTitleSpacing = "  "
+
+    /// The local shell's **navigation title** at the accessibility sizes
+    /// (``ServerChoice/localCrumb``). iPhone only: Android has no large
+    /// title.
+    ///
+    /// ### Why the title is shorter than the bar's
+    ///
+    /// A `UINavigationBar` large title is one line and UIKit truncates it
+    /// rather than wrapping. Train I003 photographed the result at AX5 on
+    /// three screens: `domovoi / h…` on Home
+    /// (`overnight-trains/I003/ALL/att/testShell_TheHeaderScrollsAwayOnHome/`
+    /// `shell-home-ax5…png`) and `domovoi / vi…` on a pushed Videos
+    /// (`…/testShell_TheHeaderScrollsAwayOnAPushedScreen/`
+    /// `shell-videos-ax5-after-a-swipe…png`) — an ellipsis, in the picture,
+    /// and Apple's audit named each one "Text clipped". The measured widths
+    /// say the same: the label is clamped at the width left beside the
+    /// toolbar pill (301.3 points for `domovoi / music`, 346.7 for
+    /// `domovoi / home`, 360.0 for `domovoi / local media`), so the bar's
+    /// "Away from home" (14 characters, against the clipped 15 of
+    /// `domovoi / music`) would not hold either. The banner right below it
+    /// says the whole sentence at every size.
+    public static let awayCrumb = "Away"
+    public static let lookingCrumb = "Looking…"
+    public static let onThisPhoneCrumb = "This phone"
+
+    /// The cover over the workspace while the server is being looked for.
+    /// The title is ``lookingCoverTitle(_:)``.
+    public static let lookingCoverLine =
+        "If you're away from home, what's on this phone opens in a few seconds."
 
     /// The server pill with no server saved, and its accessibility label.
     public static let connectPill = "connect"
@@ -56,7 +95,7 @@ public enum ShellStrings {
     /// (`AppShell.kt:892`).
     ///
     /// **This is a choice, not a transcription**, and the report flags it as
-    /// one for Kamron: `iphone` rather than `ios`, because every other string
+    /// one for the owner: `iphone` rather than `ios`, because every other string
     /// in both apps says "this phone" and "iphone" is the word a person uses.
     /// Nothing else in the app says which platform it is.
     public static let platformCrumb = "/ iphone"
@@ -252,6 +291,14 @@ public enum ShellStrings {
 
     /// `LocalSettingsScreen` — the gear with no server.
     public static let localSettingsSub = "This phone's voice and its problem reports. Server settings appear once a Domovoi is connected."
+    /// What this app's own screen says (2026-11-20). An iPhone has no voice
+    /// of its own to set — no on-device assistant — so the first sentence
+    /// names what is there; the second is Android's, word for word.
+    public static let localSettingsSubPhone = "This phone's problem reports, privacy and licences. Server settings appear once a Domovoi is connected."
+    /// The local shell's gear (`LocalSettingsButton`'s `contentDescription`).
+    public static let localSettingsButton = "settings"
+    /// `AboutThisAppCard`: the version line, with no server.
+    public static let aboutThisApp = "About this app"
     public static let back = "back"
 
     // MARK: - §7.9 the phone bar (ui/screens/settings/PhoneBarPanel.kt)
@@ -293,16 +340,29 @@ public enum ShellStrings {
     // MARK: - §7.9 a hidden route's placeholder (ui/shell/RouteNotes.kt)
 
     /// Why a route a link reached is not shown here: the title and the line
-    /// under it. Chat hidden because the server's AI features are off says
-    /// so; anything else is a plugin that is not installed.
+    /// under it, word for word Android's `RouteNotes.kt`. Chat hidden because
+    /// the server's AI features are off says so. A screen that needs a
+    /// capability — Stations, Images, which use a plugin of ours this server
+    /// does not run — **names neither the screen nor the plugin**: on such a
+    /// server the app does not mention them at all, and the shell goes home
+    /// at once (``NavigationState/capabilitiesChanged(_:)``). Any other route
+    /// says its own name.
     ///
     /// `label` is the route's label; the title lowercases it, as the Kotlin
-    /// does.
-    public static func unavailableNote(label: String, isChat: Bool, aiEnabled: Bool) -> (title: String, detail: String) {
+    /// does. `needsCapability` is ``Route/requiredCapability`` being set.
+    public static func unavailableNote(
+        label: String,
+        isChat: Bool,
+        aiEnabled: Bool,
+        needsCapability: Bool = false
+    ) -> (title: String, detail: String) {
         if isChat && !aiEnabled {
             return ("\(label.lowercased()) is turned off", "this server has its AI features turned off")
         }
-        return ("\(label.lowercased()) isn't available", "the plugin providing this screen isn't installed on this server")
+        if needsCapability {
+            return ("this screen isn't available", "this server doesn't offer it")
+        }
+        return ("\(label.lowercased()) isn't available", "this server doesn't offer it")
     }
 
     // MARK: - §6/§7.9 Settings → Phones & browsers (ui/screens/settings/ConnectionPanel.kt)
@@ -379,9 +439,88 @@ public enum ShellStrings {
     public static func renameFailed(_ message: String) -> String { "rename failed: \(message)" }
     public static let nameCannotBeBlank = "name can't be blank"
 
-    public static func belongsTo(_ name: String) -> String { "this phone belongs to \(name)" }
-    public static let belongsToNobody = "this phone belongs to nobody in particular"
+    // ---- "This phone belongs to" and "Listening as" (2026-11-12) ----------
+    //
+    // The two toasts "this phone belongs to X" / "...nobody in particular"
+    // are retired: the picker now asks the SERVER (`PUT
+    // /api/devices/{id}/person`) and the toast says its answer
+    // (`ThisPhone.kt` `claimHere`, which `ConnectionPanel.kt` calls).
 
+    /// The answer to a claim: whose the phone is now (`ThisPhone.kt`).
+    public static func thisPhoneIsNow(_ name: String) -> String { "this phone is \(name)’s now" }
+    public static let thisPhoneIsNobodysNow = "this phone isn’t anyone’s now"
+
+    /// `ConnectionPanel.kt`'s card.
+    public static let phoneBelongsToCard = "This phone belongs to"
+    public static let phoneBelongsToCardSub =
+        "What plays here counts as this person's listening, and they can clear it from here. "
+        + "Voice messages still show who it heard; the marker is lighter when that's someone else."
+    /// Its nil row.
+    public static let nobodyInParticular = "nobody in particular"
+    /// A shared screen is nobody's: the card says so instead of a picker,
+    /// and so does the People page's "this phone" block.
+    public static let sharedScreenIsNobodys =
+        "This is a shared screen, so it isn’t anyone’s: what plays here counts for the whole household."
+
+    /// "Listening as": its subtitle, its nil row, the phone's own person's
+    /// row, and the two toasts.
+    public static let listeningAsCardSub =
+        "Whose the songs played here are, and where podcast and audiobook places sync. "
+        + "It follows whose this phone is until you pick someone; household is nobody in particular."
+    public static let listenerHousehold = "household"
+    public static func listenerThisPhone(_ name: String) -> String { "\(name) (this phone)" }
     public static func listeningAs(_ name: String) -> String { "listening as \(name)" }
-    public static let listeningAsThisDevice = "listening as this device"
+    public static let listeningAsHousehold = "listening as the household"
+}
+
+/// The plugin band's words: the band above one of this app's own screens that
+/// says which plugin of ours the screen uses (`PluginScreenFrame`,
+/// `android/.../ui/components/PluginFrame.kt`). Stations and Images are the
+/// app's code; a plugin cannot ship app code. The screen **uses** the plugin's
+/// API, and the band says exactly that rather than presenting the screen as
+/// one the plugin brought.
+///
+/// **One band, so one copy of its words** (owner answer 58: "fold the two
+/// plugin bands into one view"). They were written twice the same night, into
+/// ``ImagesStrings`` and ``StationsStrings``, by the two items that each built
+/// a band; the two copies are identical and both are now unread. Deleting them
+/// is a one-line change in two files this unit does not own —
+/// `design-notes/ios/batch-2026-11-03/shell/DECISIONS.md`.
+///
+/// They live beside the shell's strings because the band is the shell's now:
+/// ``PluginBandView`` is in `ios/Domovoi/Shell/`, and a shared view reaching
+/// into one screen's strings enum is how the next copy gets written.
+public enum PluginBandStrings {
+
+    /// The band's main line: "Uses the Radio plugin". It replaced the bare
+    /// name and the bordered `plugin` badge beside it — the words now say
+    /// what the badge said, and say it the right way round.
+    public static func uses(_ name: String) -> String { "Uses the \(name) plugin" }
+
+    /// `PluginFrame.kt:144`, drawn muted after the main line. Never a bare
+    /// `by`: the caller passes a publisher it has already checked is
+    /// non-blank (``PluginBand/publisher``).
+    public static func by(_ publisher: String) -> String { "by \(publisher)" }
+
+    /// `PluginFrame.kt:178`, the word.
+    public static let manage = "manage"
+
+    /// `:181`, the link's screen-reader label. The word `manage` alone names
+    /// neither the plugin nor where the link goes.
+    public static func manageLabel(name: String) -> String {
+        "manage \(name) on the dashboard's Plugins page"
+    }
+
+    /// The collapsed row's screen-reader label, at the accessibility type
+    /// sizes where the band is one row (owner answer 29, and the shape
+    /// answer 62 already approved for the source switch).
+    ///
+    /// **A composition of the band's own words, no new ones**: `by
+    /// <publisher>` is not drawn at those sizes, so it is said instead.
+    /// Nothing of the band is lost to a screen reader by the collapse.
+    public static func collapsedLabel(name: String, publisher: String?) -> String {
+        var said = [uses(name)]
+        if let publisher { said.append(by(publisher)) }
+        return said.joined(separator: ", ")
+    }
 }

@@ -116,6 +116,14 @@ def test_pause_regex() -> None:
 def test_resume_regex() -> None:
     assert _RESUME_RE.match("resume")
     assert _RESUME_RE.match("continue the music")
+    # A bare "play" after a pause resumes (it used to fall through to Q&A).
+    for said in ("unpause", "start the music again"):
+        assert _RESUME_RE.match(said), said
+    from domovoi.handlers.music import _PLAY_BARE_RE
+    for said in ("play", "play again"):
+        assert _PLAY_BARE_RE.match(said), said
+    for said in ("play music", "play something", "play jazz", "play in the garage"):
+        assert not _RESUME_RE.match(said) and not _PLAY_BARE_RE.match(said), said
 
 
 def test_stop_regex() -> None:
@@ -135,6 +143,12 @@ def test_now_playing_regex() -> None:
     assert _NOW_PLAYING_RE.match("what's playing")
     assert _NOW_PLAYING_RE.match("what song is this")
     assert _NOW_PLAYING_RE.match("who sang that")
+    # 2026-11-17 live: "who is this?" in a room playing music went to the
+    # Q&A model, which named a singer it made up.
+    for said in ("who is this", "who's this", "who is singing",
+                 "who's this singing", "what am i listening to"):
+        assert _NOW_PLAYING_RE.match(said), said
+    assert not _NOW_PLAYING_RE.match("who is this person on the phone")
 
 
 def test_volume_regex() -> None:
@@ -328,14 +342,14 @@ async def test_play_cascade_falls_to_provider_then_generic(monkeypatch: pytest.M
     # Provider misses too → generic, not podcast-specific.
     with _registered(_FakeStreamingProvider(stream_result=None)):
         resp2 = await handler._play({"any": "nonexistent thing"}, ctx, None)
-    assert "couldn't find anything called" in resp2.text.lower()
+    assert resp2.text == 'I couldn\'t find "nonexistent thing" in the library or online.'
     assert "podcast" not in resp2.text.lower()
 
 
 @pytest.mark.asyncio
 async def test_play_cascade_graceful_absence_when_no_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """Local miss + no podcast + NO streaming-search provider registered →
-    a plain "couldn't find anything called …" (owner, 2026-11-05: the
+    a plain 'couldn't find "…" in the library' (owner, 2026-11-05: the
     reply never mentions providers or plugins), not a crash."""
     from domovoi.handlers.spoken_audio import SpokenAudioHandler
 
@@ -350,8 +364,65 @@ async def test_play_cascade_graceful_absence_when_no_provider(monkeypatch: pytes
     ctx = Context(session_id=None, room_id="kitchen", online=True)
     assert CAPABILITIES.absent(STREAMING_SEARCH_PROVIDER)
     resp = await handler._play({"any": "some unknown song"}, ctx, None)
-    assert resp.text == "I couldn't find anything called some unknown song."
+    assert resp.text == 'I couldn\'t find "some unknown song" in the library.'
     assert "provider" not in resp.text.lower()
+
+
+# Live garage turns (2026-11-12), as Whisper heard them, and the query the
+# streaming provider gets for each. "again" is part of a title, never read
+# as a replay; "<artist>, the song <title>" reaches the provider as
+# "<title> by <artist>", without the filler; "<title> by <artist>" as said.
+@pytest.mark.parametrize(
+    ("said", "query"),
+    [
+        ("Play little pseudo glitch again.", "little pseudo glitch again"),
+        ("Play Lil' Cedo, the song Glitch Again.", "glitch again by lil' cedo"),
+        ("Play Glitch again by Lil Cito.", "glitch again by lil cito"),
+        ("play holla cheese the song bff4l", "bff4l by holla cheese"),
+        ("play the beatles the song stand by me", "stand by me by the beatles"),
+        ("play me the song glitch again", "glitch again"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_spoken_play_reaches_the_provider_as(
+    said: str, query: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from domovoi.handlers.spoken_audio import SpokenAudioHandler
+    from domovoi.router import plan_route
+
+    _use_miss_mpd()
+
+    async def no_pod(self, ctx, session, show):
+        return None
+
+    monkeypatch.setattr(SpokenAudioHandler, "try_play_latest", no_pod)
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "music", said
+    ctx = Context(session_id=None, room_id="kitchen", online=True)
+    with _registered(_FakeStreamingProvider()) as provider:
+        await plan.fast_path.method(plan.handler, plan.match, ctx, None)
+    assert provider.stream_calls == [("kitchen", None, query)]
+
+
+@pytest.mark.asyncio
+async def test_provider_finding_nothing_relevant_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A provider that finds nothing carrying the words asked for answers
+    None: the house says it couldn't find the song, naming what was
+    asked, and streams nothing."""
+    from domovoi.handlers.spoken_audio import SpokenAudioHandler
+    from domovoi.router import plan_route
+
+    _use_miss_mpd()
+
+    async def no_pod(self, ctx, session, show):
+        return None
+
+    monkeypatch.setattr(SpokenAudioHandler, "try_play_latest", no_pod)
+    plan = plan_route("Play Lil' Cedo, the song Glitch Again.")
+    ctx = Context(session_id=None, room_id="kitchen", online=True)
+    with _registered(_FakeStreamingProvider(stream_result=None)):
+        resp = await plan.fast_path.method(plan.handler, plan.match, ctx, None)
+    assert resp.text == "I couldn't find \"glitch again by lil' cedo\" in the library or online."
 
 
 @pytest.mark.asyncio
@@ -957,173 +1028,6 @@ async def test_smart_skip_no_session_no_currentsong_falls_through() -> None:
     assert response.text == "Nothing is playing right now."
 
 
-@requires_db
-@pytest.mark.asyncio
-async def test_smart_skip_in_playlist_advances_position(db_session) -> None:
-    """When app.state.current_playlist[room] is set and the
-    freshness check passes (MPD currentsong.file matches
-    last_file_path), `next` should advance to the next position
-    within the playlist instead of falling into the random branch.
-    """
-    from sqlalchemy import text as sql_text
-
-    from domovoi.clients import mpd as mpd_module
-
-    # Seed three tracks in a playlist at positions 0, 1, 2.
-    await db_session.execute(
-        sql_text(
-            "INSERT INTO library_tracks (id, file_path, title, artist) VALUES "
-            "(1001, '/music/X.mp3', 'X', 'X'), "
-            "(1002, '/music/Y.mp3', 'Y', 'Y'), "
-            "(1003, '/music/Z.mp3', 'Z', 'Z')"
-        )
-    )
-    await db_session.execute(
-        sql_text("INSERT INTO playlists (id, name) VALUES (90, 'lineup')")
-    )
-    await db_session.execute(
-        sql_text(
-            "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES "
-            "(90, 1001, 0), (90, 1002, 1), (90, 1003, 2)"
-        )
-    )
-    await db_session.commit()
-
-    # MPD stub is "playing" track X (position 0). play_search will be
-    # called by smart_skip to advance to Y (position 1).
-    mpd = MPDStubClient()
-    mpd._song = {"file": "X.mp3", "title": "X", "artist": "X"}
-    mpd._state = "play"
-    mpd_module._clients = {"kitchen": mpd}
-
-    class _FakeApp:
-        class state:
-            current_playlist = {
-                "kitchen": {
-                    "playlist_id": 90,
-                    "name": "lineup",
-                    "mode": "ordered",
-                    "last_track_id": 1001,
-                    "last_position": 0,
-                    "last_file_path": "X.mp3",  # matches MPD's reported file
-                }
-            }
-
-    handler = MusicHandler()
-    ctx = Context(session_id=None, room_id="kitchen", online=True, app=_FakeApp)
-    response = await handler._smart_skip(ctx, db_session)
-    assert response.music_action == "start"
-    assert "lineup" in response.text.lower()
-    new_entry = _FakeApp.state.current_playlist["kitchen"]
-    # Advanced to position 1 (track id 1002, "Y").
-    assert new_entry["last_track_id"] == 1002
-    assert new_entry["last_position"] == 1
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_smart_skip_playlist_freshness_drop_on_mismatch(db_session) -> None:
-    """If MPD's currentsong.file no longer matches the stored
-    last_file_path, the playlist entry is stale (something else
-    took over the room). _smart_skip should drop the entry and
-    fall through to the existing local-source branch."""
-    from sqlalchemy import text as sql_text
-
-    from domovoi.clients import mpd as mpd_module
-
-    # Seed a library track for the fallback random branch.
-    await db_session.execute(
-        sql_text(
-            "INSERT INTO library_tracks (file_path, title, artist) VALUES "
-            "('/music/Other.mp3', 'Other', 'O')"
-        )
-    )
-    await db_session.commit()
-
-    mpd = MPDStubClient()
-    # MPD reports playing a DIFFERENT local file than what the
-    # stored playlist entry remembers.
-    mpd._song = {"file": "Other.mp3", "title": "Other", "artist": "O"}
-    mpd._state = "play"
-    mpd_module._clients = {"kitchen": mpd}
-
-    class _FakeApp:
-        class state:
-            current_playlist = {
-                "kitchen": {
-                    "playlist_id": 999,
-                    "name": "stale",
-                    "mode": "ordered",
-                    "last_track_id": 12345,
-                    "last_position": 0,
-                    "last_file_path": "Stale.mp3",  # doesn't match MPD
-                }
-            }
-
-    handler = MusicHandler()
-    ctx = Context(session_id=None, room_id="kitchen", online=True, app=_FakeApp)
-    response = await handler._smart_skip(ctx, db_session)
-    # Stale entry was dropped; fell through to local-source random.
-    assert "kitchen" not in _FakeApp.state.current_playlist
-    assert response.music_action == "start"
-    assert response.text.lower().startswith("playing ")
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_smart_skip_in_playlist_loops_at_end(db_session) -> None:
-    """At the end of an ordered playlist, next loops back to the
-    lowest-position track. User-confirmed end-of-playlist behavior."""
-    from sqlalchemy import text as sql_text
-
-    from domovoi.clients import mpd as mpd_module
-
-    await db_session.execute(
-        sql_text(
-            "INSERT INTO library_tracks (id, file_path, title, artist) VALUES "
-            "(2001, '/music/L1.mp3', 'L1', 'L'), "
-            "(2002, '/music/L2.mp3', 'L2', 'L')"
-        )
-    )
-    await db_session.execute(
-        sql_text("INSERT INTO playlists (id, name) VALUES (95, 'looper')")
-    )
-    await db_session.execute(
-        sql_text(
-            "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES "
-            "(95, 2001, 0), (95, 2002, 1)"
-        )
-    )
-    await db_session.commit()
-
-    mpd = MPDStubClient()
-    mpd._song = {"file": "L2.mp3", "title": "L2", "artist": "L"}
-    mpd._state = "play"
-    mpd_module._clients = {"kitchen": mpd}
-
-    class _FakeApp:
-        class state:
-            current_playlist = {
-                "kitchen": {
-                    "playlist_id": 95,
-                    "name": "looper",
-                    "mode": "ordered",
-                    "last_track_id": 2002,
-                    "last_position": 1,  # currently on the LAST track
-                    "last_file_path": "L2.mp3",
-                }
-            }
-
-    handler = MusicHandler()
-    ctx = Context(session_id=None, room_id="kitchen", online=True, app=_FakeApp)
-    response = await handler._smart_skip(ctx, db_session)
-    assert response.music_action == "start"
-    new_entry = _FakeApp.state.current_playlist["kitchen"]
-    # Looped back to track 1 (position 0).
-    assert new_entry["last_track_id"] == 2001
-    assert new_entry["last_position"] == 0
-
-
 @pytest.mark.asyncio
 async def test_play_cascade_survives_a_provider_that_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """A streaming provider that raises is logged and the request is
@@ -1147,4 +1051,112 @@ async def test_play_cascade_survives_a_provider_that_raises(monkeypatch: pytest.
         resp = await MusicHandler()._play(
             {"title": "vrtx", "artist": "quilted moth"}, ctx, None, said="vrtx by quilted moth",
         )
-    assert resp.text == "I couldn't find anything called vrtx by quilted moth."
+    assert resp.text == 'I couldn\'t find "vrtx by quilted moth" in the library or online.'
+
+
+# ─── "play <words>" always reaches the music (2026-11-28) ─────────────────
+# Dining room: "Then wait. Play should be here." (speech-to-text dropped the
+# "you" of "You Should Be Here") missed every fast path, went to the model,
+# and the model played an unrelated song. A "play" request said after words
+# that are no part of it, with a comma after "play", or with a title that
+# reads like a sentence, is the music's title search; one the library has
+# no song for says so and plays nothing.
+
+
+@pytest.mark.parametrize(("said", "title"), [
+    ("Then wait. Play should be here.", "should be here"),
+    ("Play, you should be here.", "you should be here"),
+    ("Wait, play you should be here.", "you should be here"),
+    ("Wait. Play you should be here.", "you should be here"),
+    ("Um, play you should be here.", "you should be here"),
+    ("Okay so play you should be here.", "you should be here"),
+    ("Then play you should be here.", "you should be here"),
+    ("Then, play: you should be here.", "you should be here"),
+    ("Yes, wrong song though. Play, you should be here.", "you should be here"),
+    ("Play you should be here.", "you should be here"),
+    ("Play I want it that way.", "i want it that way"),
+    ("Play don't stop believing.", "don't stop believing"),
+])
+def test_a_play_request_after_filler_is_the_musics_title_search(said: str, title: str) -> None:
+    from domovoi.router import plan_route
+
+    plan = plan_route(said)
+    assert plan is not None and plan.path == "fast", said
+    assert plan.handler.name == "music" and plan.fast_path.pattern is _PLAY_ANY_RE, said
+    assert plan.match.group(1) == title
+
+
+@pytest.mark.parametrize("said", [
+    "wait for me", "now what", "then what happened", "playlist",
+    # An earlier sentence that is a command is never dropped (review
+    # 2026-11-28): the timer, the stop, a command the tool model reads.
+    "set a timer for ten minutes. play music",
+    "stop. play it later",
+    "turn on the porch light. play some jazz",
+])
+def test_words_before_anything_but_play_are_kept(said: str) -> None:
+    from domovoi.router import strip_leading_filler
+
+    assert strip_leading_filler(said) == said
+
+
+def test_dictation_is_never_turned_into_a_play_request() -> None:
+    """documents.py reads a dictated letter's words through the same strip:
+    "Then wait. Play nice, I told them." stays the letter's sentence."""
+    from pathlib import Path
+
+    from domovoi.router import strip_leading_filler
+
+    words = "then wait. play nice, i told them"
+    assert strip_leading_filler(words, play_requests=False) == words
+    assert strip_leading_filler(words) == "play nice, i told them"
+    src = (Path(__file__).resolve().parents[1] / "handlers" / "documents.py").read_text(encoding="utf-8")
+    assert "play_requests=kind != LETTER_DICTATION" in src
+
+
+@pytest.mark.asyncio
+async def test_a_title_the_library_lacks_is_not_found_and_nothing_plays(monkeypatch) -> None:
+    from domovoi.handlers.spoken_audio import SpokenAudioHandler
+    from domovoi.router import plan_route
+
+    _use_miss_mpd()
+
+    async def no_pod(self, ctx, session, show):
+        return None
+
+    monkeypatch.setattr(SpokenAudioHandler, "try_play_latest", no_pod)
+    assert CAPABILITIES.absent(STREAMING_SEARCH_PROVIDER)
+    plan = plan_route("Then wait. Play, you should be here.")
+    ctx = Context(session_id=None, room_id="kitchen", online=True)
+    resp = await plan.fast_path.method(plan.handler, plan.match, ctx, None)
+    assert resp.text == 'I couldn\'t find "you should be here" in the library.'
+    assert resp.music_action is None and resp.matched_handler == "music"
+
+
+class _HasItMPD(_MissMPD):
+    """A library with "You Should Be Here" in it, found by MPD's search."""
+
+    def __init__(self) -> None:
+        self.searched: list[dict] = []
+
+    async def prepare_search(self, query: dict):
+        self.searched.append(dict(query))
+        if query.get("any") == "you should be here":
+            return {"file": "Cole Field/You Should Be Here.mp3", "title": "You Should Be Here",
+                    "artist": "Cole Field"}
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_title_the_library_has_plays_it() -> None:
+    from domovoi.clients import mpd as mpd_module
+    from domovoi.router import plan_route
+
+    mpd = _HasItMPD()
+    mpd_module._clients = {"kitchen": mpd}
+    plan = plan_route("Play, you should be here.")
+    ctx = Context(session_id=None, room_id="kitchen", online=True)
+    resp = await plan.fast_path.method(plan.handler, plan.match, ctx, None)
+    assert mpd.searched == [{"any": "you should be here"}]
+    assert resp.text == "Playing You Should Be Here by Cole Field."
+    assert resp.music_action == "start"

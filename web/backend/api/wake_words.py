@@ -46,7 +46,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -58,6 +58,7 @@ from domovoi.admin_auth import (
     require_device_read,
 )
 from domovoi import wake_clip_quality as wq
+from domovoi import wake_default
 from domovoi.canned_sounds import wake_slug
 from domovoi.config import settings
 from domovoi.db.repositories import WakeWordsRepository
@@ -66,8 +67,11 @@ from web.backend.db import session_scope
 from web.backend.domovoi_client import (
     auth_forward_headers,
     bridge_response,
+    core_audio_refusal,
     get_admin,
+    get_admin_bytes,
     post_admin,
+    put_admin,
 )
 
 log = logging.getLogger(__name__)
@@ -101,6 +105,9 @@ class WakeWord(BaseModel):
     # from before V047).
     trained_clips: int | None = None
     trained_clips_from: str | None = None
+    # "Tune Domovoi": the published word this is the household's own copy
+    # of (domovoi_v1), else None. Private to the house.
+    tuned_from: str | None = None
 
 
 class WakeWordCreate(BaseModel):
@@ -319,7 +326,10 @@ def _to_model(row: dict, *, new_clips: int = 0,
         trained = ((int(row["trained_clips"]), "model")
                    if row.get("model_ref") and row.get("trained_clips") is not None
                    else (None, None))
+    from domovoi import wake_tuning
+
     return WakeWord(
+        tuned_from=wake_tuning.base_of(row.get("slug")),
         new_clips=new_clips,
         synthetic_only=bool(row.get("synthetic_only")),
         trained_clips=trained[0],
@@ -358,7 +368,14 @@ async def create_wake_word(payload: WakeWordCreate) -> WakeWord:
     name = payload.name.strip()
     phrase = payload.phrase.strip()
     slug = wake_slug(name)
-    threshold = payload.threshold if payload.threshold is not None else 0.5
+    if wake_default.is_reserved_slug(slug):
+        # A room would load the stock or published model for this slug,
+        # never the word trained under it.
+        raise HTTPException(
+            status_code=409,
+            detail=f"“{name}” is the name of a wake word rooms already have; pick another name",
+        )
+    threshold = payload.threshold if payload.threshold is not None else 0.7
     try:
         async with session_scope() as s:
             repo = WakeWordsRepository(s)
@@ -440,6 +457,49 @@ async def trainer_disable(request: Request):
     return bridge_response(status, payload)
 
 
+# ─── "Tune Domovoi to your household" ──────────────────────────────────────
+# A household copy of the published Domovoi word, trained with the house's
+# own recordings (domovoi/wake_tuning.py). The core moves the rooms, so
+# these proxy /v1/admin/wake/tuning*, at the trainer's own tiers. Declared
+# before the /{wake_word_id} routes.
+
+
+@router.get("/tuning", dependencies=[Depends(require_admin_read)])
+async def tuning_status(request: Request):
+    """Whether Domovoi can be tuned here, the copy's state (off, recording,
+    training, failed, in_use, standard), its word id for recording and
+    training, and the rooms on each word."""
+    status, payload = await get_admin(
+        "/v1/admin/wake/tuning", timeout=15.0, headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.post("/tuning", dependencies=[Depends(require_admin_mutation)])
+async def tuning_start(request: Request):
+    """"Tune Domovoi to your household": make the copy's word, ready for
+    clips. Rooms keep the standard word until it is trained. 409 with the
+    reason when it can't start (training off, word not published)."""
+    status, payload = await post_admin(
+        "/v1/admin/wake/tuning", {}, timeout=60.0, headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.post("/tuning/undo", dependencies=[Depends(require_admin_mutation)])
+async def tuning_undo(request: Request):
+    """"Go back to the standard Domovoi word" in every room."""
+    status, payload = await post_admin(
+        "/v1/admin/wake/tuning/undo", {}, timeout=120.0, headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.post("/tuning/use", dependencies=[Depends(require_admin_mutation)])
+async def tuning_use(request: Request):
+    """Use the tuned copy again after going back."""
+    status, payload = await post_admin(
+        "/v1/admin/wake/tuning/use", {}, timeout=120.0, headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
 @router.post("/{wake_word_id}/train/stop", dependencies=[Depends(require_admin_mutation)])
 async def train_stop(wake_word_id: int, request: Request):
     """Stop this word's training (running or queued): it goes back to
@@ -451,7 +511,7 @@ async def train_stop(wake_word_id: int, request: Request):
     return bridge_response(status, payload)
 
 
-@router.post("/{wake_word_id}/record/start", dependencies=[Depends(require_admin_mutation)])
+@router.post("/{wake_word_id}/record/start", dependencies=[Depends(require_admin_security)])
 async def record_start(wake_word_id: int, body: RoomBody, request: Request):
     """Tell a connected satellite to start recording positive clips for
     this wake word. Proxies the Domovoi server, which owns the live Pi
@@ -849,6 +909,11 @@ async def patch_wake_word(wake_word_id: int, payload: WakeWordPatch) -> WakeWord
                         status_code=404, detail=f"wake word {wake_word_id} not found"
                     )
             if payload.set_default:
+                if (await repo.get(wake_word_id) or {}).get("status") == "ready":
+                    # The word NEW rooms are given (domovoi/wake_default.py);
+                    # rooms that have a word keep it.
+                    await wake_default.set_household_default(
+                        s, (await repo.get(wake_word_id))["slug"])
                 if not await repo.set_default(wake_word_id):
                     # The repo refuses a missing row OR a row that isn't
                     # 'ready' (you can't default an untrained wake word).
@@ -885,6 +950,102 @@ async def score_wake_word(wake_word_id: int, request: Request):
     return bridge_response(status, payload)
 
 
+@router.get(
+    "/{wake_word_id}/export",
+    # Admin READ: the dashboard cookie or the Bearer (a download).
+    dependencies=[Depends(require_admin_read)],
+    response_class=Response,
+    responses={200: {"content": {"application/zip": {}},
+                     "description": "the zip: model, SHA256SUMS, MODEL_CARD.md, LICENSE-NOTICE.md"}},
+)
+async def export_wake_word(wake_word_id: int, request: Request) -> Response:
+    """Download a READY wake word to share: a zip of ``<slug>.onnx`` (plus
+    ``.onnx.json`` when there is one), ``SHA256SUMS``, ``MODEL_CARD.md``
+    and ``LICENSE-NOTICE.md``, built by the core (which owns the trainer's
+    records). No recordings, room or person's name go in. Pass-through 404
+    (no such word) and 409 (not ready / its model file is gone); 502 when
+    the core is unreachable."""
+    status, body, headers = await get_admin_bytes(
+        f"/v1/admin/wake/export/{wake_word_id}", timeout=60.0,
+        headers=auth_forward_headers(request),
+    )
+    if status != 200:
+        raise core_audio_refusal(status, body, "the wake word's download")
+    return Response(
+        content=body, media_type="application/zip",
+        headers={"Content-Disposition": headers.get("content-disposition")
+                 or f'attachment; filename="wake-word-{wake_word_id}.zip"',
+                 "Cache-Control": "no-store"},
+    )
+
+
+# ─── The household's wake word (domovoi/wake_default.py) ──────────────────
+# The word a NEW room is given; rooms that have one keep it. The core owns
+# the download (internet gate, pin) and the rooms, so these proxy it.
+
+class WakeDefaultBody(BaseModel):
+    slug: str = Field(..., min_length=1, max_length=80)
+
+
+class WakeUseBody(BaseModel):
+    room_id: str = Field(..., min_length=1, max_length=120)
+    slug: str = Field(..., min_length=1, max_length=80)
+
+
+@router.get("/default", dependencies=[Depends(require_admin_read)])
+async def wake_default_status(request: Request):
+    """The household word, the words it can be, rooms waiting for it, and
+    a sentence when rooms can't be given it (or can't wake at all)."""
+    status, payload = await get_admin(
+        "/v1/admin/wake/default", timeout=15.0, headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.put("/default", dependencies=[Depends(require_admin_mutation)])
+async def wake_default_set(body: WakeDefaultBody, request: Request):
+    """Set the word new rooms are given (409 with the reason when it can't be)."""
+    status, payload = await put_admin(
+        "/v1/admin/wake/default", {"slug": body.slug}, timeout=120.0,
+        headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.post("/default/download", dependencies=[Depends(require_admin_mutation)])
+async def wake_default_download(request: Request):
+    """Download the household's published wake word now; the answer says
+    whether it worked and why not."""
+    status, payload = await post_admin(
+        "/v1/admin/wake/default/download", {}, timeout=120.0,
+        headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+@router.post("/use", dependencies=[Depends(require_admin_mutation)])
+async def wake_use(body: WakeUseBody, request: Request):
+    """Give a connected room "Hey Jarvis" or a published word (a trained
+    word goes through /{id}/push)."""
+    status, payload = await post_admin(
+        "/v1/admin/wake/use", {"room_id": body.room_id, "slug": body.slug}, timeout=120.0,
+        headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
+class WakeRoomBody(BaseModel):
+    room_id: str = Field(..., min_length=1, max_length=120)
+    slugs: list[str] = Field(..., min_length=1, max_length=5)
+
+
+@router.put("/room", dependencies=[Depends(require_admin_mutation)])
+async def wake_room_words(body: WakeRoomBody, request: Request):
+    """Set a connected room's wake words, main word first (1.4.0): 409 with
+    the reason when its device can't run that many or a word can't be
+    given; the room restarts to load them."""
+    status, payload = await put_admin(
+        "/v1/admin/wake/room", {"room_id": body.room_id, "slugs": body.slugs}, timeout=120.0,
+        headers=auth_forward_headers(request))
+    return bridge_response(status, payload)
+
+
 @router.post("/{wake_word_id}/push", dependencies=[Depends(require_admin_mutation)])
 async def push_wake_word(wake_word_id: int, body: RoomBody, request: Request):
     """Push a trained wake model to a connected satellite. Proxies the
@@ -901,8 +1062,17 @@ async def push_wake_word(wake_word_id: int, body: RoomBody, request: Request):
 
 @router.delete("/{wake_word_id}", status_code=204, dependencies=[Depends(require_admin_mutation)])
 async def delete_wake_word(wake_word_id: int, request: Request) -> None:
+    from domovoi import wake_tuning
+
     async with session_scope() as s:
         repo = WakeWordsRepository(s)
+        current = await repo.get(wake_word_id)
+        if current is not None and await wake_tuning.in_use(s, current["slug"]):
+            # The rooms would be left on a model that's gone.
+            raise HTTPException(
+                status_code=409,
+                detail="rooms use this word: Go back to the standard Domovoi word first",
+            )
         removed = await repo.delete(wake_word_id)
         if removed is None:
             # Either not found, or it's the default (which delete refuses).
@@ -933,7 +1103,8 @@ async def delete_wake_word(wake_word_id: int, request: Request) -> None:
 
         shutil.rmtree(cdir, ignore_errors=True)
     # Its training files in the trainer's cache volume (features, synthetic
-    # clips, any copies of the recordings) go too; the core owns Docker.
+    # clips, any copies of the recordings) go too, and the model card's
+    # record of its training; the core owns both.
     # Best effort: the worker's sweep after its next start catches a miss.
     await post_admin("/v1/admin/wake/forget", {"slug": slug}, timeout=10.0,
                      headers=auth_forward_headers(request))

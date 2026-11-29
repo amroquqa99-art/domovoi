@@ -19,9 +19,10 @@ The load-time refusals are here too, each against the web mount AND the
 core loader (``PluginLoader.load_plugin`` → contract check 6): a marker
 the install preview's source walk cannot see (set by hand, applied by a
 call, one router down), a route FastAPI would mount without the gate at
-all (a plain Starlette ``Route`` or ``Mount``), and a websocket route,
-which the HTTP-only gate cannot serve (plugin websockets are not
-supported yet).
+all (a plain Starlette ``Route`` or ``Mount``), and a websocket route
+the gate's websocket form will not serve: any socket on the web mount,
+and on the core one that is not ``@device_endpoint`` (SDK 1.11; the
+served sockets are ``test_plugin_websocket.py``'s).
 
 DB-free except the last test: the auth primitives are faked at the seam
 ``auth_testkit.install_fake_db`` patches, and no route body touches
@@ -747,11 +748,13 @@ async def test_the_core_refuses_a_route_the_gate_cannot_cover(
 
 # ─── plugin websocket routes: refused at load, with the reason ────────────
 #
-# The gate is HTTP-only — its dependency takes a Request — so FastAPI
-# could not call it for a websocket and the handshake died with a
-# TypeError at connect time: closed, but for no reason a plugin author
-# could read. Until the gate has a websocket form, both processes refuse
-# the plugin at load and name the route.
+# The gate used to be HTTP-only — its dependency took a Request — so
+# FastAPI could not call it for a websocket and the handshake died with a
+# TypeError at connect time. Since SDK 1.11 the core's gate has a
+# websocket form, on the device tier only: an UNMARKED socket (every shape
+# below) or a Starlette WebSocketRoute is still refused at load and at
+# mount, by both processes, naming the route; the web process refuses even
+# a @device_endpoint one (WEB_ONLY_WEBSOCKET_ROUTES).
 
 WEBSOCKET_ROUTES = {
     "websocket-decorator": '''
@@ -799,10 +802,29 @@ WEBSOCKET_ROUTES = {
     ''',
 }
 
+# Served by the core (test_plugin_websocket.py), never by the web process,
+# whose gate is HTTP-only.
+WEB_ONLY_WEBSOCKET_ROUTES = {
+    "device-websocket": '''
+        from fastapi import APIRouter, WebSocket
+        from domovoi.webkit import device_endpoint
 
-@pytest.mark.parametrize("shape", sorted(WEBSOCKET_ROUTES))
+        router = APIRouter()
+
+
+        @router.websocket("/ws")
+        @device_endpoint
+        async def live(websocket: WebSocket):
+            await websocket.accept()
+            await websocket.close()
+    ''',
+}
+
+
+@pytest.mark.parametrize("shape", sorted({**WEBSOCKET_ROUTES, **WEB_ONLY_WEBSOCKET_ROUTES}))
 async def test_the_web_mount_refuses_a_websocket_route(shape: str, tmp_path: Path) -> None:
-    _write_plugin(tmp_path, _plugin_source(WEBSOCKET_ROUTES[shape]))
+    source = {**WEBSOCKET_ROUTES, **WEB_ONLY_WEBSOCKET_ROUTES}[shape]
+    _write_plugin(tmp_path, _plugin_source(source))
     try:
         app = FastAPI()
         host = PluginHost()
@@ -850,24 +872,32 @@ async def test_the_core_refuses_a_websocket_route(shape: str, tmp_path: Path) ->
         _forget_core_plugin(root)
 
 
-async def test_the_gate_now_runs_on_a_websocket_upgrade(monkeypatch) -> None:
+async def test_the_gate_runs_on_a_websocket_upgrade_and_refuses_an_unmarked_one(
+    monkeypatch,
+) -> None:
     """The gate takes an ``HTTPConnection``, so FastAPI calls it on an
-    upgrade too (it used to take a ``Request`` and the handshake died with
-    a ``TypeError``). Mounted by hand, skipping the load-time refusal, an
-    UNMARKED socket is still closed 1008 at the handshake: the gate's
-    websocket form is the device tier only."""
+    upgrade too (it used to take a ``Request``, and the handshake died with
+    a ``TypeError``). Mounted by hand (``include_router``, skipping the
+    load-time refusal), an UNMARKED socket presenting a good household
+    token is still refused before it is accepted: the gate's websocket form
+    is the device tier only."""
     from fastapi import Depends, WebSocket
     from fastapi.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
 
     install_fake_db(monkeypatch, admin=True, sessions={ADMIN}, device_token=TOKEN)
     router = APIRouter()
+    reached: list[bool] = []
 
     @router.websocket("/ws")
     async def live(websocket: WebSocket):  # pragma: no cover — never reached
+        reached.append(True)
         await websocket.accept()
         await websocket.close()
 
+    assert webkit.websocket_routes([router]) == [
+        f"WEBSOCKET /ws ({__name__}.test_the_gate_runs_on_a_websocket_upgrade_and_refuses_an_unmarked_one.<locals>.live)"
+    ]
     app = FastAPI()
     app.include_router(
         router, prefix=f"/v1/plugins/{SLUG}",
@@ -877,10 +907,12 @@ async def test_the_gate_now_runs_on_a_websocket_upgrade(monkeypatch) -> None:
     try:
         with pytest.raises(WebSocketDisconnect) as exc:
             with TestClient(app).websocket_connect(
-                f"/v1/plugins/{SLUG}/ws?token={TOKEN}"
+                f"/v1/plugins/{SLUG}/ws", headers={HEADER: TOKEN}
             ) as ws:
                 ws.receive_text()
         assert exc.value.code == 1008
+        assert reached == []
+        assert plugin_http.open_socket_count(SLUG) == 0
     finally:
         plugin_http._plugin_enabled.pop(SLUG, None)
 
@@ -1001,8 +1033,9 @@ async def test_the_bundled_radio_routers_match_their_source_walk() -> None:
     check_route_tiers(routers, report, package)
     assert report.errors == []
     # The same routers against a walk that lists nothing: every device
-    # route is reported, so the empty answer above is not vacuous.
-    assert len(webkit.unlisted_tier_routes(routers, radio_dir / "missing")) == 6
+    # route is reported, so the empty answer above is not vacuous (8: the
+    # room play, 1.3.1, is device tier on both hops).
+    assert len(webkit.unlisted_tier_routes(routers, radio_dir / "missing")) == 8
 
 
 # ─── the web→core hop carries the household token ─────────────────────────

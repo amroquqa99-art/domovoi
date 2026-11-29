@@ -65,7 +65,7 @@ MAX_BUILDS = 3
 #: Room for the image's copy beyond Debian's own size (our ~1 MB, the
 #: files tar while it is made) and for the rest of the server.
 MARGIN_BYTES = 256 * 1024 * 1024
-_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32}\Z")
 BUILD_JSON = "build.json"
 FILES_PATH = "/v1/usb-stick/"
 OS_LIST = "os-list.json"
@@ -160,8 +160,13 @@ def refusal(pin: dict[str, Any]) -> dict[str, str] | None:
             "you set up yourself: sudo apt install xorriso.")}
     cached = iso_present(pin)
     if not cached and egress.internet_turned_off():
+        from domovoi import kit_rooms
+
+        kit = kit_rooms.note(f"Debian {pin['version']}'s installer for the room stick", ready=False)
+        if kit:
+            return {"reason": "internet_off", "message": kit}
         return {"reason": "internet_off", "message": (
-            f"Internet access is off for this server (Settings → Internet), so it can't download "
+            f"Internet access is off for this server (Settings → Privacy → Internet), so it can't download "
             f"Debian {pin['version']} ({_gb(pin['size'])}), which every stick starts from. "
             "Turn internet access on, at least while the stick is prepared.")}
     free, need = free_bytes(builds_root()), need_bytes(pin, cached)

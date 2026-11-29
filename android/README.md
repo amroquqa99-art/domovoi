@@ -104,8 +104,13 @@ What a build carries (`app/build.gradle.kts`):
 - **One APK per ABI** is what a GitHub release attaches (the two phone
   ABIs, arm64-v8a and armeabi-v7a: *Publishing a release*, below); each
   carries only its own ABI's libraries, and the armeabi-v7a and x86 ones
-  carry no LiteRT-LM. They share one `versionCode`, so a phone can move from one to
-  another with an ordinary update (same signing key).
+  carry no LiteRT-LM. Each has its own `versionCode`, base\*10 + its ABI's
+  digit (1 armeabi-v7a, 2 arm64-v8a, 3 x86, 4 x86_64; the base is
+  `versionCode` in `app/build.gradle.kts`), as F-Droid needs, and arm64-v8a
+  ranks above armeabi-v7a, so a 64-bit phone that can take either is
+  offered the 64-bit one. An App Bundle, and an APK carrying several ABIs,
+  is base\*10. A phone moves between them with an ordinary update (same
+  signing key, a code that doesn't go down).
 - An **App Bundle** (any `bundle*` task) carries all four ABIs unless
   `domovoi.abis` says otherwise, and keeps Play's default split by ABI
   (`bundle { abi { enableSplit = true } }`): Play builds one APK per ABI
@@ -117,8 +122,9 @@ What a build carries (`app/build.gradle.kts`):
 
 ## Release-signed builds
 
-The APK the CI workflow publishes (`.github/workflows/android-apk.yml`,
-run by hand from the Actions tab only, the `domovoi-debug-apk` artifact)
+The APK CI publishes (`.github/workflows/ci.yml`, the `android` job: on
+every push to main that touches the app, and on a run started by hand from
+the Actions tab; the `domovoi-debug-apk` artifact, kept 14 days)
 is **debug-signed** with a key the
 runner makes up for that run, and its SHA-256 is in the run summary. It is
 a test build: each CI run carries a different key, Android won't install
@@ -126,12 +132,10 @@ one over another (uninstalling to upgrade loses the saved servers and the
 household token), and nothing ties it to this project. What the build
 itself trusts: the workflow's actions are pinned by commit SHA and run with
 a read-only token, and `gradle/actions/setup-gradle` validates the wrapper
-jar; the Gradle distribution the wrapper then downloads
-(`gradle-8.14.3-bin.zip` from services.gradle.org, over HTTPS) is not yet
-checked against a digest, because `gradle/wrapper/gradle-wrapper.properties`
-has no `distributionSha256Sum` (Gradle publishes the value beside the zip,
-as `gradle-8.14.3-bin.zip.sha256`). For a phone that keeps the app, use a
-release build signed with a key you keep: the next section.
+jar; the wrapper holds the Gradle distribution it downloads to the
+SHA-256 Gradle publishes for it (`distributionSha256Sum` in
+`gradle/wrapper/gradle-wrapper.properties`). For a phone that keeps the
+app, use a release build signed with a key you keep: the next section.
 
 ## Publishing a release (the app every Domovoi server hands out)
 
@@ -166,15 +170,26 @@ Every later release must be signed with this key, or phones refuse the
 update (the script refuses too). A phone with a debug build installed
 uninstalls it once before the first release build goes on.
 
-**Every release:**
+**Every release that changes the app.** The app has its own
+`versionName` and `versionCode`, and is published only with a Domovoi
+release that changes it, under that release's tag (`v` + `pyproject.toml`'s
+version, which may differ from the app's `versionName`: Domovoi 1.2.1 can
+hand out app 1.2.0). A Domovoi release that doesn't change the app skips
+these steps: it is `scripts/release/finish-release.ps1` alone, and
+`android/release.json` stays as it is, naming the release that holds the
+APKs, so servers keep fetching them from there ([docs/CONTRIBUTING.md,
+"Releasing"](../docs/CONTRIBUTING.md#releasing)).
 
-1. Raise `versionCode` (and `versionName`) in `app/build.gradle.kts`,
-   commit, and push. `versionCode` is `YYMMDDNN`: the build's date and
-   that day's number (`26101501` is the first build of 2026-10-15), one
-   sequence for the GitHub releases and Google Play. The script refuses a
-   `versionCode` of another shape, one that is not above the last
+1. Raise `versionCode` (and `versionName`) in `app/build.gradle.kts`, and
+   the Domovoi version in the release commit (the tag must be new),
+   commit, and push. `versionCode` is the **base**, `YYMMDDNN`: the
+   build's date and that day's number (`26101501` is the first build of
+   2026-10-15), one sequence for the GitHub releases and Google Play; each
+   APK's own code is base\*10 + its ABI's digit (*ABIs and APKs*). The
+   script refuses a base of another shape, one that is not above the last
    release's, and a checkout that is not its branch's tip on GitHub (pull
-   or push first: the release is committed on top of it).
+   or push first: the release is committed on top of it). Start Docker
+   Desktop (Linux containers) first: the build runs in it.
 2. Run the script from a clean checkout of that branch (it says what it
    does as it goes):
 
@@ -186,20 +201,29 @@ uninstalls it once before the first release build goes on.
    bash android/scripts/release.sh          # Linux, macOS, Git Bash
    ```
 
-   It builds `:app:assembleRelease -Pdomovoi.apkPerAbi -Pdomovoi.abis=arm64-v8a,armeabi-v7a`,
-   asks for the keystore file, the alias and the passwords (typed, not
-   shown; never written anywhere: apksigner reads them from the script's
-   environment for that one call), signs
-   `domovoi-<versionName>-arm64-v8a.apk` and `-armeabi-v7a.apk`, and checks
-   them: `apksigner verify` (v2 present, one RSA signer, not a debug key,
-   the same key as the last release), 16 KB page alignment, and the
+   It builds the two APKs **in the pinned Linux image**
+   (`android/build-env/build.ps1` / `build.sh`: a clean checkout of the
+   commit, then `:app:assembleRelease -Pdomovoi.apkPerAbi -Pdomovoi.abis=<abi>`
+   once per ABI, *Reproducible builds* below), asks for
+   the keystore file, the alias and the passwords (typed, not shown; never
+   written anywhere: apksigner reads them from the script's environment
+   for that one call), signs `domovoi-<versionName>-arm64-v8a.apk` and
+   `-armeabi-v7a.apk` with `apksigner sign --alignment-preserved`, and
+   checks them: `apksigner verify` (v2 present, one RSA signer, not a
+   debug key, the same key as the last release), 16 KB page alignment,
+   `apksigcopier compare` (the signature copies onto the unsigned APK
+   unchanged, which is what F-Droid does with its own build), and the
    server's own check (`python -m domovoi.android_app check`). Then it
-   writes `android/release.json`, commits it (`android: release <v> [skip
-   ci]`) and pushes it, and publishes the GitHub release `v<versionName>`
-   (the project-wide tag, e.g. `v1.0.0-rc3`) on
-   `coders-farm-official/domovoi` with `gh`, **tagged at that commit**: the
-   tag holds the manifest naming its own APKs, so a server installed at
-   the tag hands them out. The release carries the two APKs and an
+   writes `android/release.json` (with each APK's own `version_code`),
+   commits it (`android: release <v>`) and pushes it, and
+   publishes the GitHub release `v<Domovoi's version>` (from
+   `pyproject.toml`, e.g. `v1.3.0` or `v1.0.0-rc3`; not the app's
+   `versionName`) on `coders-farm-official/domovoi` with `gh`, **tagged at
+   that commit**: the tag holds the manifest naming its own APKs, so a
+   server installed at the tag hands them out, and so does every later
+   release until the app changes again. The same push puts the lightweight
+   tag **`app-<versionName>` on the commit the APKs were built from** (the
+   one before), which is the commit F-Droid builds. The release carries the two APKs and an
    APK-only `SHA256SUMS`, with the certificate's SHA-256 in the notes.
    Every release is a full one, marked Latest, release candidates
    (`1.0.0-rc3`) included: the suffix says what it is. `-Prerelease` / `--prerelease` makes one a pre-release.
@@ -218,18 +242,43 @@ uninstalls it once before the first release build goes on.
 `-NoPublish` (`--no-publish`) stops after the checks (nothing is
 committed, pushed or published), leaving the signed APKs, `SHA256SUMS` and
 the manifest it would commit in `app/build/outputs/apk/release-signed/`;
-`-SkipBuild` (`--skip-build`) signs what the last build left. Needs a JDK,
-the SDK's build-tools 35.0.0, Python 3.11+, git with push access and `gh
-auth login` with permission to publish releases.
+`-SkipBuild` (`--skip-build`) signs what the last build left. Needs Docker
+Desktop (Linux containers) for the build, a JDK and the SDK's build-tools
+35.0.0 for signing, Python 3.11+, git with push access and `gh auth login`
+with permission to publish releases.
+
+**Without Docker.** When `docker info` fails (Docker Desktop not
+running, or crashed at start), the script **stops** and says to start it.
+Only `-NoContainer` (`--no-container`) builds with `gradlew.bat`
+(`./gradlew`) on this machine instead, as releases up to 1.2.0 were built,
+and it warns, before the build and again at the end, that these APKs are
+**not the reproducible ones**: F-Droid's build of the commit, and CI's,
+won't match them. Such a release still installs and updates as before;
+F-Droid just can't publish it.
+
+**The apksigcopier check is required.** It runs in the image when Docker
+is up, else with an `apksigcopier` on `PATH` (`python -m pip install
+apksigcopier==1.1.1`; the script hands it the SDK's `apksigner.bat`, or
+`java -jar apksigner.jar`, as its verify command, so neither path may
+contain a space), and the script stops when it can't run at all.
+`-NoCopyCheck` (`--no-copy-check`) skips it, for a release F-Droid isn't
+meant to publish.
+
+**Which build it signs.** Every build the scripts make writes the commit it
+built to `app/build/outputs/apk/release/COMMIT`, and `-SkipBuild` refuses
+APKs whose `COMMIT` isn't HEAD.
 
 **Google Play:** `android/scripts/play-bundle.ps1` (or `.sh`) builds the
 App Bundle and signs it with the same key (jarsigner; its prompts and
 checks are the release scripts'), and `android/play/PUBLISH-CHECKLIST.md`
 walks through the Play Console, Play App Signing with this key (PEPK)
-included. It reads the same `versionCode` (`YYMMDDNN`, the same shape
-check) and refuses one below the last GitHub release's in
-`android/release.json`: the bundle of a build already released on GitHub
-keeps that release's `versionCode`.
+included. It reads the same base `versionCode` (`YYMMDDNN`, the same shape
+check); the bundle's own code is base\*10, and the script refuses one below
+the last GitHub release's in `android/release.json`: the bundle of a build
+already released on GitHub keeps that release's code (base\*10, one below
+its arm64 APK, which is harmless: same code, same key). **The first release
+with per-ABI codes (nine digits) is one-way on Play**: Play accepts only
+increasing codes, so no bundle with an 8-digit code can follow it.
 
 Keep the key and its password safe and backed up: every later release has
 to be signed with the same key, or phones refuse the upgrade.
@@ -240,6 +289,85 @@ ones included, from some date in 2027. Register the publisher and
 `com.domovoi.app` with this key's certificate SHA-256 (the `cert_sha256` in
 `release.json`) well before then.
 
+## Reproducible builds
+
+The release APKs are **reproducible**: anyone who builds the commit a
+release names the same way, one ABI per Gradle run
+(`:app:assembleRelease -Pdomovoi.apkPerAbi -Pdomovoi.abis=<abi>`, which is
+what `build.sh`, CI and F-Droid run), gets the same bytes as the GitHub APK,
+apart from the signature. A run for both ABIs at once does not: its
+arm64-v8a APK's manifest records other source line numbers. That is what lets F-Droid publish the owner-signed APK itself
+(its build of the commit must match, then it copies the signature over
+with apksigcopier and serves our file), and what lets anyone check an APK
+is that commit's code.
+
+**The build environment** is `android/build-env/Dockerfile`: Ubuntu 24.04
+by digest, apt packages at exact versions from one snapshot, Temurin
+21.0.13+9 and the SDK's platform 36 r02 and build-tools 35.0.0 by SHA-256.
+`BUILD-ENV.txt` beside it is what the image records it installed; CI fails
+when the two differ, so a pin moves in both, in one commit. JDK 21 runs
+the build (LiteRT-LM's classes are Java 21 class files), and the app still
+compiles to Java 17 bytecode. Gradle comes from the wrapper (held to its
+published SHA-256) and every Maven artifact is held to
+`gradle/verification-metadata.xml`.
+
+```bash
+bash android/build-env/build.sh                    # HEAD's unsigned release APKs, into app/build/outputs/apk/release/
+bash android/build-env/build.sh --commit <sha> --out /tmp/x
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File android\build-env\build.ps1
+```
+
+They need Docker with a Linux engine (Docker Desktop). The build is a
+clean, shallow checkout of exactly that commit, fetched from this
+checkout's `.git` (read-only) inside the container, so only committed files
+are built and no line ending, path, locale or SDK of the machine reaches
+the APK. Gradle's downloads stay in the Docker volume
+`domovoi-android-gradle` between runs (`DOMOVOI_BUILD_GRADLE_VOLUME=none`
+for an empty Gradle home each time). The warm volume doesn't change the
+APK: builds with it on the owner's PC gave the same bytes as CI's builds,
+which start from an empty Gradle home, and every artifact is held to its
+SHA-256 either way. On a machine with 32 or more logical processors the
+container gets `--cpuset-cpus 16-31` (`DOMOVOI_BUILD_CPUS` overrides): that
+caps the build at 16 of the CPUs Docker's Linux VM has, so half the
+machine stays free; it does not pick the host's E-cores, since the VM
+numbers its CPUs itself.
+
+**What the build does about it** (`app/build.gradle.kts`): no
+dependency-information block in the APK (`dependenciesInfo`), native
+libraries never re-stripped (`keepDebugSymbols`), PNGs not crunched, the
+draft templates listed in order, the licence list failing loudly when a
+POM can't be found, and the files from outside `android/` that go into the
+APK kept LF by `.gitattributes`. AGP's
+`META-INF/version-control-info.textproto` holds no commit (AGP looks for
+`.git` in Gradle's root, `android/`, and the repository's is one level up),
+so it is the same in every build; the release scripts tag the commit the
+APKs are built from `app-<versionName>`, and that is what F-Droid builds.
+
+**CI checks it** on every change to the app (`.github/workflows/ci.yml`,
+`android-repro-build` and `android-repro-compare`): two builds in the
+image, one with its defaults and one with another time zone, locale,
+umask, core count, JDK and checkout path, must give byte-identical
+unsigned APKs; when they don't, the job fails with the differing zip
+entries and a diffoscope report as an artifact. Each ABI is built alone, in
+its own Gradle run, as F-Droid builds them (one build per versionCode), by
+CI and by the release alike: one run for both ABIs gives an arm64-v8a APK
+whose manifest records other source line numbers. `.github/workflows/android-release-verify.yml`
+(weekly, and by hand) checks the release `android/release.json` names: its
+published APKs against an unsigned build of its commit, with `apksigcopier
+compare`, as F-Droid does. It checks nothing until the first release built
+this way (per-ABI `version_code`s in the manifest).
+
+**Checking a release by hand:** build its commit (`release.json`'s
+`commit`, tagged `app-<versionName>`) with `build.sh --commit`, then
+`apksigcopier compare domovoi-<v>-arm64-v8a.apk --unsigned app-arm64-v8a-release-unsigned.apk`
+(apksigcopier is in the image: `docker run --rm -v "$PWD:/w" <image> apksigcopier …`).
+
+apksigcopier and diffoscope are GPL-3.0 tools that run in CI or the build
+image only; nothing of them is in the app.
+
 ### "A newer app is available from your server"
 
 The app tells its person when the server it is connected to hands out a
@@ -249,8 +377,12 @@ newer release than the one installed (`update/AppUpdate.kt`). It asks
 `join_url`), at most every half hour; a room-mode phone asks the core it
 proved, after connecting and then every six hours.
 
-- **Newer** means the release's `version_code` is above the installed
-  `versionCode`.
+- **Newer** means the offered APK's own `version_code` (per-ABI codes;
+  else the release's) is above the installed `versionCode`. Two codes of one
+  release (base\*10 + 1 and + 2) are never an update: a 32-bit install on a
+  64-bit phone isn't told its own release is new. A phone on an app from
+  before per-ABI codes compares the release's `version_code`, base\*10, which
+  is above every 8-digit code, so it still hears about the update.
 - **Never for a Google Play install** (installer `com.android.vending`,
   from `getInstallSourceInfo`): Play updates it. **Never for a debug
   build** (`FLAG_DEBUGGABLE`): Settings → About & updates says "Debug build" and the
@@ -259,8 +391,8 @@ proved, after connecting and then every six hours.
 - **Which APK:** the first of the phone's own ABIs (`Build.SUPPORTED_ABIS`,
   most preferred first) that the release carries, never a lesser one, so a
   64-bit phone isn't moved to the 32-bit app.
-- **What the person sees:** on Home, one quiet card ("Domovoi 1.0.1 is
-  available from your server"), **get the update** and **dismiss**. Get
+- **What the person sees:** on Home, one quiet card ("Domovoi <version> is
+  available from your server."), **get the update** and **dismiss**. Get
   the update opens the server's join page in the browser as
   `/join?abi=<abi>&update=1` (`domovoi/join_page/join.js` puts that APK
   first and words the page as an update); the phone's installer does the
@@ -480,8 +612,7 @@ one credential the app has. The rules, all unit-tested under
 
 ## On-device assistant
 
-Phone chats: **Domovoi on this phone**. **A preview** in Domovoi 1.0: the
-setup card says so beside the download (`PreviewLabel`, `ui/components/Kit.kt`).
+Phone chats: **Domovoi on this phone**.
 
 Domovoi can answer **on the phone itself**, with no server and, once its
 model is downloaded, no internet (a lookup is the one exception, and it
@@ -660,6 +791,13 @@ they never share a conversation or data.
   them). Phone chats work with no server at all and in airplane mode.
 - **The model download** is shown inside Chat the first time a phone chat
   is started without the model; home-server chat works without it.
+- **A video** (`ui/screens/chat/ChatVideo.kt`): a home-server chat's
+  paperclip offers "a video (up to 3 minutes)" only when the server says
+  it can watch one (`GET /api/chat/models` → `video.available`: AI on and
+  ffmpeg there); a phone chat never does. The length and size are checked
+  on the phone first, in the server's words; the file streams up as the
+  request body with a bar and a remove that stops it, and the message
+  carries the job's chip (the server's line, stop, then "what was kept").
 - **The home server's AI off** (its capability manifest says
   `features.ai: false`): Chat offers no home-server chats, and keeps the
   phone's. A 32-bit install has no phone place; with neither, Chat is on
@@ -917,7 +1055,7 @@ sends it only to a server that just proved the identity the phone pinned
 for it (`IdentityAdmission`: a verified pin, paired or not; a legacy
 server without a key is refused), signs in for that one delete
 (`/api/files/delete`) and signs out (residual: a kill in between leaves the
-session to its 30-day expiry; docs/SECURITY_PRIVACY.md).
+session open until it signs out after an hour idle; docs/SECURITY_PRIVACY.md).
 
 ## Layout
 
@@ -1111,10 +1249,56 @@ leaves the home network). What the phone does, exactly:
   while it ran), posted the fire it had missed and armed the new timer;
   in forced Doze the exact tick did the same (see above).
 
+## Friend houses
+
+"Message and share lists with friends’ houses, house to house, with no company server in between": the
+server's Friend Houses (off by default; an admin turns it on in the
+dashboard). The phone gets what a household phone may do with friends
+the house already has: read the house inbox (one for the whole house),
+send a message, mark a conversation read, and see the friends and the
+shared lists (`ui/screens/friendhouses/`, `friendhouses/`).
+
+- **Where:** Tools, beside Lists (household data, like Lists and
+  Calendar; its shared lists open in Lists), with the inbox's unread
+  count as its badge.
+- **Shown only when the server says it is on:** `GET /api/friend-houses`
+  answers 2xx with `status` on, starting, stopped or error (stopped and
+  error show the server's sentence; the inbox still reads and a send
+  queues). Off, unavailable, 401, 403 (a server before the device-tier
+  change), 404 (a server before Friend Houses) and 501 hide it on every
+  launcher; a 401 or 403 on this read never raises the pairing screen.
+  Read at start, on a server or token change, on reconnect, on coming
+  back to the app, every minute while it is on screen and at every
+  background tick (`FhGate`, `FriendHouses`).
+- **Admin-only things are words, never controls** ("Only an admin can …,
+  on the dashboard"): friending, codes, alert levels, removing, blocking
+  and the blocked list, sharing, export and delete. A 403 from any call shows that sentence; a 400 or
+  404 shows the server's `detail` as written.
+- **Notifications** follow each friend's alert level, set on the
+  dashboard: `inbox` is the badge only, `sender` posts "A message from
+  <name>", `read` the name and the text (cut to about 200 characters,
+  control characters taken out). They come from the background sync's
+  tick above (`FriendHouseAlerts`, Wi-Fi or Ethernet only, on its own
+  "Friend houses" channel); the first look at a server is a baseline,
+  not a notification. No push, nothing hosted.
+- **This week:** the status's `changes` (new friend houses, our lists
+  shared with one), newest first, at most five, in the dashboard's words
+  ("The Smiths became a friend house · 2d ago"), with "Not you? Only an
+  admin can …". Unknown kinds are skipped; an older server sends none.
+- **Presence:** under each friend, "Online" (their house heard from in
+  the last 15 minutes), else "Last seen <2m ago…>", else "Not reached
+  yet": the house running, never who is home. A server without it shows
+  nothing.
+- **Hostile text:** every name, body, title and `last_error` comes from
+  another house. Shown as a plain-String `Text` only (`FhPlain`): no
+  links, markup, previews or fetches; line breaks kept. Never logged, and
+  never in a URL: a path carries only the 64-hex house key (checked
+  first) and numbers. The phone keeps only house keys and numbers
+  (`friend_houses` preferences: the last unread count and message id
+  seen per conversation).
+
 ## Room mode
 
-**A preview** in Domovoi 1.0, labelled on Settings → Rooms' "Use this
-device as a room" card and at the top of the explainer.
 
 A spare phone or tablet as a room satellite (the person's guide:
 [docs/SPARE_DEVICE_SATELLITES.md](../docs/SPARE_DEVICE_SATELLITES.md#phones-and-tablets-room-mode)).
@@ -1125,17 +1309,20 @@ Python. Package `roommode/` (not `satellite/`, which would sit beside
 
 | File | What |
 |---|---|
-| `RoomSetupActivity.kt` | The way in: the "Domovoi Room" launcher alias, Settings → Rooms → "Use this device as a room", a `domovoi-room:` link. The explainer (scrolled to its end), the mic and notification permissions, the room code (scanned with `RoomScanner.kt`, CameraX + ZXing, or pasted) |
-| `RoomEnrolment.kt` | The room code: `domovoi-room:1?core=…&fp=…&room=…`, percent-encoded UTF-8; the room name to a room id (`^[a-z][a-z0-9_]{0,31}$`) |
-| `RoomStore.kt` | What a room phone keeps; the room key sealed under its own Keystore key; `active` (the normal app is locked) and `running` (resume after a reboot) |
+| `RoomSetupActivity.kt` | The way in: the "Domovoi Room" launcher alias, Settings → Rooms → "Use this phone in a room", a `domovoi-room:` link. The explainer (scrolled to its end), the mic and notification permissions, the room code (scanned with `RoomScanner.kt`, CameraX + ZXing, or pasted); a code with `in=` says "This phone will join the Kitchen" |
+| `RoomEnrolment.kt` | The room code: `domovoi-room:1?core=…&fp=…&room=…[&in=…]`, percent-encoded UTF-8; the room name to the phone's id (`^[a-z][a-z0-9_]{0,31}$`); `in=` (1.5.0) the existing room it joins, a room id by `domovoi/room_ids.py`'s rule or ignored |
+| `RoomStore.kt` | What a room phone keeps; the room key sealed under its own Keystore key; `active` (the normal app is locked) and `running` (resume after a reboot); the room asked for by `in=` until the first `ready`, and the room's name as the server last said it |
 | `RoomIdentity.kt` | `verify_server`'s port (the address-bound `/v1/health` proof, before every connect) and signed file lists (`signature_v2`, freshness) |
 | `RoomProtocol.kt`, `CaptureMachine.kt`, `HealthSample.kt`, `RoomSessionRules.kt` | Frames, the capture loop frame by frame (pause hints, `end_capture`, follow-ups), the health sample, what the refusals mean. Pure |
-| `WakeDetector.kt`, `OrtModels.kt` | openWakeWord's streaming pipeline (melspectrogram → embedding → wake model) and Silero VAD, on ONNX Runtime: the runtime the phone voice already ships for all four ABIs |
+| `WakeDetector.kt`, `OrtModels.kt` | openWakeWord's streaming pipeline (melspectrogram → embedding → wake models) and Silero VAD, on ONNX Runtime: the runtime the phone voice already ships for all four ABIs |
+| `WakeWords.kt`, `WakeGate.kt` | Up to five wake words per room, main word first (since 1.4.0; three on a 32-bit phone or one with about 2 GB of memory or less, sent as `wake_words_max`), and when a score counts as a wake (patience and cooldown, the Pi's `satellite/wake_gate.py`) |
 | `RoomModels.kt`, `RoomSounds.kt` | The models (`/v1/wake-base`, pinned like the core's `OWW_MODEL_FILES`; `/v1/wake-models`) and the clips (`/v1/sounds`), each from a signed list |
 | `RoomEngine.kt` | The room: the connect loop, the listening thread (wake, acknowledgement, capture, reply, follow-ups, drop-in relay), the core's frames, health |
 | `RoomMic.kt`, `RoomAudio.kt`, `RoomNetwork.kt`, `RoomDevice.kt` | The mic through `assistant/MicCapture.kt`'s `AndroidMic` (and "mic blocked": two seconds of exact zeros), the speaker / clips / music / volume, the Wi-Fi-bound client with no token interceptor, battery and Wi-Fi facts |
 | `RoomService.kt` | The foreground service (microphone + mediaPlayback, Wi-Fi lock, partial wake lock), its notification, the after-reboot "tap to resume" |
-| `RoomModeActivity.kt`, `RoomStatusText.kt` | The room display: own task, dark, drifting; ring, mic chip, Mute, Exit behind `KeyguardManager` |
+| `RoomModeActivity.kt`, `RoomDisplay.kt`, `RoomDisplayModel.kt`, `RoomStatusText.kt` | The room display: own task, dark, drifting; a clock, the voice state, mic chip, Mute, Exit behind `KeyguardManager`; and, from a 1.4.0 server, the room's music with its controls, its timers and alarms, and a Stop while one is going off |
+| `RoomDisplayFeed.kt` | The `room_display` frames that feed the display, and `room_control` for its buttons, over the room's own socket (docs/uml/satellite-protocol.md, "The room display"); an older server sends none and the display hides those parts |
+| `DropinAfterReply.kt`, `BatteryReporter.kt` | A drop-in opens once the reply announcing it has played; the battery is reported between health frames when it moves or the charger changes |
 
 Rules it keeps:
 
@@ -1154,10 +1341,21 @@ Rules it keeps:
 - **One mic owner** (`audio/MicArbiter.kt`): room mode, the phone drop-in
   call, the chat mic and the assistant; room mode excludes the others for
   as long as it is on.
+- **Rooms and satellites (1.5.0).** The phone's id (the socket path,
+  `satellite_id` in the hello) never changes; the server decides its room.
+  The hello adds `requested_room` (the code's `in=`) until the phone is
+  approved; `ready.room` and the `room` frame say the room it is in, and a
+  `room` frame after a move keeps the socket (no reconnect). `room.claim`
+  is kept, not acted on: the phone does not declare `wake_claim` yet.
+  `error{reason:"satellite_id_mismatch"}` is a refusal the screen explains.
+- **Household words.** The phone says "This phone is in the Kitchen"
+  (`RoomStatusText.whereLine`) and never shows a room or device id or the
+  word "satellite" (`RoomRulesTest` reads the sources for it).
 - **`supports` says exactly what it handles** (`RoomProtocol.supports`):
   `speech_pause`, `capture_control`, `announce_after_session_end`,
-  `wake_models`, `sounds`, and `full_duplex` only where
-  `AcousticEchoCanceler.isAvailable()`. Never `chat_mode`.
+  `wake_models`, `sounds`, `room_display`, and `full_duplex` and
+  `dropin_ready` only where `AcousticEchoCanceler.isAvailable()`. Never
+  `chat_mode`.
 
 Tests: `app/src/test/java/com/domovoi/app/roommode/`,
 `audio/MicOwnershipTest.kt` and `net/HouseholdLockTest.kt` (JVM).
@@ -1190,11 +1388,15 @@ holding `DUMP` (adb's shell) reaches it; a release APK does not contain it.
 
 ## Capability gating (plugins)
 
-The app fetches `GET /api/capabilities` from the web backend at connect
-(and again whenever the state WebSocket reconnects). Screens backed by a
-plugin are compiled in but *hidden* unless the manifest lists their
-capability — e.g. the Stations screen renders only when an installed
-plugin declares `"stations"` (the bundled radio plugin). Sidebar badges
+A plugin can't add anything to the app: the app runs no plugin code and
+renders no plugin pages. The app fetches `GET /api/capabilities` from the
+web backend at connect (and again whenever the state WebSocket
+reconnects). Its own screens for Coders Farm's plugins (Stations for the
+radio plugin, Images for the image plugin) are compiled in but *hidden*
+unless the manifest lists that exact plugin (slug and publisher Coders
+Farm) declaring the capability — e.g. the Stations screen renders only
+while the radio plugin declares `"stations"` (`AppScreenPlugins`,
+[CONVENTIONS.md](CONVENTIONS.md) rule 13). Sidebar badges
 for gated routes are skipped when the capability is absent, and history
 pill tones come from the manifest's `handler_display` entries (unknown
 names render neutral). If the endpoint is missing or unreachable, all

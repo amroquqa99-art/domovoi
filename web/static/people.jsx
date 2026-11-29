@@ -166,6 +166,105 @@ const PersonVoiceSamples = ({ samples, onDelete }) => (
   </div>
 );
 
+/* ---- Rooms that know this voice (GET …/voice-rooms) ------- */
+/*
+ * Every room compares a voice with all of the person's samples, so any
+ * room can name them; a room that has learned the voice itself (a sample
+ * recorded there) names it more reliably, because each room's mic,
+ * distance and echo colour a voice. The chips say which rooms have
+ * learned it, never which rooms "know" the person (owner device check,
+ * 1.3.0: "not yet" read as "this room can't recognize me" right after it
+ * had). "my name is …" said in a room, then "yes", adds a sample there. Hidden while voice ID can't run, or while the person has
+ * to introduce themselves again (PersonVoiceRelearn says so instead).
+ */
+const PersonVoiceRooms = ({ person, rooms, voiceId }) => {
+  if (!rooms || rooms.length === 0) return null;
+  if (person.voice_relearn || (voiceId && !voiceId.ready)) return null;
+  const missing = rooms.filter(r => !r.current);
+  return (
+    <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+        <div className="label">rooms that have learned this voice</div>
+        <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>
+          {rooms.length - missing.length}/{rooms.length}
+        </span>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+        {rooms.map(r => (
+          <Pill key={r.room_id} tone={r.current ? 'ok' : 'idle'}>
+            {r.room_id} · {r.current ? 'learned' : 'not yet learned'}
+          </Pill>
+        ))}
+      </div>
+      {missing.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 8, lineHeight: 1.5 }}>
+          Every room can recognize {person.name || 'this person'} from any sample. A room recognizes a
+          voice more reliably once it has learned it there: in a room marked “not yet learned”,
+          {' '}{person.name || 'they'} can say “my name is {person.name || '…'}” and answer yes.
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ---- Voice ID's state (GET /api/people/voice-id) ---------- */
+/*
+ * 1.3.0 changed the speaker model, and voices learned by the old one can't
+ * be used (V061), so nobody is recognized until they say "my name is …"
+ * again. The household notice says so once, plainly; a person who still
+ * has to is marked in the list and on their profile. When voice ID can't
+ * run at all (its model isn't on the server), that is all the page says:
+ * asking anyone to introduce themselves then would be a control that
+ * can't do what it says.
+ */
+const VoiceIdNotice = ({ status }) => {
+  if (!status) return null;
+  if (!status.ready) {
+    return (
+      <div className="voice-id-notice" role="status"
+           style={{ padding: '10px 14px', marginBottom: 12, borderRadius: 'var(--r-md)',
+                    background: 'var(--warn-soft, var(--sunken))', fontSize: 13, lineHeight: 1.5 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+          <Icon name="mic-off" size={14}/> Voice recognition is off
+        </div>
+        <div style={{ color: 'var(--fg-muted)', marginTop: 2 }}>{status.problem}</div>
+      </div>
+    );
+  }
+  if (!status.relearn) return null;
+  return (
+    <div className="voice-id-notice" role="status"
+         style={{ padding: '10px 14px', marginBottom: 12, borderRadius: 'var(--r-md)',
+                  background: 'var(--sunken)', fontSize: 13, lineHeight: 1.5 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+        <Icon name="mic" size={14}/> Domovoi needs to learn voices again
+      </div>
+      <div style={{ color: 'var(--fg-muted)', marginTop: 2 }}>
+        Voice recognition was upgraded, and voices it knew before can't be used.
+        Until each person says “my name is …” in a room and answers yes, Domovoi
+        won’t know who is speaking. {status.relearn === 1 ? '1 person still has' : `${status.relearn} people still have`} to.
+      </div>
+    </div>
+  );
+};
+
+const PersonVoiceRelearn = ({ person, voiceId }) => {
+  if (!person.voice_relearn || (voiceId && !voiceId.ready)) return null;
+  const name = person.name || '…';
+  return (
+    <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-soft)',
+                  background: 'var(--warn-soft, var(--sunken))', fontSize: 13, lineHeight: 1.5 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+        <Icon name="mic" size={14}/> Not recognized by voice yet
+      </div>
+      <div style={{ color: 'var(--fg-muted)', marginTop: 4 }}>
+        Voice recognition was upgraded, so Domovoi has to learn {person.name ? `${person.name}’s` : 'their'} voice again.
+        To be recognized again, {person.name || 'they'} can say “my name is {name}” in a room and answer yes.
+      </div>
+    </div>
+  );
+};
+
 /* ---- Same name as somebody else ---------------------------- */
 /*
  * One name, one person (handlers/voice_profile.py): voice enrolment makes
@@ -552,7 +651,22 @@ const ListeningHistoryPanel = () => {
 
 window.ListeningHistoryPanel = ListeningHistoryPanel;
 
-const ProfileTab = ({ person, sessionCount, turnCount, samples, voiceMatches, onDeleteSample, onForget, onRenamed, fire, listens, onDeviceChanged }) => {
+/*
+ * Where a person was last heard, for the profile header: the room of their
+ * newest identified turn (GET /api/people/{id}/conversations is newest
+ * first, so it is the first row the page already holds; no extra query).
+ * A phone's chat mic logs as room "phone-<device>" ("the phone"); a turn
+ * with no room came from chat. "—" until they have said anything.
+ */
+const heardIn = (turn) => {
+  if (!turn) return '—';
+  const room = (turn.room_id || '').trim();
+  if (!room) return 'chat';
+  if (room.startsWith('phone-')) return 'the phone';
+  return room.replace(/[-_]+/g, ' ');
+};
+
+const ProfileTab = ({ person, lastTurn, samples, voiceRooms, voiceMatches, voiceId, onDeleteSample, onForget, onRenamed, fire, listens, onDeviceChanged }) => {
   // Rename: PATCH /api/people/{id}, admin tier. A name somebody else has
   // is refused (409) with the server's reason, and the box stays open.
   const [editing, setEditing] = React.useState(false);
@@ -609,30 +723,21 @@ const ProfileTab = ({ person, sessionCount, turnCount, samples, voiceMatches, on
 
       {person.namesakes > 0 && <PersonNamesakes person={person}/>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', borderBottom: '1px solid var(--border-soft)' }}>
+      <PersonVoiceRelearn person={person} voiceId={voiceId}/>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', borderBottom: '1px solid var(--border-soft)' }}>
         <div style={{ padding: '14px 16px', borderRight: '1px solid var(--border-soft)' }}>
+          <div className="label">last heard in</div>
+          <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>{heardIn(lastTurn)}</div>
+        </div>
+        <div style={{ padding: '14px 16px' }}>
           <div className="label">last heard</div>
           <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>{relTime(person.last_seen_at)}</div>
           <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>presence: {person.presence_tier || '—'}</div>
         </div>
-        <div style={{ padding: '14px 16px', borderRight: '1px solid var(--border-soft)' }}>
-          <div className="label">voice profiles</div>
-          <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>{person.voice_profile_count}</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>
-            {samples.filter(s => s.source === 'phone').length} from the phone
-          </div>
-        </div>
-        <div style={{ padding: '14px 16px', borderRight: '1px solid var(--border-soft)' }}>
-          <div className="label">sessions</div>
-          <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>{sessionCount}</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>recent</div>
-        </div>
-        <div style={{ padding: '14px 16px' }}>
-          <div className="label">turns</div>
-          <div style={{ fontSize: 18, fontWeight: 600, marginTop: 2 }}>{turnCount}</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 2 }}>conversation_log rows</div>
-        </div>
       </div>
+
+      <PersonVoiceRooms person={person} rooms={voiceRooms} voiceId={voiceId}/>
 
       <PersonVoiceSamples samples={samples} onDelete={onDeleteSample}/>
 
@@ -641,6 +746,8 @@ const ProfileTab = ({ person, sessionCount, turnCount, samples, voiceMatches, on
       <PersonThisBrowser person={person} fire={fire} onChanged={onDeviceChanged}/>
 
       <PersonListening person={person} listens={listens} fire={fire} onChanged={onDeviceChanged}/>
+
+      {typeof window.PersonMusicMix === 'function' && <window.PersonMusicMix person={person} fire={fire}/>}
 
       <div style={{ padding: 16, borderBottom: '1px solid var(--border-soft)' }}>
         <div className="label" style={{ marginBottom: 6 }}>notes</div>
@@ -711,7 +818,7 @@ const MemoryTab = ({ person, memories, favorites, preferences, loading, refused,
     } catch (e) { reportMutationFailure(fire, status === 'active' ? 'approve' : 'reject', e); }
   };
   const deleteMemory = async (mem) => {
-    if (!window.confirm(`Forget "${mem.body}"?`)) return;
+    if (!await askConfirm(`Forget "${mem.body}"?`)) return;
     try {
       await apiDelete(`/api/people/${person.id}/memories/${mem.id}`);
       fire('deleted');
@@ -733,7 +840,7 @@ const MemoryTab = ({ person, memories, favorites, preferences, loading, refused,
     } catch (e) { reportMutationFailure(fire, 'save', e); }
   };
   const deleteFavorite = async (fav) => {
-    if (!window.confirm(`Forget favorite ${fav.kind} = ${fav.value}?`)) return;
+    if (!await askConfirm(`Forget favorite ${fav.kind} = ${fav.value}?`)) return;
     try {
       await apiDelete(`/api/people/${person.id}/favorites/${fav.id}`);
       fire('deleted');
@@ -1065,8 +1172,9 @@ const DenylistView = ({ count, onBack }) => (
  *                                          since when, the latest cleanup and
  *                                          delete (counts and dates only)
  *   PATCH /api/config/editable           — { changes: { voice_history_keep } }
- *                                          (admin; also Settings → Advanced
- *                                          → Privacy)
+ *                                          (admin; Settings → Privacy → Keep
+ *                                          voice history since 1.5.0: this
+ *                                          view and Advanced link there)
  *   POST  /api/voice-history/delete-all  — admin; runs as a job on the server,
  *                                          its progress is read back here
  */
@@ -1096,19 +1204,42 @@ const VoiceHistoryJobLine = ({ job }) => {
   );
 };
 
-const VoiceHistoryView = ({ vh, onBack, fire }) => {
+/* What is kept now, and the latest daily cleanup and delete: counts and
+ * dates only (both the Privacy section and People → Voice history). */
+const VoiceHistoryCounts = ({ data }) => {
+  const cleanup = data && data.last_cleanup;
+  const cleaned = cleanup && cleanup.deleted ? (cleanup.deleted.conversation_log || 0) : 0;
+  const job = data && data.delete_all;
+  return (
+    <div className="mono" style={{ fontSize: 12, color: 'var(--fg-muted)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <span>
+        {!data ? 'reading…'
+          : data.turns === 0 ? 'nothing kept yet'
+          : `${data.turns} turn${data.turns === 1 ? '' : 's'} kept · the oldest from ${new Date(data.oldest_at).toLocaleDateString()}`}
+      </span>
+      {data && data.keep === 'forever' && <span>Forever: nothing is deleted on its own.</span>}
+      {data && data.keep !== 'forever' && cleanup && cleanup.finished_at && (
+        cleanup.state === 'failed'
+          ? <span style={{ color: 'var(--err-ink)' }}>the last cleanup, {relTime(cleanup.finished_at)}, stopped ({cleanup.error}); the server tries again within the hour</span>
+          : <span>last cleanup {relTime(cleanup.finished_at)}: {cleaned} turn{cleaned === 1 ? '' : 's'} deleted</span>
+      )}
+      {job && <VoiceHistoryJobLine job={job}/>}
+    </div>
+  );
+};
+
+/* Settings → Privacy → Keep voice history (1.5.0): the one place the
+ * setting is changed. An admin changes it: the save goes through the
+ * config-edit route at the admin security tier, so a tab without the
+ * admin sign-in is asked for it, as Keep listening history is. People →
+ * Voice history and Settings → Advanced → Privacy show its value and
+ * link here. */
+const VoiceHistoryKeepPanel = () => {
+  const [fire, toastNode] = useToast();
+  const vh = useApiObject('/api/voice-history', { quiet: true, refetchOnAuth: true });
   const { data, error, refresh } = vh;
   const [pendingKeep, setPendingKeep] = React.useState(null);   // a shorter keep, awaiting confirm
-  const [askDelete, setAskDelete] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
-  const job = data && data.delete_all;
-  const running = !!job && (job.state === 'queued' || job.state === 'running');
-  React.useEffect(() => {
-    if (!running) return undefined;
-    const t = setInterval(refresh, 1500);
-    return () => clearInterval(t);
-  }, [running, refresh]);
-
   const refused = error && (error.status === 401 || error.status === 403);
   const keep = data ? data.keep : null;
   const choices = (data && data.choices) || [];
@@ -1140,6 +1271,62 @@ const VoiceHistoryView = ({ vh, onBack, fire }) => {
     if (next !== null && (now === null || next < now)) setPendingKeep(value);
     else saveKeep(value);
   };
+
+  return (
+    <Card title="Keep voice history"
+          sub="What people say to Domovoi, and what it answered, in every room and on every phone.">
+      {refused && !data ? <PairedOnlyEmpty what="how long the house keeps what was said"/> : (
+        <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 16, fontSize: 13, lineHeight: 1.55 }}>
+          <div style={{ color: 'var(--fg-muted)', maxWidth: 560 }}>
+            Domovoi keeps what people say to it, and what it answered, so the Conversations and Sessions
+            tabs can show them. Anything older than you choose here is deleted every day, and right away
+            when you save. Memories, voice samples, notes, timers, the music played and chat threads are
+            not affected. Deleting all of it is in Settings → Household → People → Voice history.
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <label htmlFor="voice-history-keep" style={{ fontWeight: 500 }}>Keep voice history</label>
+            <select id="voice-history-keep" value={keep || ''} disabled={!data || busy}
+                    onChange={e => onKeepChange(e.target.value)}
+                    style={{ ..._cfgInput, minWidth: 150 }}>
+              {!keep && <option value="" disabled>…</option>}
+              {choices.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+            </select>
+            <span style={{ fontSize: 12, color: 'var(--fg-faint)' }}>an admin changes this</span>
+          </div>
+          <VoiceHistoryCounts data={data}/>
+        </div>
+      )}
+      {pendingKeep && (
+        <DeleteConfirmDialog title={`Keep voice history for ${labelOf(pendingKeep)}?`} busy={busy}
+                             confirmLabel={`Keep ${labelOf(pendingKeep)}`}
+                             onCancel={() => setPendingKeep(null)} onConfirm={() => saveKeep(pendingKeep)}>
+          <div>Everything said more than {labelOf(pendingKeep)} ago is deleted now, and every day from then on. This can’t be undone.</div>
+        </DeleteConfirmDialog>
+      )}
+      {toastNode}
+    </Card>
+  );
+};
+
+window.VoiceHistoryKeepPanel = VoiceHistoryKeepPanel;
+
+/* People → Voice history: how long it is kept (read here, changed in
+ * Settings → Privacy → Keep voice history), what is kept, and deleting
+ * all of it (an admin). */
+const VoiceHistoryView = ({ vh, onBack, fire }) => {
+  const { data, error, refresh } = vh;
+  const [askDelete, setAskDelete] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const job = data && data.delete_all;
+  const running = !!job && (job.state === 'queued' || job.state === 'running');
+  React.useEffect(() => {
+    if (!running) return undefined;
+    const t = setInterval(refresh, 1500);
+    return () => clearInterval(t);
+  }, [running, refresh]);
+
+  const refused = error && (error.status === 401 || error.status === 403);
+
   const deleteAll = async () => {
     setBusy(true);
     try {
@@ -1154,9 +1341,6 @@ const VoiceHistoryView = ({ vh, onBack, fire }) => {
     }
   };
 
-  const cleanup = data && data.last_cleanup;
-  const cleaned = cleanup && cleanup.deleted ? (cleanup.deleted.conversation_log || 0) : 0;
-
   return (
     <Card>
       <div style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--border-soft)' }}>
@@ -1168,34 +1352,17 @@ const VoiceHistoryView = ({ vh, onBack, fire }) => {
         <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 16, fontSize: 13, lineHeight: 1.55 }}>
           <div style={{ color: 'var(--fg-muted)', maxWidth: 560 }}>
             Domovoi keeps what people say to it, and what it answered, so the Conversations and Sessions
-            tabs can show them. Anything older than you choose here is deleted every day.
+            tabs can show them. Anything older than “Keep voice history” is deleted every day.
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            <label htmlFor="voice-history-keep" style={{ fontWeight: 500 }}>Keep voice history</label>
-            <select id="voice-history-keep" value={keep || ''} disabled={!data || busy}
-                    onChange={e => onKeepChange(e.target.value)}
-                    style={{ ..._cfgInput, minWidth: 150 }}>
-              {!keep && <option value="" disabled>…</option>}
-              {choices.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
-            </select>
-            <span style={{ fontSize: 12, color: 'var(--fg-faint)' }}>an admin changes this</span>
+          <div className="people-keep-voice-pointer" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 500 }}>Keep voice history:</span>
+            <span>{!data ? '…' : data.keep_label}</span>
+            <span style={{ color: 'var(--fg-muted)' }}>· change it in</span>
+            <a href="#settings/keep-voice-history" className="home-link">Settings → Privacy → Keep voice history</a>
           </div>
 
-          <div className="mono" style={{ fontSize: 12, color: 'var(--fg-muted)', display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>
-              {!data ? 'reading…'
-                : data.turns === 0 ? 'nothing kept yet'
-                : `${data.turns} turn${data.turns === 1 ? '' : 's'} kept · the oldest from ${new Date(data.oldest_at).toLocaleDateString()}`}
-            </span>
-            {data && data.keep === 'forever' && <span>Forever: nothing is deleted on its own.</span>}
-            {data && data.keep !== 'forever' && cleanup && cleanup.finished_at && (
-              cleanup.state === 'failed'
-                ? <span style={{ color: 'var(--err-ink)' }}>the last cleanup, {relTime(cleanup.finished_at)}, stopped ({cleanup.error}); the server tries again within the hour</span>
-                : <span>last cleanup {relTime(cleanup.finished_at)}: {cleaned} turn{cleaned === 1 ? '' : 's'} deleted</span>
-            )}
-            {job && <VoiceHistoryJobLine job={job}/>}
-          </div>
+          <VoiceHistoryCounts data={data}/>
 
           <div style={{ paddingTop: 14, borderTop: '1px solid var(--border-soft)', display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Button icon="trash-2" disabled={!data || busy || running} onClick={() => setAskDelete(true)}
@@ -1209,13 +1376,6 @@ const VoiceHistoryView = ({ vh, onBack, fire }) => {
         </div>
       )}
 
-      {pendingKeep && (
-        <DeleteConfirmDialog title={`Keep voice history for ${labelOf(pendingKeep)}?`} busy={busy}
-                             confirmLabel={`Keep ${labelOf(pendingKeep)}`}
-                             onCancel={() => setPendingKeep(null)} onConfirm={() => saveKeep(pendingKeep)}>
-          <div>Everything said more than {labelOf(pendingKeep)} ago is deleted now, and every day from then on. This can’t be undone.</div>
-        </DeleteConfirmDialog>
-      )}
       {askDelete && (
         <DeleteConfirmDialog title="Delete all voice history?" busy={busy}
                              confirmLabel="Delete all voice history"
@@ -1253,6 +1413,8 @@ const PeoplePage = ({ embedded = false } = {}) => {
   const voiceHistory = useApiObject('/api/voice-history', { quiet: true, refetchOnAuth: true });
   // The listening history's counts per person (Profile tab), quiet too.
   const listens = useApiObject('/api/music/listens/summary', { quiet: true, refetchOnAuth: true });
+  // Whether voice ID can run, and who has to introduce themselves again.
+  const voiceId = useApiObject('/api/people/voice-id', { quiet: true, refetchOnAuth: true });
 
   // Per-person fetches; refetch when the selection changes OR when
   // a memory/favorite mutation bumps the tick.
@@ -1262,6 +1424,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
   const [favorites, setFavorites] = React.useState([]);
   const [preferences, setPreferences] = React.useState({});
   const [samples, setSamples] = React.useState([]);
+  const [voiceRooms, setVoiceRooms] = React.useState([]);
   const [voiceMatches, setVoiceMatches] = React.useState([]);
   const [perPersonLoading, setPerPersonLoading] = React.useState(false);
   const [refreshTick, setRefreshTick] = React.useState(0);
@@ -1278,7 +1441,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
   React.useEffect(() => {
     if (selectedId == null) {
       setSessions([]); setConversations([]);
-      setMemories([]); setFavorites([]); setPreferences({}); setSamples([]); setVoiceMatches([]);
+      setMemories([]); setFavorites([]); setPreferences({}); setSamples([]); setVoiceRooms([]); setVoiceMatches([]);
       setPersonRefusal(null);
       return;
     }
@@ -1291,7 +1454,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
     });
     setPerPersonLoading(true);
     (async () => {
-      const [ss, cc, mm, ff, pp, vs, vm] = await Promise.all([
+      const [ss, cc, mm, ff, pp, vs, vm, vr] = await Promise.all([
         read(`/api/people/${selectedId}/sessions?limit=50`, []),
         read(`/api/people/${selectedId}/conversations?limit=${PERSON_TURNS_FETCHED}`, []),
         read(`/api/people/${selectedId}/memories`, []),
@@ -1300,6 +1463,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
         read(`/api/people/${selectedId}/profiles`, []),
         // Admin-only scores; [] for anyone else (never a refusal).
         apiGet(`/api/people/${selectedId}/voice-matches?limit=10`).catch(() => []),
+        read(`/api/people/${selectedId}/voice-rooms`, []),
       ]);
       if (cancelled) return;
       setSessions(ss || []);
@@ -1308,6 +1472,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
       setFavorites(ff || []);
       setPreferences(pp || {});
       setSamples(vs || []);
+      setVoiceRooms(vr || []);
       setVoiceMatches(vm || []);
       setPersonRefusal(refusal);
       setPerPersonLoading(false);
@@ -1334,7 +1499,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
   // One voice sample, either set (admin-tier on the server).
   const onDeleteSample = async (sample) => {
     const where = sample.source === 'phone' ? 'phone sample' : 'room sample';
-    if (!window.confirm(`Delete this ${where} (#${sample.id}) from ${selected ? selected.name : 'this person'}? This can't be undone.`)) return;
+    if (!await askConfirm(`Delete this ${where} (#${sample.id}) from ${selected ? selected.name : 'this person'}? This can't be undone.`)) return;
     try {
       await apiDelete(`/api/people/${sample.person_id}/profiles/${sample.id}`);
       fire(`deleted ${where} #${sample.id}`);
@@ -1361,6 +1526,8 @@ const PeoplePage = ({ embedded = false } = {}) => {
             title="People"
             sub={`${people.length} enrolled · ${liveCount} heard in the last 5 min`}
           />}
+
+      <VoiceIdNotice status={voiceId.data}/>
 
       <div className="people-layout">
         {/* Left rail */}
@@ -1404,6 +1571,7 @@ const PeoplePage = ({ embedded = false } = {}) => {
                                            color: active ? 'var(--brand-ink)' : 'var(--fg)' }}>{p.name}</span>
                             {live && <StatusDot tone="ok" live/>}
                             {p.namesakes > 0 && <span title="someone else has this name too"><StatusDot tone="warn"/></span>}
+                            {p.voice_relearn && !(voiceId.data && !voiceId.data.ready) && <span title="has to say “my name is …” again to be recognized by voice"><StatusDot tone="idle"/></span>}
                           </div>
                           <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
                             {p.namesakes > 0 && <>#{p.id} · same name · </>}
@@ -1475,10 +1643,11 @@ const PeoplePage = ({ embedded = false } = {}) => {
             <Tabs tabs={tabs} value={tab} onChange={setTab} padX={16}/>
             {tab === 'profile' && (
               <ProfileTab person={selected}
-                          sessionCount={sessions.length}
-                          turnCount={conversations.length}
+                          lastTurn={conversations[0]}
                           samples={samples}
+                          voiceRooms={voiceRooms}
                           voiceMatches={voiceMatches}
+                          voiceId={voiceId.data}
                           onDeleteSample={onDeleteSample}
                           onForget={() => setConfirmFor(selected)}
                           onRenamed={refreshPeople}

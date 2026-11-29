@@ -79,6 +79,7 @@ GREEN = {
     "internet": {"answer": "sometimes", "connectivity": {"online": True, "reason": "connected"}},
     "guard": {"loaded": True, "tier": "household", "data": {"incidents": [], "banner": {"show": False}}},
     "memory": MEM_WSL,
+    "phoneApp": {"release": {"version_name": "1.2.0"}, "ready": True, "fetch": {"running": False}},
 }
 BAD = {
     **GREEN,
@@ -90,13 +91,24 @@ BAD = {
     "plugins": {"plugins": [{"slug": "radio", "name": "Radio", "status": "load_error", "enabled": True}]},
     "version": {"sha": "abc1234def", "last_update": {"status": "failed", "finished_at": "2026-10-20T03:00:00Z"},
                 "restart_required": True},
+    # The phone app isn't on the server (the install couldn't download it).
+    "phoneApp": {"release": {"version_name": "1.2.0"}, "ready": False, "fetch": {"running": False},
+                 "auto": {"state": "skipped", "tries": 0}},
 }
+VMGUARD_DOWN = {**GREEN, "hardware": {"disk": {"percent": 41}, "vm_guard": {"loaded": False, "unit": "domovoi-vm-guard.service"}}}
+VMGUARD_UP = {**GREEN, "hardware": {"disk": {"percent": 41}, "vm_guard": {"loaded": True, "unit": "domovoi-vm-guard.service"}}}
 CORE_DOWN = {**GREEN, "health": {"status": "degraded", "db_reachable": True, "domovoi_reachable": False}}
 UNREAD = {"viewer": {**ADMIN, "known": False}, "health": None, "rooms": None, "plugins": None, "pluginErrors": {}, "acq": None,
           "approvals": None, "pending": None, "version": None, "hardware": None, "config": None,
-          "internet": None, "guard": {"loaded": False}, "memory": None}
+          "internet": None, "guard": {"loaded": False}, "memory": None, "phoneApp": None}
 MEM_LOW = {**GREEN, "memory": MEM_LINUX_LOW}
 MEM_NA = {**GREEN, "memory": MEM_OFF}
+# The phone app not on the server: the install couldn't download it, or a
+# server set up by hand (owner decision 2026-11-15).
+APP_MISSING = {"release": {"version_name": "1.2.0"}, "ready": False, "fetch": {"running": False}, "auto": {}}
+APP_DOWNLOADING = {**GREEN, "phoneApp": {**APP_MISSING, "fetch": {"running": True}}}
+APP_NO_RELEASE = {**GREEN, "phoneApp": {"release": None, "ready": False}}
+APP_OLD_SERVER = {**GREEN, "phoneApp": APP_MISSING}
 
 _CHECKS = r"""
   const w = h.global('window');
@@ -117,10 +129,13 @@ _CHECKS = r"""
 _SEARCH = r"""
   const w = h.global('window');
   const fields = [{ name: 'acoustid_api_key', label: 'AcoustID key', group: 'Library' },
-                  { name: 'bot_name', label: 'Assistant name', group: 'General' }];
+                  { name: 'bot_name', label: 'Assistant name', group: 'General' },
+                  { name: 'voice_history_keep', label: 'Keep voice history', group: 'Privacy' }];
   const find = (q) => w.settingsSearch(w.settingsSearchIndex(w.settingsLayout().groups, fields), q)
     .map((x) => [x.label, x.where, x.route]);
   const before = { wake: find('wake'), history: find('voice history'), recordings: find('recordings'),
+                   keep: find('keep voice history'), commands: find('command recordings'),
+                   howLong: find('how long'),
                    printer: find('printer'), token: find('token'), acoustid: find('acoustid'),
                    satellite: find('satellite'), nothing: find('zzzz'), blank: find('  ') };
   // wf/printing's seam: a page script registers the panel, the slot shows.
@@ -128,6 +143,26 @@ _SEARCH = r"""
   const after = { printer: find('printer'),
                   rooms: w.settingsLayout().groups[0].sections.map((s) => s.label) };
   return { before, after };
+"""
+
+_SEARCH_FIELDS = r"""
+  const w = h.global('window');
+  const fields = [
+    { name: 'news_auto_fetch', label: 'Auto-fetch topic news', group: 'News', section: 'common', help: 'Fetch topic feeds on a schedule.' },
+    { name: 'news_items_per_ask', label: 'Stories per ask', group: 'News', section: 'common', help: 'How many stories one ask reads.' },
+    { name: 'news_location', label: 'Local news location', group: 'News', section: 'common',
+      help: 'City or region used to build the local scope.', keywords: ['news', 'location', 'town', 'city', 'weather', 'home', 'place'] },
+    { name: 'news_retention_days', label: 'News retention', group: 'News', section: 'common', help: 'How long items are kept.' },
+    { name: 'news_fetch_hour', label: 'News fetch hour', group: 'News', section: 'common', help: 'When the daily fetch runs.' },
+    { name: 'news_enabled', label: 'News worker', group: 'Workers', section: 'common', help: 'Run the news worker.' },
+    { name: 'tts_news_voice', label: 'News reader voice', group: 'Voice', section: 'common', help: 'Voice for news.' },
+    { name: 'db_pool_size', label: 'Connection pool', group: 'Database', section: 'advanced',
+      help: 'Connections kept open to the database.' },
+  ];
+  const index = w.settingsSearchIndex(w.settingsLayout().groups, fields);
+  const find = (q) => w.settingsSearch(index, q).map((x) => x.key);
+  return { news: find('news'), town: find('town'), weather: find('weather'), advanced: find('connection pool'),
+           helpword: find('kept'), group: find('database'), other: find('zebra') };
 """
 
 _PANEL = r"""
@@ -229,6 +264,31 @@ _LIMITS = r"""
            text: h.text().join(' '), fetched: h.hookCalls };
 """
 
+# Recent problems (GET /api/health/recent-problems, 2026-11-28): the web's
+# and the core's last warnings and errors, newest first.
+PROBLEMS = {"max": 200, "core": "unreachable", "lines": [
+    {"at": "2026-11-28T12:30:00.000+00:00", "process": "web", "level": "ERROR",
+     "logger": "web.backend.domovoi_client", "message": "admin GET /v1/admin/snapshot failed: refused"},
+    {"at": "2026-11-28T12:00:00.000+00:00", "process": "core", "level": "WARNING",
+     "logger": "domovoi.mpd", "message": "kitchen player restarted"},
+]}
+
+_PROBLEMS = r"""
+  h.render(); await h.settle(); h.rerender(); await h.settle(); h.rerender();
+  const card = h.find((e) => e.props && e.props['data-health-recent'] === 'card');
+  if (!card) return { card: false, fetched: h.hookCalls };
+  const rows = h.findAll((e) => e.props && e.props['data-process'])
+    .map((e) => [e.props['data-process'], e.props['data-level']]);
+  const buttons = h.findAll((e) => e.props && e.props['data-problems-action']).map((e) => e.props['data-problems-action']);
+  const core = h.find((e) => e.props && e.props['data-problems-core']);
+  const empty = !!h.find((e) => e.props && e.props['data-problems-empty']);
+  if (buttons.includes('copy')) {
+    h.click((e) => e.props && e.props['data-problems-action'] === 'copy'); await h.settle(); h.rerender();
+  }
+  return { card: true, rows, buttons, empty, core: core ? core.props['data-problems-core'] : null,
+           copied: h.global('__copied') || null, text: h.text().join(' '), fetched: h.hookCalls };
+"""
+
 API_GREEN = {
     "GET /api/config": {"internet_access": "always", "home_problems_visibility": "everyone"},
     "GET /api/health": HEALTH_OK,
@@ -240,19 +300,28 @@ API_GREEN = {
     "GET /api/config/internet": GREEN["internet"],
     "GET /api/containers/incidents": {"incidents": [], "banner": {"show": False}},
     "GET /api/models/memory": MEM_WSL,
+    "GET /api/satellites/android-app": GREEN["phoneApp"],
 }
 
 SCENARIOS: dict[str, dict] = {
     "checks": {
         "files": [COMPONENTS, HEALTH, HOME], "component": "(window.HomeAttentionRows = HomeAttentionRows, HomePage)",
         "setup": "window.__CASES = " + json.dumps({"green": GREEN, "bad": BAD, "core_down": CORE_DOWN,
-                                                   "unread": UNREAD, "mem_low": MEM_LOW,
-                                                   "mem_na": MEM_NA}) + ";",
+                                                   "unread": UNREAD, "vmguard_down": VMGUARD_DOWN,
+                                                   "vmguard_up": VMGUARD_UP, "mem_low": MEM_LOW,
+                                                   "mem_na": MEM_NA,
+                                                   "app_downloading": APP_DOWNLOADING,
+                                                   "app_no_release": APP_NO_RELEASE,
+                                                   "app_old_server": APP_OLD_SERVER}) + ";",
         "script": _CHECKS,
     },
     "search": {
         "files": [COMPONENTS, SETTINGS, CONTAINERS, HEALTH], "component": "SettingsPage",
         "script": _SEARCH,
+    },
+    "search_fields": {
+        "files": [COMPONENTS, SETTINGS, CONTAINERS, HEALTH], "component": "SettingsPage",
+        "script": _SEARCH_FIELDS,
     },
     "panel_admin": {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
@@ -285,6 +354,36 @@ SCENARIOS: dict[str, dict] = {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
         "api": {**API_GREEN, "GET /api/models/host-limits": {"available": False, "why": "x"}},
         "script": _LIMITS,
+    },
+    "problems_admin": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "navigator.clipboard = { writeText: async (t) => { globalThis.__copied = t; } };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
+    },
+    "problems_empty": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": {"lines": [], "max": 200, "core": "ok"}},
+        "script": _PROBLEMS,
+    },
+    "problems_unclaimed": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: false }, subscribe: () => () => {},"
+                 " isLoggedIn: () => false, isPaired: () => false, headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
+    },
+    "problems_cookie_only": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: true, authenticated: true },"
+                 " subscribe: () => () => {}, isLoggedIn: () => false, isPaired: () => true,"
+                 " headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": {"__error": {"status": 403, "message": "403"}}},
+        "script": _PROBLEMS,
+    },
+    "problems_household": {
+        "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
+        "setup": "globalThis.Auth = { status: { setup_complete: true }, subscribe: () => () => {},"
+                 " isLoggedIn: () => false, isPaired: () => true, headers: () => ({}) };",
+        "api": {**API_GREEN, "GET /api/health/recent-problems": PROBLEMS}, "script": _PROBLEMS,
     },
     "panel_household_admins_only": {
         "files": [COMPONENTS, CONTAINERS, HEALTH], "component": "HealthPanel",
@@ -322,7 +421,7 @@ def test_health_shows_every_check_green_or_not(driven) -> None:
     green = driven["checks"]["green"]
     keys = [c["key"] for c in green["checks"]]
     assert keys == ["claim", "core", "db", "stt", "disk", "memory", "version", "update", "restart", "rooms", "offline",
-                    "waiting", "kiosk", "approvals", "adopt", "plugins", "acq", "internet", "connection",
+                    "waiting", "kiosk", "approvals", "phoneapp", "adopt", "plugins", "acq", "internet", "connection",
                     "containers"]
     parts = {c["part"] for c in green["checks"]}
     assert parts == {"server", "updates", "rooms", "plugins", "internet", "containers"}
@@ -335,6 +434,21 @@ def test_health_shows_every_check_green_or_not(driven) -> None:
     assert by["connection"]["text"] == "working"
     # Nothing to show, nothing on Home.
     assert green["problems"] == [] and green["home"] == []
+
+
+def test_the_vm_fence_row_exists_only_on_a_box_that_has_one(driven) -> None:
+    """provision.sh --vm-guard: a fence that isn't loaded is a warning in
+    Health and on Home; a loaded one is a quiet ok row; a house without the
+    option never sees the row (GREEN has none)."""
+    assert "vmguard" not in [c["key"] for c in driven["checks"]["green"]["checks"]]
+    assert "vmguard" not in [c["key"] for c in driven["checks"]["bad"]["checks"]]
+    down = driven["checks"]["vmguard_down"]
+    row = next(c for c in down["checks"] if c["key"] == "vmguard")
+    assert row["tone"] == "warn" and "VM fence isn't loaded" in row["text"] and row["scope"] == "admin"
+    assert [r["key"] for r in down["home"]] == ["vmguard"]
+    up = driven["checks"]["vmguard_up"]
+    assert next(c for c in up["checks"] if c["key"] == "vmguard")["tone"] == "ok"
+    assert up["home"] == []
 
 
 def test_a_check_that_has_not_answered_is_grey_never_green(driven) -> None:
@@ -350,13 +464,14 @@ def test_home_lists_the_problems_among_the_same_checks_linking_into_health(drive
     assert [(r["key"], r["tone"]) for r in bad["home"]] == [
         ("plugins", "err"), ("update", "err"), ("disk", "err"),
         ("stt", "warn"), ("offline", "warn"), ("waiting", "warn"), ("approvals", "warn"),
-        ("restart", "warn"), ("internet", "warn")]
+        ("phoneapp", "warn"), ("restart", "warn"), ("internet", "warn")]
     assert sorted(bad["home"], key=lambda r: r["key"]) and set(k for k, _ in problems) == {r["key"] for r in bad["home"]}
     hrefs = {r["key"]: r["href"] for r in bad["home"]}
     assert hrefs == {"plugins": "#settings/health/plugins", "update": "#settings/health/updates",
                      "disk": "#settings/health/server", "stt": "#settings/health/server",
                      "offline": "#settings/health/rooms", "waiting": "#settings/health/rooms",
-                     "approvals": "#settings/health/rooms", "restart": "#settings/health/updates",
+                     "approvals": "#settings/health/rooms", "phoneapp": "#settings/health/rooms",
+                     "restart": "#settings/health/updates",
                      "internet": "#settings/health/internet"}
     # Health's own rows link on to the page that fixes them, and name the rooms.
     by = {c["key"]: c for c in bad["checks"]}
@@ -364,6 +479,37 @@ def test_home_lists_the_problems_among_the_same_checks_linking_into_health(drive
     assert by["approvals"]["items"] == ["garage"]
     assert by["plugins"]["fix"] == "#plugins" and by["plugins"]["items"] == ["Radio"]
     assert by["update"]["fix"] == "#settings/about"
+
+
+def test_home_reminds_until_the_phone_app_is_on_the_server(driven) -> None:
+    """Owner decision 2026-11-15: the install puts the app on the server;
+    when it couldn't (or on a server set up by hand), Home and Health keep
+    an admin's reminder row until it is there. Never while a download
+    runs, never on a server with no app release, gone once the app is
+    here, and no "setup" talk."""
+    checks = driven["checks"]
+    want = "the phone app isn't on this server yet · it needs the internet once to download it"
+    for case in ("bad", "app_old_server"):
+        by = {c["key"]: c for c in checks[case]["checks"]}
+        assert by["phoneapp"]["tone"] == "warn" and by["phoneapp"]["text"] == want, case
+        assert by["phoneapp"]["scope"] == "admin" and by["phoneapp"]["fix"] == "#settings/phones-and-browsers/get-the-app"
+        assert ("phoneapp", "warn") in [(r["key"], r["tone"]) for r in checks[case]["home"]], case
+    for case, text in (("app_downloading", "downloading the phone app to this server…"),
+                       ("app_no_release", "no app release yet")):
+        by = {c["key"]: c for c in checks[case]["checks"]}
+        assert by["phoneapp"]["tone"] == "idle" and by["phoneapp"]["text"] == text, case
+        assert checks[case]["home"] == [], case
+    green = {c["key"]: c for c in checks["green"]["checks"]}
+    assert green["phoneapp"]["tone"] == "ok" and "phones can install Domovoi 1.2.0 from here" in green["phoneapp"]["text"]
+    for case in checks.values():
+        for c in case["checks"]:
+            if c["key"] == "phoneapp":
+                assert "setup" not in c["text"].lower(), c["text"]
+    health = _src("health.jsx")
+    assert "waiting_for_answer" not in health and "auto.setup" not in health
+    home = _src("home.jsx")
+    assert "useCachedObject(admin ? '/api/satellites/android-app' : null" in home, "an admin read only"
+    assert "phoneApp: phoneApp.data" in home and "phoneApp: phoneApp.data" in health
 
 
 def test_a_down_core_is_the_only_story_and_the_rest_wait(driven) -> None:
@@ -457,6 +603,47 @@ def test_no_this_pc_card_off_the_windows_install(driven) -> None:
     assert driven["panel_admin"]["text"].count("This PC has") == 0
 
 
+def test_recent_problems_lists_both_processes_and_copies_them_as_text(driven) -> None:
+    o = driven["problems_admin"]
+    assert o["card"] is True and "/api/health/recent-problems" in o["fetched"]
+    assert o["rows"] == [["web", "ERROR"], ["core", "WARNING"]]
+    assert o["buttons"] == ["refresh", "copy"]
+    assert o["core"] == "unreachable" and "the core isn’t answering" in o["text"]
+    assert "domovoi.mpd: kitchen player restarted" in o["text"]
+    assert o["copied"] == (
+        "2026-11-28T12:30:00.000+00:00 web ERROR web.backend.domovoi_client: admin GET /v1/admin/snapshot failed: refused\n"
+        "2026-11-28T12:00:00.000+00:00 core WARNING domovoi.mpd: kitchen player restarted")
+    assert "copied" in o["text"]
+
+
+def test_recent_problems_says_nothing_to_show_and_offers_no_copy(driven) -> None:
+    o = driven["problems_empty"]
+    assert o["card"] is True and o["empty"] is True and o["rows"] == []
+    assert o["buttons"] == ["refresh"] and "nothing to show" in o["text"]
+    assert o["core"] is None
+
+
+def test_recent_problems_is_never_read_or_shown_for_a_household_member(driven) -> None:
+    o = driven["problems_household"]
+    assert o["card"] is False
+    assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_is_never_read_or_shown_before_setup(driven) -> None:
+    """A security-tier read (501 before setup): an unclaimed box, where
+    every other admin read is open, doesn't draw the panel at all."""
+    o = driven["problems_unclaimed"]
+    assert o["card"] is False
+    assert "/api/health/recent-problems" not in o["fetched"]
+
+
+def test_recent_problems_on_the_cookie_alone_says_sign_in_again(driven) -> None:
+    o = driven["problems_cookie_only"]
+    assert o["card"] is True and o["rows"] == [] and o["buttons"] == ["refresh"]
+    assert "sign in again in this tab to read them" in o["text"]
+    assert "nothing to show" not in o["text"]
+
+
 def test_home_holds_no_rules_of_its_own() -> None:
     home = _src("home.jsx")
     assert "const HomeAttentionRows = (inputs) => healthProblems(healthChecks(inputs));" in home
@@ -509,8 +696,17 @@ def test_the_banner_and_the_old_containers_address_open_health() -> None:
 def test_search_jumps_straight_to_a_setting(driven) -> None:
     b = driven["search"]["before"]
     assert b["wake"][0] == ["Wake words", "Voice", "settings/wake-words"]
-    assert b["history"][0] == ["Voice history", "Privacy", "settings/voice-history"]
-    assert b["recordings"][0][0] == "Voice history"          # its old name finds it
+    # 1.5.0: "Keep voice history" is its own Privacy section, and the page
+    # once called "Voice history" is Command recordings.
+    assert b["history"][0] == ["Keep voice history", "Privacy", "settings/keep-voice-history"]
+    assert b["keep"][0] == ["Keep voice history", "Privacy", "settings/keep-voice-history"]
+    assert b["howLong"][0] == ["Keep voice history", "Privacy", "settings/keep-voice-history"]
+    assert b["commands"][0] == ["Command recordings", "Privacy", "settings/command-recordings"]
+    assert b["recordings"][0][0] == "Command recordings"
+    # The schema's field is found once, as the section: no second entry
+    # sending the search to Advanced.
+    assert not any(r[2] == "settings/advanced/voice_history_keep" for r in b["keep"] + b["history"])
+    assert sum(r[0] == "Keep voice history" for r in b["keep"]) == 1
     assert b["satellite"][0][0] == "Rooms"
     assert ["Household token", "Household › Phones & browsers",
             "settings/phones-and-browsers/household-token"] in b["token"]
@@ -523,6 +719,17 @@ def test_search_jumps_straight_to_a_setting(driven) -> None:
     assert a["rooms"] == ["Rooms", "People", "Phones & browsers", "Printers & scanners"]
 
 
+def test_search_finds_a_setting_by_its_group_its_keywords_and_its_help(driven) -> None:
+    r = driven["search_fields"]
+    # "news" matches a lot of settings; the cap must not push one off the list.
+    assert "advanced/news_location" in r["news"]
+    assert "advanced/news_location" in r["town"] and "advanced/news_location" in r["weather"]
+    assert r["advanced"] == ["advanced/db_pool_size"]        # an Advanced-section field
+    assert {"advanced/news_retention_days", "advanced/db_pool_size"} <= set(r["helpword"])   # help words
+    assert "advanced/db_pool_size" in r["group"]             # its group title finds it
+    assert r["other"] == []
+
+
 def test_advanced_opens_folded_and_a_named_setting_unfolds_it() -> None:
     s = _src("settings.jsx")
     assert "case 'advanced': return <ConfigPanel setupAsked={mark === 'setup'} mark={mark} startFolded/>;" in s
@@ -532,3 +739,15 @@ def test_advanced_opens_folded_and_a_named_setting_unfolds_it() -> None:
     assert "<VersionSection/>" not in config
     about = s[s.index("const AboutPanel = () => {"):]
     assert "<VersionSection/>" in about[:about.index("\n};")]
+
+
+def test_the_home_location_carries_the_old_news_location_keywords() -> None:
+    """1.4.1: "Local news location" moved to Settings → Household → Home
+    location; its search words went with it."""
+    from domovoi.config_schema import EDITABLE_FIELDS, widget_payload
+    assert not any(f.name == "news_location" for f in EDITABLE_FIELDS)
+    assert widget_payload(next(f for f in EDITABLE_FIELDS if f.name == "bot_name"))["keywords"] == []
+    s = _src("settings.jsx")
+    entry = s[s.index("{ id: 'home-location'"):]
+    entry = entry[:entry.index("},")]
+    assert set("news location town city weather home place".split()) <= set(entry.split("words: '")[1].split("'")[0].split())

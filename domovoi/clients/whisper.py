@@ -590,6 +590,10 @@ def wav_to_float32(wav_bytes: bytes) -> np.ndarray:
     return pcm_to_float32(proc.stdout)
 
 
+# Whisper's timestamp tokens: <|0.00|> to <|30.00|> in 0.02 s steps.
+TIMESTAMP_TOKENS = 1501
+
+
 class FasterWhisperClient:
     """Wraps `faster_whisper.WhisperModel` with an async interface.
 
@@ -746,8 +750,43 @@ class FasterWhisperClient:
         return self._run_model(wav_to_float32(wav_bytes))
 
     def _run_model(self, audio: np.ndarray) -> str:
-        segments, _info = self._model.transcribe(audio, beam_size=5)
+        # without_timestamps: with timestamps on, the library moves through
+        # the audio by the last timestamp the model wrote. A window that
+        # comes back as two "0.00" timestamps (music does it) moves by 0
+        # and, at temperature 0, decodes the same window the same way
+        # forever: the speech thread never returns and the room's turns all
+        # time out until a restart (incident 2026-11-12/13). Without them
+        # every window moves on by its full length, so the call ends. Only
+        # the text is used here; the short window decodes this way already.
+        # The timestamp tokens are also suppressed: the library's splitter
+        # treats two in a row as "move by 0" whatever the option says, so
+        # the model must not be able to write them at all.
+        segments, _info = self._model.transcribe(
+            audio, beam_size=5, without_timestamps=True,
+            suppress_tokens=self._suppress_tokens(),
+        )
         return " ".join(seg.text.strip() for seg in segments).strip()
+
+    def _suppress_tokens(self) -> list[int]:
+        """The library's default suppression (``-1``: its non-speech
+        symbols) plus every timestamp token, worked out once from the
+        model's own vocabulary. If the vocabulary can't be read, only the
+        default (``without_timestamps`` still applies)."""
+        cached = getattr(self, "_suppress_cache", None)
+        if cached is not None:
+            return cached
+        ids = [-1]
+        try:
+            # The tokenizer file stops short of the timestamp tokens (its
+            # vocabulary size ends at them), so they are counted, not
+            # looked up: 1501 of them (0.00 to 30.00 s in 0.02 s steps)
+            # straight after <|notimestamps|>, in every Whisper model.
+            first = int(self._model.hf_tokenizer.token_to_id("<|notimestamps|>")) + 1
+            ids += list(range(first, first + TIMESTAMP_TOKENS))
+        except Exception as e:  # noqa: BLE001 - a missing vocabulary must not stop decoding
+            log.warning("Whisper: couldn't list the timestamp tokens (%s: %s)", type(e).__name__, e)
+        self._suppress_cache = ids
+        return ids
 
 
 _client: WhisperClient | None = None
@@ -917,10 +956,52 @@ def load_whisper_client() -> WhisperClient | None:
         _status = _status_doc("stub")
         return _client
     try:
-        return _load_real_client()
+        local = _load_real_client()
     except Exception as e:  # pragma: no cover — the ladder catches its own
         log.exception("Whisper: load raised unexpectedly")
-        return _mark_unavailable(f"{type(e).__name__}: {e}")
+        local = _mark_unavailable(f"{type(e).__name__}: {e}")
+    return _with_remote(local)
+
+
+# The remote speech service in front of the local Whisper, when
+# whisper_remote_url names one (clients/whisper_remote.py); else None.
+_remote: Any = None
+# Why whisper_remote_url was not used (a URL it refuses), for the status.
+_remote_error: str | None = None
+
+
+def _with_remote(local: WhisperClient | None) -> WhisperClient | None:
+    """``local`` alone when no remote service is configured — every
+    install that doesn't set ``whisper_remote_url`` — else the remote
+    service in front of it. The local ladder has already run either way,
+    so the local Whisper is loaded and ready to hear a turn the service
+    doesn't answer."""
+    global _client, _remote, _remote_error
+    _remote, _remote_error = None, None
+    if not (settings.whisper_remote_url or "").strip():
+        return local
+    from domovoi.clients import whisper_remote
+
+    try:
+        wrapped = whisper_remote.build_from_settings(local)
+    except ValueError as e:
+        _remote_error = str(e)
+        log.error("Whisper: whisper_remote_url is not used: %s. Turns are heard locally.", e)
+        return local
+    _remote = wrapped
+    _client = wrapped
+    return wrapped
+
+
+def for_turn(client: Any) -> Any:
+    """``client`` for one voice turn: with a remote speech service in
+    front (clients/whisper_remote.py), the engine that hears the turn is
+    chosen once, here, and every decode of the turn (the early one, the
+    final one, the second hearing) goes to it. Any other client is
+    returned as it is."""
+    if _remote is not None and client is _remote:
+        return _remote.for_turn()
+    return client
 
 
 def get_whisper_client() -> WhisperClient:
@@ -950,7 +1031,27 @@ def stt_status() -> dict[str, Any]:
     actually transcribing."""
     if _status is None:
         return _status_doc("not_loaded")
-    return {**_status, "configured": dict(_status["configured"])}
+    doc = {**_status, "configured": dict(_status["configured"])}
+    # Only when a remote service is configured: every other install's
+    # status is exactly what it always was. ``state`` stays the LOCAL
+    # ladder's; ``engine.active`` says who hears the turns.
+    eng = engine_status()
+    if eng is not None:
+        doc["engine"] = eng
+    return doc
+
+
+def engine_status() -> dict[str, Any] | None:
+    """The remote speech service's state (``clients/whisper_remote.py``
+    ``FallbackWhisperClient.engine_doc``), or None when none is
+    configured. A URL the core refused reports ``active: local`` with the
+    reason."""
+    if _remote is not None:
+        return _remote.engine_doc()
+    if _remote_error is not None:
+        return {"configured": "host", "active": "local", "host_state": "refused",
+                "last_error": _remote_error}
+    return None
 
 
 def short_window_active() -> bool | None:
@@ -972,7 +1073,7 @@ def whisper_runtime() -> dict[str, Any]:
     st = stt_status()
     loaded = st.get("loaded") or {}
     threads = getattr(_client, "cpu_threads", None)
-    return {
+    doc = {
         "state": st.get("state"),
         "model": loaded.get("model"),
         "device": loaded.get("device"),
@@ -980,6 +1081,17 @@ def whisper_runtime() -> dict[str, Any]:
         "cpu_threads": threads if isinstance(threads, int) else None,
         "short_window": short_window_active(),
     }
+    if _remote is not None:
+        # Who heard the latest call (before any: who would hear the next).
+        engine = _remote.last_engine or _remote.active
+        doc["engine"] = engine
+        # Why the latest call was heard locally (gpu_shared_llm_busy: the
+        # shared graphics chip was generating), None when the host heard it.
+        doc["engine_reason"] = _remote.last_reason if _remote.last_engine else None
+        if engine == "host":
+            doc.update(model=_remote.remote.model, device="host", compute_type="remote",
+                       cpu_threads=None)
+    return doc
 
 
 # Backward-compat alias used by existing code.

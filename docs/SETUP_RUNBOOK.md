@@ -14,10 +14,13 @@ page and let it send you into the deeper docs at the right moments.
 learn the quirks of your particular mic board; the rest are repetition.
 
 **Three ways to bring up the server.** On a **Windows 11 PC**, run
-`DomovoiSetup.exe` ([the Windows installer](WINDOWS_HOST.md), a preview): it
+`DomovoiSetup.exe` ([the Windows installer](WINDOWS_HOST.md)): it
 installs the whole server for you and ends with a setup code. On an
-**Ubuntu 26.04 box**, `scripts/linux/provision.sh` does Steps 1 and 2 in one
-unattended run ([LINUX_HOST.md, Or let the script do it](LINUX_HOST.md#or-let-the-script-do-it)).
+**Ubuntu 26.04 box** (or Debian 13, Linux Mint 22, Pop!_OS 24.04:
+[which systems](LINUX_HOST.md#which-distro)), one command does Steps 1 and 2 in one run
+([LINUX_HOST.md, One command](LINUX_HOST.md#one-command); it runs
+`scripts/linux/provision.sh`, which you can also
+[run yourself](LINUX_HOST.md#or-run-the-install-script-yourself)).
 Either way, skip to [Step 3](#step-3--claim-admin-and-configure-for-your-hardware):
 both already set the CPU values from [CPU_HOST.md](CPU_HOST.md), start the
 services at boot, and update from **Settings → System → About & updates**. Steps 1 and
@@ -98,7 +101,7 @@ take:
 | Windows or **Linux** server? | Windows 11: the installer ([WINDOWS_HOST.md](WINDOWS_HOST.md)), or by hand. Linux: the install script, or by hand ([LINUX_HOST.md](LINUX_HOST.md) has the steps and the systemd units). Either way, rejoin here at Step 3. |
 | Which **mic board** is on each satellite? | The 2-Mics HAT and the XVF3800 array are genuinely different builds. The HAT also has a V1/V2.0 codec trap — identify it *before* flashing ([PROVISIONING §0](../satellite/PROVISIONING.md)). |
 | **Pi Zero 2 W or a bigger Pi?** | Zero 2 W with an XVF3800 needs a true **OTG adapter**, not a plain cable, and a `cmdline.txt` fix. Pi 3/4/5 need neither. |
-| **Stereo powered speakers?** | On the XVF3800, budget a **mono→stereo adapter** per room. Standing rule — see below. |
+| **Stereo powered speakers?** | On the XVF3800, budget a **mono→stereo adapter** per room (see below). |
 
 ---
 
@@ -131,10 +134,10 @@ ollama pull llama3.2:3b
 ollama pull qwen2.5:14b
 ```
 
-> **On a CPU-only server, pull `qwen2.5:7b` instead of the 14B** — it's
-> half the size and roughly twice the speed, and it's what
-> [CPU_HOST.md](CPU_HOST.md) recommends. You can always pull the 14B later
-> and switch with no restart.
+> **On a CPU-only server, pull a smaller tool model instead of the 14B**
+> (`qwen2.5:7b` or `qwen3:8b`): about half the size and roughly twice the
+> speed. [CPU_HOST.md](CPU_HOST.md) compares them. You can pull the 14B
+> later and switch with no restart.
 
 ---
 
@@ -151,7 +154,7 @@ Everything below runs from the **repo root** — the directory holding
 relative to it.
 
 ```powershell
-pip install -e ".[real-clients,voice-profile]"
+pip install -e ".[real-clients]"
 ```
 
 (On a Linux server, install from the hash-pinned lock instead:
@@ -169,11 +172,11 @@ pip install -e ".[cuda]"
 pip install --no-deps -r requirements-no-deps.in
 ```
 
-That last line is a Windows quirk, not a typo — `resemblyzer` (speaker
-identification) pins a `webrtcvad` with no Windows wheels. Details in
-[`domovoi/README.md`](../domovoi/README.md); on Linux a plain `pip install
-resemblyzer` works. Skip the `voice-profile` extra entirely if you don't
-want per-person voice profiles; it drops torch and saves a couple of GB.
+That last line installs `faster-whisper` without PyAV, which it declares
+but Domovoi never uses ([`requirements-no-deps.in`](../requirements-no-deps.in)
+says why). Voice identification needs nothing more: since 1.3.0 it runs a
+25 MB ONNX model that the core downloads on its first start (pinned, into
+`~/.domovoi/piper_voices`), with no torch.
 
 Now the one-shot bootstrap — Postgres, migrations, and the core service:
 
@@ -247,9 +250,22 @@ it when you started it in a terminal; run as a service, it never prints
 the code, so it stays out of the journal. The journal gets one line
 saying where the file is.
 
-In the dashboard: **Settings → System → Advanced → Admin → "set up admin"**.
-(With the Windows installer, Setup's last page shows the code and its
-**Open Domovoi** button opens this dialog for you; there is no shell inside
+**From a phone (1.5.0):** wherever the code is shown, a QR code is shown
+with it: under the core's terminal banner, on the Windows installer's last
+page (**Set up from a phone**), and from
+`python -m domovoi.setup_qr` run as the core's user in a terminal (the
+Linux installer's last message gives the exact command). Scan it with a
+phone on the same network: it opens the dashboard with the code already
+in the setup code field; choose the admin password there. The code rides
+in the address's `#` part only, which never reaches the server, and the
+page clears it from the address bar
+([SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#how-the-credential-works)).
+
+Open the dashboard: while nobody has claimed it, every page opens a
+welcome that asks for the code (it is also under **Settings → System →
+Advanced → Admin → "set up admin"**). (With the Windows installer,
+Setup's last page shows the code and its **Open Domovoi** button opens
+this dialog for you; there is no shell inside
 its distro to read the file from. A lost or expired code: run Setup again,
 see [WINDOWS_HOST.md](WINDOWS_HOST.md#when-something-goes-wrong).)
 Enter the code, choose a password. The code file is deleted the instant
@@ -293,7 +309,7 @@ yourself. Then, before you add music or build satellites:
   your town for local news, an AcoustID **application** key for song
   recognition (Settings → System → Advanced → Library → **AcoustID key**, or
   `ACOUSTID_API_KEY` in `domovoi/.env` and a restart), your radio market. Tracks the server looked at before it had a key are tried
-  again by themselves, so the order no longer matters.
+  again by themselves, so the order doesn't matter.
 - **No:** work through
   [Before you disconnect](INTERNET.md#before-you-disconnect) while the
   line is still there, then answer **No**.
@@ -337,17 +353,9 @@ TOKEN=$(cat ~/.domovoi/device-token.txt)
 curl -s -X POST http://localhost:6370/v1/intent -H 'Content-Type: application/json' -H "X-Device-Token: $TOKEN" -d '{"transcript":"set a timer for 2 minutes","room_id":"kitchen"}'
 ```
 
-> A household token an admin chose may hold any printable ASCII, including
-> spaces, `$`, a backtick and a `"`, and `-H "X-Device-Token: $TOKEN"`
-> carries every one of them unchanged. The shell does not re-scan the
-> result of a parameter expansion or a command substitution for quoting, so
-> the token arrives as a single argument exactly as it is stored — the
-> `$(cat …)` spelling used elsewhere in these docs is equally safe. What
-> does break the header: a stray carriage return in the mirror file (an
-> older Windows build wrote it CRLF, and `$(…)` strips the trailing newline
-> but not the CR — check with `od -c ~/.domovoi/device-token.txt | tail -2`;
-> the first boot on this build rewrites it), and an unquoted YAML scalar —
-> see [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
+> If the token stops working in `curl` (a `401`), see
+> [Questions land on the wrong handler](TROUBLESHOOTING.md#questions-land-on-the-wrong-handler)
+> for the two things that break the header.
 
 A routed turn through the tool model and then the Q&A model — slower, and
 the one that proves your model settings are actually working:
@@ -408,34 +416,38 @@ quirks, your board's device name — applies to the rest.
 
 There are two routes.
 
-### The golden path (dashboard-prepared media)
+### The golden path (dashboard-prepared card)
 
 Flash stock **Raspberry Pi OS Lite (64-bit)** with any tool, no
 pre-configuration. Put the card back in the server. Dashboard →
-**Settings → Household → Rooms → prepare a room's SD card**. It writes a first-boot overlay
-and an offline payload (wheels, packages, the satellite code from this
-machine, plugin payloads) to the card. The payload comes from the
-server's caches, which the server fills while it has internet (**Refresh
-caches**; [INTERNET.md](INTERNET.md#before-you-disconnect) has the order).
-If a cache is incomplete the build warns, and the Pi fetches the rest over
-its own connection; its second boot also runs `apt` online to settle
-package dependencies, and tries again on later boots if it can't. Boot the
-Pi, plug it into the server's USB port, and adopt it from Settings →
-Household → Rooms — name and Wi-Fi, done.
+**Settings → Household → Rooms → prepare a room's SD card**, with **wi-fi
+setup portal** (the default), then **Prepare**. On the Windows installer,
+which can't see SD cards, choose **download for the card helper** and
+write the card with the tray icon's **Prepare a room's SD card**. It
+writes a first-boot overlay and an offline payload (wheels, packages, the
+satellite code from this machine, plugin payloads) to the card. The
+payload comes from the server's caches, which the server fills while it
+has internet (**Refresh caches**, under "details";
+[INTERNET.md](INTERNET.md#before-you-disconnect) has the order). If a
+cache is incomplete the build warns, and the Pi fetches the rest over its
+own connection; its second boot also runs `apt` online to settle package
+dependencies, and tries again on later boots if it can't.
 
-> ⚠️ **Be aware:** this flow is code-complete but has **not yet been
-> validated on real hardware** —
-> [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) is the checklist, and
-> it's entirely unticked. If you take this route, you're the first to run
-> it. Have the manual path ready as a fallback, and consider ticking that
-> checklist off as you go — it's exactly the pass the feature is waiting
-> on.
+Boot the Pi. It raises its own setup Wi-Fi, `Domovoi-Setup-<id>` (**show
+setup details** on the card gives its password): join it from a phone,
+pick your home Wi-Fi and name the room. The Pi then says a six-digit code;
+type it under **waiting for approval** and press **approve**.
+
+> The other choice on the card, **usb adoption** (the Pi plugged into the
+> server's USB port), has **not yet been validated on real hardware**:
+> [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) is its checklist. Use
+> the Wi-Fi setup portal unless you are there to tick that list.
 
 ### The manual path (proven)
 
 [`satellite/PROVISIONING.md`](../satellite/PROVISIONING.md) is the
-canonical checklist — every command, every gotcha, battle-tested. Follow
-it start to finish. When it and the friendlier
+canonical checklist, with every command and known pitfall. Follow it
+start to finish. When it and the friendlier
 [SATELLITE_HARDWARE.md](SATELLITE_HARDWARE.md) disagree, PROVISIONING.md
 wins.
 
@@ -459,8 +471,7 @@ Pulled forward from the appendix because each one costs an evening:
    This is not optional.
 2. **Stereo powered pair? Add a mono→stereo adapter.** The array's output
    is genuinely mono — the right DAC channel isn't wired to the jack. A
-   daisy-chained second speaker sits silent otherwise. Standing rule: this
-   setup gets the adapter by default.
+   daisy-chained second speaker sits silent otherwise.
 3. **Pi Zero 2 W: add `dwc_otg.speed=1`** to the single line of
    `/boot/firmware/cmdline.txt`. The Pi's USB controller mis-clocks audio
    transfers at high speed and delivers audio ~8× too fast — the symptom
@@ -526,8 +537,13 @@ sudo -E sh ~/domovoi/satellite/scripts/install-service.sh
 ## Step 7 — The rest of the fleet
 
 Now repeat. With one satellite proven, each additional room is mechanical:
-flash, seat the board, install, set `room_id` and `domovoi_url`, install
-the service, verify.
+prepare a card (or, by hand, flash, seat the board, install, set `room_id`
+and `domovoi_url`, install the service), approve it, verify.
+
+A room doesn't have to be a Pi: a spare Linux or Windows laptop or PC, or
+an old Android phone or tablet in room mode, joins from **Settings →
+Household → Rooms → add a spare device**
+([SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md)).
 
 Some fleet-level things worth doing once you have two or more rooms:
 
@@ -547,18 +563,24 @@ Some fleet-level things worth doing once you have two or more rooms:
 
 Optional, in rough order of payoff:
 
-**If your Domovoi has internet, finish the extras.** Answering **Yes**
-already started web answers and artist names; podcast downloads start
-after the next restart. What's left: your town for local news, a free AcoustID application key for badly
-tagged music, and your radio market for "play 97.5 FM". The exact settings
-and why each one helps:
-[If your Domovoi will have internet](INTERNET.md#if-your-domovoi-will-have-internet).
+**If your Domovoi has internet, finish the extras** you skipped in
+[Step 3](#tell-it-about-the-internet): local news, song recognition and
+your radio market
+([If your Domovoi will have internet](INTERNET.md#if-your-domovoi-will-have-internet)).
 
-**Train a custom wake word.** The default is the built-in `hey_jarvis`.
-The documented path is to record clips through a satellite's own mic,
-train on the server, and push to the room — all from the dashboard, no
-cloud, no third-party service. Covered in
-[SATELLITE_HARDWARE.md § Custom wake words](SATELLITE_HARDWARE.md).
+**Tune the wake word per room.** If a room wakes on the TV or misses you
+across the room, its Settings tab has **Wake sensitivity** (0.7 by
+default; higher wakes less) and **Wake confirmation** (2 by default; 3
+ignores more blips, 1 wakes on the first strong moment).
+
+**Train a custom wake word.** A new install's rooms wake on "Domovoi", a
+model the server downloads when a room first needs it (without internet,
+rooms keep waking on "Hey Jarvis" and Settings → Voice → Wake words says
+why). Record clips through a room's own mic (or use synthetic voices only),
+train on the server, and push to the room — all from Settings → Voice →
+Wake words, no cloud, no third-party service. Covered in
+[`scripts/wake_word/README.md`](../scripts/wake_word/README.md) and
+[SATELLITE_HARDWARE.md § Custom wake words](SATELLITE_HARDWARE.md#custom-wake-words).
 
 **Add your media library.** Point the music directory at wherever your
 files live (`~/Music` by default).
@@ -621,8 +643,9 @@ remember why each one matters. The README's
 section covers restoring them onto a new machine.
 
 On the Windows installer all three live inside the distro's disk
-(`C:\ProgramData\Domovoi\distro\ext4.vhdx`), and its uninstaller deletes
-them: there is no keep-data uninstall yet
+(`C:\ProgramData\Domovoi\distro\ext4.vhdx`), and its uninstaller keeps
+them by default (in `C:\ProgramData\Domovoi-kept-<time>`, for the next
+Setup) unless you choose Remove everything
 ([WINDOWS_HOST.md](WINDOWS_HOST.md#uninstalling)). On a Linux box with the
 update unit, each update first dumps the database into
 `/var/lib/domovoi-update/backups/` (the newest five are kept); that is the

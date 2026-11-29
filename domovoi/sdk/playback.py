@@ -15,6 +15,10 @@ invariant 9) so plugins never hand-assemble it:
 * the room's now-playing stamp is placed (source must be a registered
   now-playing source, §4.7) and one ``media_plays`` history row is
   recorded (best-effort).
+* a streaming-search provider's song arms the room's Up next, which
+  carries the music on from the library when the song ends
+  (:func:`domovoi.up_next.rooms.follow_stream`; a radio station's
+  stream does not).
 
 A voice turn's Response rides home on the turn's own socket. Code that
 plays or stops OUTSIDE a voice turn — a plugin's HTTP route (a page's
@@ -47,6 +51,7 @@ from domovoi.clients.mpd import (
 from domovoi.db.session import session_scope
 from domovoi.handlers.shared.play_history import record_media_play
 from domovoi.models import Response
+from domovoi.player_route import PlayerRoute, player_route
 from domovoi.now_playing import NOW_PLAYING
 
 log = logging.getLogger(__name__)
@@ -78,16 +83,32 @@ class PlaybackAPI:
                 f"play_url: {source!r} is not a registered now-playing source"
             )
         # The room's MPD would fetch an internet stream itself, out of
-        # sight of every in-process gate: refuse it here under never.
-        if egress.check_destination(stream_url) is not None:
-            egress.log_refusal(f"music stream {stream_url[:120]}")
+        # sight of every in-process gate: refuse it here under never. A
+        # relay URL (relay_url) is judged by the remote URL it stands for.
+        from domovoi import player_relay
+
+        if egress.check_destination(player_relay.target_for(stream_url) or stream_url) is not None:
+            egress.log_refusal(f"music stream {player_relay.url_hash(stream_url)}")
             return Response(
-                text=(
-                    f"{egress.spoken_offline_phrase()}, so I can't play "
-                    f"{title or 'that'}."
-                ),
+                text=egress.spoken_offline_reply(f"play {title or 'that'}"),
                 data={"stream_url": stream_url, "ok": False, "status": "internet_off"},
             )
+        # A raw internet URL never reaches the room's queue (L20): it is
+        # played through the core's relay, as a file the player may seek
+        # in (a plugin that knows it is a live station asks relay_url
+        # with kind="radio" itself).
+        from domovoi.relay_queue import is_internet_uri
+
+        if is_internet_uri(stream_url):
+            try:
+                stream_url = await self.relay_url(room_id, stream_url, kind="file")
+            except (ValueError, player_relay.RelayUnavailable) as e:
+                log.warning("play_url: room=%s: the stream can't be relayed (%s)",
+                            room_id, type(e).__name__)
+                return Response(
+                    text=f"I found {title}, but the music player wouldn't accept the stream.",
+                    data={"ok": False},
+                )
         ok = False
         try:
             ok = await get_mpd_client_for(room_id).prepare_url(
@@ -107,6 +128,8 @@ class PlaybackAPI:
         # Now-playing stamp — data carries "stream_url" by convention (the
         # sweeper's freshness key) and "title" for the dashboard card.
         data = dict(now_playing_data or {})
+        if player_relay.token_of(stream_url) is not None:
+            data["stream_url"] = stream_url  # what the player holds (a relay URL)
         data.setdefault("stream_url", stream_url)
         data.setdefault("title", title)
         if play_ref is not None:
@@ -131,10 +154,15 @@ class PlaybackAPI:
                         title=title,
                         artist=artist,
                         url=play_ref,
-                        stream_url=stream_url,
+                        # The remote URL, never a relay token: the queue
+                        # check reads it back (domovoi/relay_queue.py).
+                        stream_url=player_relay.target_for(stream_url) or stream_url,
                     )
             except Exception as e:
                 log.debug("play_url: media_plays record failed: %s", e)
+
+        if self._streams_songs():
+            await self._follow_with_up_next(room_id, title, artist, data)
 
         label = f"{title} by {artist}" if artist else title
         return Response(
@@ -145,10 +173,47 @@ class PlaybackAPI:
             music_stream_url=mpd_stream_url_for(room_id),
         )
 
+    def _streams_songs(self) -> bool:
+        """Is this plugin a streaming-search provider? Its plays are songs,
+        which Up next carries on from when they end; a radio station's are
+        not."""
+        from domovoi.capabilities import CAPABILITIES, STREAMING_SEARCH_PROVIDER
+
+        return self.slug in CAPABILITIES.providers_for(STREAMING_SEARCH_PROVIDER)
+
+    async def _follow_with_up_next(
+        self, room_id: str, title: str, artist: str | None, data: dict[str, Any],
+    ) -> None:
+        """Arm the room's Up next to carry on from the library when this
+        song ends (domovoi/up_next/rooms.py ``follow_stream``). Best-effort:
+        the stream plays regardless."""
+        try:
+            from domovoi.up_next import rooms as up_next_rooms
+
+            by = artist or data.get("artist") or data.get("channel")
+            await up_next_rooms.follow_stream(
+                room_id, get_mpd_client_for(room_id), title=title,
+                artist=str(by) if by else None,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("play_url: up next won't follow room=%s: %s", room_id, e)
+
     async def stop(self, room_id: str) -> Response:
         """Stop the room's MPD + clear its now-playing stamp; the returned
         Response's ``music_action="stop"`` makes the streaming layer send
-        the Pi its ``music_stop`` frame and drop ``resumable_music``."""
+        the Pi its ``music_stop`` frame and drop ``resumable_music``.
+
+        A room that shares a queue (a group, domovoi/music_groups.py) stops
+        alone: it leaves the group and the other rooms play on."""
+        from domovoi import music_groups, player_relay
+
+        # A relay serving the room ends with the music (SDK 1.17).
+        player_relay.revoke_room(room_id)
+        if music_groups.share_of(room_id) is not None:
+            from domovoi.plugins_runtime.loader import LOADER
+
+            await music_groups.leave(LOADER.app, room_id)
+            return Response(text="Stopped.", music_action="stop")
         try:
             await get_mpd_client_for(room_id).stop()
         except Exception as e:
@@ -187,6 +252,97 @@ class PlaybackAPI:
 
         await dispatch_music(app, response, room_id)
         return True
+
+    async def ensure_room(self, room_id: str) -> bool:
+        """SDK 1.10: whether ``room_id`` is a room this house has, and if so
+        make sure its music player is running (idempotent, quick when it
+        already is). A plugin route that plays in a room someone NAMED (a
+        page's room picker, a phone) asks this first: False means "no such
+        room" (answer 404), never a new room — a room is created by a
+        satellite's accepted hello, not by a name in a URL (CORE-13). The
+        same check the dashboard's own play buttons make.
+
+        A room lookup that fails raises (the caller answers 503); a music
+        player that won't start is only logged, and the play that follows
+        reports it."""
+        from domovoi.clients import mpd as mpd_module
+        from domovoi.config import settings
+        from domovoi.db.repositories import SatellitesRepository
+
+        room_id = (room_id or "").strip()
+        if not room_id:
+            return False
+        if room_id not in mpd_module._room_ports:
+            async with session_scope() as s:
+                if not await SatellitesRepository(s).room_is_known(room_id):
+                    return False
+        if settings.use_stubs:
+            return True
+        try:
+            from domovoi.mpd_provisioner import ensure_room
+
+            await ensure_room(room_id)
+        except Exception as e:  # noqa: BLE001 — the play surfaces it
+            log.warning("playback.ensure_room(%s) failed: %s", room_id, e)
+        return True
+
+    async def player_route(self, room_id: str) -> PlayerRoute | None:
+        """SDK 1.16: how the music player that plays ``room_id``'s music
+        reaches this core (``.host`` / ``.port``, ``.url(path)``) and the
+        address the core sees it call from (``.admits(request.client.host)``),
+        for a plugin that hands the player a URL on the core itself, such
+        as a stream relay (domovoi/player_route.py). None when it can't be
+        told (no player yet, Docker didn't answer)."""
+        return await player_route(room_id)
+
+    async def relay_url(self, room_id: str, remote_url: str, *, kind: str = "file") -> str:
+        """SDK 1.17: a URL on the core for ``room_id``'s music player that
+        plays ``remote_url`` through the core's checked fetch
+        (domovoi/player_relay.py), to hand to :meth:`play_url` instead of
+        the remote URL itself. The player never fetches the remote URL, so
+        never follows a redirect of its own into the house.
+
+        ``kind="radio"``: a live stream, one connection, ICY titles passed
+        through. ``kind="file"``: a finite file, any number of byte-range
+        requests (seek, resume) for 6 hours. Either way the token is bound
+        to this room, this URL and the room's player's address, must be
+        opened within 30 s, and ends at the room's next relay or stop.
+
+        Raises ``RelayUnavailable`` when the room's player can't be told
+        (no such room, no player yet, Docker didn't answer), ``ValueError``
+        for an unknown kind or a URL the core won't fetch (the outbound
+        check runs here, before the room's current relay is ended, and
+        again at every fetch).
+
+        The token is keyed on the room whose player plays ``room_id``'s
+        music, never on the caller's string (L25, review 2026-11-23): a
+        made-up room name can't evict another room's relay."""
+        from domovoi import net_safety, player_relay
+        from domovoi.clients import mpd as mpd_module
+        from domovoi.config import settings
+        from domovoi.player_route import player_room
+
+        if kind not in player_relay.KINDS:
+            raise ValueError(f"relay kind must be one of {player_relay.KINDS}, not {kind!r}")
+        host = mpd_module._host_of((room_id or "").strip())
+        if not host:
+            raise ValueError("relay needs a room")
+        if not settings.use_stubs or mpd_module._room_ports:
+            if player_room(host) != host:
+                raise player_relay.RelayUnavailable(f"no room {room_id!r} with a music player")
+        await net_safety.avet_outbound_url(remote_url, require_resolution=False)
+        route = await player_route(host)
+        if route is None:
+            raise player_relay.RelayUnavailable(f"no route to room {room_id!r}'s player")
+        return player_relay.mint(host, remote_url, route, kind=kind)
+
+    def relay_target(self, player_url: str | None) -> str | None:
+        """SDK 1.17: the remote URL a :meth:`relay_url` stands for while it
+        is still good (a now-playing matcher reading the player's file),
+        else None."""
+        from domovoi import player_relay
+
+        return player_relay.target_for(player_url)
 
     async def mpd_client_for(self, room_id: str) -> MPDClient:
         """Escape hatch (search_only, seek, ...) — same client the core

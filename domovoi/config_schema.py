@@ -24,7 +24,7 @@ Tiers — how a saved change takes effect:
 Internet: a field marked ``needs_internet`` (or a choice listed in
 ``needs_internet_choices``) is greyed in the dashboard with "needs
 internet" when the household's internet answer is ``never``
-(INTERNET_ACCESS, Settings → Internet) — greyed, never hidden, so a
+(INTERNET_ACCESS, Settings → Privacy → Internet) — greyed, never hidden, so a
 household can find it and change its mind. The answer itself is the
 ``internet_access`` row (its own group, "Internet", which the
 Configuration tab shows as a single line pointing at Settings →
@@ -67,12 +67,15 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Literal
 
 from domovoi.config import (
+    ADMIN_RELOAD_WINDOW_MAX_MIN,
     HOME_PROBLEMS_VISIBILITY_CHOICES,
     QA_THINK_CHOICES,
+    STT_DENOISE_LABELS,
+    STT_DENOISE_MODES,
     MUSIC_LISTENS_KEEP_CHOICES,
     MUSIC_LISTENS_KEEP_LABELS,
     VOICE_HISTORY_KEEP_CHOICES,
@@ -140,6 +143,10 @@ class FieldSpec:
     # ("more sensitive", "fewer false wakes"). None = a number box.
     widget: Literal["slider"] | None = None
     slider_labels: tuple[str, str] | None = None
+    # Extra words the dashboard's settings search finds this field by, when
+    # they aren't in its label ("town", "weather"). Optional; sent as
+    # ``keywords`` with every field the config reads return.
+    keywords: tuple[str, ...] = ()
 
     @property
     def secret(self) -> bool:
@@ -223,7 +230,7 @@ WHISPER_COMPUTE_TYPE_CHOICES = (
 
 # Order here is the display order within each group.
 EDITABLE_FIELDS: list[FieldSpec] = [
-    # ─── Internet (its own tab: Settings → Internet) ───────────────────
+    # ─── Internet (its own tab: Settings → Privacy → Internet) ───────────────────
     FieldSpec(
         "internet_access", "Will this box use the internet?", "Internet",
         "Yes, always: the online extras are on (web answers, finding "
@@ -271,12 +278,26 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "choice", tier="hot", choices=list(HOME_PROBLEMS_VISIBILITY_CHOICES),
     ),
 
+    # ─── Updates ───────────────────────────────────────────────────────
+    # The About & updates card owns this checkbox (the Configuration list
+    # leaves the group out; Settings search lands on the card). 'hot': the
+    # update-notice worker and the notice read look at it every time.
+    FieldSpec(
+        "update_auto_check", "Check for updates by itself", "Updates",
+        "Look for a new signed Domovoi release once a day and when Domovoi "
+        "starts, and say so on Home and in About & updates. Only when the "
+        "house's internet setting is Yes. It never installs anything by "
+        "itself. Off = Domovoi looks only when someone presses Check for "
+        "updates. Applies immediately.",
+        "bool", tier="hot", keywords=("update", "updates", "release", "new version", "automatic"),
+    ),
+
     # ─── Models (LLM role slots) ───────────────────────────────────────
     # Managed richly on the Models page; also editable here. 'reapply' tier:
     # Ollama swaps models per-request, so clearing the cached client
     # (reset_ollama_client) is enough — no server restart, unlike
     # Whisper (whisper_model is 'restart', loaded once at boot).
-    # The household's AI switch comes first: Settings → Models shows it as
+    # The household's AI switch comes first: Settings → Chat & AI → Models shows it as
     # its own card (web/static/models.jsx), and with it off the model rows
     # below have nothing to do.
     FieldSpec(
@@ -288,7 +309,7 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "intercom, notes, news headlines and more), and so do speech "
         "recognition, the voices and the wake word; a question gets 'I'm "
         "set up for home commands', and Chat is hidden. Turning it on needs "
-        "the AI models (Settings → Models offers to download them). "
+        "the AI models (Settings → Chat & AI → Models offers to download them). "
         "Applies immediately.",
         "bool", tier="reapply",
     ),
@@ -442,6 +463,14 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "bool", tier="hot",
     ),
     FieldSpec(
+        "announce_chime_enabled", "Chime before announcements", "Voice & speech",
+        "Play a short two-note chime before an announcement or a broadcast "
+        "speaks in a room (intercom, Broadcast, timers, plugin "
+        "announcements), so people catch the first words. Normal answers "
+        "never get it. Applies to the next announcement.",
+        "bool", tier="hot",
+    ),
+    FieldSpec(
         "quiet_hours_start", "Quiet hours start", "Voice & speech",
         "When quiet hours begin, on the server's clock (24-hour, e.g. 22:00). "
         "Applies immediately.",
@@ -513,7 +542,8 @@ EDITABLE_FIELDS: list[FieldSpec] = [
     ),
 
     # ─── Privacy ───────────────────────────────────────────────────────
-    # Also on People → Voice history, beside "Delete all voice history"
+    # Edited in Settings → Privacy → Keep voice history (1.5.0); People →
+    # Voice history and System → Advanced → Privacy show it and link there
     # (domovoi/voice_history.py). 'reapply': a save prunes at once.
     FieldSpec(
         "voice_history_keep", "Keep voice history", "Privacy",
@@ -693,6 +723,55 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "bool", tier="hot", needs_internet=True,
     ),
     FieldSpec(
+        "music_similar_artists_enabled", "Similar artists from the internet", "Library",
+        "Ask ListenBrainz (listenbrainz.org) which artists are like the ones "
+        "in your library, so Up next can play 'similar to …' songs you already "
+        "have. Sends only the MusicBrainz ids of your library's artists (public "
+        "catalogue numbers, no names, nothing you played) — one request a "
+        "second, about 10 minutes the first time for 600 artists, then each "
+        "artist again after 90 days — and only while the server is online. "
+        "Up next never waits on it: it uses what was already fetched. Off = "
+        "no requests, and what was fetched is deleted. Follows the internet "
+        "answer (on for Yes) unless you set it. Applies immediately.",
+        "bool", tier="hot", needs_internet=True,
+    ),
+    FieldSpec(
+        "music_popularity_enabled", "Song popularity from the internet", "Library",
+        "Ask ListenBrainz (listenbrainz.org) how often songs in your library "
+        "are played around the world, so Up next leans a little toward an "
+        "artist's well-known songs (your own taste still counts more). Sends "
+        "only the MusicBrainz ids of songs that have one (100 songs a request: "
+        "about a minute the first time for 6,000 songs, then again after 30 "
+        "days), only while the server is online. Up next never waits on it. "
+        "Off = no requests, and what was fetched is deleted. Follows the "
+        "internet answer (on for Yes and Sometimes) unless you set it. "
+        "Applies immediately.",
+        "bool", tier="hot", needs_internet=True,
+    ),
+    FieldSpec(
+        "library_cover_art_enabled", "Cover art from the Cover Art Archive", "Library",
+        "For songs Domovoi has identified (song recognition, a 'Needs review' "
+        "choice, or the file's own MusicBrainz id), fetch the album's front "
+        "cover from the Cover Art Archive (coverartarchive.org) and write it "
+        "into the MP3 or FLAC file; other kinds of file show it from Domovoi's "
+        "own copy. Sends the album's MusicBrainz id, about one request a "
+        "second, only while the server is online. A file's own pictures are "
+        "kept so Undo puts them back; folder images (cover.jpg) are never "
+        "touched. Follows the internet answer unless you set it. Applies "
+        "immediately.",
+        "bool", tier="hot", needs_internet=True,
+    ),
+    FieldSpec(
+        "library_cover_art_mode", "Cover art: which files", "Library",
+        "Replace existing art: the archive's cover replaces the picture a file "
+        "has (Undo puts the file's own back). Only add missing art: only "
+        "files with no picture of their own and no cover image in their "
+        "folder get one. Applies immediately.",
+        "choice", tier="hot", choices=["replace", "add_missing"],
+        choice_labels={"replace": "Replace existing art", "add_missing": "Only add missing art"},
+        needs_internet=True,
+    ),
+    FieldSpec(
         "music_match_play_threshold", "Play-without-asking score", "Library",
         "How sure (0-1) a sound match must be to play without asking. "
         "Lower = fewer questions and more wrong songs. Measured at 0.90; "
@@ -747,6 +826,17 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         slider_labels=("relays everything", "relays only loud sound"),
     ),
 
+    # ─── Rooms ─────────────────────────────────────────────────────────
+    FieldSpec(
+        "room_calibration_auto", "Tune speakers on their own", "Rooms",
+        "When a satellite joins or moves into a room with other speakers, "
+        "measure its speaker delay on its own (every speaker in the room "
+        "plays a short chirp), once the room is idle; in quiet hours it "
+        "waits for them to end. Off = only when you press Tune the speakers "
+        "in the room.",
+        "bool",
+    ),
+
     # ─── News ──────────────────────────────────────────────────────────
     FieldSpec(
         "news_auto_fetch", "Auto-fetch topic news", "News",
@@ -764,13 +854,9 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "int", min=1, max=10, unit="items", widget="slider",
         slider_labels=("fewer stories", "more stories"),
     ),
-    FieldSpec(
-        "news_location", "Local news location", "News",
-        "City or region used to build the 'local' news scope. Empty = the "
-        "general briefing skips the local block. Used to discover/select the "
-        "local RSS feed.",
-        "str", needs_internet=True,
-    ),
+    # "Local news location" (news_location) moved to Settings → Household →
+    # Home location in 1.4.1 (domovoi/home_location.py); its search words
+    # went with it (the 'home-location' section in web/static/settings.jsx).
     FieldSpec(
         "news_retention_days", "News retention", "News",
         "How long fetched news items are kept before the daily sweep deletes "
@@ -847,6 +933,18 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "on here without that, every training fails with \"image not "
         "found\". Off: no new training starts (one already running "
         "finishes). Applies immediately.",
+        "bool", section="advanced", tier="reapply", needs_internet=True,
+    ),
+    # Friend Houses (domovoi/friend_houses/service.py): reapplied at once,
+    # which starts or stops the private connection.
+    FieldSpec(
+        "friend_houses_enabled", "Friend Houses", "Friend Houses",
+        "Message and share lists with friends’ houses, house to house, with "
+        "no company server in between. Off: "
+        "nothing runs and nothing connects. On: this house can be friended "
+        "by other Domovoi houses and reached only by them, through the Tor "
+        "network (a private connection; no Coders Farm server is involved). "
+        "Where using Tor is restricted, leave it off. Applies immediately.",
         "bool", section="advanced", tier="reapply", needs_internet=True,
     ),
     FieldSpec(
@@ -1038,6 +1136,18 @@ EDITABLE_FIELDS: list[FieldSpec] = [
         "bool", section="advanced", tier="hot",
     ),
     FieldSpec(
+        "stt_denoise", "Clean up noise before transcribing (experiment)",
+        "Speech-to-text",
+        "Off by default. An experiment for noisy rooms: 'spectral' cleans "
+        "up a spoken command's audio with a built-in filter before Whisper "
+        "hears it. Wake words and voice recognition always hear the room "
+        "as it is, and any error uses the raw audio. In a test with "
+        "synthetic party noise it neither helped nor hurt, so leave it off "
+        "unless you are comparing. Applies on the next command.",
+        "choice", section="advanced", tier="hot",
+        choices=list(STT_DENOISE_MODES), choice_labels=dict(STT_DENOISE_LABELS),
+    ),
+    FieldSpec(
         "speculative_stt_enabled", "Start transcribing at the first pause",
         "Speech-to-text",
         "On by default: while a room is still waiting out its "
@@ -1162,15 +1272,16 @@ EDITABLE_FIELDS: list[FieldSpec] = [
     # the web reads the live value from the core's snapshot.
     FieldSpec(
         "admin_reload_window_min", "Stay signed in after a reload", "Security",
-        "How long after you enter the admin password a reload of the "
+        "How long after your last change as admin a reload of the "
         "dashboard, or a new tab in the same browser, keeps you signed in "
-        "with no password prompt. Counted from when you signed in, not "
-        "from when you last did something. Only the browser you signed in "
-        "with gets it back, and signing out ends it at once. After it, a "
-        "reload can still look at everything but asks for the password "
-        "before changing anything. 0 = every reload asks again. Applies "
-        "immediately.",
-        "int", tier="hot", min=0, max=1440, unit="min", step=15, widget="slider",
+        "with no password prompt. Admin always signs out after 1 hour idle "
+        "(an hour with no admin change), so this can't be longer than an "
+        "hour. Only the browser you signed in with gets it back, and "
+        "signing out ends it at once. After it, a reload can still look at "
+        "everything but asks for the password before changing anything. "
+        "0 = every reload asks again. Applies immediately.",
+        "int", tier="hot", min=0, max=ADMIN_RELOAD_WINDOW_MAX_MIN, unit="min", step=15,
+        widget="slider",
         slider_labels=("asks on every reload", "stays signed in longer"),
     ),
     FieldSpec(
@@ -1260,6 +1371,7 @@ def widget_payload(spec: FieldSpec) -> dict[str, object]:
     )
     return {
         "step": effective_step(spec),
+        "keywords": list(spec.keywords),
         "widget": "slider" if slider else None,
         "slider_labels": list(spec.slider_labels) if slider and spec.slider_labels else None,
     }

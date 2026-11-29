@@ -32,14 +32,25 @@ namespace Domovoi.Windows.Tray
         string wslVersionWhenUp;
         Verdict verdict = new Verdict { State = TrayState.Starting, Line = "Domovoi: checking..." };
         TrayState? shownState;
+        bool shownAttention;
         Icon current;
         int probing;
         CardWizard wizard;
 
         // The Windows update (Updater.cs).
         readonly System.Windows.Forms.Timer updatePoll = new System.Windows.Forms.Timer();
-        readonly IUpdateServer updates;
+        readonly HttpUpdateServer updates;
         readonly string updatesRoot;
+        // A request from another device stays in sight until it is handled
+        // (Reminder.cs): the icon's attention state, the notification again
+        // with a back-off, a click on the icon itself.
+        readonly RequestReminder reminder = new RequestReminder();
+        readonly System.Windows.Forms.Timer remindTick = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer clickWait = new System.Windows.Forms.Timer();
+        bool attention;
+        // The state that showed the waiting request (a poll that got no
+        // answer leaves updateState null; a click still has this).
+        UpdateState waitingState;
         UpdateState updateState;
         string seenRequest;
         bool stepRunning;
@@ -58,7 +69,28 @@ namespace Domovoi.Windows.Tray
             menu.Opening += delegate { Build(menu.Items, verdict, Addresses.Pick(Addresses.FromWindows()), Awake.CurrentSignedOutLine()); };
             menu.Items.Add("...");
             icon.ContextMenuStrip = menu;
-            icon.MouseDoubleClick += delegate (object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) OpenUrl(opt.WebUrl + "/"); };
+            icon.MouseDoubleClick += delegate (object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                clickWait.Stop();
+                OpenUrl(opt.WebUrl + "/");
+            };
+            // While a request waits, a single click on the icon starts the
+            // step; it waits out the double-click time first, so a
+            // double-click still only opens Domovoi.
+            icon.MouseClick += delegate (object s, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left && attention && !stepRunning) { clickWait.Stop(); clickWait.Start(); }
+            };
+            clickWait.Interval = Math.Max(200, SystemInformation.DoubleClickTime);
+            clickWait.Tick += delegate
+            {
+                clickWait.Stop();
+                UpdateState st = updateState ?? waitingState;
+                if (!attention || stepRunning || st == null || st.RequestId == null) return;
+                log.Write("update: the icon was clicked; starting the Windows step");
+                StartWindowsStep(st, false, true);
+            };
             ShowState();
             icon.Visible = true;
             if (Startup.KeepAwake(store)) Awake.Hold(true);
@@ -80,6 +112,10 @@ namespace Domovoi.Windows.Tray
                 UpdateRun.Prune(updatesRoot, DateTime.UtcNow, keep != null ? keep.Run : null);
                 updatePoll.Start();
                 PollUpdates();
+                remindTick.Interval = 15000;
+                remindTick.Tick += delegate { reminder.Observe(IdleTime()); Remind(); };
+                remindTick.Start();
+                Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
             }
             log.Write("tray started (" + (opt.Dev ? "developer profile " + opt.Profile + ", " + opt.WebUrl : "installed Domovoi") + ")");
         }
@@ -117,19 +153,36 @@ namespace Domovoi.Windows.Tray
             string[] note = notifier.Next(v);
             if (note != null && icon.Visible)
                 icon.ShowBalloonTip(8000, note[0], note[1], v.Up ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            else NoteSetup(f.Setup);
+        }
+
+        // A Setup that didn't finish: one notification per failure (this
+        // account remembers which it showed), then the menu's second line.
+        public const string SetupNoticePref = "SetupFailureShown";
+
+        void NoteSetup(SetupOutcome s)
+        {
+            string[] words = s != null ? s.Notification() : null;
+            if (words == null || !icon.Visible || Program.Snapshotting) return;
+            int id = s.NoticeId();
+            if (store.Dword(SetupNoticePref) == id) return;
+            store.SetDword(SetupNoticePref, id);
+            log.Write("the last Setup didn't finish: " + words[1]);
+            icon.ShowBalloonTip(30000, words[0], words[1], ToolTipIcon.Warning);
         }
 
         void ShowState()
         {
-            if (shownState != verdict.State)
+            if (shownState != verdict.State || shownAttention != attention)
             {
                 Icon old = current;
-                current = Icons.Make(verdict.State, SystemInformation.SmallIconSize.Width);
+                current = Icons.Make(verdict.State, SystemInformation.SmallIconSize.Width, attention);
                 icon.Icon = current;
                 if (old != null) old.Dispose();
                 shownState = verdict.State;
+                shownAttention = attention;
             }
-            string tip = verdict.Line;
+            string tip = attention ? ReminderWords.Tip : verdict.Line;
             icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
         }
 
@@ -184,7 +237,7 @@ namespace Domovoi.Windows.Tray
             var logs = new ToolStripMenuItem("Save logs for support...");
             logs.Click += delegate { SaveLogs(); };
             items.Add(logs);
-            bool finish = updateState != null && updateState.RequestId != null && updateState.StepNeeded;
+            bool finish = updateState != null && updateState.RequestId != null && WindowsStep.WindowsNeeded(updateState, BuildVersion.Version);
             var update = new ToolStripMenuItem(stepRunning ? "Updating Domovoi..." : finish ? "Finish updating Domovoi..." : "Update Domovoi...")
             {
                 Enabled = opt.Service != null && !stepRunning,
@@ -326,7 +379,7 @@ namespace Domovoi.Windows.Tray
                 {
                     // An earlier run's outcome first, then the state: never
                     // a decision on a state read before that outcome landed.
-                    act = UpdatePoll.Run(updates, updatesRoot, UpdateRun.AdminRoot, DateTime.UtcNow, seen, running, out st, out done);
+                    act = UpdatePoll.Run(updates, updatesRoot, UpdateRun.AdminRoot, DateTime.UtcNow, seen, running, BuildVersion.Version, out st, out done);
                 }
                 catch (Exception e) { log.Write("update poll failed: " + e.Message); }
                 finally { Interlocked.Exchange(ref updating, 0); }
@@ -337,6 +390,14 @@ namespace Domovoi.Windows.Tray
         void OnUpdateState(UpdateState st, UpdateAction act, PendingDone done)
         {
             updateState = st;
+            // No answer (the core restarting, say) changes nothing: the
+            // reminder keeps what it knew until the core says otherwise.
+            if (st != null)
+            {
+                string waiting = RequestReminder.Waiting(st, stepRunning, PendingRun.Load(updatesRoot) != null, BuildVersion.Version);
+                if (waiting != null) waitingState = st;
+                TrackRequest(waiting);
+            }
             if (done != null && done.Show)
             {
                 log.Write("update (finished while the icon was away): " + done.Result.Outcome + (done.Result.Detail != null ? " (" + done.Result.Detail + ")" : ""));
@@ -346,12 +407,77 @@ namespace Domovoi.Windows.Tray
             }
             if (act == UpdateAction.Nothing || stepRunning || st == null || st.RequestId == seenRequest) return;
             seenRequest = st.RequestId;
-            log.Write("the dashboard asked for the Windows step (" + (st.RequestOnThisPc ? "on this PC" : "from another device") + ", " + st.TargetTag + ")");
-            if (act == UpdateAction.StartNow) { StartWindowsStep(st, false, false); return; }
-            if (!icon.Visible) icon.Visible = true;
-            balloonAction = delegate { StartWindowsStep(updateState ?? st, false, true); };
-            icon.ShowBalloonTip(30000, "Finish updating Domovoi",
-                (st.RequestAfterLinux ? "The Linux part is updated. " : "") + "Click here to update the Windows part (Domovoi " + st.TargetVersion + "); Windows asks for an administrator's permission.", ToolTipIcon.Info);
+            log.Write("the dashboard asked for the Windows step (" + (st.RequestOnThisPc ? "on this PC" : "from another device") + ", " + st.TargetTag + ")"
+                + (act == UpdateAction.AlreadyCurrent ? "; this PC already has " + BuildVersion.Version + ", so it is answered without a download" : ""));
+            if (act == UpdateAction.StartNow || act == UpdateAction.AlreadyCurrent) { StartWindowsStep(st, false, false); return; }
+            // UpdateAction.Notify: the reminder (TrackRequest, Remind) shows it.
+            Remind();
+        }
+
+        // What waits for a click here now (RequestReminder.Waiting), or null.
+        void TrackRequest(string waiting)
+        {
+            int shown = reminder.Shown;
+            string change = reminder.Track(waiting);
+            if (change == null) return;
+            if (change == "started")
+            {
+                log.Write("update: request " + waiting + " waits for someone at this PC; the icon shows it until it is handled");
+                attention = true;
+                // Tell the core at once (the next poll carries it too): the
+                // card says the icon on the PC has seen it.
+                updates.Noticed = waiting;
+                ShowState();
+                PollUpdates();
+            }
+            else
+            {
+                log.Write("update: the request no longer waits here (started, claimed, withdrawn, answered or not needed); "
+                    + shown + " notification" + (shown == 1 ? "" : "s") + " shown");
+                attention = false;
+                waitingState = null;
+                updates.Noticed = null;
+                balloonAction = null;
+                clickWait.Stop();
+                ShowState();
+            }
+        }
+
+        // The notification, when the reminder says one is due.
+        void Remind()
+        {
+            if (!attention || stepRunning) return;
+            string why = reminder.Due(DateTime.UtcNow, IdleTime());
+            if (why == null) return;
+            UpdateState st = updateState ?? waitingState;
+            if (!icon.Visible) { icon.Visible = true; log.Write("update: the hidden icon is back while a request waits"); }
+            balloonAction = delegate { StartWindowsStep(updateState ?? waitingState ?? st, false, true); };
+            icon.ShowBalloonTip(30000, ReminderWords.Title, ReminderWords.Text(st), ToolTipIcon.Info);
+            reminder.Mark(DateTime.UtcNow);
+            log.Write("update: notification " + reminder.Shown + " for request " + reminder.RequestId + " ("
+                + (why == "first" ? "first" : why == "back" ? "someone is back at the PC" : "still waiting") + ")");
+        }
+
+        void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+        {
+            if (e.Reason != Microsoft.Win32.SessionSwitchReason.SessionUnlock) return;
+            Invoke(delegate { reminder.Unlocked(); Remind(); });
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        // Since this session's last keyboard or mouse input (zero when
+        // Windows can't say: then someone counts as here).
+        static TimeSpan IdleTime()
+        {
+            var i = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref i)) return TimeSpan.Zero;
+            uint ms = unchecked((uint)Environment.TickCount - i.dwTime);
+            return TimeSpan.FromMilliseconds(ms);
         }
 
         void UpdateFromMenu()
@@ -380,13 +506,17 @@ namespace Domovoi.Windows.Tray
         // dashboard request (claimed first: one tray only). asked: someone
         // here clicked, so a problem gets a message box rather than a
         // notification.
-        void StartWindowsStep(UpdateState known, bool linuxFirst, bool asked)
+        // afterLinuxPart: the Windows part of a menu run whose Linux part
+        // just updated (UpdateDecision.WindowsAfterLinux).
+        void StartWindowsStep(UpdateState known, bool linuxFirst, bool asked, bool afterLinuxPart = false)
         {
             if (stepRunning) return;
             stepRunning = true;
+            // Started: the request no longer waits for a click here.
+            if (attention) TrackRequest(null);
             string requestId = linuxFirst ? null : (known != null ? known.RequestId : null);
-            bool afterLinux = !linuxFirst && known != null && known.RequestAfterLinux;
-            log.Write("update: " + (linuxFirst ? "both halves, from the menu" : "the Windows step"));
+            bool afterLinux = afterLinuxPart || (!linuxFirst && known != null && known.RequestAfterLinux);
+            log.Write("update: " + (linuxFirst ? "both halves, from the menu" : afterLinuxPart ? "the Windows step, after the Linux part" : "the Windows step"));
             ThreadPool.QueueUserWorkItem(delegate
             {
                 StepResult r;
@@ -417,7 +547,7 @@ namespace Domovoi.Windows.Tray
                 }
                 if (!r.Launched)
                 {
-                    Done(r, requestId, claim, afterLinux, asked);
+                    Done(r, r.Kind, requestId, claim, afterLinux, asked);
                     return;
                 }
                 bool setup = r.Kind == "setup";
@@ -451,26 +581,37 @@ namespace Domovoi.Windows.Tray
                 if (fin == null) fin = new StepResult { Outcome = Outcome.RepairFailed, Detail = "Setup ended without saying how it went.", Log = r.Log };
                 pending.Outcome = fin.Outcome; pending.Detail = fin.Detail; pending.Log = fin.Log; pending.Version = fin.Version ?? pending.Version;
                 pending.Save(updatesRoot);
-                Done(fin, requestId, claim, afterLinux, asked);
+                Done(fin, r.Kind, requestId, claim, afterLinux, asked);
             });
         }
 
-        // An outcome: reported to the core (with the claim), said here, and
-        // the run forgotten once the core has it.
-        void Done(StepResult r, string requestId, string claim, bool afterLinux, bool asked)
+        // An outcome: reported to the core (with the claim and what ran),
+        // said here, and the run forgotten once the core has it. After the
+        // menu run's Linux part alone, the Windows part when the code it
+        // pulled now needs one (UpdateDecision.WindowsAfterLinux).
+        void Done(StepResult r, string kind, string requestId, string claim, bool afterLinux, bool asked)
         {
             log.Write("update: " + r.Outcome + (r.Detail != null ? " (" + r.Detail + ")" : "") + (r.Log != null ? " log " + r.Log : ""));
-            bool reported = updates.Report(requestId, claim, r.Outcome, r.Detail, r.Log, r.Version);
+            bool reported = updates.Report(requestId, claim, r.Outcome, r.Detail, r.Log, r.Version, ReportKind.Of(kind), afterLinux);
             PendingRun p = PendingRun.Load(updatesRoot);
             if (p != null && p.Outcome != null)
             {
                 if (reported) PendingRun.Clear(updatesRoot);
                 else { p.Shown = true; p.Save(updatesRoot); }
             }
+            UpdateState now = kind == "linux" && r.Outcome == Outcome.Ok ? updates.State() : null;
+            bool windowsNext = UpdateDecision.WindowsAfterLinux(kind, r, now, BuildVersion.Version);
             string words = WindowsStep.Words(r, afterLinux);
             Invoke(delegate
             {
                 stepRunning = false;
+                if (windowsNext)
+                {
+                    log.Write("update: the Linux part now includes Domovoi " + now.TargetVersion + "; the Windows part is next");
+                    updateState = now;
+                    StartWindowsStep(now, false, asked, true);
+                    return;
+                }
                 if (asked && !r.Ok && r.Outcome != Outcome.Declined)
                     MessageBox.Show(words, "Update Domovoi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 else if (icon.Visible)
@@ -480,40 +621,56 @@ namespace Domovoi.Windows.Tray
             });
         }
 
+        // The helper's copy goes to a new folder in dest (install-<time>);
+        // its name comes back in a note (common\LogsFolder.cs), and that
+        // folder, checked, is where this icon's own log goes too and what
+        // Explorer opens. Without it (no helper, no permission, a failed
+        // copy, a note that doesn't check out) both are dest itself.
         void SaveLogs()
         {
             string dest = Admin.LogsFolder();
             string helper = Admin.Helper();
-            string mine = null;
-            try { mine = CopyOwnLog(dest); }
-            catch (IOException e) { log.Write("copying the tray's log: " + e.Message); }
-            catch (UnauthorizedAccessException e) { log.Write("copying the tray's log: " + e.Message); }
             if (helper == null)
             {
+                string mine = CopyOwnLogQuietly(dest);
                 MessageBox.Show("Domovoi's own logs are in C:\\ProgramData\\Domovoi\\logs, which only an administrator can open, and Setup's helper that copies them isn't on this PC."
                     + (mine != null ? "\n\nThis icon's own log is in " + dest + "." : ""), "Save logs for support", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 if (mine != null) OpenFolder(dest);
                 return;
             }
-            if (MessageBox.Show("Domovoi's logs are in a folder only an administrator can open. Windows asks for permission next, then they're copied to " + dest
+            if (MessageBox.Show("Domovoi's logs are in a folder only an administrator can open. Windows asks for permission next, then they're copied to a new folder in " + dest
                     + ".\n\nPasswords, tokens and setup codes are blanked as far as Domovoi can recognise them; look through the files before you share them.",
                     "Save logs for support", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
             {
-                if (mine != null) OpenFolder(dest);
+                if (CopyOwnLogQuietly(dest) != null) OpenFolder(dest);
                 return;
             }
-            string args = Admin.CopyLogsArguments(dest);
+            string note = LogsFolder.NewNoteId();
+            string args = Admin.CopyLogsArguments(dest, note);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string why = Admin.RunElevated(helper, args, 2 * 60 * 1000);
-                log.Write("copy logs: " + (why ?? "done"));
+                // Taken (and deleted) whatever happened; only a finished
+                // copy's folder is opened.
+                string made = LogsFolder.TakeNote(dest, note);
+                string folder = why == null ? LogsFolder.ToOpen(dest, made) : dest;
+                log.Write("copy logs: " + (why ?? "done") + (why == null ? (folder != dest ? ", in " + folder : ", but its folder's name didn't come back; showing " + dest) : ""));
+                string mine = CopyOwnLogQuietly(folder);
                 ui.BeginInvoke(new Action(delegate
                 {
                     if (why != null && why != "cancelled")
                         MessageBox.Show("The logs weren't copied: " + why + ".", "Save logs for support", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    if (why == null || mine != null) OpenFolder(dest);
+                    if (why == null || mine != null) OpenFolder(folder);
                 }));
             });
+        }
+
+        string CopyOwnLogQuietly(string dest)
+        {
+            try { return CopyOwnLog(dest); }
+            catch (IOException e) { log.Write("copying the tray's log: " + e.Message); }
+            catch (UnauthorizedAccessException e) { log.Write("copying the tray's log: " + e.Message); }
+            return null;
         }
 
         // This icon's log, blanked like Setup's copies, into dest.
@@ -566,6 +723,9 @@ namespace Domovoi.Windows.Tray
             {
                 poll.Dispose();
                 updatePoll.Dispose();
+                remindTick.Dispose();
+                clickWait.Dispose();
+                Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
                 icon.Visible = false;
                 icon.Dispose();
                 menu.Dispose();

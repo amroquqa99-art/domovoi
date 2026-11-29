@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import os
 import socket
 import sys
@@ -170,6 +169,21 @@ from domovoi.db.session import SessionLocal, engine
 #   * `plugins` and `registered_values` — registry data owned by core boot /
 #     plugin registration, not by individual tests.
 TABLES_TO_TRUNCATE = [
+    # Friend Houses (V066, V067): friends, friend files, requests, the epoch.
+    "friend_houses_friends",
+    "friend_houses_invites",
+    "friend_houses_requests",
+    "friend_houses_state",
+    "friend_houses_messages",
+    "friend_houses_spaces",
+    "friend_houses_space_ops",
+    "friend_houses_space_items",
+    "friend_houses_blocked",
+    # Plugin mail (V084); they cascade from the friend row too.
+    "friend_houses_plugin_pairs",
+    "friend_houses_plugin_outbox",
+    "friend_houses_plugin_inbox",
+    "friend_houses_plugin_sender",
     "timers",
     # The owner's "say it like" changes (V027); the defaults are a data file.
     "pronunciations",
@@ -180,7 +194,13 @@ TABLES_TO_TRUNCATE = [
     "sessions",
     "intents_log",
     "conversation_log",
+    # Forgets waiting to be told to plugins (V079, SDK 1.18).
+    "voice_history_forgets",
     "calendar_events",
+    # Calendars by link and phones' shared calendars (V055).
+    "calendar_sources",
+    # Phones' calendar keys and tombstones (V057).
+    "calendar_phones",
     "voice_notes",
     "connectivity_events",
     "voice_profiles",
@@ -201,6 +221,16 @@ TABLES_TO_TRUNCATE = [
     "media_plays",
     # Two-way drop-in call audit rows (event data).
     "dropin_calls",
+    # Plugin repositories' pinned ids (V081, M6).
+    "plugin_repo_pins",
+    # Media understanding (V078): the catalogue and everything worked out
+    # about it (media_items CASCADEs to the result tables), the excluded
+    # folders, faces. media_runner_state keeps its one seeded row.
+    "media_items",
+    "media_libraries",
+    "media_excluded",
+    "face_groups",
+    "face_denylist",
     # Spoken audio (podcasts + audiobooks + resume positions).
     # playback_positions FKs people (ON DELETE CASCADE) and podcast_episodes
     # FKs podcast_subscriptions (ON DELETE CASCADE); RESTART IDENTITY CASCADE
@@ -226,10 +256,18 @@ TABLES_TO_TRUNCATE = [
     # Satellite inventory rows (V003) — adoption/type metadata written by
     # tests, never reference data.
     "satellites",
+    # The house's rooms (V073) and which hear each other.
+    "room_hear_links",
+    "rooms",
+    # Which rooms the household's default wake word still applies to (V054).
+    "room_wake_words",
     # Printers and scanners (V033) and their job log. print_limits is a
     # seeded single row; the printing tests reset it themselves.
     "print_jobs",
     "scan_jobs",
+    # What the scan reader read from scans (V065).
+    "scan_reads",
+    "scan_read_pages",
     "printer_room_defaults",
     "printers",
     # Co-editing (V042): shared state, edits and version history.
@@ -244,6 +282,20 @@ TABLES_TO_TRUNCATE = [
     # music is (event data).
     "music_listens",
     "music_room_listeners",
+    # What ListenBrainz said about the library (V056; fetched data).
+    "artist_similarity",
+    "artist_similarity_lookups",
+    "recording_popularity",
+    # Library tools (V058): duplicates kept, copies moved to the trash.
+    "library_duplicate_keeps",
+    "library_trash",
+    # Groups (V060): named groups and the shared queues.
+    "room_group_rooms",
+    "room_groups",
+    "shared_queue_rooms",
+    "shared_queues",
+    # Listen along (V089): the phones listening to a room's music.
+    "music_listeners",
 ]
 
 
@@ -367,6 +419,59 @@ def _not_shutting_down():
     lifecycle.reset()
 
 
+@pytest.fixture(autouse=True)
+def _no_house_names():
+    """No test starts knowing another test's rooms or people by name (the
+    intercom's "tell <name> …", domovoi/handlers/shared/house_names.py),
+    and none reads them in the background: a test that wants names calls
+    ``house_names.remember`` (or the handler reads them on its turn)."""
+    from domovoi.handlers.shared import house_names
+
+    def _reset() -> None:
+        house_names._NAMES.update(rooms={}, people={}, at=float("inf"), task=None)
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
+def _mpd_clients_rebound():
+    """A test that REBINDS the MPD client cache (``mpd._clients = {...}``,
+    common in the handler tests) never hands its fakes to the next test in
+    the process: the module's own dict is put back afterwards. Without it a
+    later test asking for "kitchen" got an earlier test's fake player, one
+    that never tells the room playout of a pause (test_room_sound failed
+    only after test_music_other_artist on the same worker)."""
+    from domovoi.clients import mpd
+
+    own = mpd._clients
+    yield
+    if mpd._clients is not own:
+        mpd._clients = own
+
+
+@pytest.fixture(autouse=True)
+def _no_groups():
+    """No test starts with another test's groups or shared queues
+    (domovoi/music_groups.py keeps them in memory, as the core does)."""
+    from domovoi import music_groups, music_listeners
+
+    def _reset() -> None:
+        # Not mirrored to the database unless a test turns it back on
+        # (music_groups.PERSIST): unit tests share one test database. The
+        # phones listening along (music_listeners.PERSIST) likewise.
+        music_groups.reset(persist=False)
+        music_listeners.reset(persist=False)
+        web_groups = sys.modules.get("web.backend.api.music_groups")
+        if web_groups is not None:
+            web_groups.forget()
+
+    _reset()
+    yield
+    _reset()
+
+
 def _armed_loop_watchdog() -> bool:
     """Stand down a real loop watchdog a test left armed; whether it did."""
     lw = sys.modules.get("domovoi.loop_watchdog")
@@ -400,6 +505,12 @@ async def db_session():
     """Fresh session per test, with all tables truncated first."""
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {', '.join(TABLES_TO_TRUNCATE)} RESTART IDENTITY CASCADE"))
+        # The Home location (domovoi/home_location.py) starts unset; the rest
+        # of household_settings keeps the rows its migrations seeded.
+        await conn.execute(text("DELETE FROM household_settings WHERE key = 'home_location'"))
+    from domovoi import home_location
+
+    home_location._remember(None)
     async with SessionLocal() as s:
         yield s
         await s.rollback()
@@ -430,6 +541,9 @@ async def db_session():
 
 # The bash_harness tests a worker left out, for the controller's summary.
 _HARNESS_DESELECTED = pytest.StashKey[list]()
+# Set when DOMOVOI_FAIL_ON_NEW_ONLY turned an all-known-failures run's exit
+# status to 0, for the summary to say so.
+_ONLY_KNOWN = pytest.StashKey[bool]()
 
 
 def pytest_collection_modifyitems(config, items):
@@ -448,6 +562,21 @@ def pytest_sessionfinish(session):
     workeroutput = getattr(session.config, "workeroutput", None)
     if workeroutput is not None:
         workeroutput["domovoi_harness_deselected"] = session.config.stash.get(_HARNESS_DESELECTED, [])
+        return
+    # CI's opt-in (known_failures.FAIL_ON_NEW_ONLY_ENV): only known failures
+    # → exit 0. Any other non-zero status (a usage or collection error, an
+    # interrupted run) stands, and the repo-root conftest's home guard runs
+    # after this (trylast) and can still fail the run.
+    from domovoi.tests import known_failures
+
+    if os.environ.get(known_failures.FAIL_ON_NEW_ONLY_ENV) != "1":
+        return
+    if session.exitstatus != pytest.ExitCode.TESTS_FAILED:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None and known_failures.only_known(reporter.stats):
+        session.exitstatus = pytest.ExitCode.OK
+        session.config.stash[_ONLY_KNOWN] = True
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -504,6 +633,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     from domovoi.tests import known_failures
 
     known_failures.summarize(terminalreporter)
+    if config.stash.get(_ONLY_KNOWN, False):
+        terminalreporter.write_line(
+            f"{known_failures.FAIL_ON_NEW_ONLY_ENV}=1: every failure is a known one, so the exit status is 0",
+            yellow=True,
+        )
     left_out = config.stash.get(_HARNESS_DESELECTED, [])
     if left_out:
         terminalreporter.write_line(

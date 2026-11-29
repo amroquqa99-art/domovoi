@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import re
@@ -10,7 +11,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import ai_features, registered_values
+from domovoi import ai_features, loud_room, registered_values
 from domovoi.clients.mpd import MPDNotProvisioned
 from domovoi.clients.ollama import QAWithUncertainty, SearchSubject, get_ollama_client
 from domovoi.config import settings
@@ -24,21 +25,26 @@ from domovoi.db.repositories import (
     ConversationLogRepository,
     IntentLogRepository,
     MemoriesRepository,
+    PeopleRepository,
     SessionRepository,
     WebSearchPrefsRepository,
 )
+from domovoi.dropin_common import END_STOP, END_WEAK, end_call_kind, room_in_call
 from domovoi.handlers import HANDLER_BY_NAME, HANDLERS
 from domovoi.handlers.base import FastPath, Handler, as_fast_path, satellite_setting_refusal
 from domovoi.handlers.shared.tool_gate import about_the_house, answers_without_tools
-from domovoi.models import Context, Intent, Response
-from domovoi.profile_context import build_profile_prefix
+from domovoi.models import DEFERRED_PATH, Context, Intent, Response
+from domovoi.profile_context import build_profile_prefix, wants_profile
 from domovoi.spoken_answer import SpokenAnswer, StreamedQA
 from domovoi.turn_timings import timings_for_row
+from domovoi import egress, weather
 from domovoi.uncertainty import (
+    CATEGORY_WEATHER,
     VOLATILE_CATEGORIES,
     answer_admits_staleness,
     answer_offers_lookup,
     categorize_question,
+    is_local_lookup,
     looks_like_question,
 )
 from domovoi.log_privacy import said
@@ -79,6 +85,12 @@ _LLM_UNREACHABLE_TEXT = (
 _NO_ANSWER_TEXT = "Sorry, I don't have an answer for that."
 
 _ONLINE_CHECK_OFFER = "Want me to check that online?"
+
+#: Said when the turn itself raised: a handler's or a plugin's bug, a
+#: database that went away mid-turn (capability N5: a failure is said out
+#: loud, never silence and never a fake success). Short and honest: no
+#: handler or plugin name and no exception text, which go to the log.
+TURN_FAILED_TEXT = "Sorry, that didn't work."
 
 # Said the moment a voice turn needs a model Ollama hasn't loaded, so the
 # room isn't silent through the load (~54 s on an all-CPU host).
@@ -131,7 +143,7 @@ async def _ready_for(client, ctx: Context, role: str):
         if missing:
             log.warning(
                 "room=%s: the %s model %s isn't installed in Ollama — not "
-                "waking it (Settings → Models installs it)",
+                "waking it (Settings → Chat & AI → Models installs it)",
                 ctx.room_id, role, ", ".join(missing),
             )
             return None
@@ -141,12 +153,60 @@ async def _ready_for(client, ctx: Context, role: str):
     )
     speak = getattr(ctx, "speak_interim", None)
     if speak is not None and settings.ollama_cold_start_notice:
-        try:
-            await speak(_COLD_START_TEXT)
-        except Exception as e:  # noqa: BLE001
-            log.warning("cold-start notice failed: %s", e)
+        if await _still_cold_after_grace(check, role):
+            try:
+                spoke = await speak(_COLD_START_TEXT)
+            except Exception as e:  # noqa: BLE001
+                log.warning("cold-start notice failed: %s", e)
+                spoke = False
+            # Said in the room, so listed in its history (S2-16).
+            if spoke is True and isinstance(getattr(ctx, "interim_said", None), list):
+                ctx.interim_said.append(_COLD_START_TEXT)
+        else:
+            log.info("room=%s: the model came up within %.1f s; no cold-start notice",
+                     ctx.room_id, COLD_NOTICE_GRACE_SEC)
     twin = getattr(client, "for_cold_start", None)
     return twin() if callable(twin) else client
+
+
+#: How long a model reported not loaded may take to come up before the
+#: room says it is waking it (S2-16): the warm-up after a restart is often
+#: seconds from done when the first question comes, and the notice (about
+#: three seconds of speech) then only delays an answer that was nearly
+#: there. Looked at every COLD_NOTICE_POLL_SEC within it.
+COLD_NOTICE_GRACE_SEC = 1.5
+COLD_NOTICE_POLL_SEC = 0.5
+
+
+async def _still_cold_after_grace(check, role: str) -> bool:
+    """True when ``role``'s model is still not loaded after
+    :data:`COLD_NOTICE_GRACE_SEC` (or Ollama stops answering the question:
+    then the notice is said, as before)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + COLD_NOTICE_GRACE_SEC
+    while True:
+        left = end - loop.time()
+        if left <= 0:
+            return True
+        await asyncio.sleep(min(COLD_NOTICE_POLL_SEC, left))
+        try:
+            cold = await check(role)
+        except Exception:  # noqa: BLE001
+            return True
+        if cold is None:
+            return True
+        if not cold:
+            return False
+
+
+def heard_text(ctx: Any, text: str) -> str:
+    """What the room said this turn: the interim lines it spoke first (the
+    cold-start notice), then the reply — what the room's history lists
+    (S2-16). Just the reply when nothing came before it."""
+    said = [s for s in (getattr(ctx, "interim_said", None) or []) if isinstance(s, str) and s]
+    if not said:
+        return text
+    return " ".join([*said, text or ""]).strip()
 
 
 def _end_sentence(text: str) -> str:
@@ -161,6 +221,31 @@ def _end_sentence(text: str) -> str:
     if tail and tail[-1] in ".!?…":
         return text
     return text + "."
+
+
+def with_lead(lead: str | None, text: str | None) -> str:
+    """``lead`` as its own sentence, then ``text`` ("Thanks, Alex." +
+    "Playing X." → "Thanks, Alex. Playing X."). Either may be empty."""
+    lead = (lead or "").strip()
+    text = (text or "").strip()
+    if not lead:
+        return text
+    if not text:
+        return lead
+    return f"{_end_sentence(lead)} {text}"
+
+
+def said_slice(said: str, rest: str) -> str:
+    """``rest`` — words of ``said`` as a handler read them (normalized:
+    lowercased, a comma between two words dropped) — in ``said``'s own
+    casing ("yes, announce Dinner is ready" → "announce Dinner is ready"),
+    so the routed rest reads as it was said. ``rest`` itself when its words
+    can't be found in ``said`` in that order."""
+    words = (rest or "").split()
+    if not words:
+        return rest
+    found = re.search(r"[\s,]+".join(f"({re.escape(w)})" for w in words), said or "", re.IGNORECASE)
+    return " ".join(found.groups()) if found else rest
 
 
 # Yes/no detection for the multi-turn confirmation flow. Tight on
@@ -188,12 +273,36 @@ _NO_RE = re.compile(
 # ...") collapses in one substitution.
 _LEADING_FILLER_RE = re.compile(
     r"^(?:"
-    r"(?:hey|um|uh|so|well|alright)[,\s]+"
-    r"|(?:yeah|yes|yep|ok|okay)[,\s]+"
-    r"|please[,\s]+"
-    r"|(?:can|could|would|will) you(?:[,\s]+please)?[,\s]+"
+    r"(?:hey|um|uh|so|well|alright)[,.!\s]+"
+    r"|(?:yeah|yes|yep|ok|okay)[,.!\s]+"
+    r"|(?:please|pls|plz)[,.!\s]+"
+    r"|(?:can|could|would|will) (?:you|u)(?:[,\s]+(?:please|pls|plz))?[,\s]+"
     r")+"
 )
+# Words said before a "play" that are no part of it (2026-11-28: "Then
+# wait. Play should be here." missed the music's fast path and went to the
+# model, which played an unrelated song). Stripped only when "play" or
+# "put on" follows, so "wait for me" or "now what" keep their words.
+_PLAY_LEAD_RE = re.compile(
+    r"^(?:(?:then|wait|now|and|so|ok|okay|um+|uh+|er+|hmm+|oh|alright|right|actually)"
+    r"[,.!\s]+)+(?=(?:play|put on)\b)"
+)
+# An earlier sentence before a "play" one: "Yes, wrong song though. Play,
+# you should be here." — the request is the "play" sentence. Bounded, and
+# only when the transcript does not already start with the request and the
+# earlier sentence is no command ("set a timer for ten minutes. play
+# music", "stop. play it later" keep it: review 2026-11-28).
+_LATER_PLAY_RE = re.compile(r"^([^.!?]{1,80})[.!?]+\s+(?=(?:play|put on)\b)")
+# What an earlier sentence that is a command begins with, when no fast path
+# takes it (the tool model's commands): it is never dropped.
+_COMMAND_LEAD_RE = re.compile(
+    r"^(?:set|turn|switch|stop|pause|skip|start|add|remove|delete|cancel|remind|call|text"
+    r"|send|lock|unlock|open|close|dim|make|create|tell|read|show|find|search|look|check"
+    r"|put|move|change|record|take|save|print|announce|drop in)\b"
+)
+# "Play, you should be here": the comma Whisper writes after "play" is no
+# part of the title.
+_PLAY_COMMA_RE = re.compile(r"^(play|put on)\s*[,.:;]+\s*")
 
 
 def _parse_yes_no(transcript: str) -> bool | None:
@@ -220,10 +329,39 @@ def normalize_transcript(raw: str) -> str:
     return raw.lower().strip().rstrip(".,!?")
 
 
-def strip_leading_filler(transcript: str) -> str:
+def strip_leading_filler(transcript: str, *, play_requests: bool = True) -> str:
     """Drop leading politeness ("please", "can you", "yeah,") so the
-    anchored fast-path regexes still match (see _LEADING_FILLER_RE)."""
-    return _LEADING_FILLER_RE.sub("", transcript)
+    anchored fast-path regexes still match (see _LEADING_FILLER_RE).
+    A "can you <X>?" question whose X is in the capability table, and no
+    command's, keeps its "can you" (house_facts.kept_question): it is
+    answered, not carried out. ``play_requests`` (on unless the words are
+    dictation, documents.py): a "play" said after other words is the
+    request alone (:func:`_play_request`)."""
+    stripped = _LEADING_FILLER_RE.sub("", transcript)
+    if stripped != transcript:
+        from domovoi import house_facts
+
+        kept = house_facts.kept_question(transcript, stripped)
+        if kept is not None:
+            return kept
+    return _play_request(stripped) if play_requests else stripped
+
+
+def _play_request(transcript: str) -> str:
+    """A "play X" request said after words that are no part of it ("then
+    wait. play X", "wrong song though. play, X"): the request alone, so the
+    music's fast path — never the tool model — takes it. ``transcript``
+    unchanged otherwise, and always when the earlier sentence is a command
+    of its own."""
+    if not transcript.startswith(("play", "put on")):
+        transcript = _PLAY_LEAD_RE.sub("", transcript, count=1)
+    if not transcript.startswith(("play", "put on")):
+        m = _LATER_PLAY_RE.match(transcript)
+        if m is not None:
+            lead = _LEADING_FILLER_RE.sub("", m.group(1).strip())
+            if not _COMMAND_LEAD_RE.match(lead) and first_fast_path(lead) is None:
+                transcript = transcript[m.end():]
+    return _PLAY_COMMA_RE.sub(r"\1 ", transcript, count=1)
 
 
 def first_fast_path(
@@ -255,7 +393,22 @@ _REQUEST_PREAMBLE_RE = re.compile(
 def strip_request_preamble(transcript: str, handlers: Iterable[Handler] | None = None) -> str:
     """``transcript`` (normalized, filler-stripped) without a leading "is
     there a way to" when what follows is a fast-path command (of
-    ``handlers``, the live registry by default); else as is."""
+    ``handlers``, the live registry by default); else as is.
+
+    Likewise a role claim in front of a command ("I'm the owner, set a
+    timer for 5 minutes"): saying it grants nothing, so the command is
+    the turn, with its own rules (domovoi/role_claims.py). A claim whose
+    rest no fast path takes stays whole: the voice profile handler
+    answers it."""
+    from domovoi import role_claims
+
+    claim = role_claims.split_claim(transcript)
+    if claim is not None and claim[1]:
+        cmd = strip_leading_filler(claim[1])
+        hit = first_fast_path(cmd, handlers)
+        if hit is not None and hit[0].name != "voice_profile":
+            return cmd
+        return transcript
     m = _REQUEST_PREAMBLE_RE.match(transcript)
     if not m:
         return transcript
@@ -299,6 +452,14 @@ def dispatchable_confirmation(
     return None
 
 
+def loud_confirmation_target(pending: Any) -> Handler | None:
+    """The handler of a loud command parked for a yes (domovoi/loud_room.py)
+    that a yes may still run, or None."""
+    if not loud_room.is_loud_pending(pending) or not loud_room.still_fresh(pending):
+        return None
+    return HANDLER_BY_NAME.get(str(pending.get("handler", "")))
+
+
 def dispatchable_choice(pending: Any) -> tuple[Handler, str] | None:
     """Like :func:`dispatchable_confirmation`, but only for a parked CHOICE
     — a kind its handler also lists in ``choice_kinds``, whose reply may be
@@ -317,6 +478,50 @@ def phone_refusal(handler: Handler, ctx: Context) -> Response | None:
     if ctx.from_phone and getattr(handler, "satellite_only", False):
         return satellite_setting_refusal(handler.name, ctx)
     return None
+
+
+#: How recently a timer or alarm must have been announced in a room for a
+#: bare "stop" said there during a drop-in to silence it instead of ending
+#: the call (router._route_turn).
+IN_CALL_HEARD_SEC = 10.0
+
+#: Said instead of a handler that must not run during a live drop-in
+#: (``Handler.works_in_call`` False: learning a voice, an introduction).
+CALL_REFUSAL_TEXT = "That has to wait until the drop-in is over. Say hang up to end it."
+
+
+def call_refusal(handler: Handler, ctx: Context) -> Response | None:
+    """The reply a turn said during a live drop-in gets instead of a
+    handler that must not run in one (``Handler.works_in_call`` False:
+    the voice-profile flows, whose clips would hold the other room's voice
+    from this room's speaker), or None when it may run. Checked on every
+    way in: a fast path, a tool call, a parked choice or confirmation."""
+    if getattr(ctx, "in_call", False) and not getattr(handler, "works_in_call", True):
+        return Response(
+            text=CALL_REFUSAL_TEXT,
+            session_id=ctx.session_id,
+            matched_handler=handler.name,
+            expect_followup=False,
+        )
+    return None
+
+
+def ai_off_refusal(handler: Handler, fp: FastPath, ctx: Context) -> Response | None:
+    """The reply a fast path gets instead of running when it needs AI
+    (``Handler.needs_ai``, or the path's own ``needs_ai``) and the
+    household's AI switch is off; None when it may run. A plugin that
+    makes pictures on its own engine never asks this box's Ollama, so the
+    SDK's Ollama refusal alone would let it run (owner, Q6)."""
+    needs = fp.needs_ai if fp.needs_ai is not None else getattr(handler, "needs_ai", False)
+    if not needs or ai_features.enabled():
+        return None
+    decl = ai_features.plugin_ai(getattr(handler, "plugin_slug", None))
+    return Response(
+        text=ai_features.off_feature_line(decl.does if decl is not None else None, admin=ctx.proven_admin),
+        session_id=ctx.session_id,
+        matched_handler=handler.name,
+        expect_followup=False,
+    )
 
 
 def offline_blocked(handler: Handler, fp: FastPath, ctx: Context) -> bool:
@@ -340,7 +545,10 @@ async def run_fast_path(
     that hands a reply on to another command (a parked choice answered
     "no, play X"). The caller stamps and records the turn. None: the path
     declined the turn (see ``FastPath``)."""
-    refusal = phone_refusal(handler, ctx)
+    refusal = (
+        phone_refusal(handler, ctx) or call_refusal(handler, ctx)
+        or ai_off_refusal(handler, fp, ctx)
+    )
     if refusal is not None:
         return refusal
     if offline_blocked(handler, fp, ctx):
@@ -377,6 +585,13 @@ def plan_route(raw_transcript: str, *, pending: Any = None) -> RoutePlan | None:
     """
     transcript = normalize_transcript(raw_transcript)
     if pending is not None and _parse_yes_no(transcript) is not None:
+        loud = loud_confirmation_target(pending)
+        if loud is not None:
+            # A yes/no to "It's loud in here. Should I ...?" (loud_room).
+            return RoutePlan(
+                path="confirmation", handler=loud, transcript=transcript,
+                kind=loud_room.LOUD_KIND,
+            )
         target = dispatchable_confirmation(pending)
         if target is not None:
             return RoutePlan(
@@ -460,6 +675,18 @@ def is_request_for_a_story(raw_transcript: str) -> bool:
     return bool(_QA_REQUEST_LOOSE_RE.match(strip_leading_filler(normalize_transcript(raw_transcript or ""))))
 
 
+def _friend_houses_plugin(*names: str | None) -> str | None:
+    """The slug of the plugin whose handler answered, when it holds
+    ``[permissions] friend_houses`` (SDK 1.19), else None."""
+    from domovoi.sdk.friend_houses import holds_permission
+
+    for name in names:
+        slug = getattr(HANDLER_BY_NAME.get(name or ""), "plugin_slug", None)
+        if slug and holds_permission(slug):
+            return slug
+    return None
+
+
 async def _persist_turn(
     *,
     session: AsyncSession,
@@ -487,6 +714,27 @@ async def _persist_turn(
     An unregistered value raises exactly where the CHECK used to abort.
     """
     registered_values.require("matched_path", matched_path)
+    # Friend words in a reply (M5, SDK 1.19): a plugin with the friend_houses
+    # permission may build its reply from a friend's text. The room hears it
+    # through the speech filter, and the chat history and this log keep the
+    # stand-in (or the plugin's own history_text, as friend_reply sets).
+    # In place: the caller speaks this same response.
+    friend_plugin = _friend_houses_plugin(matched_handler, response.matched_handler)
+    if friend_plugin is not None:
+        from domovoi.sdk.friend_houses import guard_response
+
+        await guard_response(response)
+    # The rest of a reply to a parked question ("yes, play X";
+    # Context.answered_first): the rows keep what was said, whole, and the
+    # reply with the question's part in front, as the room hears it. A copy:
+    # the caller speaks (and puts that part in front of) its own response.
+    first = getattr(ctx, "answered_first", None)
+    if first is not None:
+        intent = intent.model_copy(update={"transcript": first[0]})
+        update = {"text": with_lead(first[1], response.text)}
+        if response.history_text is not None:
+            update["history_text"] = with_lead(first[1], response.history_text)
+        response = response.model_copy(update=update)
     # A voice turn's stage timings (speech-to-text, voice identification,
     # the capture length) go in with the row, in this same transaction;
     # the stages after routing are merged into it by id once the reply is
@@ -511,7 +759,9 @@ async def _persist_turn(
         room_id=ctx.room_id,
         person_id=ctx.person_id,
         user_text=intent.transcript,
-        assistant_text=response.text,
+        assistant_text=heard_text(
+            ctx, response.history_text if friend_plugin is not None and response.history_text is not None
+            else response.text),
         matched_handler=matched_handler,
         matched_path=matched_path,
         presence_tier=ctx.presence_tier,
@@ -522,12 +772,14 @@ async def _persist_turn(
         # existed (domovoi/turn_history.py): this fills in that same row.
         history_entry=ctx.history_entry,
     )
-    await SessionRepository(session).record_exchange(
-        session_id,
-        intent.transcript,
-        response.text,
-        settings.session_recent_turns_cap,
-    )
+    if response.history_text is None:
+        await SessionRepository(session).record_exchange(
+            session_id, intent.transcript, response.text, settings.session_recent_turns_cap)
+    else:
+        # The history keeps a stand-in; "say that again" repeats what was said.
+        await SessionRepository(session).record_exchange(
+            session_id, intent.transcript, response.history_text,
+            settings.session_recent_turns_cap, last_response=response.text)
     # A turn that started music in its own room: that music is for the
     # person who spoke (None, the household, when nobody was recognised).
     # The listening history attributes the room's songs by it
@@ -542,33 +794,103 @@ async def _persist_turn(
         await music_listens.note_voice_start(ctx.room_id, ctx.person_id)
 
 
+def tool_action_offered(handler: Any, args: Any) -> bool:
+    """Whether a tool call's ``action`` is one its schema lists (or one of
+    the handler's ``tool_action_aliases``). A tool without an ``action``
+    enum takes anything; a call with no action is left to the handler (it
+    has its own default); so is a plugin's tool, whose handler may take
+    spellings its schema doesn't list."""
+    if getattr(handler, "plugin_slug", None) is not None:
+        return True
+    props = ((getattr(handler, "tool_schema", None) or {}).get("parameters") or {}).get("properties") or {}
+    enum = (props.get("action") or {}).get("enum")
+    if not isinstance(enum, list) or not enum:
+        return True
+    action = (args or {}).get("action") if isinstance(args, dict) else None
+    if action is None or action == "":
+        return True
+    allowed = {str(a).lower() for a in enum} | {str(a).lower() for a in getattr(handler, "tool_action_aliases", ())}
+    return str(action).strip().lower() in allowed
+
+
+_INFORMATION_REQUEST_RE = re.compile(
+    r"^\s*(?:tell me about|explain|define|describe)\b", re.IGNORECASE
+)
+
+
+def _asks_for_information(transcript: str) -> bool:
+    """A question, or a request for facts ("tell me about Mars"): its
+    answer is no place for a memory offer."""
+    return looks_like_question(transcript) or bool(
+        _INFORMATION_REQUEST_RE.match(transcript or "")
+    )
+
+
+async def _food_safety_note(
+    ctx: Context, transcript: str, session: AsyncSession
+) -> str:
+    """The line after a food recommendation when someone in the house has
+    a remembered allergy or diet (domovoi/food_safety.py), else "". An
+    unrecognised speaker may be a guest: that line names no one and no
+    allergy. Best-effort: a failure here never blocks the answer."""
+    from domovoi import food_safety
+
+    if not food_safety.is_food_recommendation(transcript):
+        return ""
+    try:
+        rows = await MemoriesRepository(session).list_active_household()
+    except Exception as e:
+        log.warning("food safety note: couldn't read memories: %s", e)
+        return ""
+    mine = [b for pid, b in rows if pid == ctx.person_id]
+    others = [b for pid, b in rows if pid != ctx.person_id]
+    return food_safety.household_note(ctx.person_id is not None, mine, others)
+
+
 async def _maybe_offer_pending_memory(
     ctx: Context, session: AsyncSession
 ) -> tuple[str, int] | None:
     """If the implicit extractor has parked a pending memory for the
-    current speaker and it's outside the offer cooldown, return
-    ``(offer_text, memory_id)`` and stamp ``last_offered_at`` so the
-    same row doesn't surface every turn. Returns None if nothing's
-    eligible.
+    current speaker and the speaker is outside the offer cooldown (one
+    offer per person per ``memory_extractor_offer_cooldown_sec``), return
+    ``(offer_text, memory_id)`` and stamp ``last_offered_at``. Returns
+    None if nothing's eligible.
+
+    A pending fact the house already knows (the person's own name, or
+    one of their remembered facts said another way) is never offered:
+    it's set aside as rejected, so the extractor doesn't add it again.
 
     Wrapped in a broad try/except so a profile-side bug never blocks
     the QA response — failure here logs and returns None.
     """
     try:
         repo = MemoriesRepository(session)
-        row = await repo.next_pending_for_offer(
+        rows = await repo.pending_for_offer(
             ctx.person_id,  # type: ignore[arg-type]  # caller guards
             settings.memory_extractor_offer_cooldown_sec,
         )
-        if row is None:
+        if not rows:
             return None
-        memory_id, body, _topic = row
-        await repo.mark_offered(memory_id)
-        # Conversational lead-in — keeps the offer from sounding
-        # like a system prompt. Body is the LLM's extracted phrasing
-        # so we trust it as-is rather than re-templating.
-        offer_text = f"By the way — {body}. Should I remember that?"
-        return offer_text, memory_id
+        from domovoi.memory_wording import already_known
+        from domovoi.memory_wording import offer_text as _word_offer
+
+        person = await PeopleRepository(session).get(ctx.person_id)  # type: ignore[arg-type]
+        name = person[1] if person else None
+        known = [b for _i, b, _t, _s in await repo.list_active(ctx.person_id)]  # type: ignore[arg-type]
+        for memory_id, body, _topic in rows:
+            if already_known(body, name, known):
+                await repo.set_status(memory_id, ctx.person_id, "rejected")  # type: ignore[arg-type]
+                continue
+            # Said to the person the fact is about: "my"/"their"/"the user"
+            # become "your" (domovoi/memory_wording.py). Word for word, a
+            # fact like "Biscuit and Pepper are their pets" sounded like
+            # Domovoi talking about someone else.
+            offer_text = _word_offer(body)
+            if not offer_text:
+                continue
+            await repo.mark_offered(memory_id)
+            return offer_text, memory_id
+        return None
     except Exception as e:
         log.warning("memory surfacing failed: %s", e)
         return None
@@ -665,7 +987,173 @@ def offered_tool_schemas(transcript: str) -> list[dict]:
     return [h.tool_schema for h in offered]
 
 
+async def _ask_loud(
+    handler: Handler, command: str, ctx: Context, session: AsyncSession, session_id: Any,
+) -> Response:
+    """Park ``command`` for a yes and ask about it (domovoi/loud_room.py).
+    The follow-up mic opens for the answer, though the capture was long
+    (streaming keeps ``expect_followup`` for ``data["loud_confirm"]``)."""
+    payload = loud_room.pending_payload(handler.name, command)
+    await SessionRepository(session).set_context_key(
+        session_id, PENDING_CONFIRMATION_KEY, payload,
+    )
+    return Response(
+        text=payload["prompt"],
+        session_id=session_id,
+        matched_handler=handler.name,
+        matched_path="fast",
+        online=ctx.online,
+        expect_followup=True,
+        data={"loud_confirm": True},
+    )
+
+
+async def _answer_loud(
+    handler: Handler, pending: dict[str, Any], affirmative: bool,
+    ctx: Context, session: AsyncSession,
+) -> Response:
+    """A yes or a no to a parked loud command. Yes runs the command on
+    the fast path it was asked about, as an ordinary turn (no longer
+    "capped"); no, or a command no fast path takes any more, runs nothing."""
+    if not affirmative:
+        return Response(text=loud_room.NO_LINE, matched_handler=handler.name,
+                        matched_path="confirmation")
+    command = str(pending.get("command") or "")
+    hit = first_fast_path(command)
+    if hit is None or hit[0] is not handler:
+        log.info("loud command %r no longer takes %s's fast path; not run",
+                 said(command), handler.name)
+        return Response(text=loud_room.GONE_LINE, matched_handler=handler.name,
+                        matched_path="confirmation")
+    _, fp, m = hit
+    run_ctx = ctx.model_copy(update={"loud_command": False, "capped_capture": False})
+    response = await run_fast_path(handler, fp, m, run_ctx, session)
+    if response is None:
+        response = Response(text=loud_room.GONE_LINE)
+    response.matched_handler = handler.name
+    response.matched_path = "confirmation"
+    return response
+
+
 async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response:
+    """Route one turn and record it (`_route_turn`). A turn that raises —
+    a handler's or a plugin's bug, the database gone mid-turn — is
+    answered with :data:`TURN_FAILED_TEXT` and recorded as
+    ``matched_path="error"`` (`_record_failed_turn`) instead of reaching
+    the caller as an exception: every caller (a satellite's turn, ``POST
+    /v1/intent``, the phone's voice turn, a room display's button) then
+    says something true, through its own ordinary reply path.
+
+    Only ``Exception``: a cancelled turn (a barge-in, the reply limit)
+    raises ``asyncio.CancelledError``, a ``BaseException``, and goes on
+    being a cancellation, never a spoken failure."""
+    t0 = time.monotonic()
+    try:
+        return await _route_turn(intent, ctx, session)
+    except Exception:
+        log.exception("turn %r failed while routing; saying so", said(intent.transcript))
+        return await _record_failed_turn(
+            intent, ctx, session, latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+
+async def _rollback_quietly(session: AsyncSession | None) -> None:
+    if session is None:
+        return
+    try:
+        await session.rollback()
+    except Exception as e:  # noqa: BLE001 — the reply goes out regardless
+        log.warning("rolling back a failed turn failed too: %s", e)
+
+
+async def _record_failed_turn(
+    intent: Intent, ctx: Context, session: AsyncSession | None, *, latency_ms: int,
+) -> Response:
+    """The reply to a turn that raised, recorded like any other turn.
+
+    What the turn wrote before it failed is rolled back first: a half-made
+    change is not kept, and a database error leaves the transaction
+    unusable until it is. The turn is then written in the same session
+    (``_persist_turn``: one intents_log and one conversation_log row, the
+    session's history), and the caller's commit keeps it as before. When
+    even that fails (the database is down), the line is still returned:
+    the room hears it, and the log says what wasn't recorded."""
+    await _rollback_quietly(session)
+    if ctx.timings is not None:
+        # A row the failed turn wrote is gone with the rollback.
+        ctx.timings.intents_log_id = None
+    response = Response(
+        text=TURN_FAILED_TEXT,
+        session_id=ctx.session_id,
+        matched_handler=None,
+        matched_path="error",
+        online=ctx.online,
+        expect_followup=False,
+    )
+    try:
+        session_id = await SessionRepository(session).get_or_create(ctx.session_id, ctx.room_id)
+        response.session_id = session_id
+        await _persist_turn(
+            session=session,
+            session_id=session_id,
+            intent=intent,
+            ctx=ctx.model_copy(update={"session_id": session_id}),
+            response=response,
+            matched_handler=None,
+            matched_path="error",
+            latency_ms=latency_ms,
+        )
+    except Exception:
+        log.exception("the failed turn %r could not be recorded", said(intent.transcript))
+        await _rollback_quietly(session)
+    return response
+
+
+def _claim_line_for(unstripped: str, transcript: str, ctx: Context) -> str | None:
+    """The easter-egg line for an authority claim the router dropped from
+    in front of a command (``strip_request_preamble``), or None."""
+    if unstripped == transcript:
+        return None
+    from domovoi import owner_easter_eggs, role_claims
+
+    claim = role_claims.split_claim(unstripped)
+    if claim is None or not claim[1] or not role_claims.is_authority(claim[0]):
+        return None
+    return owner_easter_eggs.claim_line(ctx.session_id or ctx.room_id or "")
+
+
+def _after_claim(response: Response, line: str | None) -> None:
+    """"<claim line> <the command's own reply>"."""
+    if line and response.text:
+        response.text = f"{line} {response.text}"
+    elif line:
+        response.text = line
+
+
+async def _settings_answer(transcript: str, ctx: Context) -> str | None:
+    """A fixed answer for a turn no fast path took, when the house's own
+    settings already decide it; None otherwise (the turn goes on to the
+    models). ``transcript`` is normalized and filler-stripped.
+
+    * A weather question about home with no Home location set: where an
+      admin sets it (domovoi/weather.py, ``no_place_answer``), not a web
+      search for "what's the weather".
+    * A local lookup ("restaurants near me") on a house set to never use
+      the internet: it needs the internet, and where an admin changes that
+      (M10, case 5.9), not the model's hedge and "try a mapping service"."""
+    if ctx.capped_capture:
+        return None
+    if egress.internet_turned_off() and is_local_lookup(transcript):
+        from domovoi import off_answers
+
+        return off_answers.with_turn_on(
+            "I'd need the internet for that, and this house is set to never use it.",
+            off_answers.INTERNET, admin=ctx.proven_admin,
+        )
+    return await weather.no_place_answer(transcript, ctx)
+
+
+async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Response:
     # Conversational chat mode (Feature 8) is bypassed UPSTREAM of this
     # function. When a session is in ``conversational_mode`` (set by
     # ChatModeHandler into ``sessions.context``), the streaming layer reads
@@ -688,7 +1176,9 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
 
     session_repo = SessionRepository(session)
     session_id = await session_repo.get_or_create(ctx.session_id, ctx.room_id)
-    ctx = ctx.model_copy(update={"session_id": session_id})
+    # The turn's own words, as said or typed (Context.said): the fast paths
+    # read them normalized, a handler that repeats words keeps their casing.
+    ctx = ctx.model_copy(update={"session_id": session_id, "said": intent.transcript})
 
     ollama_client = get_ollama_client()
 
@@ -707,8 +1197,19 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
             response = await handler.handle_choice_reply(kind, pending, transcript, ctx, session)
         except MPDNotProvisioned:
             response = _no_speakers_yet(session_id, ctx)
+        except Exception:
+            # A plugin's reader (SDK 1.10) that fails costs its question, not
+            # the turn: the reply is routed as an ordinary one. A core
+            # handler's failure is a bug and still raises.
+            if getattr(handler, "plugin_slug", None) is None:
+                raise
+            log.exception("choice reply for %s (%s) failed; routing on", handler.name, kind)
+            return None
         if response is None:
             return None
+        if response.then_route and ctx.answered_first is None:
+            return await _route_rest(response)
+        response.then_route = None
         response.matched_handler = response.matched_handler or handler.name
         response.matched_path = "confirmation"
         response.session_id = session_id
@@ -725,6 +1226,122 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
         )
         return response
 
+    async def _route_rest(answer: Response) -> Response:
+        """A reply that answered the parked question AND asked for more
+        ("yes, wrong song though. Play X" to "was that you, X?"): the
+        question's handler has done its part (``answer.text``, maybe
+        empty) and handed back the rest (``answer.then_route``). The rest
+        is routed now, in this turn, as if said alone — a fast path, the
+        tool model, Q&A — and its reply follows the handler's. One turn,
+        one set of rows: the rest's route writes them, with what was
+        actually said (Context.answered_first). Once: a reply to a question
+        the rest parks is the next turn's. Its Q&A answer is not streamed,
+        so the handler's part can go in front of it."""
+        lead = (answer.text or "").strip()
+        rest_ctx = ctx.model_copy(update={
+            "answered_first": (intent.transcript, lead), "stream_qa": False,
+        })
+        rest = said_slice(intent.transcript, str(answer.then_route))
+        routed = await _route_turn(
+            intent.model_copy(update={"transcript": rest}), rest_ctx, session,
+        )
+        routed.text = with_lead(lead, routed.text)
+        if routed.history_text is not None:
+            routed.history_text = with_lead(lead, routed.history_text)
+        return routed
+
+    # ── A live drop-in: "stop" / "hang up" end it, before anything else ──
+    # Said in a room that is in a call, these end the call — ahead of a
+    # parked question or an introduction collecting its clips (whose own
+    # "stop" would otherwise take the turn, and the call would stay up) and
+    # of music's bare "stop" (the call already holds the music). A parked
+    # question is dropped with the call: the next turn was its only chance.
+    # Outside a call nothing here applies: a bare "stop" stays the music's.
+    #
+    # Two ways a turn is "in the call" (Context.in_call). The streaming
+    # layer sets it for the satellite that is itself in the call (its own
+    # session, ``own_call`` below). Everyone else — a phone's chat mic, the
+    # dashboard's /v1/intent with a room picked, any caller — gets it from
+    # ``ctx.room_id`` alone (``room_in_call``), which is enough for the
+    # call-only refusals but not to hang up on a bare "stop": that one ends
+    # the call only from the call's own satellite. "Hang up" and the other
+    # explicit phrasings end it from anywhere the turn names that room
+    # (dropin_common.end_call_kind).
+    own_call = ctx.in_call
+    if not ctx.in_call and room_in_call(ctx.app, ctx.room_id):
+        ctx = ctx.model_copy(update={"in_call": True})
+    ending = end_call_kind(transcript) if ctx.in_call else None
+    if ending == END_STOP and not own_call:
+        ending = None
+    if ending == END_WEAK:
+        # "cancel", "that's enough": a parked question takes them first.
+        pending_now = (await session_repo.get_context(session_id) or {}).get(
+            PENDING_CONFIRMATION_KEY
+        )
+        if not own_call or pending_now:
+            ending = None
+    if ending == END_STOP and ctx.room_id and isinstance(session, AsyncSession):
+        # A timer or an alarm the room has just HEARD go off is silenced
+        # first, as a bare "stop" always does (handlers/music.py); the next
+        # one hangs up. Only one actually announced there in the last few
+        # seconds (IN_CALL_HEARD_SEC): during a call announcements are held,
+        # so a timer still waiting for the call to end was heard by nobody,
+        # and this "stop" is for the call — the timer keeps its turn and
+        # rings once the call is over.
+        from domovoi.room_display import stop_ringing_by_voice
+
+        if await stop_ringing_by_voice(
+            session, ctx.room_id, ctx.app, heard_within_sec=IN_CALL_HEARD_SEC,
+        ) is not None:
+            response = Response(
+                text="Okay.", session_id=session_id, matched_handler="music",
+                matched_path="fast", online=ctx.online, expect_followup=False,
+            )
+            await _persist_turn(
+                session=session,
+                session_id=session_id,
+                intent=intent,
+                ctx=ctx,
+                response=response,
+                matched_handler="music",
+                matched_path="fast",
+                latency_ms=_elapsed_ms(),
+            )
+            return response
+    if ending is not None:
+        dropin = HANDLER_BY_NAME.get("dropin")
+        if dropin is not None:
+            await session_repo.set_context_key(session_id, PENDING_CONFIRMATION_KEY, None)
+            take_parked_choice(session_id)
+            response = dropin._end(ctx)
+            response.matched_handler = dropin.name
+            response.matched_path = "fast"
+            response.session_id = session_id
+            response.online = ctx.online
+            response.expect_followup = False
+            await _persist_turn(
+                session=session,
+                session_id=session_id,
+                intent=intent,
+                ctx=ctx,
+                response=response,
+                matched_handler=dropin.name,
+                matched_path="fast",
+                latency_ms=_elapsed_ms(),
+            )
+            return response
+
+    async def _dropped_in_call(handler: Handler) -> bool:
+        """A parked question or confirmation whose handler must not run
+        during a call (an introduction collecting clips, "was that you?"):
+        dropped unanswered, and the turn routed as if nothing were parked.
+        Nothing said in a call is saved as somebody's voice."""
+        if call_refusal(handler, ctx) is None:
+            return False
+        await session_repo.set_context_key(session_id, PENDING_CONFIRMATION_KEY, None)
+        log.info("room=%s in a drop-in: dropped %s's parked question", ctx.room_id, handler.name)
+        return True
+
     # ── A parked choice ("did you mean X?") ───────────────────────────
     # A question whose reply may be free text — "no, play the other one",
     # a bare name — not just yes/no (Handler.choice_kinds). Checked BEFORE
@@ -736,7 +1353,7 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
         ctx_data = await session_repo.get_context(session_id) or {}
         pending = ctx_data.get(PENDING_CONFIRMATION_KEY)
         choice = dispatchable_choice(pending)
-        if choice is not None:
+        if choice is not None and not await _dropped_in_call(choice[0]):
             response = await _answer_choice(choice[0], choice[1], pending)
             if response is not None:
                 return response
@@ -754,7 +1371,31 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     if affirmative is not None:
         ctx_data = await session_repo.get_context(session_id) or {}
         pending = ctx_data.get("pending_confirmation")
+        if loud_room.is_loud_pending(pending):
+            # "It's loud in here. Should I ...?" (domovoi/loud_room.py). One
+            # shot: cleared whatever the answer; a stale one is just dropped
+            # and the turn routed as usual.
+            await session_repo.set_context_key(session_id, PENDING_CONFIRMATION_KEY, None)
+            loud = loud_confirmation_target(pending)
+            if loud is not None:
+                response = await _answer_loud(loud, pending, affirmative, ctx, session)
+                response.session_id = session_id
+                response.online = ctx.online
+                await _persist_turn(
+                    session=session,
+                    session_id=session_id,
+                    intent=intent,
+                    ctx=ctx,
+                    response=response,
+                    matched_handler=response.matched_handler,
+                    matched_path="confirmation",
+                    latency_ms=_elapsed_ms(),
+                )
+                return response
+            pending = None
         target = dispatchable_confirmation(pending, warn=True)
+        if target is not None and await _dropped_in_call(target[0]):
+            target = None
         if target is not None and target[1] in target[0].choice_kinds:
             # A choice CHOICE_PARKED didn't know about (the core restarted
             # since it was parked): the whole reply still goes to the
@@ -810,7 +1451,13 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     # tool-call and QA fallback paths below intentionally use
     # `intent.transcript` (raw) so the LLM sees the user's natural
     # phrasing, not the stripped version.
-    transcript = strip_request_preamble(strip_leading_filler(transcript))
+    unstripped = strip_leading_filler(transcript)
+    transcript = strip_request_preamble(unstripped)
+    # "I'm the owner, set a timer for 10 minutes": the claim was dropped and
+    # the command is the turn. It grants nothing (Context.proven_admin is
+    # untouched); its reply is a joke line, then the command's own reply
+    # (domovoi/owner_easter_eggs.py).
+    claim_line = _claim_line_for(unstripped, transcript, ctx)
 
     # 1. Fast paths (with offline gate), over the band-sorted registry.
     #
@@ -821,6 +1468,11 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     # True), so a degraded handler's offline-capable paths keep running
     # and its `fallback_offline` is genuinely reachable for the rest.
     hit = first_fast_path(transcript)
+    if hit is not None and hit[0].name in ctx.skip_handlers:
+        hit = None  # not this turn's to take (a typed turn: Context.skip_handlers)
+    # A weather plugin's handler failed this turn: core weather may step in
+    # at the Q&A step below (domovoi/weather.py).
+    weather_plugin_failed = False
     if hit is not None and ctx.capped_capture:
         from domovoi.overheard import NOT_OVER_THE_TV
 
@@ -832,8 +1484,12 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
             hit = None
     if hit is not None:
         handler, fp, m = hit
-        if offline_blocked(handler, fp, ctx) and phone_refusal(handler, ctx) is None:
+        if (
+            offline_blocked(handler, fp, ctx) and phone_refusal(handler, ctx) is None
+            and call_refusal(handler, ctx) is None
+        ):
             response = await handler.fallback_offline(intent, ctx, session)
+            _after_claim(response, claim_line)
             response.matched_handler = handler.name
             response.matched_path = "fast_offline"
             response.session_id = session_id
@@ -850,13 +1506,38 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
             )
             return response
 
+        if ctx.loud_command and loud_room.changes_house(handler, transcript):
+            # A command at the start of a capture cut off at its cap in a
+            # loud room that would change the house: asked about first,
+            # run only on a yes (domovoi/loud_room.py; owner answer Q7).
+            response = await _ask_loud(handler, transcript, ctx, session, session_id)
+            await _persist_turn(
+                session=session,
+                session_id=session_id,
+                intent=intent,
+                ctx=ctx,
+                response=response,
+                matched_handler=handler.name,
+                matched_path="fast",
+                latency_ms=_elapsed_ms(),
+            )
+            return response
         try:
-            response = phone_refusal(handler, ctx)
+            response = (
+                phone_refusal(handler, ctx) or call_refusal(handler, ctx)
+                or ai_off_refusal(handler, fp, ctx)
+            )
             if response is None:
-                response = await fp.method(handler, m, ctx, session)
+                response, weather_plugin_failed = await weather.plugin_attempt(
+                    handler, fp.method(handler, m, ctx, session), transcript
+                )
         except MPDNotProvisioned:
             response = _no_speakers_yet(session_id, ctx)
+        if response is not None and ctx.loud_command:
+            # Read-only: answered, after what was heard.
+            response.text = loud_room.with_heard_line(transcript, response.text)
         if response is not None:
+            _after_claim(response, claim_line)
             response.matched_handler = handler.name
             response.matched_path = "fast"
             response.session_id = session_id
@@ -879,16 +1560,58 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
         # path had matched.
         log.info("fast path %s declined %r; routing on", handler.name, said(transcript))
 
-    # AI features off (Settings → Models, domovoi/ai_features.py): no
+    if ctx.fast_paths_only:
+        # A typed chat turn no fast tier took (phone_voice's text turn): no
+        # model is asked, nothing is said or recorded here; the chat's own
+        # model answers it.
+        return Response(text="", session_id=session_id, matched_handler=None,
+                        matched_path=DEFERRED_PATH, online=ctx.online)
+
+    # Answers the house's settings decide, before any model is asked: what
+    # Domovoi can't do here, and why, never depends on the small model.
+    fixed = await _settings_answer(transcript, ctx)
+    if fixed is not None:
+        response = Response(
+            text=fixed,
+            session_id=session_id,
+            matched_handler=None,
+            matched_path="qa",
+            online=ctx.online,
+            expect_followup=False,
+        )
+        await _persist_turn(
+            session=session,
+            session_id=session_id,
+            intent=intent,
+            ctx=ctx,
+            response=response,
+            matched_handler=None,
+            matched_path="qa",
+            latency_ms=_elapsed_ms(),
+        )
+        return response
+
+    # AI features off (Settings → Chat & AI → Models, domovoi/ai_features.py): no
     # language model is asked anything — not the tool router, not the
     # volatile gate's subject extraction, not Q&A. Whatever no fast path
     # took gets a fixed line, in the voice's own words, that says what
     # this home is set up for. Not an outage line: nothing is broken.
     if ai_features.turned_off():
         category = categorize_question(transcript)
+        # A request for what an installed plugin makes with a model and
+        # has no voice handler for ("make a picture of a cat", the image
+        # plugin): say that AI being off is why (owner, Q6).
+        from domovoi.capabilities import CAPABILITIES
+
+        asked = ai_features.known_capability_request(transcript, CAPABILITIES.names())
+        model_only = ai_features.off_request_line(transcript, admin=ctx.proven_admin)
         response = Response(
             text=(
-                ai_features.OFF_LOOKUP_LINE
+                ai_features.off_feature_line(asked.does, admin=ctx.proven_admin)
+                if asked is not None
+                else model_only
+                if model_only is not None
+                else ai_features.off_lookup_line(admin=ctx.proven_admin)
                 if category is not None and category in VOLATILE_CATEGORIES
                 else ai_features.OFF_LINE
             ),
@@ -919,7 +1642,7 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     # A capped capture (domovoi/overheard.py) never reaches the tool model:
     # an action must come from a fast path said at its start, not from
     # whatever the TV said after it. (A long one that ended on a pause does.)
-    if not answers_without_tools(transcript) and not ctx.capped_capture:
+    if not answers_without_tools(transcript) and not ctx.capped_capture and not weather_plugin_failed:
         tool_schemas = offered_tool_schemas(transcript)
         tool_client = await _ready_for(ollama_client, ctx, "tool")
         # None: the router model isn't installed — the Q&A model below
@@ -945,15 +1668,26 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
                 if (handler.requires_network == "yes" and not ctx.online)
                 else "llm"
             )
-            refusal = phone_refusal(handler, ctx)
+            refusal = phone_refusal(handler, ctx) or call_refusal(handler, ctx)
             if refusal is not None:
                 response = refusal
+            elif not tool_action_offered(handler, tool_call.get("args")):
+                # An action the tool doesn't have ("add" on the library,
+                # live 2026-11-24): the handler could only answer "I don't
+                # know how to add the library". Declined: Q&A answers.
+                log.info(
+                    "tool model called %s with an action it doesn't have (%r) for %r — ignoring",
+                    handler.name, (tool_call.get("args") or {}).get("action"), said(intent.transcript),
+                )
+                response = None
             elif path == "llm_offline":
                 response = await handler.fallback_offline(intent, ctx, session)
             else:
                 try:
-                    response = await handler.execute_from_tool(
-                        tool_call.get("args", {}), ctx, session
+                    response, weather_plugin_failed = await weather.plugin_attempt(
+                        handler,
+                        handler.execute_from_tool(tool_call.get("args", {}), ctx, session),
+                        transcript,
                     )
                 except MPDNotProvisioned:
                     response = _no_speakers_yet(session_id, ctx)
@@ -988,27 +1722,66 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     # answer may be stale; we either auto-search (known speaker has
     # opted in) or speak-then-offer.
     category = categorize_question(transcript)
+    if category == CATEGORY_WEATHER and weather.plugin_handles_weather():
+        if not weather_plugin_failed:
+            # A weather plugin is installed: core's weather path (the offer
+            # and the lookup) steps aside and the plugin's handler answers.
+            category = None
+        elif not weather.core_may_step_in(ctx):
+            # It failed, and core may not look it up instead: say so.
+            response = Response(
+                text=weather.FAILED_LINE,
+                session_id=session_id,
+                matched_handler=None,
+                matched_path="qa",
+                online=ctx.online,
+                expect_followup=False,
+            )
+            await _persist_turn(
+                session=session,
+                session_id=session_id,
+                intent=intent,
+                ctx=ctx,
+                response=response,
+                matched_handler=None,
+                matched_path="qa",
+                latency_ms=_elapsed_ms(),
+            )
+            return response
+        # Else it failed and core's weather path below steps in, with its
+        # own gates ("Always" looks it up, "Sometimes" asks first).
+    # "Always" means the household already said yes to the internet: a
+    # weather question goes straight to the lookup, no "want me to check?".
+    always_weather = (
+        category == CATEGORY_WEATHER
+        and ctx.online
+        and not ctx.long_capture
+        and egress.policy() == "always"
+    )
 
     # Auto-search short-circuit: known speaker who's previously opted
     # in for this category. Skip the QA call entirely and answer from
     # SearxNG. Anonymous speakers and offline state both fall through
     # to the normal QA path.
-    if (
+    if always_weather or (
         category is not None
         and ctx.person_id is not None
         and ctx.online
     ):
-        prefs_repo = WebSearchPrefsRepository(session)
-        try:
-            auto = await prefs_repo.is_auto(ctx.person_id, category)
-        except Exception as e:
-            log.warning("web_search_prefs.is_auto failed: %s", e)
-            auto = False
+        auto = always_weather
+        if not auto:
+            prefs_repo = WebSearchPrefsRepository(session)
+            try:
+                auto = await prefs_repo.is_auto(ctx.person_id, category)
+            except Exception as e:
+                log.warning("web_search_prefs.is_auto failed: %s", e)
+                auto = False
         if auto:
             dc = HANDLER_BY_NAME.get("double_check")
             if dc is not None and hasattr(dc, "answer_question_from_web"):
                 response = await dc.answer_question_from_web(
-                    intent.transcript, ctx, session
+                    intent.transcript, ctx, session,
+                    weather_plugin_failed=weather_plugin_failed,
                 )
                 response.matched_handler = dc.name
                 response.matched_path = "auto_search"
@@ -1049,8 +1822,8 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
                 category, "that"
             )
             answer = (
-                "I'd need the internet to get you that — "
-                f"want me to check {phrase}?"
+                "I'd need the internet to get you that. "
+                f"Want me to check {phrase}?"
             )
             parked = False
             try:
@@ -1099,8 +1872,6 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
             # rather than emit a possibly-stale local answer. A box set to
             # stay off the internet (INTERNET_ACCESS=never) says that
             # instead of implying the line is down.
-            from domovoi import egress
-
             response = Response(
                 text=(
                     "I'd need the internet to answer that, and I'm set to "
@@ -1136,10 +1907,42 @@ async def route(intent: Intent, ctx: Context, session: AsyncSession) -> Response
     # Failure here is non-fatal: log + proceed without personalization
     # rather than break QA for a profile-side bug.
     try:
-        profile_prefix = await build_profile_prefix(ctx.person_id, session)
+        # Only for a question about the speaker or a request for
+        # suggestions: a plain fact question gets the same prompt as
+        # anyone's (profile_context.wants_profile).
+        profile_prefix = await build_profile_prefix(
+            ctx.person_id if wants_profile(intent.transcript) else None, session,
+        )
     except Exception as e:
         log.warning("profile_prefix build failed: %s", e)
         profile_prefix = ""
+    # A privacy-worded question the closed set didn't take: a fixed answer
+    # from the house's facts, never the model's (house_facts.privacy_fallback;
+    # never fails). Measured 2026-11-25: given the facts, the model still
+    # made up wrong privacy claims.
+    from domovoi import house_facts
+
+    privacy_text = await house_facts.privacy_fallback(intent.transcript, ctx)
+    if privacy_text is not None:
+        response = Response(
+            text=privacy_text,
+            session_id=session_id,
+            matched_handler="house_facts",
+            matched_path="qa",
+            online=ctx.online,
+            expect_followup=False,
+        )
+        await _persist_turn(
+            session=session,
+            session_id=session_id,
+            intent=intent,
+            ctx=ctx,
+            response=response,
+            matched_handler="house_facts",
+            matched_path="qa",
+            latency_ms=_elapsed_ms(),
+        )
+        return response
 
     # Plain QA path. The answer is spoken exactly as the model wrote it.
     # The "want me to check that online?" offer rides on it only for a
@@ -1277,6 +2080,9 @@ async def _finish_qa(
             latency_ms=latency_ms(),
         )
         return response, response.text
+    # A food suggestion: a fixed line about the household's allergies and
+    # diets, added here by code (never left to the model).
+    note = await _food_safety_note(ctx, intent.transcript, session)
     # The model may already close with an offer of its own ("…can I look
     # that up for you?"): that counts as its doubt, and it is the offer —
     # parked below so a "yes" is kept, not asked a second time.
@@ -1289,6 +2095,7 @@ async def _finish_qa(
     should_offer = ctx.online and not ctx.long_capture and (category is not None or self_doubt)
     expect_followup = False
     offer = ""
+    memory_offer_made = False
     if should_offer:
         if not offers_itself:
             offer = _ONLINE_CHECK_OFFER
@@ -1313,22 +2120,32 @@ async def _finish_qa(
             # If we couldn't park the confirmation, drop the offer text
             # so we don't promise something the next "yes" can't honor.
             offer = ""
-    elif ctx.person_id is not None and not ctx.long_capture:
+    elif (
+        ctx.person_id is not None
+        and not ctx.long_capture
+        and not _asks_for_information(intent.transcript)
+    ):
         # No higher-priority offer is firing — see if the implicit
         # memory extractor has parked anything to surface. Mutually
         # exclusive with the self-doubt offer above so we never park
-        # two pending_confirmations at once.
+        # two pending_confirmations at once. Never after an answer to a
+        # question ("how far is the moon? … By the way, your pets are
+        # …"): only after a remark or a chat, where it reads naturally.
         memory_offer = await _maybe_offer_pending_memory(ctx, session)
         if memory_offer is not None:
             offer_text, memory_id = memory_offer
             offer = offer_text
+            memory_offer_made = True
             try:
                 await request_confirmation(
                     session,
                     session_id,
                     kind="core.pending_memory_offer",
                     handler="memory",
-                    data={"memory_id": memory_id},
+                    # The person it was offered to: a one-word "yes" is
+                    # too short for voice ID, so the reply turn usually
+                    # has no speaker of its own.
+                    data={"memory_id": memory_id, "person_id": ctx.person_id},
                 )
                 expect_followup = True
             except Exception as e:
@@ -1338,6 +2155,12 @@ async def _finish_qa(
                 # Drop the offer text if we can't park it.
                 offer = ""
 
+    # The conversation history the model reads next turn keeps the answer
+    # without a memory offer: a history of answers ending "By the way,
+    # <a fact about you>" teaches the model to tack facts on itself.
+    if note:
+        answer = _end_sentence(answer) + " " + note
+    history_text = answer if (offer and memory_offer_made) else None
     if offer:
         answer = _end_sentence(answer) + " " + offer
     response = Response(
@@ -1347,6 +2170,7 @@ async def _finish_qa(
         matched_path="qa",
         online=ctx.online,
         expect_followup=expect_followup,
+        history_text=history_text,
     )
     await _persist_turn(
         session=session,
@@ -1358,4 +2182,5 @@ async def _finish_qa(
         matched_path="qa",
         latency_ms=latency_ms(),
     )
-    return response, (offer if spoken else response.text)
+    rest = " ".join(part for part in (note, offer) if part)
+    return response, (rest if spoken else response.text)

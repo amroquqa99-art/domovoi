@@ -115,12 +115,14 @@ def test_nothing_wakes_in_the_cooldown_and_the_swallowed_score_is_kept() -> None
 
 
 def test_the_settings_fall_back_to_the_defaults() -> None:
-    assert wake_gate.PATIENCE_DEFAULT == 1 and wake_gate.COOLDOWN_SEC_DEFAULT == 2.0
-    assert wake_gate.patience_setting(None) == 1
+    # 0.7 and 2 since 2026-11-14 (were 0.5 and 1): the owner's tuned rooms.
+    assert wake_gate.THRESHOLD_DEFAULT == 0.7
+    assert wake_gate.PATIENCE_DEFAULT == 2 and wake_gate.COOLDOWN_SEC_DEFAULT == 2.0
+    assert wake_gate.patience_setting(None) == 2
     assert wake_gate.patience_setting(3) == 3
     assert wake_gate.patience_setting(0) == 1 and wake_gate.patience_setting(9) == 5
     for bad in ("x", True, 2.5):
-        assert wake_gate.patience_setting(bad) == 1
+        assert wake_gate.patience_setting(bad) == 2
     assert wake_gate.cooldown_setting(None) == 2.0
     assert wake_gate.cooldown_setting(0) == 0.0
     assert wake_gate.cooldown_setting(99) == 10.0 and wake_gate.cooldown_setting(-1) == 0.0
@@ -133,7 +135,7 @@ def test_the_settings_fall_back_to_the_defaults() -> None:
 
 def test_the_config_reads_them_and_reports_them() -> None:
     cfg = client.Config.from_toml({})
-    assert (cfg.wake_patience_frames, cfg.wake_cooldown_sec) == (1, 2.0)
+    assert (cfg.wake_threshold, cfg.wake_patience_frames, cfg.wake_cooldown_sec) == (0.7, 2, 2.0)
     cfg = client.Config.from_toml({"wake": {"patience_frames": 3, "cooldown_sec": 2.5}})
     assert (cfg.wake_patience_frames, cfg.wake_cooldown_sec) == (3, 2.5)
     assert {"wake.patience_frames", "wake.cooldown_sec"} <= remote_config.SETTABLE
@@ -441,7 +443,7 @@ def test_start_moves_a_leftover_threshold_into_the_setting(config_home, caplog) 
 
 def test_start_removes_a_leftover_that_matches_the_setting(config_home) -> None:
     cfg_path, side = config_home
-    side.write_text("0.5\n", encoding="utf-8")
+    side.write_text("0.7\n", encoding="utf-8")  # the default setting
     assert client._migrate_wake_threshold_sidecar(client.Config.from_toml({}), cfg_path) is None
     assert not side.exists()
     assert not cfg_path.with_name("config.toml.bak").exists()   # nothing to write
@@ -549,3 +551,68 @@ def test_a_low_threshold_never_has_a_floor_above_it():
     nm = wake_gate.NearMiss(0.4)
     assert nm.floor == 0.4
     assert [nm.feed(s, float(i)) for i, s in enumerate([0.39, 0.1])] == [None, None]
+
+
+# ─── which wake model loaded (2026-11-15) ────────────────────────────────
+# The health sample names the model the detector loaded, so the dashboard
+# can say which word the room answers to ("wakes on “Domovoi”").
+
+
+def _load_with_fake_oww(monkeypatch, sat) -> list:
+    import sys
+    import types
+
+    loaded: list = []
+
+    class FakeModel:
+        def __init__(self, wakeword_models, inference_framework):
+            loaded.append(list(wakeword_models))
+
+    pkg = types.ModuleType("openwakeword")
+    mod = types.ModuleType("openwakeword.model")
+    mod.Model = FakeModel
+    pkg.model = mod
+    monkeypatch.setitem(sys.modules, "openwakeword", pkg)
+    monkeypatch.setitem(sys.modules, "openwakeword.model", mod)
+    monkeypatch.setattr(client, "_lighten_wake_streaming", lambda oww: True)
+    monkeypatch.setattr(client, "_prime_wake_reset", lambda oww: True)
+    sat._load_wake_model()
+    return loaded
+
+
+def test_health_names_no_wake_word_before_a_model_has_loaded() -> None:
+    sat = object.__new__(client.Satellite)
+    sat.cfg = client.Config.from_toml({"wake": {"threshold": 0.8}})
+    sat._wake_threshold = 0.8
+    assert "wake_word" not in sat._health_wake_facts()
+
+
+def test_health_names_the_built_in_word_it_loaded(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(client, "WAKE_SIDECAR", tmp_path / "wake")
+    monkeypatch.setattr(client, "WAKE_THRESHOLD_SIDECAR", tmp_path / "wake_threshold")
+    sat = object.__new__(client.Satellite)
+    sat.cfg = client.Config.from_toml({"wake": {"threshold": 0.7}})
+    assert _load_with_fake_oww(monkeypatch, sat) == [["hey_jarvis"]]
+    assert sat._health_wake_facts() == {
+        "wake_threshold": 0.7, "wake_threshold_setting": 0.7, "wake_word": "hey_jarvis"}
+
+
+def test_health_names_a_pushed_word_by_the_model_file_it_loaded(monkeypatch, tmp_path) -> None:
+    models = tmp_path / "wake_models"
+    models.mkdir()
+    (models / "domovoi_v1.onnx").write_bytes(b"onnx")
+    (tmp_path / "wake").write_text("domovoi_v1\n", encoding="utf-8")
+    monkeypatch.setattr(client, "WAKE_SIDECAR", tmp_path / "wake")
+    monkeypatch.setattr(client, "WAKE_MODELS_DIR", models)
+    monkeypatch.setattr(client, "WAKE_THRESHOLD_SIDECAR", tmp_path / "wake_threshold")
+    sat = object.__new__(client.Satellite)
+    sat.cfg = client.Config.from_toml({})
+    assert _load_with_fake_oww(monkeypatch, sat) == [[str(models / "domovoi_v1.onnx")]]
+    assert sat._health_wake_facts()["wake_word"] == "domovoi_v1"
+
+
+def test_the_word_survives_a_threshold_that_cannot_be_read() -> None:
+    sat = object.__new__(client.Satellite)
+    sat.cfg = object()                    # no wake_threshold at all
+    sat._wake_model_loaded = "domovoi_v1"
+    assert sat._health_wake_facts() == {"wake_word": "domovoi_v1"}

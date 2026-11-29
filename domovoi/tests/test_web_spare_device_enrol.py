@@ -96,6 +96,11 @@ def core(monkeypatch):
             # A setup code downloads nothing: kept apart from the fetches.
             answers["code_bodies"].append(body)
             return answers[CODES]
+        if path.endswith("/invite"):
+            answers.setdefault("invites", []).append((path, body))
+            return 200, {"room_id": "kitchen", "room_name": "Kitchen",
+                         "name": (body or {}).get("name") or "Kitchen 2",
+                         "satellite_id": "kitchen_2"}
         posted.append(path)
         return 200, dict(answers["/v1/admin/android-app"][1], started=True,
                          fetch=dict(IDLE, running=True))
@@ -579,7 +584,7 @@ async def test_the_qr_is_a_join_link_the_app_parses_like_the_payload(core):
                                  APP_READY], ids=["missing", "failed_before", "ready"])
 async def test_making_a_code_never_downloads_the_app(core, monkeypatch, policy, app):
     """Owner decision 2026-10-15: the server downloads the app only when an
-    admin presses the button, whatever Settings -> Internet says."""
+    admin presses the button, whatever Settings -> Privacy -> Internet says."""
     from domovoi import egress
 
     core["/v1/admin/android-app"] = (200, app)
@@ -848,7 +853,7 @@ def test_a_failed_download_stays_on_the_card_with_the_button(phone):
 
 def test_with_internet_off_only_the_upload_is_offered_and_it_lands(phone):
     r = phone["offline"]
-    assert "Internet access is turned off for this box (Settings → Internet)" in r["text"]
+    assert "Internet access is turned off for this box (Settings → Privacy → Internet)" in r["text"]
     assert "domovoi-9.9.9-arm64-v8a.apk" in r["text"]
     assert not any("Download the app" in b for b in r["buttons"]) and any("upload an APK" in b for b in r["buttons"])
     assert any(c.get("method") == "UPLOAD" and c.get("path") == "/api/satellites/android-app/upload" for c in r["calls"])
@@ -869,9 +874,51 @@ def test_settings_devices_offers_the_app_to_household_phones(phone):
     admin = phone["card_missing"]
     assert "Download the app to this server (about 127 MB)" in admin["text"] and admin["qr"] == []
     guest = phone["card_missing_guest"]
-    assert "An admin puts it here: sign in as admin, then press “Download the app to this server”" in guest["text"]
+    assert REMINDER_GUEST in guest["text"]
+    assert "An admin does that: sign in as admin, then press “Download the app to this server”, or upload its files." in guest["text"]
     assert "sign in as admin" in guest["text"] and guest["qr"] == []
     assert "Download the app to this server (about" not in guest["text"], "no button a guest can't use"
+
+
+# ─── the reminder until the app is on the server (owner decision 2026-11-15) ─
+# The install puts the app here (scripts/linux/provision.sh, phone-app); the
+# card reminds only when it isn't: that install had no internet, or a server
+# set up by hand. No "setup" talk.
+
+REMINDER = ("The phone app isn’t on this server. To give it to phones that have no internet, this server "
+            "needs the internet once, at some point, to download it (about 127 MB)")
+REMINDER_GUEST = ("The phone app isn’t on this server (Domovoi 9.9.9), so there is no code to scan. To give it to "
+                  "phones that have no internet, this server needs the internet once, at some point, to download it.")
+
+
+def test_the_card_reminds_until_the_app_is_on_the_server(phone):
+    """The app isn't here: the card says plainly that the server needs the
+    internet once, and names the way the card offers (the download, or the
+    upload when internet access is off; an admin's step without the
+    sign-in)."""
+    r = phone["missing"]
+    assert REMINDER + ": press “Download the app to this server”, or upload its files." in r["text"]
+    assert "No internet here? Download its APKs (domovoi-9.9.9-arm64-v8a.apk, domovoi-9.9.9-armeabi-v7a.apk)" in r["text"]
+    assert "“upload an APK”" in r["text"] and any("upload an APK" in b for b in r["buttons"])
+    assert REMINDER not in r["after"], "no reminder while it downloads"
+    offline = phone["offline"]
+    assert REMINDER + ", or upload its files." in offline["text"], "no download to press with internet off"
+    assert REMINDER not in offline["after"], "gone once it is here"
+    assert REMINDER + ". An admin does that." in phone["view_only"]["text"]
+    assert REMINDER in phone["failed"]["text"] and "The download failed" in phone["failed"]["text"]
+    for case in ("ready", "older", "none"):
+        assert "isn’t on this server" not in phone[case]["text"], case
+    for case in ("missing", "offline", "view_only", "failed"):
+        assert "setup" not in phone[case]["text"].lower().replace("domovoisetup", ""), case
+
+
+def test_the_card_has_no_setup_download_left():
+    """The core no longer downloads the app on its first start (b41f4f26,
+    reverted): nothing on the card waits for or describes one."""
+    src = (REPO / "web" / "static" / "satellites.jsx").read_text(encoding="utf-8")
+    body = src[src.index("const AppOnServer = "):src.index("const SparePhone = ")]
+    for gone in ("auto.setup", "waiting_for_answer", "Setup is about to", "setup couldn’t", "Setup will try"):
+        assert gone not in body, gone
 
 
 def test_the_card_says_older_linux_gets_its_own_python_and_offers_to_fetch_it(card):
@@ -882,3 +929,30 @@ def test_the_card_says_older_linux_gets_its_own_python_and_offers_to_fetch_it(ca
     assert "get the Linux Python" in text and "from GitHub itself" in text
     assert any("linux-runtime/fetch" in json.dumps(c) for c in r["calls"]), "the button asks the server"
     assert "debian or ubuntu" not in r["text"]
+
+
+async def test_a_satellite_for_an_existing_room_carries_in(core):
+    """"Add a satellite to the Kitchen" (1.5.0): the core names the device,
+    the payload carries `in=kitchen`, and nothing reads as a conflict."""
+    got = await web_sats.spare_device_enrolment(SpareDeviceEnrolRequest(in_room="kitchen"), Req())
+    assert core["invites"] == [("/v1/admin/rooms/kitchen/invite", {"name": None})]
+    parsed = enrolment.parse(got["payload"])
+    assert (parsed.room, parsed.room_id, parsed.in_room) == ("Kitchen 2", "kitchen_2", "kitchen")
+    assert got["payload"].endswith("&room=Kitchen%202&in=kitchen")
+    assert got["in_room"] == "kitchen" and got["conflict"] is None
+    # Asked again for the same code (the USB stick's column): same name.
+    again = await web_sats.spare_device_enrolment(
+        SpareDeviceEnrolRequest(room="Kitchen 2", in_room="kitchen"), Req())
+    assert core["invites"][-1] == ("/v1/admin/rooms/kitchen/invite", {"name": "Kitchen 2"})
+    assert again["payload"] == got["payload"]
+
+
+async def test_no_room_and_no_in_room_is_refused(core):
+    with pytest.raises(HTTPException) as e:
+        await web_sats.spare_device_enrolment(SpareDeviceEnrolRequest(), Req())
+    assert e.value.status_code == 422
+
+
+def test_in_room_must_be_a_room_id():
+    with pytest.raises(ValueError):
+        SpareDeviceEnrolRequest(in_room="Kitchen!")

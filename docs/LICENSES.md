@@ -19,7 +19,10 @@ is what counts.
 ## In short
 
 - **Two defaults are not permissive:**
-  - the wake word **`hey_jarvis`**, under **CC BY-NC-SA 4.0** (non-commercial);
+  - the wake words, under **CC BY-NC-SA 4.0** (non-commercial): **Domovoi**
+    (`domovoi_v1`, Coders Farm's published model), which a new install's
+    rooms are given, and **`hey_jarvis`**, which an older install's rooms
+    keep, and which every room wakes on until its server gives it a word;
   - the question-answering model **`llama3.2:3b`**, under the **Llama 3.2
     Community License**.
 
@@ -28,12 +31,21 @@ is what counts.
   a permissive licence exists for either yet.
 - **Everything else a server downloads by default** is under MIT or
   Apache-2.0, or is public domain.
+- **The rooms' music player, MPD, is GPL-2.0-or-later.** The server
+  builds it from the Linux distribution's own package and runs it as a
+  separate program, one container per room
+  ([below](#programs-the-server-runs-in-their-own-containers)); Domovoi
+  only talks to it.
 - **AI is optional.** If you leave AI chat and questions out when you set
   up a server, the Llama, Qwen and picture-describing models below are not
   downloaded at all.
-- **A wake word you train at home is for your household only**, because
-  the training data's licences don't allow sharing it
-  ([why](../scripts/wake_word/README.md#5-licence-a-model-trained-here-is-for-this-household)).
+- **A wake word you train at home can be shared**, under CC BY-NC-SA 4.0
+  (non-commercial) with the notice its **Download** includes; the
+  training data below is why
+  ([details](../scripts/wake_word/README.md#5-licence-sharing-a-model-trained-here)). Coders Farm's own
+  trained models are in a separate repository,
+  [domovoi-wake-word-models](https://github.com/coders-farm-official/domovoi-wake-word-models),
+  under the same licence.
 - **Some models you can pick yourself are not permissive.** `qwen2.5:3b` is
   for non-commercial research or evaluation only. Llama's vision model has
   an EU restriction. Gemma 2 and 3 have Google's own terms. See
@@ -52,11 +64,25 @@ a server fetches and when.
 | `llama3.2:3b-instruct-q4_K_M` | Answers questions (both sizes of server) | Meta, from the [Ollama library](https://ollama.com/library/llama3.2) | [Llama 3.2 Community License](https://github.com/meta-llama/llama-models/blob/main/models/llama3_2/LICENSE) and its [acceptable use policy](https://github.com/meta-llama/llama-models/blob/main/models/llama3_2/USE_POLICY.md) | At install |
 | `qwen3:4b-instruct-2507-q4_K_M` (smaller servers) or `qwen3:8b-q4_K_M` (22 GB of memory or more) | Turns a command into the right action | Alibaba's Qwen team, from the [Ollama library](https://ollama.com/library/qwen3) | [Apache-2.0](https://huggingface.co/Qwen/Qwen3-8B) | At install |
 | `qwen3-vl:2b-instruct-q4_K_M` | Describes pictures in chat | Qwen, from the [Ollama library](https://ollama.com/library/qwen3-vl) | Apache-2.0 | At install |
+| 3D-Speaker ERes2Net, English (VoxCeleb), `3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx` | Voice ID: tells the household's voices apart (since 1.3.0) | Alibaba's 3D-Speaker project ([`iic/speech_eres2net_sv_en_voxceleb_16k`](https://www.modelscope.cn/models/iic/speech_eres2net_sv_en_voxceleb_16k) on ModelScope, trained on VoxCeleb2), converted to ONNX by sherpa-onnx, from [its `speaker-recongition-models` release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models). Downloaded first from Coders Farm's unchanged copy ([`domovoi-models` release `eres2net-vox-v1`](https://github.com/coders-farm-official/domovoi-models/releases/tag/eres2net-vox-v1)), then from upstream; pinned by size and SHA-256 | [Apache-2.0](https://github.com/modelscope/3D-Speaker/blob/main/LICENSE), code and weights. (VoxCeleb itself, the recordings it learned from, is CC BY 4.0) | At install, or on the core's first start; never under internet access "never" |
 | Piper voices Kristin (the default), Norman and Linda | The house voice | Bryce Beattie, from [`rhasspy/piper-voices`](https://huggingface.co/rhasspy/piper-voices) on Hugging Face | [Public domain](https://brycebeattie.com/files/tts/): trained from scratch on LibriVox and LJ Speech recordings, both public domain | At install |
-| openWakeWord's pre-trained wake words: `hey_jarvis` (the default), `alexa`, `hey_mycroft`, `hey_rhasspy`, `timer`, `weather` | The wake word on satellites, spare computers and phones in room mode | David Scripka, from [openWakeWord's v0.5.1 release](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1) on GitHub | [CC BY-NC-SA 4.0](https://github.com/dscripka/openWakeWord#license) | When the satellite media cache is refreshed; a spare computer's installer fetches the ones it needs itself |
+| Domovoi's published wake word, **Domovoi** (`domovoi_v1.onnx`) | The wake word a new install's rooms are given (the household's wake word, Settings → Voice → Wake words) | Coders Farm, from the [`domovoi-v1` release](https://github.com/coders-farm-official/domovoi-wake-word-models/releases/tag/domovoi-v1) of [domovoi-wake-word-models](https://github.com/coders-farm-official/domovoi-wake-word-models), which never moves. Its model card there names every dataset it was trained on, with their licences | [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/), because of its training data ([below](#the-wake-word-trainer)). Not part of Domovoi, which stays MIT | When a new install starts, or when an admin picks it; never under internet access "never". Satellites, spare computers and phones get it from your server |
+| openWakeWord's pre-trained wake words: `hey_jarvis` (an older install's default, and every room's word until its server gives it one), `alexa`, `hey_mycroft`, `hey_rhasspy`, `timer`, `weather` | The wake word on satellites, spare computers and phones in room mode | David Scripka, from [openWakeWord's v0.5.1 release](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1) on GitHub | [CC BY-NC-SA 4.0](https://github.com/dscripka/openWakeWord#license) | When the satellite media cache is refreshed; a spare computer's installer fetches the ones it needs itself |
 | openWakeWord's feature models: `embedding_model`, `melspectrogram` | The front end of every wake word, trained ones included | The same release. The embedding model is Google's speech embedding model | The embedding model: Apache-2.0 (Google's, says openWakeWord). The melspectrogram: no licence of its own; it ships in a release whose pre-trained models are CC BY-NC-SA 4.0 | The same |
 | Silero VAD v4 (`silero_vad.onnx`) | Hears where speech starts and stops, on satellites | Silero, from the same openWakeWord release | [MIT](https://github.com/snakers4/silero-vad) | The same |
+| OpenCV Zoo **YuNet**, `face_detection_yunet_2023mar.onnx` (232,589 bytes, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`) | Finds faces and five landmarks in photos and video frames, if an admin turns faces on (off by default; 1.5.0) | Shiqi Yu and contributors, from the [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet), pinned to commit `48b10fa5`, by size and SHA-256 (the file's Git LFS object id) | [MIT](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/LICENSE), "Copyright (c) 2020 Shiqi Yu", covering every file in the model's directory, the weights included | Only when an admin turns on "Recognize faces"; never under internet access "never". Never shipped with Domovoi |
+| OpenCV Zoo **SFace**, `face_recognition_sface_2021dec.onnx` (38,696,353 bytes, SHA-256 `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79`) | Turns each face into 128 numbers, so the same person's faces can be grouped and named | Yaoyao Zhong (the SFace loss, a MobileFaceNet), converted to ONNX by Chengrui Wang, from the [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface), the same commit; pinned the same way | [Apache-2.0](https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/LICENSE), covering every file in the model's directory, the weights included. **Its model card does not say what faces it was trained on**; the owner accepted that on 2026-11-22. If it ever proves unacceptable, the fallback is dlib's public-domain weights, not InsightFace | The same |
+| GeoNames town list: `cities1000.zip` (11,096,946 bytes, SHA-256 `46a35f52226f34dd56b64d57b4e9bb380a8ad06605354f8095ea9cdc561aba2c`), `admin1CodesASCII.txt` (151,571 bytes, `2e4867f5397acb056ea26377601b57af37cb4c81399770225018e9e439e91ad3`) and `countryInfo.txt` (32,112 bytes, `79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04`) | Names the town a photo was taken in, on the server, if an admin turns on "Use photo locations" (off by default; 1.5.0). No position is sent anywhere | [GeoNames](https://www.geonames.org/) (every town over 1,000 people, state and region names, country names), from the Internet Archive's snapshots of GeoNames' daily files (2026-11-07 to 2026-11-17), pinned by size and SHA-256 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): free to use and pass on, crediting GeoNames; the Photos and videos settings card credits it under the switch | Only when an admin turns on "Use photo locations"; never under internet access "never". Never shipped with Domovoi |
 | NVIDIA NeMo streaming FastConformer (80 ms, int8) | The fast lane, if you turn it on (off by default) | NVIDIA, converted by sherpa-onnx, from [its `asr-models` release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | Only when the fast lane is turned on |
+
+**Face models Domovoi does not use.** InsightFace's pretrained packs
+(`buffalo_l`, `antelopev2` and the other ArcFace weights) are for
+non-commercial research only, so Domovoi never downloads them, nor
+anything built on them. Neither face model is in the repository or an
+installer: the server fetches both from the pinned URLs only after an
+admin opts in, and a file that doesn't match its size and SHA-256 is never
+used. What is stored about faces, and who sees it:
+[SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#faces-and-people).
 
 A Piper voice you set by name, other than these three, comes with its own
 licence (the `MODEL_CARD` beside it in `rhasspy/piper-voices`). Several
@@ -90,22 +116,56 @@ Any other model you pull by name has its own licence: its page in the
 
 | What | What it's for | Publisher, and where it comes from | Licence | Downloaded |
 |---|---|---|---|---|
-| Gemma 4 E2B-it (LiteRT-LM) | The on-device assistant (preview), 64-bit phones only | Google, from [`litert-community/gemma-4-E2B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm) on Hugging Face | [Apache-2.0](https://huggingface.co/google/gemma-4-E2B-it) | When you set the assistant up (about 2.6 GB) |
+| Gemma 4 E2B-it (LiteRT-LM) | The on-device assistant, 64-bit phones only | Google, from [`litert-community/gemma-4-E2B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm) on Hugging Face | [Apache-2.0](https://huggingface.co/google/gemma-4-E2B-it) | When you set the assistant up (about 2.6 GB) |
 | Moonshine `tiny-en` | Speech to text for the assistant | Moonshine AI, converted by sherpa-onnx, on Hugging Face | [MIT](https://github.com/moonshine-ai/moonshine/blob/main/LICENSE) | With the assistant |
 | Moonshine `base-en` | The benchmark only (developer options) | The same | MIT | Only when the benchmark runs it |
 | Silero VAD | Hears where speech starts and stops | Silero, from `csukuangfj/vad` on Hugging Face | [MIT](https://github.com/snakers4/silero-vad) | With the assistant |
 | Piper voices Kristin, Norman and Linda | The assistant's voice | As on the server | Public domain | One at a time, from Settings, Voice |
-| The wake-word models (room mode, preview) | A phone as a room | **Your own server**, not the internet: the openWakeWord files above | As above (`hey_jarvis`: CC BY-NC-SA 4.0). That's why the app doesn't bundle them | When room mode starts |
+| The wake-word models (room mode) | A phone as a room | **Your own server**, not the internet: the openWakeWord files and Domovoi's published wake word above | As above (`hey_jarvis` and `domovoi_v1`: CC BY-NC-SA 4.0). That's why the app doesn't bundle them | When room mode starts, and when the server gives the phone its word |
 
 The app's own parts and libraries, with their licence texts, are in the
 app under Settings → About & updates → Open-source licences.
+
+## The Windows install
+
+`DomovoiSetup.exe` downloads two things from their publishers, each
+checked against a pinned SHA-256 (`windows/installer/pins.iss`):
+
+| What | Publisher, and where it comes from | Licence |
+|---|---|---|
+| Ubuntu's official WSL image, which becomes Domovoi's private distro | Canonical, from `releases.ubuntu.com` | Ubuntu's own: mostly free-software licences, GPL ones included. Canonical distributes it; Domovoi doesn't |
+| WSL, only when Windows has none or an older one | Microsoft, from [its GitHub releases](https://github.com/microsoft/WSL/releases) | [MIT](https://github.com/microsoft/WSL/blob/master/LICENSE) |
+
+Inside the distro, the server then installs the same things a Linux
+server does (the tables above). The installer itself is built with
+[Inno Setup](https://jrsoftware.org/isinfo.php), whose setup program is
+inside `DomovoiSetup.exe` under the
+[Inno Setup License](https://jrsoftware.org/files/is/license.txt)
+(permissive).
+
+## Programs the server runs in their own containers
+
+| What | What it's for | Where it comes from | Licence |
+|---|---|---|---|
+| MPD (Music Player Daemon) | Each room's music player: one container per room, built from `domovoi/Dockerfile.mpd`. Rooms in a group hear one room's player | The Linux distribution's own `mpd` package, installed when the server builds the image | [GPL-2.0-or-later](https://github.com/MusicPlayerDaemon/MPD/blob/master/COPYING). It runs as a separate program in its own container; Domovoi talks to it over its network protocol and doesn't include or link it |
+
+## Plugins
+
+A plugin, Coders Farm's or anyone else's, may download its own models,
+programs or container images (Image generation's engine and models, an
+offline library's content). Each comes under its publisher's licence, and
+the plugin's own repository lists them; this page covers Domovoi itself.
 
 ## The wake-word trainer
 
 Wake-word training is off until you turn it on in Settings. The trainer is a
 container your server builds and runs. What it downloads trains **your
-household's** model, and the training data is why that model stays in the
-household.
+household's** model. Because of this data, a model it trains can only be
+shared under CC BY-NC-SA 4.0, with the attribution in the
+`LICENSE-NOTICE.md` that Settings → Voice → Wake words → **Download**
+puts in the zip. A model trained on recordings of your household's voices
+is your call to share: it holds learned weights, not the recordings, but
+those voices shaped it; **Synthetic voices only** avoids that.
 
 | What | Licence |
 |---|---|
@@ -125,14 +185,17 @@ household.
 - The text-to-phoneme converter's model is Domovoi's own (MIT). Its
   dictionary is the Carnegie Mellon Pronouncing Dictionary (BSD-2-Clause
   style), and its licence is in `domovoi/phonemizer/data/cmudict/LICENSE`.
-- Resemblyzer's speaker-encoder weights, for voice profiles, come inside
-  its Python package (Apache-2.0), which is installed with the server.
+- Voice ID's front end (the Kaldi filter bank its model takes) is
+  Domovoi's own numpy code (`domovoi/clients/speaker_encoder.py`, MIT).
+  Before 1.3.0, voice ID used Resemblyzer's weights (Apache-2.0), from its
+  Python package; neither it nor torch is installed any more.
 - The Windows tray icon's QR code ("Show a code for your phone",
   `windows/tray/Qr.cs`) is adapted from Project Nayuki's
   [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library)
   (MIT). Its copyright notice and licence text are in that file and inside
   `DomovoiTray.exe`. Nothing else is bundled into the Windows programs:
-  they use only .NET Framework 4.8.1, which is part of Windows.
+  they use only .NET Framework 4.8.1, which is part of Windows (and
+  `DomovoiSetup.exe` carries Inno Setup's setup program, above).
 - **pypdfium2** (reads PDFs in Chat, draws pages for printing): Apache-2.0
   or BSD-3-Clause. Its wheel carries PDFium (BSD-3-Clause and Apache-2.0)
   and the libraries PDFium is built with: FreeType (under the FreeType
@@ -142,7 +205,29 @@ household.
   (`pypdfium2-*.dist-info/licenses/`). The FreeType licence asks for this
   credit: *Portions of this software are copyright © The FreeType Project
   (www.freetype.org). All rights reserved.*
+- **The town list** behind Settings → Household → Home location
+  (`domovoi/places/data/cities15000.tsv.gz`): from
+  [GeoNames](https://www.geonames.org/) (`cities15000` and
+  `admin1CodesASCII`), under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): free to use and
+  pass on, crediting GeoNames. Domovoi trims it to names, regions,
+  countries, coordinates and populations; `scripts/build_places.py`
+  rebuilds it from pinned copies (checked by SHA-256). The Home location
+  card credits GeoNames under the field, and a plugin that shows these
+  names (`sdk.places`) should too.
+- **RapidFuzz** (MIT), **anyascii** (ISC) and **Metaphone** (BSD): the
+  library's name matching ("play suicide boys" finds a stylized artist
+  name): close spellings, names turned into plain ASCII letters, and
+  sounds-alike keys. All three are small Python packages that install with
+  Domovoi; their licences come in each package's metadata.
 - **ReportLab** (test pages, text and table printouts, scan PDFs): BSD.
+- **cryptography** (signs the server's identity and checks signatures,
+  the Android app's included; since 1.3.0): Apache-2.0 or BSD-3-Clause.
+  Its wheel carries OpenSSL (Apache-2.0) and the Rust crates it is built
+  from, under MIT, Apache-2.0 and BSD-3-Clause (self_cell is Apache-2.0 or
+  GPL-2.0, taken under Apache-2.0; unicode-ident adds the Unicode licence).
+  The licence texts and an SBOM of every crate come inside the wheel
+  (`cryptography-*.dist-info/licenses/` and `sboms/`).
 - **The dashboard's libraries**, served by the server itself so the
   dashboard makes no outside requests (`web/static/vendor/`): React and
   ReactDOM 18.3.1 (MIT), Babel standalone 7.29.0 (MIT), Lucide 1.22.0
@@ -165,8 +250,8 @@ household.
   `vendor/yjs`, `vendor/mammoth`), built from exact pinned versions by
   `scripts/vendor/editors/build.mjs`, each folder with a `THIRD-PARTY.json`
   that lists every package inside with its version and licence, and the
-  licence texts in `licenses/`: Tiptap 2.27.3 and ProseMirror (MIT; the
-  editor), y-prosemirror 1.3.7, Yjs 13.6.33, y-protocols 1.0.7, lib0
+  licence texts in `licenses/`: Tiptap 3.33.1 and ProseMirror (MIT; the
+  editor), y-tiptap 3.3.0, Yjs 13.6.33, y-protocols 1.0.7, lib0
   0.2.119, y-websocket 3.1.0 and y-indexeddb 9.0.12 (MIT; co-editing),
   markdown-it 14.3.3 and prosemirror-markdown (MIT, with entities under
   BSD-2-Clause; Markdown files), linkifyjs (MIT), and mammoth 1.13.0
@@ -174,6 +259,11 @@ household.
   GPL-3.0, used under MIT; with pako under MIT and Zlib), lop, option and
   dingbat-to-unicode (BSD-2-Clause), and @xmldom/xmldom, underscore,
   xmlbuilder, base64-js, lie, immediate and setimmediate (MIT).
+- **The support-session terminal** (`web/static/vendor/xterm/`, 1.5.0):
+  xterm.js 5.5.0 (`@xterm/xterm`, MIT) and its fit add-on 0.10.0
+  (`@xterm/addon-fit`, MIT), copied from the npm packages, licence texts
+  in `licenses/` and versions in `THIRD-PARTY.json`. Loaded only by the
+  admin's terminal for a satellite support session.
 - **Co-editing** (several people editing one document at once): on the
   server, pycrdt 0.14.10 (MIT), installed with it; in the dashboard and
   the app's editors, the one Yjs bundle in `web/static/vendor/yjs/` listed
@@ -296,15 +386,18 @@ business, change them, and pass them on.
   note on files you changed.
 
 **CC BY-NC-SA 4.0:** openWakeWord's pre-trained wake words, `hey_jarvis`
-among them, and the trainer's ACAV100M features.
+among them, Domovoi's published wake word (`domovoi_v1`), and the
+trainer's ACAV100M features.
 - *Household:* personal, non-commercial use is what the licence allows,
   and it's what a home assistant does.
 - *Redistributor:* no commercial use, so a box, stick or service that
   you sell can't carry these files. Non-commercial sharing must credit the
   author and use the same licence.
-- A model trained from this data inherits the problem, so a wake word
-  trained at home stays at home. A permissive default for Domovoi needs
-  training data that is permissive throughout. It's planned, not built.
+- A model trained from this data inherits these terms: a wake word
+  trained at home may be shared non-commercially, under the same licence,
+  with the attribution its Download includes. A permissive default for
+  Domovoi needs training data that is permissive throughout. It's
+  planned, not built.
 
 **Llama 3.2 (and 3.1) Community License:** `llama3.2:3b` and the other
 Llama models.
@@ -346,4 +439,6 @@ fonts.
 **"No licence stated" and "educational use only":** MIT's impulse
 responses, and MUSDB18 inside the validation features. Without a licence,
 nothing grants you the right to pass them on, and MUSDB18 is for education
-only. Both are used only to train a household's own wake word.
+only. Both are used only to train a household's own wake word; the files
+themselves never leave the trainer. They are why sharing a trained model,
+even under CC BY-NC-SA 4.0, stays a judgement call.

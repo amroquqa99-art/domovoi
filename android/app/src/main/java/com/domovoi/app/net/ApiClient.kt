@@ -51,6 +51,9 @@ class ApiException(
      *  refused in a word ("ai-off": the household's AI features are off;
      *  "internet-off"). Null for any other error. */
     val refusal: String? = null,
+    /** The server's `Retry-After` header in seconds (a 429's "wait this
+     *  long"), when it sent a number; null otherwise. */
+    val retryAfterSec: Long? = null,
 ) : IOException(message) {
     /**
      * The part of the house the server says failed, from `failed` in a JSON
@@ -69,6 +72,12 @@ class ApiException(
     }
 }
 
+/** An [ApiException]'s message: "{status} {reason}: {body}", or, for an
+ *  admin-only refusal, [ADMIN_ONLY] alone, so a toast that shows the message
+ *  as it is never shows the raw 401 ([isAdminRefusal]). */
+fun apiErrorMessage(status: Int, reason: String, body: String): String =
+    if (isAdminRefusal(status, body)) ADMIN_ONLY else "$status $reason: ${body.take(200)}"
+
 /**
  * Toast text for a failed mutation (CONVENTIONS rule 4). A non-2xx response is
  * the backend's fault, not the network's, so it reports the server's own
@@ -78,6 +87,8 @@ class ApiException(
 fun failureText(action: String, e: Throwable): String {
     val detail = e.message?.trim()?.takeIf { it.isNotEmpty() }
     return when {
+        // Only an admin may do this, and a phone is never one: say that alone.
+        e is ApiException && isAdminRefusal(e.status, e.body) -> ADMIN_ONLY
         e is ApiException -> "$action failed: ${detail ?: "HTTP ${e.status}"}"
         // A cleartext refusal (CleartextPolicy or the platform) is not an
         // outage: say why, so the address can be corrected.
@@ -115,11 +126,18 @@ class ApiClient(
     /** What the server's answers said about the token: refused, or "wait"
      *  ([TokenHealth]); null = nothing is learnt (the tests' default). */
     val health: TokenHealth? = null,
+    /** The device key by server address (Prefs.deviceKeyFor; net/DeviceKey.kt):
+     *  the interceptor puts the one the active server issued on its key
+     *  routes. Absent: no key goes anywhere (the tests' default). */
+    private val deviceKeyForServer: (String) -> String? = { null },
 ) {
-    /** Production wiring: the base URL and the household device token both
-     *  follow the saved preferences for the active server. */
+    /** Production wiring: the base URL, the household device token and the
+     *  device key all follow the saved preferences for the active server. */
     constructor(prefs: Prefs, gate: TokenGate? = null, health: TokenHealth? = null) :
-        this({ prefs.serverUrl.value }, { prefs.deviceToken.value }, gate, { prefs.tokenForServer(it) }, health)
+        this(
+            { prefs.serverUrl.value }, { prefs.deviceToken.value }, gate, { prefs.tokenForServer(it) }, health,
+            { prefs.deviceKeyFor(it) },
+        )
 
     private val tokenFor: (String) -> String? = tokenForServer ?: { deviceTokenProvider() }
 
@@ -139,7 +157,7 @@ class ApiClient(
         .followSslRedirects(false)
         .addInterceptor(RedirectPolicy.interceptor)
         .addInterceptor(CleartextPolicy.interceptor)
-        .addInterceptor(DeviceAuthInterceptor(tokenFor, baseUrlProvider, gate, health))
+        .addInterceptor(DeviceAuthInterceptor(tokenFor, baseUrlProvider, gate, health, deviceKeyForServer))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
@@ -308,10 +326,30 @@ class ApiClient(
     }
 
     /** [trackPairing] false: the answer neither raises nor clears
-     *  [pairingRequired] ([getUntracked]). */
-    suspend fun raw(method: String, path: String, body: RequestBody? = null, trackPairing: Boolean = true): String =
+     *  [pairingRequired] ([getUntracked]). [headers]: extra headers for this
+     *  call alone (the claim key, X-Device-Id). [onlyTo]: the server this
+     *  call was meant for; when the active server is another one by now,
+     *  the call is not sent ([ServerChangedException]), so what a caller read
+     *  for server A (a claim key, an outbox row) never goes to server B. */
+    suspend fun raw(
+        method: String,
+        path: String,
+        body: RequestBody? = null,
+        trackPairing: Boolean = true,
+        headers: Map<String, String> = emptyMap(),
+        onlyTo: String? = null,
+    ): String =
         withContext(Dispatchers.IO) {
             if (baseUrl.isBlank()) throw IOException("no server configured")
+            if (onlyTo != null && onlyTo.trim().trimEnd('/') != baseUrl.trim().trimEnd('/')) {
+                throw ServerChangedException()
+            }
+            // A credential a caller set goes only to the server's own paths:
+            // an absolute URL with an admin Bearer is refused, as on the
+            // iPhone (security review 2026-11-22, L57).
+            if (headers.keys.any { it.equals("Authorization", ignoreCase = true) } && !path.startsWith("/")) {
+                throw IOException("an admin call goes only to this server's own paths")
+            }
             val req = Request.Builder()
                 .url(absolute(path))
                 // Makes every call a preflighted one: a multipart or body-less
@@ -319,6 +357,7 @@ class ApiClient(
                 // can't refuse before the side effect lands (WEB-6). The
                 // dashboard sends the same header.
                 .header("X-Requested-With", "DomovoiApp")
+                .apply { headers.forEach { (k, v) -> header(k, v) } }
                 .method(method, body)
                 .build()
             http.newCall(req).await().use { resp ->
@@ -327,8 +366,9 @@ class ApiClient(
                     val pairing = isPairingRefusalFromOurServer(resp.code, text)
                     if (pairing && trackPairing) _pairingRequired.value = true
                     throw ApiException(
-                        resp.code, "${resp.code} ${resp.message}: ${text.take(200)}", pairing,
+                        resp.code, apiErrorMessage(resp.code, resp.message, text), pairing,
                         body = text.take(4096), refusal = resp.header(REFUSAL_HEADER),
+                        retryAfterSec = resp.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it >= 0 },
                     )
                 }
                 if (trackPairing && _pairingRequired.value) _pairingRequired.value = false
@@ -349,14 +389,34 @@ class ApiClient(
      * between the two. Errors still throw as from [get].
      */
     suspend fun getUntracked(path: String): JsonElement = parse(raw("GET", path, trackPairing = false))
-    suspend fun post(path: String, body: JsonElement? = null): JsonElement =
-        parse(raw("POST", path, jsonBody(body)))
-    suspend fun patch(path: String, body: JsonElement? = null): JsonElement =
-        parse(raw("PATCH", path, jsonBody(body)))
-    suspend fun put(path: String, body: JsonElement? = null): JsonElement =
-        parse(raw("PUT", path, jsonBody(body)))
-    suspend fun delete(path: String, body: JsonElement? = null): JsonElement =
-        parse(raw("DELETE", path, body?.let { jsonBody(it) }))
+    suspend fun post(
+        path: String,
+        body: JsonElement? = null,
+        headers: Map<String, String> = emptyMap(),
+        onlyTo: String? = null,
+    ): JsonElement =
+        parse(raw("POST", path, jsonBody(body), headers = headers, onlyTo = onlyTo))
+    suspend fun patch(
+        path: String,
+        body: JsonElement? = null,
+        headers: Map<String, String> = emptyMap(),
+        onlyTo: String? = null,
+    ): JsonElement =
+        parse(raw("PATCH", path, jsonBody(body), headers = headers, onlyTo = onlyTo))
+    suspend fun put(
+        path: String,
+        body: JsonElement? = null,
+        headers: Map<String, String> = emptyMap(),
+        onlyTo: String? = null,
+    ): JsonElement =
+        parse(raw("PUT", path, jsonBody(body), headers = headers, onlyTo = onlyTo))
+    suspend fun delete(
+        path: String,
+        body: JsonElement? = null,
+        headers: Map<String, String> = emptyMap(),
+        onlyTo: String? = null,
+    ): JsonElement =
+        parse(raw("DELETE", path, body?.let { jsonBody(it) }, headers = headers, onlyTo = onlyTo))
 
     suspend fun upload(path: String, form: MultipartBody): JsonElement =
         parse(raw("POST", path, form))
@@ -364,6 +424,11 @@ class ApiClient(
     private fun parse(text: String): JsonElement =
         if (text.isBlank()) JsonNull else DomovoiJson.parseToJsonElement(text)
 }
+
+/** A call made for one server ([ApiClient.raw] `onlyTo`) while the app had
+ *  moved to another: nothing was sent. An IOException, so it is kept and
+ *  tried again like any call that didn't get through. */
+class ServerChangedException : IOException("the server changed; not sent")
 
 /** What the server said to a household token checked before saving
  *  ([ApiClient.checkDeviceToken]). */

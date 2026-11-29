@@ -434,7 +434,7 @@ async def test_a_room_by_its_label_and_a_room_mode_phone_and_a_laptop(house) -> 
                        ("play weezer in the study", "study_laptop")):
         house.lib.played.clear()
         ctx = _ctx()
-        resp = await _say(said, ctx)
+        await _say(said, ctx)
         assert house.lib.played == [("Weezer", room, "dining_room")], said
         assert len(_sat(ctx, room).started) == 1
 
@@ -490,11 +490,22 @@ async def test_a_satellite_that_shares_a_label_with_the_asker_is_here(house) -> 
     assert resp.music_action == "start"
 
 
-async def test_everywhere_is_one_room_at_a_time_for_a_play(house) -> None:
+async def test_a_play_everywhere_is_heard_in_every_connected_room(house) -> None:
+    """1.3.0 groups (was: "one room at a time"): it plays here, and every
+    other connected room hears this room's player (music_groups.py)."""
+    from domovoi import music_groups
+
     ctx = _ctx()
     resp = await _say("play some music everywhere", ctx)
-    assert resp.text == "I can only play music in one room at a time. Ask again with the room's name."
-    assert house.lib.played == [] and all(not s.started for s in ctx.app.state.active_sessions.values())
+    assert resp.text.startswith("Playing ") and resp.text.endswith(" everywhere.")
+    assert resp.music_action == "start"
+    sh = music_groups.share_of("dining_room")
+    assert sh is not None and sh.host == "dining_room" and sh.everywhere
+    assert set(sh.members) == set(ONLINE) - {"dining_room"}
+    url = mpd_module.own_stream_url_for("dining_room")
+    for room in sh.members:
+        assert _sat(ctx, room).started == [url], room
+    assert _sat(ctx, "dining_room").started == []  # its own start rides its reply
 
 
 async def test_stop_everywhere_stops_every_playing_room(house) -> None:
@@ -763,7 +774,7 @@ async def test_the_tool_takes_a_room(house) -> None:
     assert resp.text.startswith("I don't have a room called the attic.")
     resp = await music.execute_from_tool({"action": "play", "title": "x", "room": "everywhere"},
                                          ctx, FakeDB())
-    assert resp.text.startswith("I can only play music in one room at a time")
+    assert resp.text.startswith("Playing x") and resp.text.endswith("everywhere.")
 
 
 def test_the_tool_schema_offers_the_room() -> None:
@@ -850,8 +861,11 @@ async def test_with_the_real_resolver_weezer_in_the_garage(db_session, monkeypat
             {"p": str(tmp_path / f"t{i}.mp3"), "t": title, "a": artist, "al": album, "sid": f"crm-{i}"})
     for room_id, label, sat_type, _seen in HOUSE:
         await db_session.execute(text(
-            "INSERT INTO satellites (room_id, room_label, sat_type, adopted_via) "
-            "VALUES (:r, :l, :t, 'manual')"), {"r": room_id, "l": label, "t": sat_type})
+            "INSERT INTO rooms (room_id, name) VALUES (:r, :l)"),
+            {"r": room_id, "l": label or room_id})
+        await db_session.execute(text(
+            "INSERT INTO satellites (satellite_id, room_id, sat_type, adopted_via) "
+            "VALUES (:r, :r, :t, 'manual')"), {"r": room_id, "t": sat_type})
     await db_session.commit()
     try:
         async def say(said):

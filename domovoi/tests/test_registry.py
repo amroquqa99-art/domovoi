@@ -24,8 +24,10 @@ from domovoi.handlers.base import (
 # pinned as data, not derived.
 CORE_BANDS = {
     "dismiss": 100,
+    "support_session": 101,
     "help": 105,
     "help_desk": 106,
+    "house_facts": 107,
     "voice_profile": 110,
     "wifi": 120,
     "voice": 130,
@@ -38,6 +40,7 @@ CORE_BANDS = {
     "repeat": 180,
     "double_check": 190,
     "dropin": 200,
+    "friend_houses": 205,
     "intercom": 210,
     "chat_mode": 220,
     "printing": 222,
@@ -52,6 +55,7 @@ CORE_BANDS = {
     "playlist": 290,
     "music_alias": 295,
     "music": 300,
+    "media_search": 305,
     "library": 310,
     # 900 reserved: a media-provider plugin's greedy `^find (.+)$` catch-all.
 }
@@ -136,9 +140,13 @@ def test_fast_paths_are_normalized_and_compiled() -> None:
             )
             # A compiled regex, or (core only) documents' claiming pattern:
             # a regex whose match also asks the cached title index whether
-            # the turn is a document's (handlers/documents.py, D7 review).
+            # the turn is a document's (handlers/documents.py, D7 review),
+            # or Friend Houses' friend-led one (the friend names it last read),
+            # or the intercom's "tell <a name the house knows> …".
             assert isinstance(fp.pattern, re.Pattern) or (
-                h.plugin_slug is None and type(fp.pattern).__name__ == "_ClaimingPattern"
+                h.plugin_slug is None
+                and type(fp.pattern).__name__ in (
+                    "_ClaimingPattern", "GroupPlacePattern", "_FriendLed", "_KnownTarget")
                 and isinstance(fp.pattern.pattern, str)
             ), (h.name, fp.pattern)
             assert callable(fp.method)
@@ -192,32 +200,42 @@ def test_confirmation_kinds_are_core_namespaced() -> None:
 def test_choice_kinds_are_confirmation_kinds_with_a_reply_handler() -> None:
     # Handler.choice_kinds: kinds whose reply may be free text. Each must be
     # a declared confirmation kind (the mediated API parks only those), the
-    # handler must answer handle_choice_reply, and only core handlers have
-    # them (the router's choice check is core-only).
+    # handler must answer handle_choice_reply. Plugin handlers may declare
+    # them too since SDK 1.9 (contracts.py checks the same two rules at load).
     for h in HANDLERS:
         assert set(h.choice_kinds) <= set(h.confirmation_kinds), (
             f"{h.name}: choice_kinds {h.choice_kinds!r} not all in "
             f"confirmation_kinds {h.confirmation_kinds!r}"
         )
         if h.choice_kinds:
-            assert getattr(h, "plugin_slug", None) is None, h.name
             assert type(h).handle_choice_reply is not Handler.handle_choice_reply, (
                 f"{h.name} declares choice_kinds but does not override "
                 f"handle_choice_reply"
             )
-    assert {h.name: set(h.choice_kinds) for h in HANDLERS if h.choice_kinds} == {
+    core_choices = {
+        h.name: set(h.choice_kinds) for h in HANDLERS
+        if h.choice_kinds and getattr(h, "plugin_slug", None) is None
+    }
+    assert core_choices == {
         "music": {"core.music_choice"},
         "music_alias": {"core.alias_target"},
         "voice_profile": {
             "core.phone_voice_add", "core.room_voice_add", "core.forget_me",
-            "core.self_intro", "core.name_sound_alike",
+            "core.self_intro", "core.name_sound_alike", "core.room_check",
+            "core.room_learn_offer",
         },
         "printing": {"core.print_pick", "core.print_printer", "core.printer_pick", "core.scan_more"},
-        "help_desk": {"core.help_who"},
+        "lists": {"core.lists_add_which"},
         "documents": {
             "core.doc_pick", "core.doc_length", "core.doc_more", "core.doc_paused",
             "core.letter_author", "core.letter_dictation",
         },
+        "memory": {"core.forget_what"},
+        # N20: "announce that" with nothing to point at: "What should I announce?"
+        "intercom": {"core.intercom_what"},
+        # M2: "How long should it be?" / "What time should it go off?" (ask_detail).
+        "timer": {"core.timer_how_long"},
+        "reminder": {"core.alarm_what_time", "core.reminder_what_when"},
     }
 
 
@@ -228,26 +246,33 @@ def test_declared_confirmation_kinds_cover_known_flows() -> None:
     expected = {
         "voice_profile": {
             "core.self_intro", "core.third_party_intro_confirm", "core.phone_voice_add",
-            "core.room_voice_add", "core.forget_me", "core.name_sound_alike",
+            "core.room_voice_add", "core.forget_me", "core.name_sound_alike", "core.room_check",
+            "core.room_learn_offer",
         },
         "double_check": {"core.self_doubt_offer", "core.prefs_offer"},
-        "memory": {"core.pending_memory_offer"},
+        "memory": {"core.pending_memory_offer", "core.forget_what"},
         "music": {"core.music_choice", "core.music_room_or_title"},
         "playlist": {"core.playlist_choice", "core.playlist_add_choice"},
-        "news": {"core.news_fetch", "core.news_fetch_topics"},
+        "news": {"core.news_fetch", "core.news_fetch_topics", "core.news_read_article"},
         "dropin": {"core.dropin_invite"},
+        "friend_houses": {"core.friend_houses_send"},
         "music_alias": {"core.alias_replace", "core.alias_target"},
         "voice": {"core.voice_download"},
         "printing": {
             "core.print_confirm", "core.print_pick", "core.print_printer", "core.printer_add",
-            "core.printer_pick", "core.scan_ready", "core.scan_more", "core.scan_read", "core.print_test",
+            "core.printer_pick", "core.scan_ready", "core.scan_more", "core.scan_read", "core.scan_read_all",
+                "core.print_test",
         },
-        "help_desk": {"core.help_send", "core.help_who"},
-        "lists": {"core.lists_create", "core.lists_clear", "core.lists_delete"},
+        "lists": {"core.lists_create", "core.lists_clear", "core.lists_delete", "core.lists_add_which"},
         "documents": {
             "core.doc_pick", "core.doc_length", "core.doc_more", "core.doc_paused",
             "core.letter_author", "core.letter_dictation",
         },
+        "media_search": {"core.media_send"},
+        # N20: "What should I announce?", and typed chat's read-back of the reply.
+        "intercom": {"core.intercom_what", "core.intercom_confirm", "core.intercom_tale"},
+        "timer": {"core.timer_how_long"},
+        "reminder": {"core.alarm_what_time", "core.reminder_what_when"},
     }
     for name, kinds in expected.items():
         assert set(HANDLER_BY_NAME[name].confirmation_kinds) == kinds

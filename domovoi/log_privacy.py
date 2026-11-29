@@ -65,8 +65,21 @@ from typing import Any
 #: left alone.
 _NAME = r"[A-Za-z0-9_\-]*(?:token|secret|password|passwd|api[_\-]?key)|sig|signature|setup_code"
 
+#: A value may not start with a ``%`` that is not a URL escape: that is a
+#: format placeholder (``token=%s``), handled by :data:`_PLACEHOLDER_RE`.
+_VALUE_START = r"(?!%(?![0-9A-Fa-f]{2}))"
+#: In a QUERY STRING (after ``?`` or ``&``) a value runs to the next ``&``,
+#: ``#``, quote or space, whatever it holds: a household token may be any
+#: printable ASCII, and a browser leaves ``'()!*~`` unescaped and turns the
+#: rest into ``%XX`` (a token starting with ``#`` is sent as ``%23…``), so
+#: the general rule's stops below would leave part of it in the line.
+_QUERY_PARAM_RE = re.compile(
+    r"(?P<lead>[?&])(?P<name>" + _NAME + r")=(?P<value>" + _VALUE_START + r"[^&\s\"#]+)",
+    re.IGNORECASE,
+)
 _PARAM_RE = re.compile(
-    r"(?P<lead>(?:^|[?&;\s,(\"'\[{]))(?P<name>" + _NAME + r")=(?P<value>(?!%)[^&\s\"'#,;)\]}]+)",
+    r"(?P<lead>(?:^|[?&;\s,(\"'\[{]))(?P<name>" + _NAME + r")=(?P<value>"
+    + _VALUE_START + r"[^&\s\"'#,;)\]}]+)",
     re.IGNORECASE,
 )
 #: A format string that puts an argument right after a credential's name
@@ -89,9 +102,31 @@ _MARK = "_domovoi_log_scrub"
 _WORDS_RE = re.compile(
     r"(?P<lead>[?&](?:q|query|srsearch|search|term|pattern)=)(?P<value>[^&\s\"'#]+)", re.IGNORECASE,
 )
+#: The station directory's search fields (the radio plugin): only in a URL on
+#: its own host, where ``name`` / ``tag`` / ``language`` are what was said.
+_STATION_DIR_URL_RE = re.compile(r"radio-browser\.info/[^\s\"'<>]*", re.IGNORECASE)
+_STATION_DIR_WORDS_RE = re.compile(
+    r"(?P<lead>[?&](?:name|tag|language)=)(?P<value>[^&\s\"'#]+)", re.IGNORECASE,
+)
+#: Routes whose ``q`` is blanked at EVERY level, DEBUG included: the
+#: household's photo and video searches (design MEDIA-UNDERSTANDING §8,
+#: "query words are not logged"). The access log's request line for them
+#: never carries the words.
+ALWAYS_BLANK_PATHS = ("/api/media/search",)
+_ALWAYS_PATH_RE = re.compile(
+    r"(?:" + "|".join(re.escape(p) for p in ALWAYS_BLANK_PATHS) + r")\?[^\s\"'#]*"
+)
+_Q_RE = re.compile(r"(?P<lead>[?&]q=)(?P<value>[^&\s\"'#]*)", re.IGNORECASE)
+#: The player relay's token is the path's last segment, not a parameter
+#: (domovoi/player_relay.py; L23, review 2026-11-23): blanked like one.
+_RELAY_PATH_RE = re.compile(r"(?P<lead>/v1/player-relay/)(?P<value>[A-Za-z0-9_\-]+)")
 #: A page title in a Wikipedia API or page path, derived from the words.
 _TITLE_PATH_RE = re.compile(r"(?P<lead>/(?:page/summary|wiki)/)(?P<value>[^?#\s\"']+)")
 WORDS_MASK = "<words>"
+#: Path segments that ARE a credential (1.5.0): a room screen's thumbnail
+#: token, ``/v1/room-media/{token}`` (domovoi/room_media.py). Blanked at
+#: every level; the access line keeps the route.
+_PATH_TOKEN_RE = re.compile(r"(?P<lead>/v1/room-media/)(?P<value>[^/?#\s\"']+)")
 
 
 def _words_hidden() -> bool:
@@ -100,7 +135,8 @@ def _words_hidden() -> bool:
 
 def _may_hold(text: str) -> bool:
     lowered = text.lower()
-    return "=" in text or "bearer" in lowered or "/wiki/" in text or "/page/summary/" in text
+    return ("=" in text or "bearer" in lowered or "/wiki/" in text or "/page/summary/" in text
+            or "/player-relay/" in text or "/v1/room-media/" in text)
 
 
 def scrub(text: str) -> str:
@@ -108,10 +144,24 @@ def scrub(text: str) -> str:
     docstring). Unchanged text is returned as the same object."""
     if not text or not _may_hold(text):
         return text
-    out = _PARAM_RE.sub(lambda m: f"{m.group('lead')}{m.group('name')}={MASK}", text)
+    if "/v1/room-media/" in text:
+        text = _PATH_TOKEN_RE.sub(lambda m: f"{m.group('lead')}{MASK}", text)
+    if "/api/media/" in text:
+        text = _ALWAYS_PATH_RE.sub(lambda m: _Q_RE.sub(lambda q: f"{q.group('lead')}{WORDS_MASK}", m.group(0)), text)
+    if "/player-relay/" in text:
+        text = _RELAY_PATH_RE.sub(lambda m: f"{m.group('lead')}{MASK}", text)
+    out = _QUERY_PARAM_RE.sub(lambda m: f"{m.group('lead')}{m.group('name')}={MASK}", text)
+    out = _PARAM_RE.sub(lambda m: f"{m.group('lead')}{m.group('name')}={MASK}", out)
     if _words_hidden():
         out = _WORDS_RE.sub(lambda m: f"{m.group('lead')}{WORDS_MASK}", out)
         out = _TITLE_PATH_RE.sub(lambda m: f"{m.group('lead')}{WORDS_MASK}", out)
+        if "radio-browser" in out.lower():
+            out = _STATION_DIR_URL_RE.sub(
+                lambda u: _STATION_DIR_WORDS_RE.sub(
+                    lambda m: f"{m.group('lead')}{WORDS_MASK}", u.group(0)
+                ),
+                out,
+            )
     if "earer" in out:
         out = _BEARER_RE.sub(lambda m: f"{m.group('lead')}{MASK}", out)
     return out

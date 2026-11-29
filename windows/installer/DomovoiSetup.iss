@@ -1,11 +1,14 @@
-; DomovoiSetup.exe: the Windows installer, a preview (owner decision 2, 2026-10-16).
+; DomovoiSetup.exe: the Windows installer (not code-signed yet).
 ;
 ; Setup is only the user interface. Every change to the PC is made by
 ; DomovoiSetupHelper.exe, run elevated from C:\Program Files\Domovoi
 ; (admin-owned) after Setup copies it there; everything that runs as the
 ; hidden account is done by DomovoiHost.exe, the service. Setup itself
 ; only runs Windows' own dism.exe and msiexec.exe (System32) when WSL's
-; prerequisites are missing, before the install.
+; prerequisites are missing, before the install, taskkill.exe for the tray
+; icons, and, before a restart, copies itself into
+; C:\Program Files\Domovoi\resume and runs icacls.exe on that folder
+; (CreateRunOnceEntry).
 ;
 ; Flow (PLAN 4.1-4.12): preflight (ports by owner, Retry/Cancel), the AI
 ; question (AI chat and questions: Yes on a first install, the household's
@@ -19,8 +22,8 @@
 ; then the setup code. Uninstall runs the helper's uninstall, which undoes
 ; all of it, works after a half-finished install too, and shows each step
 ; as it goes. Every error page offers "Copy logs": the logs are in an
-; administrators-only folder, so the helper copies them, redacted, to
-; Documents\Domovoi logs and Explorer opens it.
+; administrators-only folder, so the helper copies them, redacted, to a
+; new folder in Documents\Domovoi logs and Explorer opens that folder.
 ;
 ; Update mode (the Windows update's Windows step, design note
 ; WINDOWS-ONE-UPDATE-2026-10-22): the tray starts this Setup, after checking
@@ -42,6 +45,21 @@
 ; failure starts DomovoiHost again (it was stopped to replace its file), so
 ; Domovoi keeps running as it was. The Ubuntu image isn't downloaded again
 ; when DomovoiHost's folder already holds the pinned one.
+;
+; Offline kit mode (release 1.5.0; docs/WINDOWS_HOST.md, "Installing
+; without internet"): Setup finds kit.json beside itself (the stick's
+; release folder, or the kit's own), takes /kit=DIR, or the household picks
+; the kit's folder when the internet check fails. Before anything changes,
+; the helper's kit-check (windows\common\OfflineKit.cs) checks the stick's
+; SHA256SUMS, that nothing on it is a link or unaccounted for by kit.json,
+; the signed release manifest against the release key, that the
+; kit is this Setup's own release (tag and commit), the parts and the disk.
+; Then nothing is downloaded: Ubuntu's image, WSL's MSI and provision.sh
+; come off the stick, each checked against this Setup's pins, the helper's
+; preflight skips the internet check, every helper call says --offline (its
+; network guard), AddDownload and RunDownloads refuse loudly, and DomovoiHost
+; mounts the kit in the distro for provision.sh --offline-kit. The kit's
+; folder rides across the restart as /kit=.
 ;
 ; Build: windows\build.ps1 (Inno Setup 6). Docs: docs/WINDOWS_HOST.md.
 
@@ -65,7 +83,7 @@
 #else
   #define ChannelWords ": every change, as it lands"
 #endif
-#define AppVersion "1.1.0"
+#define AppVersion "1.4.1"
 #define Helper "DomovoiSetupHelper.exe"
 ; Which build this is, for the dashboard link on the last page: a URL no
 ; earlier build opened, so an old cache-first service worker of the
@@ -76,7 +94,7 @@
 AppId={{8F3C2A61-5D4B-4E7A-9C1F-2B6D0E4A7C35}
 AppName=Domovoi
 AppVersion={#AppVersion}
-AppVerName=Domovoi {#AppVersion} (preview, {#Copy(DomovoiCommit, 1, 7)})
+AppVerName=Domovoi {#AppVersion} ({#Copy(DomovoiCommit, 1, 7)})
 AppPublisher=Coders Farm
 AppPublisherURL={#DomovoiRepoUrl}
 AppSupportURL={#DomovoiRepoUrl}/blob/main/docs/WINDOWS_HOST.md
@@ -97,14 +115,19 @@ CloseApplications=no
 ; press of the Windows update, from another account's tray, or by hand)
 ; refuses while the first runs.
 SetupMutex=Global\DomovoiSetup
+; Setup's own log, in the temporary folder of the account that ran it
+; ("Setup Log <date> #<n>.txt"; /LOG= names another place): the plain
+; messages for an error Setup can't get past name it ({log}). Nothing
+; secret goes in it (the setup code is never logged).
+SetupLogging=yes
 RestartIfNeededByRun=no
 UsePreviousAppDir=no
 Uninstallable=yes
 UninstallDisplayName=Domovoi
-VersionInfoVersion=1.1.0.0
+VersionInfoVersion=1.4.1.0
 VersionInfoProductTextVersion={#AppVersion}
 VersionInfoCompany=Coders Farm
-VersionInfoDescription=Domovoi Setup (preview)
+VersionInfoDescription=Domovoi Setup
 VersionInfoProductName=Domovoi
 ; Domovoi's own mark, made by art\make_art.py from docs/assets/domovoi-icon.png:
 ; Setup's and the uninstaller's icon, the Installed apps entry, and the
@@ -149,7 +172,7 @@ Name: "{autoprograms}\Domovoi"; Filename: "{app}\DomovoiTray.exe"; Parameters: "
 Type: filesandordirs; Name: "{app}\resume"
 
 [Messages]
-ConfirmUninstall=Remove Domovoi from this PC?%n%nThis deletes Domovoi's Linux system with its database (settings, history, voice profiles), the hidden account domovoi-svc, the DomovoiHost service, Domovoi's firewall rules and C:\ProgramData\Domovoi.%n%nFiles in your media folders are kept; a media folder is removed only if it is empty.
+ConfirmUninstall=Remove Domovoi from this PC now?%n%nIt removes the hidden account domovoi-svc, the DomovoiHost service, Domovoi's firewall rules and C:\ProgramData\Domovoi. Your data is kept or deleted as you just chose.%n%nFiles in your media folders are kept; a media folder is removed only if it is empty.
 
 [Code]
 const
@@ -170,7 +193,7 @@ const
     DashboardRoute, above. }
   OpenUrl = 'http://localhost:6369/?installed={#Copy(DomovoiCommit, 1, 7)}-{#BuildStamp}#{#DashboardRoute}';
   InstallPortCheck = 'preflight --ports-only --installing';
-  LogsHint = 'Logs: C:\ProgramData\Domovoi\logs (only administrators can open it). Copy logs puts a copy in Documents\Domovoi logs and opens it.';
+  LogsHint = 'Logs: C:\ProgramData\Domovoi\logs (only administrators can open it). Copy logs puts a copy in a new folder in Documents\Domovoi logs and opens that folder.';
 
 var
   Resumed: Boolean;
@@ -191,10 +214,27 @@ var
   AiSavedDefault, AiSavedFrom: String;
   { What provision.sh reported once Domovoi was up: yes, no, or ''. }
   AiReported: String;
+  { Whether provision.sh put the phone app on the server: yes, no (it
+    couldn't download it: the last page says so), or '' (unknown). }
+  PhoneAppReported: String;
+  { Whether this run found the server's code already checked out and left
+    it where it was (DomovoiHost's checkout_kept, common\Provision.cs
+    InstalledHead.Kept): yes, no, or '' (unknown). Only yes is said. }
+  CheckoutKept: String;
   InternetPage: TWizardPage;
   InternetIntro: TNewStaticText;
   RadioAlways, RadioSometimes, RadioNever: TNewRadioButton;
   MediaPage: TInputDirWizardPage;
+  { The house identity (S3-4): kept data, a backup file, or fresh. }
+  IdentityPage: TWizardPage;
+  RadioIdentityKept, RadioIdentityBackup, RadioIdentityFresh: TNewRadioButton;
+  IdentityKeptText: TNewStaticText;
+  IdentityEdit: TNewEdit;
+  IdentityBrowse: TNewButton;
+  KeptDir: String;
+  KeptLooked: Boolean;
+  { The uninstaller: keep the data (the default) or remove everything. }
+  UninstallKeepData: Boolean;
   DownloadPage: TDownloadWizardPage;
   ProgressPage: TOutputProgressWizardPage;
   CheckPage: TOutputMarqueeProgressWizardPage;
@@ -203,13 +243,19 @@ var
   FailureText: String;
   UndoOnExit: Boolean;
   SetupCodeText: String;
+  { The setup-code QR (1.5.0): the helper's qr_size= and qr= (one '1' or
+    '0' a module, row by row), for the dashboard's address on the network
+    with the code in the URL fragment (windows/helper/SetupQr.cs). Kept in
+    memory like the code; empty when the helper had no LAN address. }
+  SetupQrSize: Integer;
+  SetupQrBits: String;
   GpuRaw, TierText: String;
   { The network name DomovoiHost holds (domovoi.local, or domovoi2.local ...),
     from host-status's lan_name; empty when none (docs/WINDOWS_HOST.md). }
   LanName: String;
   CodeTitle, CodeHint, LanText: TNewStaticText;
   CodeEdit: TNewEdit;
-  CopyButton, OpenButton, CopyLogsButton: TNewButton;
+  CopyButton, OpenButton, CopyLogsButton, PhoneCodeButton: TNewButton;
   StopButton: TNewButton;
   StopRequested: Boolean;
 
@@ -222,6 +268,14 @@ var
   { The Ubuntu image the job step hands DomovoiHost: the download, or (an
     update) the pinned copy DomovoiHost's folder already holds. }
   ImagePath: String;
+  { provision.sh as the job step hands it to DomovoiHost: the download (or
+    the copy packed in this Setup), or the kit's linux\provision.sh. }
+  ProvisionPath: String;
+
+  { The offline kit (the header): its folder ('' online), whether its check
+    passed this run, what it holds. }
+  KitRoot, KitVersion: String;
+  KitChecked, KitAi: Boolean;
 
   { The uninstaller: the helper's output lines as they come, and the list
     of steps under the progress bar. }
@@ -353,21 +407,23 @@ end;
 
 { The logs are in C:\ProgramData\Domovoi, which only administrators can
   open. The helper copies them (redacted: no setup code, no password in a
-  URL) to a new folder under Documents\Domovoi logs, and Explorer opens
-  it. Kind: install or uninstall; UninstallLog: the uninstall's own record
-  in the temp folder, or ''. }
+  URL) to a new folder under Documents\Domovoi logs (install-<time> or
+  uninstall-<time>), and Explorer opens that new folder. Kind: install or
+  uninstall; UninstallLog: the uninstall's own record in the temp folder,
+  or ''. }
 procedure CopyLogs(const Exe, Kind, UninstallLog: String);
 var
   Lines: TArrayOfString;
   Code, Err: Integer;
-  Params, Folder: String;
+  Params, Dest, Folder: String;
 begin
   if not FileExists(Exe) then
   begin
     MsgBox('The logs can''t be copied: ' + Exe + ' is missing.', mbError, MB_OK);
     Exit;
   end;
-  Params := 'copy-logs --kind ' + Kind + ' --dest ' + AddQuotes(ExpandConstant('{userdocs}\Domovoi logs'));
+  Dest := ExpandConstant('{userdocs}\Domovoi logs');
+  Params := 'copy-logs --kind ' + Kind + ' --dest ' + AddQuotes(Dest);
   if UninstallLog <> '' then
     Params := Params + ' --uninstall-log ' + AddQuotes(UninstallLog);
   if not RunHelper(Exe, Params, Lines, Code) or (Code <> 0) then
@@ -375,7 +431,11 @@ begin
     MsgBox('The logs could not be copied: ' + KvValue(Lines, 'error'), mbError, MB_OK);
     Exit;
   end;
+  { The helper's folder= is the new folder; anything but a folder named
+    for this copy directly inside Dest shows Dest itself. }
   Folder := KvValue(Lines, 'folder');
+  if (CompareText(ExtractFileDir(Folder), Dest) <> 0) or (Pos(Kind + '-', ExtractFileName(Folder)) <> 1) then
+    Folder := Dest;
   Log('Copied the logs to ' + Folder);
   { The uninstaller runs elevated and has no way to start anything as the
     signed-in user: opening a path in the user's Documents from there
@@ -416,6 +476,108 @@ begin
       Exit;
     end;
   end;
+end;
+
+{ -- the offline kit (the header) ---------------------------------------- }
+
+function KitMode: Boolean;
+begin
+  Result := KitRoot <> '';
+end;
+
+{ ' --offline' on every helper call in kit mode: its network guard. }
+function OfflineArg: String;
+begin
+  Result := '';
+  if KitMode then
+    Result := ' --offline';
+end;
+
+{ A file on the stick, by its kit path with backslashes. }
+function KitFile(const Rel: String): String;
+begin
+  Result := AddBackslash(KitRoot) + Rel;
+end;
+
+{ The kit's folder: /kit=, else kit.json beside this Setup (the stick's
+  release folder, or the kit's own folder); '' when there is none. }
+function FindKit: String;
+var
+  Src: String;
+begin
+  Result := ExpandConstant('{param:kit|}');
+  if Result = '' then
+  begin
+    Src := RemoveBackslashUnlessRoot(ExpandConstant('{src}'));
+    if FileExists(AddBackslash(Src) + 'kit.json') then
+      Result := Src
+    else if (ExtractFileDir(Src) <> Src) and FileExists(AddBackslash(ExtractFileDir(Src)) + 'kit.json') then
+      Result := ExtractFileDir(Src);
+  end;
+  if Result <> '' then
+    Result := RemoveBackslashUnlessRoot(AddBackslash(Result));
+end;
+
+{ Lets the household pick the kit's folder. False: they didn't. }
+function ChooseKit: Boolean;
+var
+  Dir: String;
+begin
+  Dir := KitRoot;
+  Result := BrowseForFolder('Choose the offline kit: the USB stick''s top folder, the one with kit.json in it.', Dir, False);
+  if Result and (Dir <> '') then
+  begin
+    KitRoot := RemoveBackslashUnlessRoot(AddBackslash(Dir));
+    KitChecked := False;
+    Log('Offline kit chosen: ' + KitRoot);
+  end
+  else
+    Result := False;
+end;
+
+{ The helper's kit-check: fatal lines in Lines when the kit can't be used.
+  The folder goes without its trailing backslash ("E:"): a quoted "E:\"
+  would end in an escaped quote. }
+function RunKitCheck(var Lines: TArrayOfString): Boolean;
+var
+  Code: Integer;
+  Params, Err: String;
+begin
+  Params := 'kit-check' + OfflineArg + ' --kit ' + AddQuotes(RemoveBackslash(KitRoot)) +
+    ' --commit {#DomovoiCommit} --version {#AppVersion}' +
+    ' --ubuntu-name {#UbuntuName} --ubuntu-sha256 {#UbuntuSha256}' +
+    ' --wsl-msi-name {#WslMsiName} --wsl-msi-sha256 {#WslMsiSha256}';
+#ifndef ProvisionBundled
+  Params := Params + ' --provision-sha256 {#ProvisionSha256}';
+#endif
+  if (WslState = 'missing') or (WslState = 'old') then
+    Params := Params + ' --need-wsl';
+  CheckPage.SetText('Checking the offline kit at ' + KitRoot + '...', 'Setup reads every file on the stick once, to catch a bad copy. This takes a few minutes.');
+  CheckPage.Show;
+  try
+    CheckPage.Animate;
+    Result := RunHelper(TmpHelper, Params, Lines, Code) and (Code = 0);
+  finally
+    CheckPage.Hide;
+  end;
+  if not Result then
+  begin
+    Err := KvValue(Lines, 'error');
+    SetArrayLength(Lines, 1);
+    Lines[0] := 'fatal=Setup could not check the offline kit (' + Err + ').';
+  end;
+  KitVersion := KvValue(Lines, 'kit_version');
+  KitAi := KvValue(Lines, 'kit_ai') = 'yes';
+  Log('kit-check ' + KitRoot + ': version ' + KitVersion + ', AI ' + KvValue(Lines, 'kit_ai') + ', ' + KvValue(Lines, 'kit_gb') + ' GB, needs ' + KvValue(Lines, 'need_gb') + ' GB free');
+end;
+
+{ The one way a download starts. In kit mode nothing may be downloaded:
+  reaching this is a fault in Setup, and it stops, loudly. }
+procedure AddDownload(const Url, Name, Sha: String);
+begin
+  if KitRoot <> '' then
+    RaiseException('Setup tried to download ' + Name + ' while installing from the offline kit, and nothing may be downloaded. This is a fault in Domovoi Setup; please report it. Nothing was downloaded.');
+  DownloadPage.Add(Url, Name, Sha);
 end;
 
 { -- preflight (PLAN 4.1) ----------------------------------------------- }
@@ -524,22 +686,37 @@ begin
 #endif
 end;
 
+{ The preflight page's internet line. }
+function InternetLine: String;
+begin
+  if KitMode then
+    Result := 'Internet: not needed (installing from the offline kit at ' + KitRoot + ', Domovoi ' + KitVersion + ')' + #13#10
+  else
+    Result := 'Internet: ' + KvValue(Preflight, 'internet') + #13#10;
+end;
+
 function RunPreflight: Boolean;
 var
-  Fatal, Warn: TArrayOfString;
-  Code: Integer;
+  Fatal, Warn, KitLines: TArrayOfString;
+  Code, R: Integer;
   Ran: Boolean;
   Command: String;
 begin
   Result := False;
   { An update that reuses the Ubuntu image already here (wpReady) downloads
     nothing from the image's host, so the internet check skips it. }
-  Command := 'preflight';
-  if UpdateMode and FileExists(ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}')) then
-    Command := 'preflight --have-image';
   while True do
   begin
-    CheckPage.SetText('Checking Windows, memory, disk, ports and the internet...', '');
+    Command := 'preflight';
+    if UpdateMode and FileExists(ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}')) then
+      Command := 'preflight --have-image';
+    { From an offline kit: no internet check, and the helper's guard on. }
+    if KitMode then
+      Command := 'preflight --skip-internet --offline';
+    if KitMode then
+      CheckPage.SetText('Checking Windows, memory, disk and ports...', '')
+    else
+      CheckPage.SetText('Checking Windows, memory, disk, ports and the internet...', '');
     CheckPage.Show;
     try
       CheckPage.Animate;
@@ -555,7 +732,7 @@ begin
         Exit;
       end;
       if MsgBox('Setup could not check this PC (' + KvValue(Preflight, 'error') + ').' + #13#10#13#10 +
-        'If Windows blocked DomovoiSetupHelper.exe, Smart App Control or an antivirus program is stopping unsigned programs: this preview is unsigned (see docs/WINDOWS_HOST.md, "Unsigned").',
+        'If Windows blocked DomovoiSetupHelper.exe, Smart App Control or an antivirus program is stopping unsigned programs: this installer is not code-signed yet (see docs/WINDOWS_HOST.md, "Unsigned").',
         mbError, MB_RETRYCANCEL) = IDRETRY then
         Continue;
       Exit;
@@ -568,10 +745,49 @@ begin
         FailureText := 'Domovoi can''t be updated on this PC now: ' + JoinLines(Fatal, '');
         Exit;
       end;
+      { No internet here: an offline kit made by an online Domovoi server
+        installs without it. }
+      if not KitMode and (KvValue(Preflight, 'internet') = 'fail') then
+      begin
+        R := TaskDialogMsgBox('Domovoi can''t be installed on this PC yet', JoinLines(Fatal, '') + #13#10 +
+          'No internet here? Install from an offline kit: a USB stick an online Domovoi server makes (Settings > System > Offline kit).',
+          mbCriticalError, MB_ABORTRETRYIGNORE, ['Check again', 'Use an offline kit...', 'Cancel Setup'], 0);
+        if R = IDIGNORE then
+          ChooseKit;
+        if (R = IDRETRY) or (R = IDIGNORE) then
+          Continue;
+        Exit;
+      end;
       if TaskDialogMsgBox('Domovoi can''t be installed on this PC yet', JoinLines(Fatal, ''), mbCriticalError,
         MB_RETRYCANCEL, ['Check again', 'Cancel Setup'], 0) = IDRETRY then
         Continue;
       Exit;
+    end;
+    { The kit, before anything changes (once per kit: Check again on a
+      port pop-up doesn't read the stick again). }
+    WslState := KvValue(Preflight, 'wsl');
+    if KitMode and not KitChecked then
+    begin
+      RunKitCheck(KitLines);
+      Fatal := KvValues(KitLines, 'fatal');
+#ifndef ProvisionAiChoice
+      if (GetArrayLength(Fatal) = 0) and not KitAi then
+      begin
+        SetArrayLength(Fatal, 1);
+        Fatal[0] := 'This kit has no AI models, and this Setup always installs them. Make a kit with AI chat ticked, or use the DomovoiSetup.exe on the stick.';
+      end;
+#endif
+      if GetArrayLength(Fatal) > 0 then
+      begin
+        R := TaskDialogMsgBox('This offline kit can''t be used', JoinLines(Fatal, ''), mbCriticalError,
+          MB_ABORTRETRYIGNORE, ['Check again', 'Choose another folder...', 'Cancel Setup'], 0);
+        if R = IDIGNORE then
+          ChooseKit;
+        if (R = IDRETRY) or (R = IDIGNORE) then
+          Continue;
+        Exit;
+      end;
+      KitChecked := True;
     end;
     if not ResolvePorts(Preflight, TmpHelper, 'preflight --ports-only', 'Cancel Setup') then
       Exit;
@@ -595,7 +811,7 @@ begin
     'WSL: ' + KvValue(Preflight, 'wsl_version') + ' (' + WslState + '); Virtual Machine Platform: ' + VmpState + #13#10 +
     'Network: ' + LanIp + ' on ' + KvValue(Preflight, 'lan_interface') + ' (' + KvValue(Preflight, 'lan_category') +
       ' network, subnet ' + LanSubnet + ')' + #13#10 +
-    'Internet: ' + KvValue(Preflight, 'internet') + #13#10 +
+    InternetLine +
     'Smart App Control: ' + KvValue(Preflight, 'smart_app_control') + #13#10 +
     'Ports Domovoi needs: free' + #13#10 + #13#10 +
     JoinLines(Warn, 'Note: ');
@@ -691,7 +907,7 @@ begin
   S := S + IntToStr(N) + '. A private WSL distro named "domovoi" (Ubuntu 26.04) that belongs to domovoi-svc, stored in C:\ProgramData\Domovoi. WSL settings for domovoi-svc alone: mirrored networking, memory up to ' + WslMemGb + ' GB. Your own WSL distros, your .wslconfig and Docker Desktop are not touched.' + #13#10#13#10;
   N := N + 1;
   if LanPrivate = '1' then
-    S := S + IntToStr(N) + '. Six Hyper-V firewall rules for WSL, named Domovoi-..., so phones and rooms on your home network (' + LanSubnet + ') reach Domovoi: TCP 6369 (dashboard), 6370 (voice), 8050-8099 (music streams), 8096, 7676 and 9467 (plugins). They apply to every WSL VM on this PC, your own WSL distros and Docker Desktop''s included: anything of yours listening on those ports in mirrored mode becomes reachable from your home network too. And one Windows firewall rule, Domovoi-mDNS-5353: DomovoiHost.exe may receive UDP 5353 (mDNS) from your home network on Private and Domain networks, so other devices find this PC as domovoi.local.' + #13#10#13#10
+    S := S + IntToStr(N) + '. Seven Hyper-V firewall rules for WSL, named Domovoi-..., so phones and rooms on your home network (' + LanSubnet + ') reach Domovoi: TCP 80 (the short address: domovoi.local opens without :6369, when nothing else on this PC uses port 80), 6369 (dashboard), 6370 (voice), 8050-8099 (music streams), 8096, 7676 and 9467 (plugins). They apply to every WSL VM on this PC, your own WSL distros and Docker Desktop''s included: anything of yours listening on those ports in mirrored mode becomes reachable from your home network too. And one Windows firewall rule, Domovoi-mDNS-5353: DomovoiHost.exe may receive UDP 5353 (mDNS) from your home network on Private and Domain networks, so other devices find this PC as domovoi.local.' + #13#10#13#10
   else
     S := S + IntToStr(N) + '. No firewall rules: this PC has no private home-network address, so Domovoi answers on this PC only.' + #13#10#13#10;
   N := N + 1;
@@ -704,12 +920,14 @@ begin
   S := S + IntToStr(N) + '. Setup''s install record in the registry, HKLM\SOFTWARE\Domovoi: what Setup changed, so the uninstaller can undo it.' + #13#10#13#10;
   { Without the AI models: the 10.5-13.5 GB less the 6.4 or 9.1 GB of
     them (AiModels in windows\common\Provision.cs). }
-  if AiAnswer = 'no' then
+  if KitMode then
+    S := S + 'Nothing is downloaded: Setup installs from the offline kit at ' + KitRoot + ' (Domovoi ' + KitVersion + '). Ubuntu (and WSL, if this PC needs it) come off the stick now; then DomovoiHost opens the stick read-only inside the distro, and Domovoi''s code at commit {#Copy(DomovoiCommit, 1, 7)} (later updates follow the {#DomovoiChannel} channel{#ChannelWords}; you choose when, in Settings > About & updates), Docker Engine, Python packages, the speech recognition model and, if you include them, the AI models are copied from it, each checked against a pinned hash. Keep the stick plugged in until Setup finishes.' + #13#10#13#10
+  else if AiAnswer = 'no' then
     S := S + 'Downloads: about 4.5 GB (no AI models: you left out AI chat and questions). Ubuntu (418 MB) now; then, inside the distro, Domovoi''s code at commit {#Copy(DomovoiCommit, 1, 7)} (later updates follow the {#DomovoiChannel} channel{#ChannelWords}; you choose when, in Settings > About & updates), Docker Engine, Python packages and the speech recognition model, each checked against a pinned hash.' + #13#10#13#10
   else
     S := S + 'Downloads: about 10.5-13.5 GB (the AI models are most of it; the size depends on the models this PC''s memory gets). Ubuntu (418 MB) now; then, inside the distro, Domovoi''s code at commit {#Copy(DomovoiCommit, 1, 7)} (later updates follow the {#DomovoiChannel} channel{#ChannelWords}; you choose when, in Settings > About & updates), Docker Engine, Python packages and the AI models (one of them reads pictures in chat), each checked against a pinned hash.' + #13#10#13#10;
   S := S + 'Not changed: power and sleep settings (the icon''s "Keep this PC awake" only holds Windows awake while someone is signed in), Windows Update, Smart App Control, your user accounts and files.' + #13#10#13#10;
-  S := S + 'This preview is not code-signed: Windows SmartScreen may have warned before Setup started, and Windows may ask again about its programs.' + #13#10#13#10;
+  S := S + 'This installer is not code-signed yet: Windows SmartScreen may have warned before Setup started, and Windows may ask again about its programs.' + #13#10#13#10;
   S := S + 'Uninstalling never deletes files in your media folders: a media folder is removed only if it is empty.' + #13#10#13#10;
   S := S + 'You can undo all of this later from Settings > Apps > Installed apps > Domovoi.';
   Result := S;
@@ -785,6 +1003,25 @@ begin
   AiLaterText.Top := AiNoText.Top + AiNoText.Height + ScaleY(10);
 end;
 
+{ The words under Yes and No: the download, or the kit's copy. }
+function AiYesWords: String;
+begin
+  if KitMode and not KitAi then
+    Result := 'This offline kit has no AI models. Make a kit with AI chat ticked, or turn AI on later in the dashboard, with internet.'
+  else if KitMode then
+    Result := 'Ask Domovoi questions and chat with it. Setup copies the AI models from the offline kit.'
+  else
+    Result := 'Ask Domovoi questions and chat with it. Downloads ' + AiModelsText + '.';
+end;
+
+function AiNoWords: String;
+begin
+  if KitMode then
+    Result := 'Voice commands, music, timers and everything else still work.'
+  else
+    Result := 'Voice commands, music, timers and everything else still work. Setup downloads about 4.5 GB in all.';
+end;
+
 procedure CreateAiPage(AfterID: Integer);
 var
   T: TNewStaticText;
@@ -794,10 +1031,10 @@ begin
   T := AddText(AiPage, 'Domovoi''s AI models answer questions and chat with you. They run on this PC, like the rest of Domovoi, and they are most of the download.', 0, 0, False, False);
   Y := T.Top + T.Height + ScaleY(10);
   RadioAiYes := NewRadio(AiPage, 'Yes, include AI chat and questions (recommended).', Y);
-  AiYesText := AddText(AiPage, 'Ask Domovoi questions and chat with it. Downloads ' + AiModelsText + '.', RadioAiYes.Top + RadioAiYes.Height, ScaleX(18), True, False);
+  AiYesText := AddText(AiPage, AiYesWords, RadioAiYes.Top + RadioAiYes.Height, ScaleX(18), True, False);
   Y := AiYesText.Top + AiYesText.Height + ScaleY(8);
   RadioAiNo := NewRadio(AiPage, 'No, leave AI out.', Y);
-  AiNoText := AddText(AiPage, 'Voice commands, music, timers and everything else still work. Setup downloads about 4.5 GB in all.', RadioAiNo.Top + RadioAiNo.Height, ScaleX(18), True, False);
+  AiNoText := AddText(AiPage, AiNoWords, RadioAiNo.Top + RadioAiNo.Height, ScaleX(18), True, False);
   Y := AiNoText.Top + AiNoText.Height + ScaleY(10);
   AiLaterText := AddText(AiPage, 'You can turn AI on later in the dashboard: Settings > Models.', Y, 0, False, False);
   if CompareText(ExpandConstant('{param:ai|yes}'), 'no') = 0 then
@@ -812,7 +1049,9 @@ end;
   time the page shows: the AI page comes before it). }
 function InternetIntroText(WithAi: Boolean): String;
 begin
-  if not WithAi then
+  if KitMode then
+    Result := 'Setup installs from the offline kit and needs no internet. After that, Domovoi works with or without it. Your voice and recordings never leave this PC either way.'
+  else if not WithAi then
     Result := 'Setup needs the internet right now to download Domovoi (about 4.5 GB). After that, Domovoi works with or without it. Your voice and recordings never leave this PC either way.'
   else
     Result := 'Setup needs the internet right now to download Domovoi (about 10.5-13.5 GB). After that, Domovoi works with or without it. Your voice and recordings never leave this PC either way.';
@@ -847,7 +1086,7 @@ begin
   L.OnLinkClick := @InternetDocClick;
   L.AdjustHeight;
   Y := L.Top + L.Height + ScaleY(6);
-  AddText(InternetPage, 'You can change this later in the dashboard: Settings > Internet.', Y, 0, False, False);
+  AddText(InternetPage, 'You can change this later in the dashboard: Settings > Privacy > Internet.', Y, 0, False, False);
 end;
 
 function InternetAnswer: String;
@@ -858,7 +1097,7 @@ begin
   if UpdateMode then
   begin
     { The answer Setup recorded; an existing domovoi/.env's own answer is
-      never written over (provision.sh), so Settings > Internet stands. }
+      never written over (provision.sh), so Settings > Privacy > Internet stands. }
     Result := SavedInternet;
     Exit;
   end;
@@ -868,6 +1107,116 @@ begin
     Result := 'sometimes'
   else if RadioNever.Checked then
     Result := 'never';
+end;
+
+
+{ -- the house identity (S3-4, owner decision 2026-11-22) --------------- }
+
+{ Every room is set up to trust this house's identity, a key the server
+  makes on its first start. A plain reinstall makes a new one, and the
+  rooms then refuse it (they only say "my server changed"). So Setup offers:
+  the data a keep-data uninstall left (C:\ProgramData\Domovoi-kept-<time>:
+  the database, settings and the identity, imported in place), a house
+  identity backup file (Settings > System > About & updates; checked in
+  the distro before use), or a fresh start. After a restart the choice
+  comes back on the command line (/usekept=, /identity=). }
+
+procedure IdentityChoiceClick(Sender: TObject);
+begin
+  IdentityEdit.Enabled := RadioIdentityBackup.Checked;
+  IdentityBrowse.Enabled := RadioIdentityBackup.Checked;
+end;
+
+procedure IdentityBrowseClick(Sender: TObject);
+var
+  F: String;
+begin
+  F := IdentityEdit.Text;
+  if GetOpenFileName('Choose the house identity backup', F, '', 'House identity backup (*.json)|*.json|All files|*.*', 'json') then
+    IdentityEdit.Text := F;
+end;
+
+procedure CreateIdentityPage(AfterID: Integer);
+var
+  T: TNewStaticText;
+  Y: Integer;
+begin
+  IdentityPage := CreateCustomPage(AfterID, 'Your house''s identity', 'Installing Domovoi again? Keep your rooms working.');
+  T := AddText(IdentityPage, 'Every room device is set up to trust one Domovoi server, by its identity. A new install has a new identity, so rooms set up before won''t connect to it until they are set up again, unless you bring the identity back.', 0, 0, False, False);
+  Y := T.Top + T.Height + ScaleY(10);
+  RadioIdentityKept := NewRadio(IdentityPage, 'Use the data kept from the last install (recommended).', Y);
+  RadioIdentityKept.OnClick := @IdentityChoiceClick;
+  IdentityKeptText := AddText(IdentityPage, 'No kept data was found on this PC.', RadioIdentityKept.Top + RadioIdentityKept.Height, ScaleX(18), True, False);
+  Y := IdentityKeptText.Top + IdentityKeptText.Height + ScaleY(8);
+  RadioIdentityBackup := NewRadio(IdentityPage, 'Restore the house identity from a backup file.', Y);
+  RadioIdentityBackup.OnClick := @IdentityChoiceClick;
+  T := AddText(IdentityPage, 'The file from Settings > System > About & updates > House identity backup. Your rooms reconnect; the database starts fresh.', RadioIdentityBackup.Top + RadioIdentityBackup.Height, ScaleX(18), True, False);
+  Y := T.Top + T.Height + ScaleY(4);
+  IdentityEdit := TNewEdit.Create(IdentityPage);
+  IdentityEdit.Parent := IdentityPage.Surface;
+  IdentityEdit.SetBounds(ScaleX(18), Y, IdentityPage.SurfaceWidth - ScaleX(18) - ScaleX(90), ScaleY(21));
+  IdentityBrowse := TNewButton.Create(IdentityPage);
+  IdentityBrowse.Parent := IdentityPage.Surface;
+  IdentityBrowse.Caption := 'Browse...';
+  IdentityBrowse.SetBounds(IdentityPage.SurfaceWidth - ScaleX(82), Y - ScaleY(1), ScaleX(82), ScaleY(23));
+  IdentityBrowse.OnClick := @IdentityBrowseClick;
+  Y := Y + ScaleY(30);
+  RadioIdentityFresh := NewRadio(IdentityPage, 'Start fresh, with a new identity.', Y);
+  RadioIdentityFresh.OnClick := @IdentityChoiceClick;
+  T := AddText(IdentityPage, 'For a first install. Rooms set up for an earlier install must be set up again.', RadioIdentityFresh.Top + RadioIdentityFresh.Height, ScaleX(18), True, False);
+  RadioIdentityKept.Enabled := False;
+  RadioIdentityFresh.Checked := True;
+  IdentityChoiceClick(nil);
+end;
+
+{ Ask the helper (read-only) for the newest kept data, once. }
+procedure FindKeptData;
+var
+  Lines: TArrayOfString;
+  Code: Integer;
+begin
+  if KeptLooked then
+    Exit;
+  KeptLooked := True;
+  KeptDir := '';
+  if RunHelper(TmpHelper, 'kept-data', Lines, Code) and (Code = 0) then
+    KeptDir := KvValue(Lines, 'kept_dir');
+  if KeptDir <> '' then
+  begin
+    IdentityKeptText.Caption := 'Found: ' + KeptDir + ' (kept ' + KvValue(Lines, 'kept_when') + ', ' + KvValue(Lines, 'kept_gb') + ' GB). Your database, settings and the house identity come back, and your rooms reconnect by themselves.';
+    RadioIdentityKept.Enabled := True;
+    RadioIdentityKept.Checked := True;
+  end;
+  IdentityChoiceClick(nil);
+end;
+
+{ The kept folder to use, or ''. }
+function UseKeptDir: String;
+begin
+  Result := ExpandConstant('{param:usekept|}');
+  if Result <> '' then
+    Exit;
+  if (not UpdateMode) and (KeptDir <> '') and RadioIdentityKept.Checked then
+    Result := KeptDir;
+end;
+
+{ The backup file to restore, or ''. }
+function IdentityBackupFile: String;
+begin
+  Result := ExpandConstant('{param:identity|}');
+  if Result <> '' then
+    Exit;
+  if (not UpdateMode) and RadioIdentityBackup.Checked then
+    Result := Trim(IdentityEdit.Text);
+end;
+
+function IdentityJobArgs: String;
+begin
+  Result := '';
+  if UseKeptDir <> '' then
+    Result := ' --import-in-place'
+  else if IdentityBackupFile <> '' then
+    Result := ' --restore-identity ' + AddQuotes(IdentityBackupFile);
 end;
 
 { -- the finish page ---------------------------------------------------- }
@@ -995,6 +1344,67 @@ begin
     Result := Result + ' Model size: ' + Tier + '.';
 end;
 
+{ The setup-code QR in a window of its own: the dashboard's address on
+  this network with the code in the fragment (never the path or query, so
+  it never reaches a log), which a phone's camera opens with the code
+  filled in. Drawn here from the helper's modules: no image file holds the
+  code. }
+procedure PhoneCodeClick(Sender: TObject);
+var
+  F: TSetupForm;
+  Img: TBitmapImage;
+  Lead: TNewStaticText;
+  CloseButton: TNewButton;
+  N, Cell, Quiet, Side, X, Y, W: Integer;
+begin
+  N := SetupQrSize;
+  if (N <= 0) or (Length(SetupQrBits) <> N * N) then
+    Exit;
+  Quiet := 4;
+  Cell := ScaleX(6);
+  Side := (N + 2 * Quiet) * Cell;
+  W := Side + ScaleX(40);
+  if W < ScaleX(360) then
+    W := ScaleX(360);
+  F := CreateCustomForm(W, Side + ScaleY(130), False, True);
+  try
+    F.Caption := 'Domovoi on your phone';
+    Lead := TNewStaticText.Create(F);
+    Lead.Parent := F;
+    Lead.WordWrap := True;
+    Lead.Caption := 'Point your phone''s camera at the code. It opens Domovoi with your setup code filled in: choose an admin password there. The phone must be on the same Wi-Fi as this PC.';
+    Lead.SetBounds(ScaleX(20), ScaleY(14), W - ScaleX(40), ScaleY(48));
+    Lead.AdjustHeight;
+    Img := TBitmapImage.Create(F);
+    Img.Parent := F;
+    Img.SetBounds((W - Side) div 2, Lead.Top + Lead.Height + ScaleY(12), Side, Side);
+    Img.Bitmap.Width := Side;
+    Img.Bitmap.Height := Side;
+    Img.Bitmap.Canvas.Brush.Color := clWhite;
+    Img.Bitmap.Canvas.Pen.Color := clWhite;
+    Img.Bitmap.Canvas.Rectangle(0, 0, Side, Side);
+    Img.Bitmap.Canvas.Brush.Color := clBlack;
+    Img.Bitmap.Canvas.Pen.Color := clBlack;
+    for Y := 0 to N - 1 do
+      for X := 0 to N - 1 do
+        if SetupQrBits[Y * N + X + 1] = '1' then
+          Img.Bitmap.Canvas.Rectangle((X + Quiet) * Cell, (Y + Quiet) * Cell, (X + Quiet + 1) * Cell, (Y + Quiet + 1) * Cell);
+    CloseButton := TNewButton.Create(F);
+    CloseButton.Parent := F;
+    CloseButton.Caption := 'Close';
+    CloseButton.ModalResult := mrOk;
+    CloseButton.Default := True;
+    CloseButton.Cancel := True;
+    CloseButton.SetBounds(W - ScaleX(95), Img.Top + Side + ScaleY(14), ScaleX(75), ScaleY(23));
+    F.ClientHeight := CloseButton.Top + CloseButton.Height + ScaleY(12);
+    F.ActiveControl := CloseButton;
+    F.FlipAndCenterIfNeeded(True, WizardForm, False);
+    F.ShowModal;
+  finally
+    F.Free;
+  end;
+end;
+
 procedure CopyLogsClick(Sender: TObject);
 begin
   CopyLogs(AppHelper, 'install', '');
@@ -1025,6 +1435,10 @@ begin
   OpenButton.Parent := P;
   OpenButton.Caption := 'Open Domovoi';
   OpenButton.OnClick := @OpenDomovoiClick;
+  PhoneCodeButton := TNewButton.Create(WizardForm);
+  PhoneCodeButton.Parent := P;
+  PhoneCodeButton.Caption := 'Set up from a phone';
+  PhoneCodeButton.OnClick := @PhoneCodeClick;
   CopyLogsButton := TNewButton.Create(WizardForm);
   CopyLogsButton.Parent := P;
   CopyLogsButton.Caption := 'Copy logs';
@@ -1053,6 +1467,7 @@ begin
   { One of the two shows: Open Domovoi after an install, Copy logs after a failure. }
   OpenButton.SetBounds(X, Y, ScaleX(120), ScaleY(25));
   CopyLogsButton.SetBounds(X, Y, ScaleX(120), ScaleY(25));
+  PhoneCodeButton.SetBounds(X + ScaleX(128), Y, ScaleX(150), ScaleY(25));
   Y := Y + ScaleY(32);
   LanText.SetBounds(X, Y, W, ScaleY(60));
   LanText.AdjustHeight;
@@ -1068,6 +1483,7 @@ begin
   CopyButton.Visible := HasCode;
   CodeHint.Visible := HasCode;
   OpenButton.Visible := InstallOk;
+  PhoneCodeButton.Visible := HasCode and (SetupQrSize > 0);
   CopyLogsButton.Visible := not InstallOk and FileExists(AppHelper);
   LanText.Visible := True;
   if InstallOk then
@@ -1077,11 +1493,22 @@ begin
     CodeEdit.Text := SetupCodeText;
     if SetupCodeText = '' then
       WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + 'Setup could not read the setup code. Restarting the DomovoiHost service writes a fresh one (see docs/WINDOWS_HOST.md).';
+    { Over an existing install, provision.sh leaves the server's code where
+      the dashboard's updates put it (2026-11-16: "Setup didn't update
+      Linux"). Said only when DomovoiHost saw it really wasn't moved. }
+    if CheckoutKept = 'yes' then
+      WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + 'Setup updated Domovoi''s programs on this PC. It didn''t change the server''s own code, which stays as it was: that updates with "Update Domovoi" in the Domovoi icon''s menu, or in the dashboard (Settings > About & updates).';
     LanText.Caption := 'Phones and rooms reach Domovoi at http://' + LanIp + ':6369. If it changes, rooms look for Domovoi again by themselves; to keep it fixed, reserve it for this PC in your router (DHCP reservation for ' + LanMac + ').' + #13#10;
     { The network name is for browsers; a phone pairs with the address. }
     if LanName <> '' then
       LanText.Caption := LanText.Caption + 'In a browser on your home network you can also type http://' + LanName + ':6369.' + #13#10;
     LanText.Caption := LanText.Caption + ModelsText(GpuRaw, TierText);
+    { provision.sh's phone-app step is never fatal: when it couldn't
+      download the Android app, its warning, in its words. }
+    if (PhoneAppReported = 'no') and KitMode then
+      LanText.Caption := LanText.Caption + #13#10 + 'The phone app wasn''t on the offline kit: upload it in Settings, or let this server use the internet once.'
+    else if PhoneAppReported = 'no' then
+      LanText.Caption := LanText.Caption + #13#10 + 'The phone app couldn''t be downloaded: this server needs the internet once, at some point, to put it here (or upload it in Settings).';
   end
   else
   begin
@@ -1222,6 +1649,8 @@ begin
         or the household's domovoi/.env): the last page says that, and the
         install record keeps it, not the click. }
       AiReported := KvValue(Lines, 'ai');
+      PhoneAppReported := KvValue(Lines, 'phone_app');
+      CheckoutKept := KvValue(Lines, 'checkout_kept');
       if AiReported <> '' then
         if not RunHelper(AppHelper, 'record-ai', Ignored, Code) or (Code <> 0) then
           Log('record-ai did not work: ' + KvValue(Ignored, 'error'));
@@ -1288,6 +1717,16 @@ begin
   end;
 end;
 
+{ --lan-ip for the setup-code verb: this PC's address as the preflight
+  found it, for the QR a phone scans (the helper checks it is a usable
+  IPv4 address, and leaves the QR out otherwise). }
+function LanIpArg: String;
+begin
+  Result := '';
+  if LanIp <> '' then
+    Result := ' --lan-ip ' + AddQuotes(LanIp);
+end;
+
 function ReadSetupCode: String;
 var
   Lines: TArrayOfString;
@@ -1297,9 +1736,16 @@ begin
   for Tries := 1 to 5 do
   begin
     ProgressPage.SetText('Reading your setup code', '');
-    if RunHelper(AppHelper, 'setup-code', Lines, Code) and (Code = 0) then
+    if RunHelper(AppHelper, 'setup-code' + LanIpArg, Lines, Code) and (Code = 0) then
     begin
       Result := KvValue(Lines, 'code');
+      SetupQrSize := StrToIntDef(KvValue(Lines, 'qr_size'), 0);
+      SetupQrBits := KvValue(Lines, 'qr');
+      if (SetupQrSize < 21) or (SetupQrSize > 177) or (Length(SetupQrBits) <> SetupQrSize * SetupQrSize) then
+      begin
+        SetupQrSize := 0;
+        SetupQrBits := '';
+      end;
       SetArrayLength(Lines, 0);
       if Result <> '' then
         Exit;
@@ -1307,6 +1753,14 @@ begin
     Log('Setup code not available yet (try ' + IntToStr(Tries) + ')');
     Wait(5000, 99);
   end;
+end;
+
+{ The job step's --kit, in kit mode. }
+function KitArg: String;
+begin
+  Result := '';
+  if KitMode then
+    Result := ' --kit ' + AddQuotes(RemoveBackslash(KitRoot));
 end;
 
 function MachineSetup: Boolean;
@@ -1318,7 +1772,9 @@ begin
   StopRequested := False;
   ProgressPage.Show;
   StopButton.Visible := True;
-  if AiAnswer = 'no' then
+  if KitMode then
+    ProgressPage.Description := 'Most of this time is copying from the offline kit. Keep the stick plugged in; you can keep using the PC.'
+  else if AiAnswer = 'no' then
     ProgressPage.Description := 'Most of this time is downloading. You can keep using the PC.';
   try
     if not Step('Recording your answers', 'prepare --internet ' + InternetAnswer + ' --ai ' + AiPrepareArg + ' --media-root ' + AddQuotes(RemoveBackslashUnlessRoot(MediaPage.Values[0])) + ' --commit {#DomovoiCommit}', 2, Lines) then Exit;
@@ -1328,8 +1784,10 @@ begin
     if not Step('Creating the hidden account domovoi-svc and the DomovoiHost service', 'account --exe ' + AddQuotes(ExpandConstant('{app}\DomovoiHost.exe')) + Deny, 4, Lines) then Exit;
     if not Step('Setting up the media folders', 'media', 6, Lines) then Exit;
     if not Step('Adding the firewall rules', 'firewall', 8, Lines) then Exit;
-    if not Step('Handing the work to DomovoiHost', 'job --image ' + AddQuotes(ImagePath) +
-      ' --image-sha256 {#UbuntuSha256} --provision ' + AddQuotes(ExpandConstant('{tmp}\provision.sh')) +
+    if UseKeptDir <> '' then
+      if not Step('Bringing back the data kept from the last install', 'adopt-kept --dir ' + AddQuotes(UseKeptDir), 10, Lines) then Exit;
+    if not Step('Handing the work to DomovoiHost', 'job' + OfflineArg + KitArg + IdentityJobArgs + ' --image ' + AddQuotes(ImagePath) +
+      ' --image-sha256 {#UbuntuSha256} --provision ' + AddQuotes(ProvisionPath) +
       ' --provision-sha256 {#ProvisionSha256} --repo-url {#DomovoiRepoUrl} --ref {#DomovoiCommit} --track-branch {#DomovoiChannel} --lan-ip auto', 12, Lines) then Exit;
     if not Step('Starting DomovoiHost', 'host-start', 14, Lines) then Exit;
     if not WaitForHost then Exit;
@@ -1350,21 +1808,248 @@ end;
 { The entry runs Setup elevated after the restart, so it must not run it
   from wherever it was downloaded (a folder the user's own programs can
   write): it runs a copy in C:\Program Files\Domovoi\resume, which only
-  administrators can change. The uninstaller removes that copy. }
-procedure CreateRunOnceEntry;
+  administrators can change. The uninstaller removes that folder.
+
+  Setup makes the copy itself, before [Files] (PrepareToInstall), so
+  the app folder may not exist yet: the helper there isn't installed, and the one
+  in Setup's temporary folder only reads. It calls Windows directly, so a
+  refusal has Windows' own error code, in the log and in the message:
+  the bare "Runtime error ... could not copy itself" before 1.4.0 had
+  none and ended Setup. What usually refuses it: an antivirus (an
+  unsigned program copying itself into Program Files and setting itself
+  to run at the next sign-in looks like malware to some), or a copy from
+  an earlier attempt still open (that Setup still running, or being
+  scanned). A copy already there that is this Setup, byte for byte, is
+  used as it is; a locked one is tried again for a few seconds, then
+  passed by for DomovoiSetup-2.exe .. -5.exe in the same folder. The
+  entry only ever names a copy in that folder. }
+
+function CopyFileW(lpExistingFileName, lpNewFileName: String; bFailIfExists: Integer): Integer; external 'CopyFileW@kernel32.dll stdcall';
+{ lpSecurityAttributes is a pointer, always nil here (Setup's engine is 32-bit). }
+function CreateDirectoryW(lpPathName: String; lpSecurityAttributes: Integer): Integer; external 'CreateDirectoryW@kernel32.dll stdcall';
+
+{ Windows' words for an error code, with the number. }
+function WinError(Code: Integer): String;
+begin
+  Result := Trim(SysErrorMessage(Code));
+  if (Result <> '') and (Result[Length(Result)] = '.') then
+    Result := Copy(Result, 1, Length(Result) - 1);
+  Result := Result + ' (Windows error ' + IntToStr(Code) + ')';
+end;
+
+{ Someone else has the file open: sharing or lock violation, a running
+  program's image, or (on a file that is there) access denied. }
+function IsLockError(Code: Integer): Boolean;
+begin
+  Result := (Code = 5) or (Code = 32) or (Code = 33) or (Code = 1224);
+end;
+
+{ What to do, in words for the household, by what refused it. }
+function ResumeAdvice(Code: Integer; Locked: Boolean): String;
+begin
+  if (Code = 39) or (Code = 112) then
+    Result := 'Drive C: is full. Free some space on it, then try again.'
+  else if Locked and IsLockError(Code) then
+    Result := 'A copy from an earlier attempt is still in use. Close any other Domovoi Setup window (Task Manager lists it as Domovoi Setup), then try again. If none is open, your antivirus may be checking that copy: wait a minute and try again, or restart Windows and run Setup again.'
+  else
+    Result := 'Your antivirus may have blocked it: Setup isn''t code-signed yet, and it copies itself into Program Files to start again after the restart. Check your antivirus''s quarantine (in Windows Security: Virus & threat protection > Protection history), allow or restore DomovoiSetup.exe, then try again. Also close any other Domovoi Setup window.';
+end;
+
+{ A folder for the copy: made if missing (False, with Windows' error code,
+  when it can't be), never a link. }
+function MakeResumeDir(const Dir: String; var Code: Integer): Boolean;
+begin
+  Code := 0;
+  if not DirExists(Dir) then
+    if CreateDirectoryW(Dir, 0) = 0 then
+    begin
+      Code := DLLGetLastError;
+      Log('Resume copy: could not make ' + Dir + ': ' + WinError(Code));
+      { 183: made meanwhile; anything else is the answer. }
+      if not DirExists(Dir) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  Result := IsPlainDir(Dir);
+  if not Result then
+  begin
+    Code := 0;
+    Log('Resume copy: ' + Dir + ' is a link (junction or symbolic link), not a folder; Setup won''t use it');
+  end;
+end;
+
+{ The folder's rules set, not inherited: SYSTEM and Administrators full,
+  everyone else read and run (what C:\Program Files gives; the entry may
+  start before the sign-in's token is elevated). Best effort: without it
+  the folder keeps what it inherits from Program Files, admin-only too. }
+procedure LockDownResumeDir(const Dir: String);
+var
+  Code: Integer;
+begin
+  if Exec(ExpandConstant('{sys}\icacls.exe'), AddQuotes(Dir) + ' /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX', '',
+    SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+    Log('Resume copy: ' + Dir + ': SYSTEM and Administrators full, Users read')
+  else
+    Log('Resume copy: icacls on ' + Dir + ' did not finish (' + IntToStr(Code) + '); it keeps the rules it inherits from Program Files');
+end;
+
+{ The copy at Path is this Setup, byte for byte: same size, same SHA-256. }
+function SameCopy(const Path, Src, SrcSha: String): Boolean;
+var
+  A, B: Int64;
+begin
+  Result := False;
+  try
+    if FileSize64(Path, A) and FileSize64(Src, B) and (A = B) then
+      Result := SameText(GetSHA256OfFile(Path), SrcSha);
+  except
+    Log('Resume copy: could not read ' + Path + ': ' + GetExceptionMessage);
+  end;
+end;
+
+{ True: ResumeExe is a copy of this Setup in the resume folder. False: Problem
+  says what happened and what to do, with Windows' error; the log has
+  each try. }
+function MakeResumeCopy(var ResumeExe, Problem: String): Boolean;
+var
+  Src, Dir, SrcSha: String;
+  I, Attempt, Code: Integer;
+  Existed: Boolean;
+begin
+  Result := False;
+  ResumeExe := '';
+  Src := ExpandConstant('{srcexe}');
+  Dir := ExpandConstant('{app}\resume');
+  { A second restart: Setup already runs from a copy there. }
+  if SameText(ExtractFileDir(Src), Dir) then
+  begin
+    ResumeExe := Src;
+    Result := True;
+    Exit;
+  end;
+  { Read first: a Setup run from inside a zip file, a network folder or a
+    file that is only in the cloud may not be readable to copy. }
+  try
+    SrcSha := GetSHA256OfFile(Src);
+  except
+    Log('Resume copy: could not read ' + Src + ': ' + GetExceptionMessage);
+    Problem := 'Setup couldn''t read its own file, ' + Src + '. Copy DomovoiSetup.exe to a folder on this PC, such as Downloads, and run it from there (not from inside a zip file, a network folder, or a cloud folder whose files aren''t kept on this PC).';
+    Exit;
+  end;
+  if not MakeResumeDir(ExpandConstant('{app}'), Code) or not MakeResumeDir(Dir, Code) then
+  begin
+    if Code = 0 then
+      Problem := 'Setup couldn''t use the folder ' + Dir + ': it is a link, not a folder. Delete it, then try again.'
+    else
+      Problem := 'Windows refused to make the folder ' + Dir + ': ' + WinError(Code) + '. ' + ResumeAdvice(Code, False);
+    Exit;
+  end;
+  LockDownResumeDir(Dir);
+  Code := 0;
+  Existed := False;
+  for I := 1 to 5 do
+  begin
+    if I = 1 then
+      ResumeExe := Dir + '\DomovoiSetup.exe'
+    else
+      ResumeExe := Dir + '\DomovoiSetup-' + IntToStr(I) + '.exe';
+    { A link where the copy goes would send the write elsewhere: remove it. }
+    if (GetFileAttributesW(ResumeExe) <> $FFFFFFFF) and ((GetFileAttributesW(ResumeExe) and $400) <> 0) then
+      DeleteFile(ResumeExe);
+    Existed := FileExists(ResumeExe);
+    if Existed and SameCopy(ResumeExe, Src, SrcSha) then
+    begin
+      Log('Resume copy: ' + ResumeExe + ' is already this Setup; using it');
+      Result := True;
+      Exit;
+    end;
+    for Attempt := 1 to 5 do
+    begin
+      if CopyFileW(Src, ResumeExe, 0) <> 0 then
+      begin
+        { An antivirus may let the write through, then take the file away. }
+        if SameCopy(ResumeExe, Src, SrcSha) then
+        begin
+          Log('Resume copy: copied Setup to ' + ResumeExe);
+          Result := True;
+          Exit;
+        end;
+        Code := 225;
+        Log('Resume copy: ' + ResumeExe + ' was gone or changed right after the copy');
+        Problem := 'Setup copied itself to ' + ResumeExe + ', but the copy was gone or changed right afterwards. ' + ResumeAdvice(Code, False);
+        Exit;
+      end;
+      Code := DLLGetLastError;
+      Log('Resume copy: copying to ' + ResumeExe + ' failed (try ' + IntToStr(Attempt) + '): ' + WinError(Code));
+      { Only a copy that was there and is held open is worth waiting for. }
+      if not Existed or not IsLockError(Code) then
+        Break;
+      Sleep(1000);
+    end;
+    { ... and only that one is worth passing by for another name. }
+    if not Existed or not IsLockError(Code) then
+      Break;
+  end;
+  Problem := 'Windows refused the copy of Setup in ' + Dir + ': ' + WinError(Code) + '. ' + ResumeAdvice(Code, Existed);
+  ResumeExe := '';
+end;
+
+{ The copy, then the entry. False: Problem says why (MakeResumeCopy). }
+function CreateRunOnceEntry(var Problem: String): Boolean;
 var
   Data, ResumeExe: String;
 begin
-  ResumeExe := ExpandConstant('{app}\resume\DomovoiSetup.exe');
-  { A second restart: Setup already runs from that copy. }
-  if not SameText(ExpandConstant('{srcexe}'), ResumeExe) then
-    if not ForceDirectories(ExtractFileDir(ResumeExe)) or not CopyFile(ExpandConstant('{srcexe}'), ResumeExe, False) then
-      RaiseException('Setup could not copy itself to ' + ResumeExe + ' to carry on after the restart.');
+  Result := MakeResumeCopy(ResumeExe, Problem);
+  if not Result then
+    Exit;
   Data := AddQuotes(ResumeExe) + ' /resume=1 /internet=' + InternetAnswer + ' /ai=' + AiPrepareArg +
     ' /mediaroot=' + AddQuotes(RemoveBackslashUnlessRoot(MediaPage.Values[0]));
+  { The kit's folder (no trailing backslash: "E:" stays E:). }
+  if KitMode then
+    Data := Data + ' /kit=' + AddQuotes(RemoveBackslash(KitRoot));
   if NoDenyLogon then
     Data := Data + ' /nodenylogon=1';
-  RegWriteStringValue(HKLM, RunOnceKey, RunOnceName, Data);
+  if UseKeptDir <> '' then
+    Data := Data + ' /usekept=' + AddQuotes(UseKeptDir)
+  else if IdentityBackupFile <> '' then
+    Data := Data + ' /identity=' + AddQuotes(IdentityBackupFile);
+  Result := RegWriteStringValue(HKLM, RunOnceKey, RunOnceName, Data);
+  if not Result then
+  begin
+    Log('Resume: could not write HKLM\' + RunOnceKey + '\' + RunOnceName);
+    Problem := 'Windows refused the setting that starts Setup again after the restart (HKLM\' + RunOnceKey + '). ' + ResumeAdvice(0, False);
+  end;
+end;
+
+{ Before a restart (PrepareToInstall): the copy and the entry, offering
+  Try again while the household fixes what refused them, instead of the
+  bare Runtime error that ended Setup before 1.4.0. '': ready to restart.
+  Otherwise what Setup stops with (the Preparing page; an update's
+  result). What: what the restart finishes. }
+function ArrangeResume(const What: String): String;
+var
+  Problem, LogLine: String;
+  Stop: Boolean;
+begin
+  Result := '';
+  LogLine := '';
+  if ExpandConstant('{log}') <> '' then
+    LogLine := #13#10#13#10 + 'Setup''s log: ' + ExpandConstant('{log}');
+  while not CreateRunOnceEntry(Problem) do
+  begin
+    Log('Resume: ' + Problem);
+    { Update mode and a silent run ask nothing. }
+    Stop := UpdateMode or WizardSilent;
+    if not Stop then
+      Stop := TaskDialogMsgBox('Setup couldn''t copy itself to carry on after the restart', 'Windows has to restart to finish ' + What + ', and Setup starts again by itself afterwards, from a copy of itself in ' + ExpandConstant('{app}\resume') + '.' + #13#10#13#10 + Problem + LogLine, mbError, MB_RETRYCANCEL, ['Try again', 'Stop Setup'], 0) <> IDRETRY;
+    if Stop then
+    begin
+      Result := 'Setup stopped before the restart. ' + Problem + #13#10#13#10 + 'When that is done, restart Windows (it still has to finish ' + What + ') and run Setup again.' + LogLine;
+      Exit;
+    end;
+  end;
 end;
 
 { -- update mode (the header) -------------------------------------------- }
@@ -1446,14 +2131,14 @@ function InitializeSetup: Boolean;
 var
   Sac: Cardinal;
 begin
-  { Smart App Control blocks unsigned programs, and this preview is
+  { Smart App Control blocks unsigned programs, and this installer is
     unsigned (code signing is on hold). If Setup is running at all, Windows
     let it start; the helper and the service it unpacks would still be
     blocked, so say so now rather than fail later. 0 off, 1 on, 2
     evaluation. }
   if RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Control\CI\Policy', 'VerifiedAndReputablePolicyState', Sac) and (Sac = 1) then
   begin
-    SuppressibleMsgBox('Smart App Control is on, and this preview of Domovoi is not code-signed. Windows would block Setup''s helper and the Domovoi service, so Setup stops here.' + #13#10#13#10 +
+    SuppressibleMsgBox('Smart App Control is on, and this version of Domovoi is not code-signed yet. Windows would block Setup''s helper and the Domovoi service, so Setup stops here.' + #13#10#13#10 +
       'To install it anyway, turn Smart App Control off in Windows Security > App & browser control > Smart App Control settings. On many Windows 11 builds it can only be turned back on by resetting or reinstalling Windows; read what Windows Security says first (docs/WINDOWS_HOST.md, "Unsigned").',
       mbCriticalError, MB_OK, IDOK);
     if ExpandConstant('{param:update|0}') = '1' then
@@ -1481,6 +2166,12 @@ begin
   end;
 #endif
   ExtractTemporaryFile('{#Helper}');
+  { An offline kit beside this Setup, or /kit= (never for an update: the
+    Windows update comes from the release, online). }
+  if not UpdateMode then
+    KitRoot := FindKit;
+  if KitRoot <> '' then
+    Log('Offline kit: ' + KitRoot);
   if UpdateMode then
   begin
     { Only silently, and only over an install: a repair, never a first
@@ -1523,6 +2214,7 @@ begin
     'Domovoi keeps your media in a Windows folder you can open in Explorer and copy files into. Setup makes Music, Pictures, Videos, Documents, Audiobooks and Podcasts inside it. Pick a folder on a drive of this PC.',
     False, '');
   MediaPage.Add('Media folder:');
+  CreateIdentityPage(MediaPage.ID);
   Root := ExpandConstant('{param:mediaroot|}');
   if UpdateMode then
     Root := SavedMediaRoot;
@@ -1540,6 +2232,8 @@ begin
   StopButton.OnClick := @StopClick;
   StopButton.Visible := False;
   CreateFinishControls;
+  if KitMode then
+    WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + #13#10#13#10 + 'Installing from the offline kit. No internet needed.';
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -1555,9 +2249,9 @@ begin
   end;
   if Resumed and (ExpandConstant('{param:internet|}') <> '') then
 #ifdef ProvisionAiChoice
-    Result := (PageID = AiPage.ID) or (PageID = ConsentPage.ID) or (PageID = InternetPage.ID) or (PageID = MediaPage.ID);
+    Result := (PageID = AiPage.ID) or (PageID = ConsentPage.ID) or (PageID = InternetPage.ID) or (PageID = MediaPage.ID) or (PageID = IdentityPage.ID);
 #else
-    Result := (PageID = ConsentPage.ID) or (PageID = InternetPage.ID) or (PageID = MediaPage.ID);
+    Result := (PageID = ConsentPage.ID) or (PageID = InternetPage.ID) or (PageID = MediaPage.ID) or (PageID = IdentityPage.ID);
 #endif
 end;
 
@@ -1566,20 +2260,112 @@ begin
 #ifdef ProvisionAiChoice
   if CurPageID = AiPage.ID then
   begin
-    AiYesText.Caption := 'Ask Domovoi questions and chat with it. Downloads ' + AiModelsText + '.';
+    AiYesText.Caption := AiYesWords;
+    AiNoText.Caption := AiNoWords;
+    { A kit without AI models: No, and Yes can't be picked. }
+    RadioAiYes.Enabled := not (KitMode and not KitAi);
+    if KitMode and not KitAi then
+      RadioAiNo.Checked := True;
     LayoutAiPage;
   end
   else
 #endif
-  if CurPageID = ConsentPage.ID then
+  if CurPageID = IdentityPage.ID then
+    FindKeptData
+  else if CurPageID = ConsentPage.ID then
     ConsentPage.RichEditViewer.Lines.Text := ConsentText
   else if CurPageID = InternetPage.ID then
   begin
     InternetIntro.Caption := InternetIntroText(AiAnswer <> 'no');
+    { A house installing from a stick most likely has no internet (as
+      install.sh --kit): No is picked to begin with. }
+    if KitMode and not (RadioAlways.Checked or RadioSometimes.Checked or RadioNever.Checked) then
+      RadioNever.Checked := True;
     WizardForm.NextButton.Enabled := RadioAlways.Checked or RadioSometimes.Checked or RadioNever.Checked;
   end
   else if CurPageID = wpFinished then
     ShowFinish;
+end;
+
+{ Online: the pinned downloads (DownloadPage), each checked against its
+  SHA-256. Never in kit mode: reaching it there is a fault, and it stops. }
+function RunDownloads: Boolean;
+begin
+  Result := True;
+  if KitRoot <> '' then
+    RaiseException('Setup reached its downloads while installing from the offline kit, and nothing may be downloaded. This is a fault in Domovoi Setup; please report it. Nothing was downloaded.');
+  ProvisionPath := ExpandConstant('{tmp}\provision.sh');
+  DownloadPage.Clear;
+#ifdef ProvisionBundled
+  { Shipped inside Setup (pins.iss); the helper checks its SHA-256 when it
+    hands it to DomovoiHost, and the host again before it runs it. }
+  ExtractTemporaryFile('provision.sh');
+#else
+  AddDownload('{#ProvisionUrl}', 'provision.sh', '{#ProvisionSha256}');
+#endif
+  { An update over an install whose DomovoiHost folder holds the pinned
+    image (the helper's job step checks its SHA-256 and copies nothing
+    when it matches; DomovoiHost imports only a distro that isn't
+    registered): no 418 MB download again. }
+  ImagePath := ExpandConstant('{tmp}\{#UbuntuName}');
+  if UpdateMode and FileExists(ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}')) then
+  begin
+    ImagePath := ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}');
+    Log('Update mode: the Ubuntu image is already in ' + ImagePath + '; not downloading it');
+  end
+  else
+    AddDownload('{#UbuntuUrl}', '{#UbuntuName}', '{#UbuntuSha256}');
+  if (WslState = 'missing') or (WslState = 'old') then
+    AddDownload('{#WslMsiUrl}', '{#WslMsiName}', '{#WslMsiSha256}');
+  DownloadPage.Show;
+  try
+    try
+      DownloadPage.Download;
+    except
+      FailureText := 'A download did not work: ' + GetExceptionMessage;
+      if not DownloadPage.AbortedByUser then
+        SuppressibleMsgBox('A download did not work: ' + GetExceptionMessage, mbCriticalError, MB_OK, IDOK);
+      Result := False;
+    end;
+  finally
+    DownloadPage.Hide;
+  end;
+end;
+
+{ From the kit: Ubuntu's image and provision.sh are read off the stick by
+  the helper's job step, which copies each only when it matches its pin;
+  WSL's MSI is copied here and checked against its pin before msiexec
+  runs it. Nothing is downloaded. }
+function UseKitFiles: Boolean;
+var
+  Msi: String;
+begin
+  Result := True;
+  ImagePath := KitFile('windows\{#UbuntuName}');
+#ifdef ProvisionBundled
+  ExtractTemporaryFile('provision.sh');
+  ProvisionPath := ExpandConstant('{tmp}\provision.sh');
+#else
+  ProvisionPath := KitFile('linux\provision.sh');
+#endif
+  if (WslState = 'missing') or (WslState = 'old') then
+  begin
+    Msi := ExpandConstant('{tmp}\{#WslMsiName}');
+    if not FileCopy(KitFile('windows\{#WslMsiName}'), Msi, False) or (GetSHA256OfFile(Msi) <> '{#WslMsiSha256}') then
+    begin
+      FailureText := 'This stick has a damaged file: windows\{#WslMsiName}. Make the stick again.';
+      SuppressibleMsgBox(FailureText, mbCriticalError, MB_OK, IDOK);
+      Result := False;
+      Exit;
+    end;
+    Log('WSL''s MSI copied from the offline kit and checked against its pin');
+  end;
+  if not FileExists(ImagePath) or not FileExists(ProvisionPath) then
+  begin
+    FailureText := 'The offline kit at ' + KitRoot + ' isn''t there any more. Plug the stick in again and run Setup again.';
+    SuppressibleMsgBox(FailureText, mbCriticalError, MB_OK, IDOK);
+    Result := False;
+  end;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -1619,43 +2405,34 @@ begin
       Result := False;
     end;
   end
+  else if CurPageID = IdentityPage.ID then
+  begin
+    { A backup file: its shape checked now (read-only); the key pair is
+      checked in the new install before it is used. }
+    if RadioIdentityBackup.Checked then
+    begin
+      Problem := '';
+      if Trim(IdentityEdit.Text) = '' then
+        Problem := 'Choose the house identity backup file, or pick another answer.'
+      else if not RunHelper(TmpHelper, 'check-backup --file ' + AddQuotes(Trim(IdentityEdit.Text)), Lines, Code) then
+        Problem := 'Setup could not check that file.'
+      else if Code <> 0 then
+        Problem := KvValue(Lines, 'error');
+      if Problem <> '' then
+      begin
+        MsgBox(Problem, mbError, MB_OK);
+        Result := False;
+      end
+      else
+        Result := MsgBox('This backup is the house identity ' + KvValue(Lines, 'fingerprint') + '. Rooms set up for that house will trust this install.' + #13#10#13#10 + 'Keep the backup file somewhere safe afterwards: it is the server''s private key.', mbInformation, MB_OKCANCEL) = IDOK;
+    end;
+  end
   else if CurPageID = wpReady then
   begin
-    DownloadPage.Clear;
-#ifdef ProvisionBundled
-    { Shipped inside Setup (pins.iss); the helper checks its SHA-256 when it
-      hands it to DomovoiHost, and the host again before it runs it. }
-    ExtractTemporaryFile('provision.sh');
-#else
-    DownloadPage.Add('{#ProvisionUrl}', 'provision.sh', '{#ProvisionSha256}');
-#endif
-    { An update over an install whose DomovoiHost folder holds the pinned
-      image (the helper's job step checks its SHA-256 and copies nothing
-      when it matches; DomovoiHost imports only a distro that isn't
-      registered): no 418 MB download again. }
-    ImagePath := ExpandConstant('{tmp}\{#UbuntuName}');
-    if UpdateMode and FileExists(ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}')) then
-    begin
-      ImagePath := ExpandConstant('{commonappdata}\Domovoi\host\in\{#UbuntuName}');
-      Log('Update mode: the Ubuntu image is already in ' + ImagePath + '; not downloading it');
-    end
+    if KitMode then
+      Result := UseKitFiles
     else
-      DownloadPage.Add('{#UbuntuUrl}', '{#UbuntuName}', '{#UbuntuSha256}');
-    if (WslState = 'missing') or (WslState = 'old') then
-      DownloadPage.Add('{#WslMsiUrl}', '{#WslMsiName}', '{#WslMsiSha256}');
-    DownloadPage.Show;
-    try
-      try
-        DownloadPage.Download;
-      except
-        FailureText := 'A download did not work: ' + GetExceptionMessage;
-        if not DownloadPage.AbortedByUser then
-          SuppressibleMsgBox('A download did not work: ' + GetExceptionMessage, mbCriticalError, MB_OK, IDOK);
-        Result := False;
-      end;
-    finally
-      DownloadPage.Hide;
-    end;
+      Result := RunDownloads;
   end;
 end;
 
@@ -1663,6 +2440,18 @@ procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
 begin
   if ForceCancel then
     Confirm := False;
+end;
+
+function NextWords: String;
+begin
+  if KitMode then
+    Result := 'Next, Setup installs from the offline kit at ' + KitRoot + ' (Domovoi ' + KitVersion + '). Nothing is downloaded. Keep the stick plugged in until Setup finishes.'
+  else
+#ifdef ProvisionBundled
+    Result := 'Next, Setup downloads Ubuntu''s WSL image (418 MB), then installs.';
+#else
+    Result := 'Next, Setup downloads Ubuntu''s WSL image (418 MB) and provision.sh, then installs.';
+#endif
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
@@ -1683,11 +2472,7 @@ begin
   Result := Result + 'Internet after setup:' + NewLine + Space + InternetAnswer + NewLine + NewLine +
     'Media folder:' + NewLine + Space + RemoveBackslashUnlessRoot(MediaPage.Values[0]) + NewLine + NewLine +
     'Domovoi:' + NewLine + Space + 'commit {#DomovoiCommit}' + NewLine + NewLine +
-#ifdef ProvisionBundled
-    'Next, Setup downloads Ubuntu''s WSL image (418 MB), then installs.';
-#else
-    'Next, Setup downloads Ubuntu''s WSL image (418 MB) and provision.sh, then installs.';
-#endif
+    NextWords;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -1728,7 +2513,12 @@ begin
       Code := -1;
     if Code = 3010 then
     begin
-      CreateRunOnceEntry;
+      Result := ArrangeResume('turning on Virtual Machine Platform');
+      if Result <> '' then
+      begin
+        FailureText := Result;
+        Exit;
+      end;
       NeedsRestart := True;
       Result := 'Windows has to restart to finish turning on Virtual Machine Platform. Setup starts again by itself after you sign in, and carries on from here.';
       FailureText := Result;
@@ -1754,7 +2544,12 @@ begin
       Code := -1;
     if Code = 3010 then
     begin
-      CreateRunOnceEntry;
+      Result := ArrangeResume('installing WSL');
+      if Result <> '' then
+      begin
+        FailureText := Result;
+        Exit;
+      end;
       NeedsRestart := True;
       Result := 'Windows has to restart to finish installing WSL. Setup starts again by itself after you sign in, and carries on from here.';
       Exit;
@@ -1800,6 +2595,8 @@ var
 begin
   { The code was only ever in memory; drop it. }
   SetupCodeText := '';
+  SetupQrSize := 0;
+  SetupQrBits := '';
   if UpdateMode then
   begin
     UndoOnExit := False;
@@ -1817,10 +2614,41 @@ begin
       StartTray;
   end;
   if UndoOnExit and FileExists(ExpandConstant('{uninstallexe}')) then
-    Exec(ExpandConstant('{uninstallexe}'), '/SILENT /NORESTART', '', SW_SHOWNORMAL, ewNoWait, Code);
+    Exec(ExpandConstant('{uninstallexe}'), '/SILENT /NORESTART /KEEPDATA=0', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 { -- uninstall (PLAN 7) ------------------------------------------------- }
+
+{ Keep the data (the default, S3-4) or remove everything: asked first. Kept:
+  the distro's disk, with the database, settings and the house identity,
+  in an administrators-only C:\ProgramData\Domovoi-kept-<time>; the next
+  Setup offers to use it, so the rooms reconnect by themselves. Silent
+  (Setup's own undo of a failed first install passes /KEEPDATA=0): as the
+  command line says, keep by default. }
+function InitializeUninstall: Boolean;
+var
+  Choice: Integer;
+begin
+  Result := True;
+  UninstallKeepData := ExpandConstant('{param:keepdata|1}') <> '0';
+  if UninstallSilent then
+    Exit;
+  Choice := TaskDialogMsgBox('Keep your Domovoi data?',
+    'Keep my data (recommended): Domovoi is removed, and its database, settings and the house''s identity are kept on this PC (C:\ProgramData\Domovoi-kept-..., administrators only). Install Domovoi again and it picks them up: your rooms reconnect by themselves.' + #13#10#13#10 +
+    'Remove everything: also deletes the database (history, voice profiles, settings) and the house''s identity. Every room must then be set up again after a new install.' + #13#10#13#10 +
+    'Files in your media folders are kept either way.',
+    mbConfirmation, MB_YESNOCANCEL, ['Keep my data (recommended)', 'Remove everything'], 0);
+  if Choice = IDCANCEL then
+  begin
+    Result := False;
+    Exit;
+  end;
+  UninstallKeepData := Choice = IDYES;
+  if not UninstallKeepData then
+    Result := TaskDialogMsgBox('Delete all of Domovoi''s data?',
+      'The database and the house''s identity are deleted for good. To keep the identity instead, download a backup first (Settings > System > About & updates > House identity backup).',
+      mbError, MB_YESNO, ['Delete everything', 'Don''t uninstall'], 0) = IDYES;
+end;
 
 { The steps as they happen, under the progress bar (owner fixes
   2026-10-12, item 7: the window sat on one message for minutes while the
@@ -1939,7 +2767,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Code: Integer;
-  HelperExe, LogFile, Later, LeftText, StillText: String;
+  HelperExe, LogFile, Later, LeftText, StillText, Params: String;
   Kept: TArrayOfString;
 begin
   if CurUninstallStep = usPostUninstall then
@@ -1965,7 +2793,11 @@ begin
   UninstallProgressForm.StatusLabel.Caption := 'Looking at what Setup changed...';
   SetArrayLength(UninstLines, 0);
   try
-    if not ExecAndLogOutput(HelperExe, 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, Code, @UninstallOutput) then
+    if UninstallKeepData then
+      Params := 'uninstall --keep-data'
+    else
+      Params := 'uninstall';
+    if not ExecAndLogOutput(HelperExe, Params, '', SW_HIDE, ewWaitUntilTerminated, Code, @UninstallOutput) then
       Code := -1;
   except
     Log('Could not run the helper: ' + GetExceptionMessage);

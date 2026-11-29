@@ -157,6 +157,28 @@ async def put_admin(
         return r.status_code, r.text
 
 
+async def patch_admin(
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, Any]:
+    """PATCH a Domovoi server admin endpoint (a group's name or rooms).
+    Returns ``(status_code, json_or_text)``, or ``(0, None)`` on connection
+    failure; mirrors :func:`post_admin`."""
+    url = f"{domovoi_url().rstrip('/')}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.patch(url, json=body or {}, headers=headers)
+    except Exception as e:
+        log.warning("admin PATCH %s failed: %s", path, e)
+        return 0, None
+    try:
+        return r.status_code, r.json()
+    except Exception:
+        return r.status_code, r.text
+
+
 async def delete_admin(
     path: str,
     timeout: float = 10.0,
@@ -282,6 +304,23 @@ async def post_admin_bytes(
             r = await client.post(url, json=body or {}, headers=headers)
     except Exception as e:
         log.warning("admin POST(bytes) %s failed: %s", path, e)
+        return 0, b"", {}
+    return r.status_code, r.content, dict(r.headers)
+
+
+async def get_admin_bytes(
+    path: str,
+    timeout: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
+    """GET an admin endpoint that returns binary (a download). Same shape
+    and failure value as :func:`post_admin_bytes`."""
+    url = f"{domovoi_url().rstrip('/')}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.get(url, headers=headers)
+    except Exception as e:
+        log.warning("admin GET(bytes) %s failed: %s", path, e)
         return 0, b"", {}
     return r.status_code, r.content, dict(r.headers)
 

@@ -29,10 +29,20 @@ def refuses_stream_url(url: str) -> bool:
     ``never`` and its host is not on this network. MPD fetches a queued
     stream itself, out of sight of every in-process gate, so the check has
     to happen before ``add``. The SDK's ``playback.play_url`` refuses first
-    with a spoken reply; this is the backstop for direct callers."""
-    if egress.check_destination(url) is None:
+    with a spoken reply; this is the backstop for direct callers.
+
+    Under every answer, an internet URL that is not a relay URL the core
+    minted is refused too (L20, domovoi/relay_queue.py); a relay URL is
+    judged by the remote URL it stands for."""
+    from domovoi import player_relay
+    from domovoi.relay_queue import refuses_queue_uri
+
+    if refuses_queue_uri(url):
+        return True
+    target = player_relay.target_for(url) or url
+    if egress.check_destination(target) is None:
         return False
-    egress.log_refusal(f"music stream {str(url)[:120]}")
+    egress.log_refusal(f"music stream {player_relay.url_hash(target)}")
     return True
 
 
@@ -91,8 +101,21 @@ class MPDClient(Protocol):
     # wrong song". Every dict carries at least ``id`` and ``pos``.
     async def queue_list(self) -> list[dict[str, Any]]: ...
     # Append without clearing; returns the songs actually queued, each with
-    # the ``id`` MPD assigned.
-    async def queue_add_tracks(self, specs: list[dict[str, str]]) -> list[dict[str, Any]]: ...
+    # the ``id`` MPD assigned. ``position``: insert there instead, in order
+    # (``addid uri pos``) — "play next" / "add before Up next's picks".
+    async def queue_add_tracks(
+        self, specs: list[dict[str, str]], *, position: int | None = None
+    ) -> list[dict[str, Any]]: ...
+    # Library files by their EXACT MPD path (no search), appended or inserted
+    # at ``position``: one answer per URI, ``{file, id}`` or None for a path
+    # MPD refused. What Up next's room refill appends (domovoi/up_next/rooms.py).
+    async def queue_add_files(
+        self, uris: list[str], *, position: int | None = None
+    ) -> list[dict[str, Any] | None]: ...
+    # Play one queue entry by songid (``playid``): the queue's "play this
+    # one" jump. ``paused`` leaves it paused there (a stopped room, whose
+    # stream handshake then resumes it). False when the songid is gone.
+    async def play_id(self, song_id: int, *, paused: bool = False) -> bool: ...
     # Returns the songids actually removed (a stale id is skipped, not fatal).
     async def queue_remove(self, song_ids: list[int]) -> list[int]: ...
     async def queue_move(self, song_id: int, to_position: int) -> bool: ...
@@ -119,7 +142,8 @@ class MPDClient(Protocol):
     async def seek_to(self, position_sec: float) -> None: ...
     async def elapsed_sec(self) -> float | None: ...
     # One status read for the listen logger: state, the current song's
-    # songid, file, elapsed and length (workers/listen_logger.py).
+    # songid, file, elapsed and length (workers/listen_logger.py), and its
+    # place in the queue and the queue's length (Up next's extender).
     async def playback_snapshot(self) -> dict[str, Any]: ...
     # Open the http stream output of a PAUSED daemon without playing
     # anything: `pause 0` then `pause 1`. Returns the state MPD was in
@@ -127,8 +151,26 @@ class MPDClient(Protocol):
     async def prime_stream_output(self) -> str: ...
 
 
+def _tell_playout(room_id: str | None, action: str) -> None:
+    """A player's pause, resume, stop or song change, for the rooms that
+    play its stream on the synced playout (domovoi/room_sound.py): they
+    follow at one timed moment on every speaker. Never raises."""
+    if not room_id:
+        return
+    try:
+        from domovoi import room_sound
+
+        room_sound.music_transport(room_id, action)
+    except Exception as e:  # noqa: BLE001 — the player's command already ran
+        log.debug("room playout: %s for %s not applied: %s", action, room_id, e)
+
+
 class MPDStubClient:
     """In-memory fake for tests and USE_STUBS mode."""
+
+    #: The room whose daemon this stands in for (set by ``own_mpd_client``),
+    #: for the playout's transport hook as on the real client.
+    room_id: str | None = None
 
     def __init__(self) -> None:
         self._state = "stop"
@@ -141,6 +183,13 @@ class MPDStubClient:
         self._next_song_id = 1
         # Every `update` asked of this daemon, in order ("" = the whole library).
         self.updated_paths: list[str] = []
+        # Bumped by every call that REPLACES the queue (Up next ends a room's
+        # session whose queue something else replaced; up_next/rooms.py).
+        self.queue_generation = 0
+        # How long "the daemon" has run, as MPD's ``stats`` says; None: not
+        # reported. A test that lowers it plays a restart
+        # (domovoi/player_restarts.py).
+        self.uptime: float | None = None
 
     def _assign_ids(self, songs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -153,10 +202,14 @@ class MPDStubClient:
 
     async def play_search(self, query: dict[str, str]) -> dict[str, Any] | None:
         # Fake match from the first query value.
+        self.queue_generation += 1
         title = next(iter(query.values()), "unknown")
-        self._song = {"file": f"stub/{title}.mp3", "title": title, "artist": "Stub Artist"}
+        # Like MPD: a play replaces the queue with the one song.
+        self._song = self._assign_ids([{"file": f"stub/{title}.mp3", "title": title, "artist": "Stub Artist"}])[0]
+        self._queue = [self._song]
         self._state = "play"
-        return self._song
+        # The search hit, as MPD's search answers it (no queue id).
+        return {k: v for k, v in self._song.items() if k != "id"}
 
     async def search_only(self, query: dict[str, str]) -> dict[str, Any] | None:
         # Read-only: return a hit WITHOUT mutating playback state.
@@ -167,14 +220,19 @@ class MPDStubClient:
         if not substrings:
             return None
         joined = " ".join(substrings)
-        self._song = {"file": f"stub/{joined}.mp3"}
+        self.queue_generation += 1
+        self._song = self._assign_ids([{"file": f"stub/{joined}.mp3"}])[0]
+        self._queue = [self._song]
         self._state = "play"
-        return self._song
+        # The search hit, as MPD's search answers it (no queue id).
+        return {k: v for k, v in self._song.items() if k != "id"}
 
     async def play_url(self, url: str, *, title: str | None = None, artist: str | None = None) -> bool:
         if refuses_stream_url(url):
             return False
-        self._song = {"file": url, "title": title or "stream", "artist": artist or ""}
+        self.queue_generation += 1
+        self._song = self._assign_ids([{"file": url, "title": title or "stream", "artist": artist or ""}])[0]
+        self._queue = [self._song]
         self._state = "play"
         return True
 
@@ -197,14 +255,20 @@ class MPDStubClient:
         return ok
 
     def _songs_for(self, specs: list[dict[str, str]]) -> list[dict[str, Any]]:
-        return [
-            {
-                "file": f"stub/{spec.get('title') or spec.get('file_path') or 'unknown'}.mp3",
+        # A spec whose file is inside the music folder resolves to its MPD
+        # path, as the real client's search finds it; anything else gets a
+        # made-up one.
+        from domovoi.handlers.shared.library_match import mpd_file_for_library_path
+
+        out = []
+        for spec in specs:
+            uri = mpd_file_for_library_path(spec.get("file_path") or "")
+            out.append({
+                "file": uri or f"stub/{spec.get('title') or spec.get('file_path') or 'unknown'}.mp3",
                 "title": spec.get("title"),
                 "artist": spec.get("artist"),
-            }
-            for spec in specs
-        ]
+            })
+        return out
 
     async def prepare_tracks(
         self, specs: list[dict[str, str]], *, start_sec: float = 0.0
@@ -213,6 +277,7 @@ class MPDStubClient:
         # the counter is — never reused, matching MPD. The stub resolves
         # every spec, so the first queued song is always the first spec.
         queued = self._assign_ids(self._songs_for(specs))
+        self.queue_generation += 1
         self._queue = list(queued)
         if queued:
             self._song = queued[0]
@@ -224,19 +289,25 @@ class MPDStubClient:
     async def prepare_files(
         self, uris: list[str], *, start_sec: float = 0.0, start_index: int = 0
     ) -> list[dict[str, Any]]:
-        # The stub has no database to refuse a path: every URI is queued,
-        # its title read from the file name.
+        # Every URI is queued, its title read from the file name, except a
+        # path in ``refused_files`` (as MPD refuses one not in its database).
         from pathlib import PurePosixPath
+
+        from domovoi.relay_queue import refuses_queue_uri
+
+        def _takes(uri: str) -> bool:
+            return bool(uri) and uri not in self.refused_files and not refuses_queue_uri(uri)
 
         songs = [
             {"file": uri, "title": PurePosixPath(uri).stem}
-            for uri in uris if uri
+            for uri in uris if _takes(uri)
         ]
         if not songs:  # like the real client: nothing queued, nothing touched
             return []
         # Where the start URI lands once the blanks are dropped.
-        at = min(sum(1 for u in uris[: max(0, start_index)] if u), len(songs) - 1)
+        at = min(sum(1 for u in uris[: max(0, start_index)] if _takes(u)), len(songs) - 1)
         queued = self._assign_ids(songs)
+        self.queue_generation += 1
         self._queue = list(queued)
         if queued:
             self._song = queued[at]
@@ -250,10 +321,60 @@ class MPDStubClient:
     async def queue_list(self) -> list[dict[str, Any]]:
         return [dict(e, pos=i) for i, e in enumerate(self._queue)]
 
-    async def queue_add_tracks(self, specs: list[dict[str, str]]) -> list[dict[str, Any]]:
+    async def queue_add_tracks(
+        self, specs: list[dict[str, str]], *, position: int | None = None
+    ) -> list[dict[str, Any]]:
         queued = self._assign_ids(self._songs_for(specs))
-        self._queue.extend(queued)
+        self._insert(queued, position)
         return queued
+
+    def _insert(self, entries: list[dict[str, Any]], position: int | None) -> None:
+        if position is None:
+            self._queue.extend(entries)
+            return
+        at = max(0, min(int(position), len(self._queue)))
+        self._queue[at:at] = entries
+
+    #: Paths the stub refuses (as MPD refuses a file not in its database).
+    refused_files: frozenset[str] = frozenset()
+
+    async def queue_add_files(
+        self, uris: list[str], *, position: int | None = None
+    ) -> list[dict[str, Any] | None]:
+        from pathlib import PurePosixPath
+
+        out: list[dict[str, Any] | None] = []
+        taken: list[dict[str, Any]] = []
+        from domovoi.relay_queue import refuses_queue_uri
+
+        for uri in uris:
+            if not uri or uri in self.refused_files or refuses_queue_uri(uri):
+                out.append(None)
+                continue
+            entry = self._assign_ids([{"file": uri, "title": PurePosixPath(uri).stem}])[0]
+            taken.append(entry)
+            out.append({"file": uri, "id": entry["id"]})
+        self._insert(taken, position)
+        return out
+
+    async def queue_tag(self, song_id: int, *, title: str | None = None,
+                        artist: str | None = None) -> None:
+        for entry in self._queue:
+            if int(entry["id"]) == int(song_id):
+                if title:
+                    entry["title"] = title
+                if artist:
+                    entry["artist"] = artist
+
+    async def play_id(self, song_id: int, *, paused: bool = False) -> bool:
+        for entry in self._queue:
+            if int(entry["id"]) == int(song_id):
+                self._song = entry
+                self._song.pop("_elapsed", None)
+                self._state = "pause" if paused else "play"
+                _tell_playout(self.room_id, "pause" if paused else "skip")
+                return True
+        return False
 
     async def queue_remove(self, song_ids: list[int]) -> list[int]:
         wanted = set(song_ids)
@@ -274,6 +395,7 @@ class MPDStubClient:
         return True
 
     async def queue_clear(self) -> None:
+        self.queue_generation += 1
         self._queue = []
         self._state = "stop"
         self._song = None
@@ -288,13 +410,16 @@ class MPDStubClient:
     async def pause(self) -> None:
         if self._state == "play":
             self._state = "pause"
+        _tell_playout(self.room_id, "pause")
 
     async def resume(self) -> None:
         if self._state == "pause":
             self._state = "play"
+        _tell_playout(self.room_id, "resume")
 
     async def stop(self) -> None:
         self._state = "stop"
+        _tell_playout(self.room_id, "stop")
 
     # The real daemon refuses these while stopped (ACK 55). The stub
     # refuses too, or stub-mode tests would prove a behaviour the
@@ -323,8 +448,10 @@ class MPDStubClient:
             self._song = self._queue[i + 1]
             self._song.pop("_elapsed", None)
             self._state = "play"
+            _tell_playout(self.room_id, "skip")
         else:
             self._state = "stop"
+            _tell_playout(self.room_id, "stop")
 
     async def previous(self) -> None:
         if self._state == "stop":
@@ -335,6 +462,7 @@ class MPDStubClient:
         self._song = self._queue[max(0, i - 1)]
         self._song.pop("_elapsed", None)
         self._state = "play"
+        _tell_playout(self.room_id, "skip")
 
     async def current_song(self) -> dict[str, Any] | None:
         if self._state == "stop":
@@ -377,12 +505,16 @@ class MPDStubClient:
 
     async def playback_snapshot(self) -> dict[str, Any]:
         song = self._song if self._state != "stop" else None
+        pos = self._queue_index() if song is not None else None
         return {
             "state": self._state,
             "songid": (song or {}).get("id"),
             "file": (song or {}).get("file"),
             "elapsed": float((song or {}).get("_elapsed", 0.0)) if song else None,
             "duration": (song or {}).get("duration"),
+            "pos": pos,
+            "playlistlength": len(self._queue),
+            "uptime": self.uptime,
         }
 
 
@@ -404,13 +536,104 @@ def _is_not_playing(exc: BaseException) -> bool:
 _VIDEO_ID_RE = re.compile(r"\[[A-Za-z0-9_-]{11}\]")
 
 
+# Typographic hyphens, dashes, minus and curly quotes, read as their ASCII
+# forms: metadata enrichment writes names like "Bone Thugs‐n‐Harmony"
+# (U+2010) that the file on disk spells with a plain "-".
+_ASCII_FOLD = str.maketrans({
+    **{chr(c): "-" for c in range(0x2010, 0x2016)},
+    "−": "-",
+    "‘": "'", "’": "'",
+    "“": '"', "”": '"',
+})
+
+
+def fold_name(text: str) -> str:
+    """``text`` with typographic hyphens, dashes and curly quotes as ASCII."""
+    return (text or "").translate(_ASCII_FOLD)
+
+
+def _readable(text: str) -> str:
+    """The part of a path or searched word a person reads: video ids out,
+    typographic punctuation folded, case folded."""
+    return fold_name(_VIDEO_ID_RE.sub(" ", text or "")).casefold()
+
+
 def filename_hit_matches(path: str, substrings: tuple[str, ...]) -> bool:
     """Does a filename-search hit really contain every searched word — in
     the name a person reads, not inside a bracketed video id? MPD's
     ``search file`` matches anywhere in the path, so "kygo" finds a song
-    whose name ends "[FQKdHGgKygo]"."""
-    name = _VIDEO_ID_RE.sub(" ", path or "").casefold()
-    return all((s or "").casefold() in name for s in substrings if s)
+    whose name ends "[FQKdHGgKygo]".
+
+    The searched words get the same treatment as the path (the video id
+    taken out the same way, hyphens and quotes folded), so a search for a
+    file's own basename, "Song [FQKdHGgKygo].mp3", still matches it."""
+    name = _readable(path)
+    return all(_readable(s) in name for s in substrings if s)
+
+
+def library_uri_for(file_path: str) -> str | None:
+    """The exact MPD URI of a ``library_tracks.file_path``: its path inside
+    the music folder, forward slashes, the way the room's player (which
+    mounts that folder at ``/music``) names it. A row stored already
+    relative is taken as it is. None for a path outside the music folder
+    (then only MPD's own search can find it)."""
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    from domovoi.handlers.shared.library_match import mpd_file_for_library_path
+
+    raw = (file_path or "").strip()
+    if not raw:
+        return None
+    uri = mpd_file_for_library_path(raw)
+    if uri:
+        return uri
+    if PurePosixPath(raw).is_absolute() or PureWindowsPath(raw).is_absolute() or PureWindowsPath(raw).drive:
+        return None
+    rel = PurePosixPath(raw.replace("\\", "/")).as_posix()
+    if rel in ("", ".") or rel.startswith("../") or "/../" in rel:
+        return None
+    return rel
+
+
+async def prepare_library_track(
+    mpd: Any, *, title: str | None, artist: str | None, file_path: str | None
+) -> dict[str, Any] | None:
+    """Queue one library row in a room's player, paused (the ``prepare_*``
+    contract), and return the song MPD queued — or None when it has
+    nothing by that row.
+
+    The row's exact file first (:func:`library_uri_for`): no search can
+    land on another song, and names that metadata enrichment rewrote
+    (a title the file's tags don't carry, typographic hyphens) don't
+    matter. Only when MPD refuses that path (a file it hasn't indexed, a
+    row outside the music folder) the old three-stage search runs: tag
+    search on title + artist, then filename substrings, then the basename.
+    Any connection failure propagates to the caller."""
+    from pathlib import PurePath
+
+    uri = library_uri_for(file_path or "")
+    if uri:
+        queued = await mpd.prepare_files([uri])
+        if queued:
+            song = dict(queued[0])
+            song.setdefault("title", title)
+            song.setdefault("artist", artist)
+            return song
+        log.info("library track %r not in the player's database; searching for it", uri)
+    song: dict[str, Any] | None = None
+    if title and artist:
+        song = await mpd.prepare_search({"title": title, "artist": artist})
+    elif title:
+        song = await mpd.prepare_search({"title": title})
+    if song is None:
+        substrings = [s for s in (title, artist) if s]
+        if substrings:
+            song = await mpd.prepare_filename(*substrings)
+    if song is None and file_path:
+        basename = PurePath(file_path).name
+        if basename:
+            song = await mpd.prepare_filename(basename)
+    return song
 
 
 def _is_ack(exc: BaseException) -> bool:
@@ -432,6 +655,9 @@ class RealMPDClient:
         # player once (mpd_provisioner.heal_room) and then connects again;
         # without one (the provisioner's own volume pin) a failure is final.
         self.room_id = room_id
+        # Bumped by every call that REPLACES the queue (Up next ends a room's
+        # session whose queue something else replaced; up_next/rooms.py).
+        self.queue_generation = 0
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[Any]:
@@ -494,6 +720,7 @@ class RealMPDClient:
         if not results:
             return None
         first = results[0]
+        self.queue_generation += 1
         await c.clear()
         await c.add(first["file"])
         if start:
@@ -544,16 +771,34 @@ class RealMPDClient:
         if not substrings:
             return None
         async with self._connect() as c:
+            return await self._queue_filename_hit(c, substrings, start=True)
+
+    async def _queue_filename_hit(
+        self, c: Any, substrings: tuple[str, ...], *, start: bool
+    ) -> dict[str, Any] | None:
+        """The filename search behind ``play_filename`` / ``prepare_filename``:
+        the words as given, then (when that missed and folding changes them)
+        with typographic hyphens and quotes as ASCII, the way file names
+        are usually spelled. Hits inside a video id don't count
+        (:func:`filename_hit_matches`)."""
+        words = tuple(s for s in substrings if s)
+        if not words:
+            return None
+        tries = [words]
+        folded = tuple(fold_name(s) for s in words)
+        if folded != words:
+            tries.append(folded)
+        for attempt in tries:
             search_args: list[str] = []
-            for s in substrings:
-                if s:
-                    search_args.extend(["file", s])
-            if not search_args:
-                return None
-            return await self._queue_first_search_hit(
-                c, search_args, start=True,
-                accept=lambda song: filename_hit_matches(str(song.get("file") or ""), substrings),
+            for s in attempt:
+                search_args.extend(["file", s])
+            song = await self._queue_first_search_hit(
+                c, search_args, start=start,
+                accept=lambda song: filename_hit_matches(str(song.get("file") or ""), words),
             )
+            if song is not None:
+                return song
+        return None
 
     async def play_url(self, url: str, *, title: str | None = None, artist: str | None = None) -> bool:
         """Clear queue, add a stream URL, play. Returns True on success.
@@ -585,6 +830,7 @@ class RealMPDClient:
             # queue (and whatever it holds) exactly as it is.
             return False
         try:
+            self.queue_generation += 1
             await c.clear()
             song_id = await c.addid(url)
             if title:
@@ -637,16 +883,7 @@ class RealMPDClient:
         if not substrings:
             return None
         async with self._connect() as c:
-            search_args: list[str] = []
-            for s in substrings:
-                if s:
-                    search_args.extend(["file", s])
-            if not search_args:
-                return None
-            return await self._queue_first_search_hit(
-                c, search_args, start=False,
-                accept=lambda song: filename_hit_matches(str(song.get("file") or ""), substrings),
-            )
+            return await self._queue_filename_hit(c, substrings, start=False)
 
     async def prepare_url(self, url: str, *, title: str | None = None, artist: str | None = None) -> bool:
         """Paused-queue sibling of `play_url`; see `prepare_search`."""
@@ -657,39 +894,57 @@ class RealMPDClient:
         self, c: Any, spec: dict[str, str]
     ) -> dict[str, Any] | None:
         """Resolve one track spec to an MPD song dict WITHOUT touching the
-        queue, using the same three-stage lookup the single-track admin
-        paths use: tag search → filename substrings → basename. Returns the
-        first hit or ``None``."""
+        queue, the way the single-track paths do (:func:`prepare_library_track`):
+        the row's exact file first, then tag search → filename substrings →
+        basename. Returns the first hit or ``None``."""
         from pathlib import PurePath
 
         title = (spec.get("title") or "").strip()
         artist = (spec.get("artist") or "").strip()
         file_path = (spec.get("file_path") or "").strip()
 
-        arg_lists: list[list[str]] = []
+        # (search args, the file the hit must be / the words it must hold)
+        tries: list[tuple[list[str], str | None, tuple[str, ...]]] = []
+        uri = library_uri_for(file_path)
+        if uri:
+            tries.append((["file", uri], uri, ()))
         if title and artist:
-            arg_lists.append(["title", title, "artist", artist])
+            tries.append((["title", title, "artist", artist], None, ()))
         if title:
-            arg_lists.append(["title", title])
-        subs = [s for s in (title, artist) if s]
-        if subs:
-            args: list[str] = []
-            for s in subs:
-                args.extend(["file", s])
-            arg_lists.append(args)
+            tries.append((["title", title], None, ()))
+
+        def _file_try(words: tuple[str, ...]) -> None:
+            if not words:
+                return
+            variants = [words]
+            folded = tuple(fold_name(s) for s in words)
+            if folded != words:
+                variants.append(folded)
+            for v in variants:
+                args: list[str] = []
+                for s in v:
+                    args.extend(["file", s])
+                tries.append((args, None, words))
+
+        _file_try(tuple(s for s in (title, artist) if s))
         if file_path:
             base = PurePath(file_path).name
             if base:
-                arg_lists.append(["file", base])
+                _file_try((base,))
 
-        for args in arg_lists:
+        for args, exact, words in tries:
             try:
                 results = await c.search(*args)
             except Exception as e:
                 log.debug("MPD prepare_tracks search %r failed: %s", args, e)
                 continue
-            if results:
-                return results[0]
+            for r in results or []:
+                path = str(r.get("file") or "")
+                if exact is not None and path != exact:
+                    continue
+                if words and not filename_hit_matches(path, words):
+                    continue
+                return r
         return None
 
     async def prepare_tracks(
@@ -707,6 +962,7 @@ class RealMPDClient:
         if not specs:
             return []
         async with self._connect() as c:
+            self.queue_generation += 1
             await c.clear()
             queued: list[dict[str, Any]] = []
             first_spec_queued = False
@@ -783,6 +1039,7 @@ class RealMPDClient:
                 return []
             if start_pos is None:  # nothing from the start on was taken:
                 start_pos = added - 1  # the last one that was, from its top
+            self.queue_generation += 1
             if old_len:
                 await c.delete(f"0:{old_len}")
             started = False
@@ -848,14 +1105,17 @@ class RealMPDClient:
         return [e for e in out if e["id"] is not None]
 
     async def queue_add_tracks(
-        self, specs: list[dict[str, str]]
+        self, specs: list[dict[str, str]], *, position: int | None = None
     ) -> list[dict[str, Any]]:
         """APPEND to the queue — deliberately no ``clear()``, which is the
         whole difference from :meth:`prepare_tracks`. Uses ``addid`` so the
         new songid comes back in the same round trip; a spec MPD can't resolve
-        is skipped (a renamed file shouldn't abort the whole add)."""
+        is skipped (a renamed file shouldn't abort the whole add).
+        ``position``: insert there instead, the songs in order
+        (``addid uri pos``)."""
         if not specs:
             return []
+        at = None if position is None else max(0, int(position))
         async with self._connect() as c:
             queued: list[dict[str, Any]] = []
             for spec in specs:
@@ -863,7 +1123,7 @@ class RealMPDClient:
                 if song is None:
                     continue
                 try:
-                    song_id = await c.addid(song["file"])
+                    song_id = await c.addid(song["file"], *(() if at is None else (at,)))
                 except Exception as e:
                     log.warning(
                         "MPD queue_add_tracks addid %r failed: %s",
@@ -878,7 +1138,73 @@ class RealMPDClient:
                     # song IS queued, it just won't carry provenance.
                     entry["id"] = None
                 queued.append(entry)
+                if at is not None:
+                    at += 1
             return queued
+
+    async def queue_add_files(
+        self, uris: list[str], *, position: int | None = None
+    ) -> list[dict[str, Any] | None]:
+        """Add library files by their exact MPD path (``addid``), appended
+        or inserted at ``position`` in order. A path MPD refuses with an ACK
+        (not in its database: added since its last update, or gone) answers
+        None in its place; any other failure is the connection and
+        propagates. Up next's room refill (domovoi/up_next/rooms.py)."""
+        out: list[dict[str, Any] | None] = []
+        if not uris:
+            return out
+        at = None if position is None else max(0, int(position))
+        async with self._connect() as c:
+            for uri in uris:
+                if not uri:
+                    out.append(None)
+                    continue
+                try:
+                    song_id = await c.addid(uri, *(() if at is None else (at,)))
+                except Exception as e:
+                    if not _is_ack(e):
+                        raise
+                    log.debug("MPD queue_add_files: %r refused: %s", uri, e)
+                    out.append(None)
+                    continue
+                try:
+                    out.append({"file": uri, "id": int(song_id)})
+                except (TypeError, ValueError):
+                    out.append({"file": uri, "id": None})
+                if at is not None:
+                    at += 1
+        return out
+
+    async def queue_tag(self, song_id: int, *, title: str | None = None,
+                        artist: str | None = None) -> None:
+        """Stamp a stream entry's title / artist (``addtagid``), as
+        ``play_url`` does: a relay entry rewritten by domovoi/relay_queue.py
+        keeps the station name the favorites match on."""
+        async with self._connect() as c:
+            for tag, value in (("title", title), ("artist", artist)):
+                if value:
+                    await c.addtagid(int(song_id), tag, str(value))
+
+    async def play_id(self, song_id: int, *, paused: bool = False) -> bool:
+        """``playid``: play that queue entry now (the queue's "play this
+        one"). A paused daemon is unpaused first, on the same connection
+        (:meth:`_unpause_before_moving`: MPD 0.23.12 dies on a move while
+        paused on an undecoded song). ``paused`` pauses it there at once,
+        for a stopped room whose stream handshake then resumes it. False
+        when MPD no longer has that songid."""
+        async with self._connect() as c:
+            try:
+                await self._unpause_before_moving(c)
+                await c.playid(int(song_id))
+            except Exception as e:
+                if _is_ack(e):
+                    log.debug("MPD playid %s refused: %s", song_id, e)
+                    return False
+                raise
+            if paused:
+                await c.pause(1)
+        _tell_playout(self.room_id, "pause" if paused else "skip")
+        return True
 
     async def queue_remove(self, song_ids: list[int]) -> list[int]:
         """``deleteid`` each id. A stale id (already played off the queue, or
@@ -908,6 +1234,7 @@ class RealMPDClient:
                 return False
 
     async def queue_clear(self) -> None:
+        self.queue_generation += 1
         async with self._connect() as c:
             await c.clear()
 
@@ -927,14 +1254,17 @@ class RealMPDClient:
     async def pause(self) -> None:
         async with self._connect() as c:
             await c.pause(1)
+        _tell_playout(self.room_id, "pause")
 
     async def resume(self) -> None:
         async with self._connect() as c:
             await c.pause(0)
+        _tell_playout(self.room_id, "resume")
 
     async def stop(self) -> None:
         async with self._connect() as c:
             await c.stop()
+        _tell_playout(self.room_id, "stop")
 
     @staticmethod
     async def _unpause_before_moving(c: Any) -> None:
@@ -965,6 +1295,7 @@ class RealMPDClient:
                 if _is_not_playing(e):
                     raise MPDNotPlaying("next: nothing is playing") from e
                 raise
+        _tell_playout(self.room_id, "skip")
 
     async def previous(self) -> None:
         async with self._connect() as c:
@@ -975,6 +1306,7 @@ class RealMPDClient:
                 if _is_not_playing(e):
                     raise MPDNotPlaying("previous: nothing is playing") from e
                 raise
+        _tell_playout(self.room_id, "skip")
 
     async def current_song(self) -> dict[str, Any] | None:
         async with self._connect() as c:
@@ -1079,15 +1411,23 @@ class RealMPDClient:
             return None
 
     async def playback_snapshot(self) -> dict[str, Any]:
-        """``{state, songid, file, elapsed, duration}`` from one connection:
-        MPD's ``status`` and ``currentsong``. ``songid`` / ``file`` are
-        None when no song is current; ``state`` is play, pause or stop.
-        Read every few seconds by the listen logger, so one round trip
-        rather than the three ``state`` + ``current_song`` +
-        ``elapsed_sec`` would take."""
+        """``{state, songid, file, elapsed, duration, pos, playlistlength,
+        uptime}`` from one connection: MPD's ``status``, ``currentsong`` and
+        ``stats``. ``songid`` / ``file`` are None when no song is current;
+        ``state`` is play, pause or stop; ``uptime`` is how long the daemon
+        has run (a smaller one than the last look's means it restarted,
+        domovoi/player_restarts.py). Read every few seconds by the listen
+        logger, so one round trip rather than the three ``state`` +
+        ``current_song`` + ``elapsed_sec`` would take."""
         async with self._connect() as c:
             status = await c.status()
             song = await c.currentsong() if status.get("songid") is not None else {}
+            try:
+                stats = await c.stats()
+            except Exception as e:  # noqa: BLE001 — the snapshot stands without it
+                if not _is_ack(e):
+                    raise
+                stats = {}
 
         def _num(raw: Any) -> float | None:
             try:
@@ -1097,12 +1437,17 @@ class RealMPDClient:
 
         state = status.get("state", "stop")
         songid = status.get("songid")
+        pos = _num(status.get("song"))
+        length = _num(status.get("playlistlength"))
         return {
             "state": state if state in ("play", "pause", "stop") else "stop",
             "songid": int(songid) if songid is not None and str(songid).isdigit() else None,
             "file": (song or {}).get("file"),
             "elapsed": _num(status.get("elapsed")),
             "duration": _num(status.get("duration")) or _num((song or {}).get("duration")),
+            "pos": int(pos) if pos is not None else None,
+            "playlistlength": int(length) if length is not None else None,
+            "uptime": _num(stats.get("uptime")),
         }
 
 
@@ -1164,10 +1509,26 @@ class MPDNotProvisioned(RuntimeError):
     """
 
 
-def get_mpd_client_for(room_id: str | None) -> MPDClient:
-    """Return the MPD client bound to ``room_id``'s daemon.
+def _host_of(room_id: str | None) -> str | None:
+    """The room whose player ``room_id`` hears: the host of its shared
+    queue (domovoi/music_groups.py), else ``room_id`` itself."""
+    if not room_id:
+        return room_id
+    from domovoi import music_groups
 
-    Resolution order:
+    return music_groups.host_of(room_id)
+
+
+def get_mpd_client_for(room_id: str | None) -> MPDClient:
+    """Return the MPD client that plays ``room_id``'s music.
+
+    A room in a shared queue (a group, domovoi/music_groups.py) is answered
+    with its HOST's player: "play X", a skip, a pause or a queue edit in any
+    room of the group is the group's. :func:`own_mpd_client` is the room's
+    own daemon, for what must see each player once (rescans, the listen
+    logger, the provisioner).
+
+    Resolution order (of the routed room):
       1. ``room_id`` if it's been provisioned.
       2. The first provisioned room (programmatic / fan-out callers).
       3. A throwaway stub when ``USE_STUBS=true`` (test ergonomics — the
@@ -1175,6 +1536,12 @@ def get_mpd_client_for(room_id: str | None) -> MPDClient:
       4. Raise — handlers in production should never reach this; satellite
          connect provisions before any handler runs.
     """
+    return own_mpd_client(_host_of(room_id))
+
+
+def own_mpd_client(room_id: str | None) -> MPDClient:
+    """The MPD client bound to ``room_id``'s OWN daemon, whatever shared
+    queue the room is in (see :func:`get_mpd_client_for`)."""
     if settings.use_stubs:
         # Tests: per-room stub if seeded, otherwise auto-create one. Keeps
         # the `_clients["kitchen"] = stub` pattern in tests working without
@@ -1186,7 +1553,9 @@ def get_mpd_client_for(room_id: str | None) -> MPDClient:
         if is_phone_room(room_id):
             # As in production (_resolve_room): a phone has no player here.
             raise MPDNotProvisioned(f"{room_id} is a phone, not a room with a music player")
-        client: MPDClient = MPDStubClient()
+        stub = MPDStubClient()
+        stub.room_id = room_id
+        client: MPDClient = stub
         _clients[key] = client
         return client
 
@@ -1205,8 +1574,27 @@ def get_mpd_client_for(room_id: str | None) -> MPDClient:
     return client
 
 
+def own_player(room_id: str | None) -> MPDClient | None:
+    """``room_id``'s OWN player when it has one, else None — never another
+    room's (``own_mpd_client`` falls back to the first provisioned room for
+    room-agnostic callers) and never a new one. What the groups use
+    (domovoi/music_groups.py): pausing a joining room's player, or handing
+    a queue to a room, must touch that room's daemon or nothing."""
+    if not room_id or is_phone_room(room_id):
+        return None
+    if settings.use_stubs:
+        cached = _clients.get(room_id)
+        if cached is not None:
+            return cached
+        return own_mpd_client(room_id) if room_id in _room_ports else None
+    if room_id not in _room_ports:
+        return None
+    return own_mpd_client(room_id)
+
+
 def iter_mpd_clients() -> list[tuple[str, MPDClient]]:
-    """Return ``(room_id, client)`` for every provisioned room.
+    """Return ``(room_id, client)`` for every provisioned room — each room's
+    OWN daemon, once, whatever shared queue it is in.
 
     Empty when no satellite has ever connected. Used by fan-out helpers
     (post-download rescan, voice "rescan library") that need to
@@ -1216,14 +1604,21 @@ def iter_mpd_clients() -> list[tuple[str, MPDClient]]:
     if settings.use_stubs:
         # In stub mode, return whatever stubs the tests have seeded.
         return list(_clients.items())
-    return [(room, get_mpd_client_for(room)) for room in _room_ports.keys()]
+    return [(room, own_mpd_client(room)) for room in _room_ports.keys()]
 
 
 def mpd_stream_url_for(room_id: str | None) -> str | None:
-    """Per-room HTTP stream URL the satellite consumes. ``None`` when unprovisioned.
+    """The HTTP stream the room's satellite plays: its own player's, or its
+    shared queue's host's (:func:`get_mpd_client_for`). ``None`` when
+    unprovisioned.
 
     The host part comes from ``MPD_HTTP_BASE``; its default, ``auto``, is
     this host's LAN address as of now (see domovoi/lan_address.py)."""
+    return own_stream_url_for(_host_of(room_id))
+
+
+def own_stream_url_for(room_id: str | None) -> str | None:
+    """``room_id``'s OWN player's stream URL (see :func:`mpd_stream_url_for`)."""
     key = _resolve_room(room_id)
     if key is None:
         return None

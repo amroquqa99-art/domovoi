@@ -115,7 +115,7 @@ services:
   # http://localhost:6888 if you want to inspect what it returns.
   #
   # Who starts it: it follows the internet answer (INTERNET_ACCESS,
-  # docs/INTERNET.md). Answering Yes or Sometimes in Settings → Internet
+  # docs/INTERNET.md). Answering Yes or Sometimes in Settings → Privacy → Internet
   # starts it, No stops it; dev.sh / dev.ps1 and the Linux update unit do
   # the same. By hand: `docker compose up -d searxng`.
   #
@@ -158,8 +158,9 @@ services:
       # running container whose compose entry is unchanged. Bump this when
       # searxng/settings.yml changes, so the next update recreates the
       # container with it (2: Wikipedia and Wikidata ranked first, W1; 3:
-      # the folder mounted read-only, FORCE_OWNERSHIP off).
-      DOMOVOI_SEARXNG_SETTINGS_REV: "3"
+      # the folder mounted read-only, FORCE_OWNERSHIP off; 4: the openmeteo
+      # weather engine).
+      DOMOVOI_SEARXNG_SETTINGS_REV: "4"
     restart: unless-stopped
 
   # ─── Letta — conversational chat mode (#8), OPT-IN ────────────────────
@@ -212,7 +213,11 @@ services:
       # Host-native Ollama (LLM + embeddings) reached from inside the
       # container. Windows/Mac use host.docker.internal; on Linux this
       # would instead be --network host + localhost:11434/v1.
-      OLLAMA_BASE_URL: "http://host.docker.internal:11434/v1"
+      # LETTA_OLLAMA_BASE_URL in domovoi/.env replaces it: provision.sh
+      # --ollama-url writes the outside Ollama there by IP address (a Mac
+      # host's Lima VM: containers can't resolve host.lima.internal, and
+      # host.docker.internal is the VM there). Unset or blank: as before.
+      OLLAMA_BASE_URL: "${LETTA_OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}"
       # Password-protect the server. The value is LETTA_TOKEN from .env,
       # the same variable the core reads as settings.letta_token, so the
       # two can't drift. A fresh install's .env carries a random one

@@ -17,13 +17,18 @@ import Synchronization
 public struct ServerBook: Sendable {
     public var activeServer: @Sendable () -> String
     public var tokenForServer: @Sendable (String) -> String?
+    /// The device key (1.5.0, ``DeviceKeyBook``) by server address, looked
+    /// up by the active server the request is scoped to, like the token.
+    public var deviceKeyForServer: @Sendable (String) -> String?
 
     public init(
         activeServer: @Sendable @escaping () -> String,
-        tokenForServer: @Sendable @escaping (String) -> String?
+        tokenForServer: @Sendable @escaping (String) -> String?,
+        deviceKeyForServer: @Sendable @escaping (String) -> String? = { _ in nil }
     ) {
         self.activeServer = activeServer
         self.tokenForServer = tokenForServer
+        self.deviceKeyForServer = deviceKeyForServer
     }
 
     /// One server, one token, neither changing. The shape Android's own tests
@@ -295,6 +300,18 @@ public final class DomovoiClient: Sendable {
         return .ask(base: base, token: token, server: raw)
     }
 
+    /// The device key a request to `url` (path `path`) may carry, before the
+    /// gate: not in room mode, only the active server itself (its exact
+    /// scheme, host and port: never the drop-in socket's other port), only a
+    /// key route, and the key THAT server issued. Nil: none goes.
+    func deviceKeyCandidate(for url: ServerURL, path: String) -> String? {
+        if lock.roomModeActive { return nil }
+        let raw = book.activeServer()
+        guard let base = TokenScope.baseOf(raw), TokenScope.sameServer(base, url) else { return nil }
+        guard DeviceKeyRoutes.carries(path) else { return nil }
+        return headerSafeDeviceKey(book.deviceKeyForServer(raw))
+    }
+
     func tokenOutcome(for url: ServerURL, wsUpgrade: Bool) -> TokenOutcome {
         switch tokenDecision(for: url, wsUpgrade: wsUpgrade) {
         case .bare, .unpaired:
@@ -422,6 +439,45 @@ public final class DomovoiClient: Sendable {
         mode: TokenMode = .scoped,
         wsUpgrade: Bool = false
     ) async throws(DomovoiError) -> (body: Data, response: HTTPURLResponse, sentToken: String?) {
+        let ready = try await prepare(request, mode: mode, wsUpgrade: wsUpgrade)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: ready.outgoing, delegate: ready.hops)
+        } catch {
+            // A refusal recorded by the delegate explains the failure better
+            // than whatever URLSession turned it into, so it wins.
+            if let refusal = ready.hops.refusal { throw refusal }
+            throw Self.transportError(error)
+        }
+        if let refusal = ready.hops.refusal { throw refusal }
+        guard let http = response as? HTTPURLResponse else {
+            // Not reachable over http(s), where every response is an
+            // HTTPURLResponse; it is here because the type system cannot say
+            // so and because a wrong answer to "did the server answer?" is
+            // the kind of thing this client must not guess at.
+            throw DomovoiError.notDomovoi("the answer was not an HTTP response")
+        }
+        noteTokenHealth(ready, http: http, body: Self.text(data))
+        return (data, http, ready.sentToken)
+    }
+
+    /// Everything ``perform`` decides **before** a connection is attempted:
+    /// the cleartext rule, the token on the first hop, and the delegate that
+    /// decides each hop after it.
+    ///
+    /// It is its own step because there are two tails now — one that reads
+    /// the whole body (``perform``) and one that reads it as it arrives
+    /// (``events(method:path:body:timeout:)``) — and **the half that must be
+    /// identical for both is this one.** A streamed request that built its
+    /// own token decision would be a second copy of the scope rule, and the
+    /// first time the two drifted a chat would be the request carrying a
+    /// token somewhere the rest of the client would not.
+    func prepare(
+        _ request: URLRequest,
+        mode: TokenMode,
+        wsUpgrade: Bool
+    ) async throws(DomovoiError) -> Prepared {
         guard let url = request.url, let parsed = ServerURL.parse(url.absoluteString) else {
             throw DomovoiError.notPermitted("that is not a server address")
         }
@@ -434,11 +490,27 @@ public final class DomovoiClient: Sendable {
             throw DomovoiError.notPermitted(CleartextPolicy.refusalMessage(parsed.host))
         }
 
-        // Whatever a caller set, the decision is made here.
+        // Whatever a caller set, the decision is made here: the token and
+        // the device key are only ever this client's.
         var outgoing = request
         outgoing.setValue(nil, forHTTPHeaderField: deviceTokenHeader)
+        outgoing.setValue(nil, forHTTPHeaderField: deviceKeyHeader)
+        // The device key (1.5.0): only `.scoped`, only the active server's
+        // own key routes, and only once the server has proved itself.
+        let deviceKey: String? = {
+            guard case .scoped = mode else { return nil }
+            return deviceKeyCandidate(for: parsed, path: url.path)
+        }()
+        var keyAdmitted = false
         var sentToken: String?
         var tokenServer: String?
+        // The claim key a caller set (``DeviceRegistry``) goes only where the
+        // token would: to the active server, once it has proved who it is.
+        // A request the token skips carries it only after that same proof
+        // (no token yet, a refused one), and otherwise not at all (security
+        // review 2026-11-22, L56).
+        let claimed = outgoing.value(forHTTPHeaderField: claimKeyHeader) != nil
+        var claimAdmitted = false
         switch mode {
         case .none:
             break
@@ -452,16 +524,29 @@ public final class DomovoiClient: Sendable {
             await prepareIdentity(for: parsed, wsUpgrade: wsUpgrade)
             switch tokenOutcome(for: parsed, wsUpgrade: wsUpgrade) {
             case .bare:
-                break
+                if claimed || deviceKey != nil, case .unpaired(let base) = tokenDecision(for: parsed, wsUpgrade: wsUpgrade) {
+                    do { try gate.requireAdmitted(base) }
+                    catch { throw DomovoiError.identityHeld((error as? DomovoiError)?.message ?? "\(error)") }
+                    claimAdmitted = true
+                    keyAdmitted = true
+                }
             case .send(let token, let server):
                 outgoing.setValue(token, forHTTPHeaderField: deviceTokenHeader)
                 sentToken = token
                 tokenServer = server
+                claimAdmitted = true
+                keyAdmitted = true
             case .wait(let ms):
                 throw DomovoiError.tokenThrottled(waitMs: ms)
             case .held(let reason):
                 throw DomovoiError.identityHeld(reason)
             }
+        }
+        if claimed && !claimAdmitted {
+            outgoing.setValue(nil, forHTTPHeaderField: claimKeyHeader)
+        }
+        if keyAdmitted, let deviceKey {
+            outgoing.setValue(deviceKey, forHTTPHeaderField: deviceKeyHeader)
         }
 
         // What a HOP may carry, which is **not always the scope rule**: it is
@@ -492,25 +577,25 @@ public final class DomovoiClient: Sendable {
             decide = { _ in .bare }
         }
         let hops = RedirectDelegate(start: outgoing, wsUpgrade: wsUpgrade, decide: decide)
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: outgoing, delegate: hops)
-        } catch {
-            // A refusal recorded by the delegate explains the failure better
-            // than whatever URLSession turned it into, so it wins.
-            if let refusal = hops.refusal { throw refusal }
-            throw Self.transportError(error)
-        }
-        if let refusal = hops.refusal { throw refusal }
-        guard let http = response as? HTTPURLResponse else {
-            // Not reachable over http(s), where every response is an
-            // HTTPURLResponse; it is here because the type system cannot say
-            // so and because a wrong answer to "did the server answer?" is
-            // the kind of thing this client must not guess at.
-            throw DomovoiError.notDomovoi("the answer was not an HTTP response")
-        }
+        return Prepared(outgoing: outgoing, hops: hops, sentToken: sentToken, tokenServer: tokenServer)
+    }
 
+    /// What ``prepare`` settled, handed to whichever tail reads the answer.
+    struct Prepared {
+        let outgoing: URLRequest
+        let hops: RedirectDelegate
+        /// The token the FIRST hop carried, nil when it carried none — what
+        /// ``TokenHealth`` needs to know whether an answer is about a token
+        /// this phone sent.
+        let sentToken: String?
+        let tokenServer: String?
+    }
+
+    /// Tell ``TokenHealth`` what an answer said about the token that was sent.
+    ///
+    /// Shared by both tails so that a streamed 401 teaches the same lesson a
+    /// read one does.
+    func noteTokenHealth(_ ready: Prepared, http: HTTPURLResponse, body: String) {
         // Only the server's own answers (its scheme, host and port) speak for
         // its token; the drop-in socket on the core's port keeps its own
         // count.
@@ -530,7 +615,7 @@ public final class DomovoiClient: Sendable {
         // A redirect WITHIN the active server still teaches, as on Android:
         // the hop carried the token (`decide` put it back) and the origin that
         // answered is the one that issued it.
-        if let health, let sentToken, let tokenServer,
+        if let health, let sentToken = ready.sentToken, let tokenServer = ready.tokenServer,
            let base = TokenScope.baseOf(tokenServer),
            let answered = http.url.flatMap({ ServerURL.parse($0.absoluteString) }),
            TokenScope.sameServer(base, answered) {
@@ -543,11 +628,10 @@ public final class DomovoiClient: Sendable {
                 // one that could be sent is the header-safe one.
                 current: headerSafeToken(book.tokenForServer(tokenServer)),
                 status: http.statusCode,
-                body: Self.text(data),
+                body: body,
                 retryAfter: http.value(forHTTPHeaderField: "Retry-After")
             )
         }
-        return (data, http, sentToken)
     }
 
     /// Android's `raw`: the body as text, or the server's error as an error.
@@ -564,12 +648,51 @@ public final class DomovoiClient: Sendable {
         body: Data? = nil,
         contentType: String? = nil,
         trackPairing: Bool = true,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        headers: [String: String] = [:],
+        onlyTo: String? = nil
     ) async throws(DomovoiError) -> Data {
-        guard !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        try await rawAnswer(
+            method: method, path: path, body: body, contentType: contentType,
+            trackPairing: trackPairing, timeout: timeout, headers: headers, onlyTo: onlyTo
+        ).body
+    }
+
+    /// ``raw(method:path:body:contentType:trackPairing:timeout:headers:onlyTo:)``
+    /// with the response kept, for a caller that reads a header (a cover's
+    /// `ETag`). `alsoAccept` names statuses outside 2xx that are answers
+    /// rather than failures here: a `304 Not Modified` to an `If-None-Match`.
+    public func rawAnswer(
+        method: String,
+        path: String,
+        body: Data? = nil,
+        contentType: String? = nil,
+        trackPairing: Bool = true,
+        timeout: TimeInterval? = nil,
+        headers: [String: String] = [:],
+        onlyTo: String? = nil,
+        alsoAccept: Set<Int> = []
+    ) async throws(DomovoiError) -> (body: Data, response: HTTPURLResponse) {
+        // Read ONCE: the `onlyTo` check and the address the request goes to
+        // must be the same reading of the active server, or a switch between
+        // the two would send a call checked for A to B.
+        let base = baseURL
+        guard !base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DomovoiError.noServer
         }
-        guard let url = URL(string: absolute(path)) else {
+        // `onlyTo`: the server this call was meant for (Android's `raw`
+        // `onlyTo`, a1e611b6). When the active server is another one by now,
+        // nothing is sent, so what a caller read for server A — a claim key,
+        // an outbox row — never goes to server B. `.unreachable`, so it is
+        // kept and tried again like any call that didn't get through.
+        if let onlyTo, ServerCredentials.normalize(onlyTo) != ServerCredentials.normalize(base) {
+            throw DomovoiError.unreachable(Self.serverChanged)
+        }
+        // A call held to one server is never an absolute URL to another.
+        let absolutePath = path.hasPrefix("http://") || path.hasPrefix("https://")
+        if onlyTo != nil, absolutePath { throw DomovoiError.notPermitted("that is not a server address") }
+        let target = absolutePath ? path : base + path
+        guard let url = URL(string: target) else {
             throw DomovoiError.notPermitted("that is not a server address")
         }
         var request = URLRequest(url: url)
@@ -579,6 +702,9 @@ public final class DomovoiClient: Sendable {
         // before the side effect lands (WEB-6). The dashboard sends the same
         // header.
         request.setValue("DomovoiApp", forHTTPHeaderField: "X-Requested-With")
+        // This call's own headers (the claim key, `X-Device-Id`). The token
+        // header is not one of them: `prepare` strips it and decides it.
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         if let body {
             request.httpBody = body
             request.setValue(contentType ?? "application/json", forHTTPHeaderField: "Content-Type")
@@ -586,14 +712,14 @@ public final class DomovoiClient: Sendable {
         if let timeout { request.timeoutInterval = timeout }
 
         let (data, response, _) = try await perform(request)
-        guard (200...299).contains(response.statusCode) else {
+        guard (200...299).contains(response.statusCode) || alsoAccept.contains(response.statusCode) else {
             let text = Self.text(data)
             let pairing = isPairingRefusalFromOurServer(status: response.statusCode, body: text)
             if pairing && trackPairing { self.pairing.withLock { $0 = true } }
             throw Self.failure(response: response, body: text, deviceTokenRequired: pairing)
         }
         if trackPairing { pairing.withLock { $0 = false } }
-        return data
+        return (data, response)
     }
 
     // ---- the JSON verbs ----------------------------------------------------
@@ -631,6 +757,10 @@ public final class DomovoiClient: Sendable {
     }
 
     static let emptyObject = Data("{}".utf8)
+
+    /// Why a call made for one server was not sent to another (``raw``'s
+    /// `onlyTo`).
+    public static let serverChanged = "the server changed; not sent"
 
     /// Kotlin's `parse`: a blank body is JSON null, which decodes into an
     /// optional and fails anything else.
@@ -849,9 +979,22 @@ public final class DomovoiClient: Sendable {
         // outlives every socket. A weak capture would turn "the client is
         // gone" into a silently bare socket, which is the failure this whole
         // method exists to prevent.
-        return SocketUpgrade(url: target) { [self] in
+        return SocketUpgrade(url: target, decide: { [self] in
             tokenOutcome(for: parsed, wsUpgrade: true)
-        }
+        }, deviceKey: { [self] outcome in
+            // The state socket's device key (1.5.0): with the token, or for an
+            // unpaired phone once the server has proved itself; decided at
+            // every connect, like the token.
+            guard let key = deviceKeyCandidate(for: parsed, path: target.path) else { return nil }
+            switch outcome {
+            case .send: return key
+            case .bare:
+                guard case .unpaired(let base) = tokenDecision(for: parsed, wsUpgrade: true),
+                      (try? gate.requireAdmitted(base)) != nil else { return nil }
+                return key
+            case .wait, .held: return nil
+            }
+        })
     }
 
     // ---- turning answers into errors ---------------------------------------
@@ -869,7 +1012,11 @@ public final class DomovoiClient: Sendable {
         let failure = ApiFailure(
             status: status,
             // See ApiFailure.message: there is no reason phrase to put here.
-            message: "\(status): \(body.prefix(200))",
+            // An admin-only refusal reads as the one plain sentence, so a
+            // toast that shows the message never shows the raw 401.
+            message: isAdminRefusal(status: status, body: body)
+                ? adminOnly
+                : "\(status): \(body.prefix(200))",
             deviceTokenRequired: deviceTokenRequired,
             body: body,
             refusal: response.value(forHTTPHeaderField: refusalHeader)
@@ -934,10 +1081,16 @@ public struct SocketUpgrade: Sendable {
     public let url: URL
 
     private let decide: @Sendable () -> DomovoiClient.TokenOutcome
+    private let deviceKey: @Sendable (DomovoiClient.TokenOutcome) -> String?
 
-    init(url: URL, decide: @Sendable @escaping () -> DomovoiClient.TokenOutcome) {
+    init(
+        url: URL,
+        decide: @Sendable @escaping () -> DomovoiClient.TokenOutcome,
+        deviceKey: @Sendable @escaping (DomovoiClient.TokenOutcome) -> String? = { _ in nil }
+    ) {
         self.url = url
         self.decide = decide
+        self.deviceKey = deviceKey
     }
 
     /// The upgrade request to open **now**, or nil when this phone is not
@@ -962,11 +1115,14 @@ public struct SocketUpgrade: Sendable {
     ///   is waiting.
     public func mint() -> URLRequest? {
         var request = URLRequest(url: url)
-        switch decide() {
+        let outcome = decide()
+        switch outcome {
         case .bare:
+            if let key = deviceKey(outcome) { request.setValue(key, forHTTPHeaderField: deviceKeyHeader) }
             return request
         case .send(let token, _):
             request.setValue(token, forHTTPHeaderField: deviceTokenHeader)
+            if let key = deviceKey(outcome) { request.setValue(key, forHTTPHeaderField: deviceKeyHeader) }
             return request
         case .wait, .held:
             return nil
@@ -1034,9 +1190,10 @@ final class RedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Senda
     /// that is answered with a `302` this delegate method IS called. So iOS
     /// can refuse a socket redirect, and `isWebSocketUpgrade` does — the
     /// socket lands where it was aimed or it fails, with nothing sent to the
-    /// host the `Location` named. (For completeness: I1-D has to put one of
-    /// these on the socket task it creates — `task.delegate` — or the
-    /// platform will follow that redirect on its own.)
+    /// host the `Location` named. The socket transports put
+    /// ``SocketRedirectRefusal`` on every upgrade they open (`task.delegate`),
+    /// which refuses every redirect, or the platform would follow one on its
+    /// own (security audit round 6, IOS-3).
     ///
     /// **What the platform hands us is a trap.** `newRequest` is a *proposed*
     /// request that has already copied this request's headers onto the new

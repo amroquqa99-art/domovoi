@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 # Imported at module top on purpose: the web import guard refuses a NEW
 # domovoi.* import once startup is done (web/backend/plugin_host.py).
-from domovoi import egress, local_peer
+from domovoi import admin_auth, egress, local_peer
 from domovoi.admin_auth import (
     require_admin_mutation,
     require_admin_read,
@@ -35,6 +35,7 @@ from web.backend.domovoi_client import (
     get_admin,
     get_cached_snapshot,
     post_admin,
+    post_admin_bytes,
     put_admin,
 )
 from web.backend.plugin_host import HOST
@@ -42,7 +43,7 @@ from web.backend.schemas import ConfigResponse, ConfigUpdateRequest
 
 router = APIRouter(prefix="/api", tags=["config"])
 
-WEB_VERSION = "1.1.0"
+WEB_VERSION = "1.4.1"
 
 # The core's git calls that reach the update server (the check, the pull,
 # a channel switch) each stop at their own timeout, and one route can run
@@ -96,7 +97,7 @@ async def get_config() -> ConfigResponse:
         home_problems_visibility=home_problems_visibility(),
         # The internet answer, read the way both processes read it
         # (environment, then domovoi/.env — egress.policy), so a save in
-        # Settings → Internet shows here on the next read.
+        # Settings → Privacy → Internet shows here on the next read.
         internet_access=egress.policy(),
     )
 
@@ -137,7 +138,7 @@ async def patch_editable_config(body: ConfigUpdateRequest, request: Request):
     .env → live-apply where the tier allows). Returns
     ``{applied, restart_required, rejected, normalized, followed}``. The web
     process never mutates its own settings copy — every write fans out to
-    :6370. ``follow_internet`` (Settings → Internet's "follow the answer
+    :6370. ``follow_internet`` (Settings → Privacy → Internet's "follow the answer
     again") rides along only when it names something."""
     payload: dict = {"changes": body.changes}
     if body.follow_internet:
@@ -253,7 +254,7 @@ async def search_key_test(body: SearchTestRequest, request: Request):
     dependencies=[Depends(require_admin_read)],
 )
 async def get_internet(request: Request):
-    """Settings → Internet: the household's internet answer, the three
+    """Settings → Privacy → Internet: the household's internet answer, the three
     choices, connectivity, and every setting whose default follows the
     answer. Read-only proxy of the core's ``GET /v1/admin/internet`` (the
     core owns the live settings). Changing the answer is a PATCH of
@@ -270,7 +271,7 @@ async def get_internet(request: Request):
     dependencies=[Depends(require_admin_mutation)],
 )
 async def start_search_helper(request: Request):
-    """Settings → Internet's "start it again": the core runs the search
+    """Settings → Privacy → Internet's "start it again": the core runs the search
     helper's start/stop for the current answer in the background and
     returns its state (proxy of ``POST /v1/admin/internet/search-helper``)."""
     status, payload = await post_admin(
@@ -345,6 +346,76 @@ async def get_server_identity(request: Request):
     if status != 200 or not isinstance(payload, dict):
         return bridge_response(status, payload)
     return bridge_response(200, payload.get("identity") or {})
+
+
+class IdentityBackupRequest(BaseModel):
+    password: str = ""
+
+
+@router.post(
+    "/config/server-identity/backup",
+    dependencies=[Depends(require_admin_security)],
+)
+async def download_identity_backup(body: IdentityBackupRequest, request: Request):
+    """The house identity backup (1.5.0, S3-4): this server's private key,
+    for a reinstall to be given so the rooms keep trusting it. The security
+    tier and a password sign-in within five minutes here, and both again
+    at the core (``/v1/admin/server-identity/backup``), which also checks
+    the password typed again behind the login backoff. The file is relayed
+    to the admin who asked, never kept, never logged."""
+    from fastapi.responses import Response
+
+    async with session_scope() as s:
+        if not await admin_auth.signed_in_recently(s, admin_auth.bearer_token(request)):
+            raise HTTPException(
+                status_code=403,
+                detail="sign in with the password again first: the house identity backup "
+                       "needs a password sign-in within the last "
+                       f"{admin_auth.PHONE_GRANT_FRESH_SIGNIN_SEC // 60} minutes",
+            )
+    status, content, _headers = await post_admin_bytes(
+        "/v1/admin/server-identity/backup",
+        body={"password": body.password},
+        headers=auth_forward_headers(request),
+    )
+    if status != 200:
+        detail = "the Domovoi server is unreachable" if status == 0 else None
+        if detail is None:
+            try:
+                import json as _json
+
+                parsed = _json.loads(content.decode("utf-8")) if content else None
+                detail = parsed.get("detail") if isinstance(parsed, dict) else None
+            except (UnicodeDecodeError, ValueError):
+                detail = None
+        raise HTTPException(status_code=status if 400 <= status < 500 else 502,
+                            detail=detail or f"the backup failed (HTTP {status})")
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "Content-Disposition": 'attachment; filename="domovoi-house-identity.json"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get(
+    "/updates/notice",
+    # The device tier's read half at both hops: a paired phone or browser,
+    # or an admin (the cookie after a reload too); never an unpaired guest.
+    dependencies=[Depends(require_device_read)],
+)
+async def updates_notice(request: Request):
+    """Home's update row (1.5.0): ``{available, version, highlights,
+    found_by, found_at, updating}``, or ``{available: false, updating:
+    false}``. Proxy of the core's ``GET /v1/updates/notice``: only a signed
+    release makes a notice, never a commit on main; nothing here installs."""
+    return bridge_response(
+        *await get_admin("/v1/updates/notice", headers=auth_forward_headers(request))
+    )
 
 
 @router.post(
@@ -461,7 +532,10 @@ async def request_windows_step(request: Request, body: WindowsStepRequest | None
     notification instead. Proxy of the core's ``POST
     /v1/admin/windows/request`` → ``{ok, request, joined, tray}`` (a press
     while a request waits joins it); ``after_linux``: this press updated the
-    Linux side first. 409 with the reason when there is no step to take."""
+    Linux side first. 409 with the reason when there is no step to take.
+    On a Mac install it is the Mac step, for the Domovoi app on the Mac (a
+    browser on the Mac arrives here over Lima's loopback forward, so "on
+    this PC" reads as "on this Mac" by the same rule)."""
     return bridge_response(
         *await post_admin(
             "/v1/admin/windows/request",

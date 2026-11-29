@@ -300,8 +300,10 @@ const UploadPiper = ({ onUpload }) => {
           style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 14px' }}>
       <input className="cal-inp" value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (e.g. Ryan)"
              aria-label="Name" style={{ ..._voiceFieldLayout, width: 240 }}/>
-      <VoiceFilePick label="Model (.onnx)" accept=".onnx" file={onnx} onPick={setOnnx} disabled={busy}/>
-      <VoiceFilePick label="Config (.onnx.json)" accept=".json" file={json} onPick={setJson} disabled={busy}/>
+      {/* Android's picker filters by MIME type, and .onnx has none of its
+          own: application/octet-stream keeps it pickable on a phone. */}
+      <VoiceFilePick label="Model (.onnx)" accept=".onnx,application/octet-stream" file={onnx} onPick={setOnnx} disabled={busy}/>
+      <VoiceFilePick label="Config (.onnx.json)" accept=".json,application/json,text/plain,application/octet-stream" file={json} onPick={setJson} disabled={busy}/>
       <div>
         <Button variant="primary" icon="upload" type="submit" disabled={busy || missing.length > 0}
                 title={missing.length ? `Choose ${missing.join(', ')} first` : undefined}>
@@ -646,12 +648,38 @@ const VoicesPanel = () => {
  * side now includes is newer than the Windows side, the request for the
  * Windows step (POST /api/config/version/windows-request). The tray on the
  * PC does that step: at once when this browser is on that PC, else after a
- * click on its notification, so the card says "Finish on your PC" (and
- * "sign in on the PC to finish" when no tray has been heard from). When
+ * click on its icon or its notification, which it keeps showing until the
+ * request is handled. While it waits, the card says so plainly: when it
+ * was asked, and whether the icon on the PC has seen it (request.seen_at),
+ * is running without saying so (an older icon), or isn't running at all
+ * (sign in on the PC), with "Cancel request" until someone there starts it. When
  * only the Windows side is behind, "Update Domovoi" is that request alone.
  * The tray's outcome comes back to the card (declined, a bad signature, a
  * failed repair with its log), with "Try again". Under internet "never",
- * no Windows step is offered and the card says why.
+ * no Windows step is offered and the card says why. A result of `kind`
+ * "linux" is the tray menu's Linux part alone: nothing on Windows ran, so
+ * it is never "the Windows side updated" (2026-11-14: a 1.1.0 tray's
+ * "Update Domovoi" updated the Linux side only, and its "ok" sat beside a
+ * Windows side still at 1.1.0). A Setup run on the PC that didn't finish
+ * (`windows_side.setup.result` "failed": DomovoiHost's word) is said too,
+ * with its step, its error and what to do.
+ *
+ * One update action on a Windows install too: while the Windows step is
+ * needed, "Update Domovoi" is the only button ("Check for updates" is only
+ * honest when nothing is known to be pending). Before any check it checks
+ * first, so the one press still takes the Linux side along when that is
+ * behind as well: behind → the whole one-press update; not → the Windows
+ * step alone. While the PC has the request, nothing (finish on the PC);
+ * after a failed step, "Try again" and the check.
+ *
+ * A Mac install (`windows_side.kind` "mac") is the same two halves, "Linux
+ * side" and "Mac side". A Mac side with the updater (`updates`) gets the
+ * Windows flow worded for a Mac (HostSideNotes, kind "mac"): the Domovoi
+ * app in the Mac's menu bar downloads the release's signed
+ * DomovoiSetup-mac.pkg and installs it behind one administrator password.
+ * One from before the updater gets its row and a line only: open the
+ * release's package on the Mac by hand (MacSideNotes), no button. On both
+ * kinds a failure the side has since caught up with is no longer shown.
  *
  * Whenever no restart is waiting, an admin also gets "Restart Domovoi": the
  * same restart with nothing to load, for a setting changed by hand in
@@ -685,6 +713,7 @@ const VoicesPanel = () => {
  *   POST  /api/config/version/channel · follow stable or main; HEAD never moves → { ok, changed, channel, error }
  *   POST  /api/config/version/restart · bounce core+web, or start the update unit → { ok, mode, units, error }
  *   POST  /api/config/version/windows-request · a Windows install: ask the tray for the Windows step → { ok, request, tray }
+ *   POST  /api/config/version/windows-request/cancel · withdraw it while nobody at the PC has started it → { ok }
  *   GET   /api/config/core/restart · when the core doesn't answer: what "Restart the core" would do
  *   POST  /api/config/core/restart · the web ends a core that doesn't answer; systemd starts it again
  *
@@ -714,10 +743,16 @@ const VoicesPanel = () => {
  * how the owner signed out, signed in, reloaded, and never saw Advanced.
  *
  * Since 2026-10-14 a reload inside the reload window (default an hour
- * after the password was entered in this browser) takes the live sign-in
+ * after the last admin change in this browser) takes the live sign-in
  * back by itself (auth.js resume), so the card says "signed in" and when a
  * reload stops keeping it ("until 14:32" — once, no countdown). Only past
  * the window is a reloaded tab "view only" (adminReloadState, components.jsx).
+ *
+ * Since 2026-11-16 the sign-in itself signs out after an hour with no
+ * admin change (the idle timeout): the card says so in its subtitle, says
+ * when ("at 14:32 unless you change something as admin before then"), and
+ * once it has happened says "Signed out after 1 hour without admin
+ * activity" beside the "sign in" button.
  *
  * On an unclaimed box, arriving here (the tab, or its address
  * #settings/advanced) opens the first-run welcome (2026-11-04; the admin
@@ -780,7 +815,7 @@ const AdminSection = ({ setupAsked = false }) => {
   try { signOutError = Auth.signOutError || null; } catch { /* older Auth */ }
   return (
     <Card title="Admin"
-          sub="Gates settings edits, plugin management, room upgrades, and deleting files. Saving a document, everyday playback and browsing never need it.">
+          sub={`Gates settings edits, plugin management, room upgrades, and deleting files. Saving a document, everyday playback and browsing never need it. Signs out after ${reload.idleWords} idle.`}>
       <div style={{ padding: '12px 16px', display: 'flex', alignItems: 'center',
                     gap: 12, flexWrap: 'wrap' }}>
         {st === null
@@ -815,6 +850,16 @@ const AdminSection = ({ setupAsked = false }) => {
             <button type="button" className="home-link" onClick={signOut}>try again</button>
           </span>
         )}
+        {live && reload.idleUntil && (
+          // When the sign-in idles out, unless someone acts as admin before
+          // then: said once, in its own row — no countdown. auth.js signs
+          // the tab out itself when it passes.
+          <span className="admin-idle-until"
+                style={{ fontSize: 12, color: 'var(--fg-muted)', flexBasis: '100%', order: 1 }}>
+            Signs out at {reload.idleUntil} unless you change something as
+            admin before then.
+          </span>
+        )}
         {live && reload.until && (
           // When a reload stops keeping the sign-in: said once, in its own
           // row, gone when it passes (useAdminReloadState) — no countdown.
@@ -824,6 +869,14 @@ const AdminSection = ({ setupAsked = false }) => {
             browser, keeps you signed in until {reload.until}.
           </span>
         )}
+        {!live && !viewOnly && !needsSetup && reload.signedOut && (
+          // This tab's sign-in ended on its own: why the card says
+          // "signed out" when nobody pressed "sign out".
+          <span className="admin-signed-out-why"
+                style={{ fontSize: 12, color: 'var(--fg-muted)', flexBasis: '100%', order: 1 }}>
+            {reload.signedOut}.
+          </span>
+        )}
         {viewOnly && (
           // Its own row UNDER the pill and both buttons (order: 1): inline, the
           // long sentence pushed "sign out" onto a line of its own, away
@@ -831,7 +884,7 @@ const AdminSection = ({ setupAsked = false }) => {
           <span className="admin-view-only"
                 style={{ fontSize: 12, color: 'var(--fg-muted)', flexBasis: '100%', order: 1 }}>
             {reload.windowWords
-              ? `A page reload more than ${reload.windowWords} after you signed in keeps this browser signed in for viewing, but forgets`
+              ? `A page reload more than ${reload.windowWords} after your last admin change keeps this browser signed in for viewing, but forgets`
               : 'A page reload keeps this browser signed in for viewing, but forgets'}
             {' '}the admin sign-in this tab needs to change settings or see
             Advanced. Sign in again to get it back.
@@ -854,6 +907,86 @@ const AdminSection = ({ setupAsked = false }) => {
       </div>
     </Card>
   );
+};
+
+/* ---- Phone grants (V074, 1.5.0) ------------------------------------- */
+/*
+ * A phone that signed in as admin with the password may keep a grant
+ * for the rest of the day behind its fingerprint (or Face ID), and swap it
+ * for a fresh admin sign-in when the idle hour has lapsed. Listed here
+ * beside the admin sign-in, each with a revoke: revoking ends the grant
+ * and any admin sign-in the phone made with it. A password change ends
+ * them all. Shown only while this tab is signed in (the list is admin).
+ */
+const fmtGrantWhen = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  const clock = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return sameDay ? clock : `${d.toLocaleDateString([], { weekday: 'short' })} ${clock}`;
+};
+
+const PhoneGrantsCard = () => {
+  const { items: grants, loading, refresh } =
+    useApiList('/api/auth/phone-grants', { quiet: true, pickItems: (x) => (x && x.grants) || [] });
+  const [busy, setBusy] = React.useState(null);   // grant id mid-revoke
+  const [error, setError] = React.useState(null);
+  const revoke = async (g) => {
+    setBusy(g.id); setError(null);
+    try {
+      await apiDelete(`/api/auth/phone-grants/${g.id}`);
+      refresh();
+    } catch (e) {
+      setError(`revoke failed: ${apiErrorText(e)}`);
+    } finally { setBusy(null); }
+  };
+  const live = grants.filter((g) => g.live);
+  return (
+    <Card title="Admin on phones"
+          sub="Phones that signed in as admin with the password and keep it for the rest of the day behind a fingerprint or Face ID. Revoking one signs that phone out; changing the password signs them all out.">
+      {error && (
+        <div className="phone-grants-error"
+             style={{ padding: '8px 16px', fontSize: 12, color: 'var(--err-ink)' }}>{error}</div>
+      )}
+      {loading && grants.length === 0 ? (
+        <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--fg-muted)' }}>loading…</div>
+      ) : live.length === 0 ? (
+        <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--fg-muted)' }}>
+          No phone is signed in as admin for the day.
+        </div>
+      ) : (
+        <table className="tbl phone-grants">
+          <thead><tr>
+            <th>phone</th><th>until</th><th>last used</th><th className="actions"></th>
+          </tr></thead>
+          <tbody>
+            {live.map((g) => (
+              <tr key={g.id}>
+                <td>
+                  <div style={{ fontWeight: 500 }}>{g.label}</div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>{g.device_id}</div>
+                </td>
+                <td className="mono">{fmtGrantWhen(g.expires_at)}</td>
+                <td className="mono">{g.last_used_at ? fmtGrantWhen(g.last_used_at) : 'not yet'}</td>
+                <td className="actions">
+                  <Button disabled={busy === g.id} onClick={() => revoke(g)}>
+                    revoke
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+};
+
+// Only while this tab is signed in: the list is an admin read.
+const PhoneGrantsSlot = () => {
+  const reload = useAdminReloadState();
+  if (!reload.signedIn) return null;
+  return <div data-settings-mark="phone-grants"><PhoneGrantsCard/></div>;
 };
 
 // "running 2h 14m" — coarse on purpose: this answers "did it restart when I
@@ -944,82 +1077,239 @@ const WINDOWS_OUTCOME = {
   not_installed: 'this PC’s Domovoi wasn’t installed by Domovoi Setup',
   failed: 'the update didn’t finish',
 };
+// The Windows step's last run failed (and the step is still needed): the
+// card offers "Try again" rather than "Update Domovoi". A menu run's Linux
+// part (kind "linux") is no Windows step.
+const windowsStepFailed = (win) => {
+  const r = win && !win.request ? win.result : null;
+  return !!(r && r.kind !== 'linux' && r.outcome && r.outcome !== 'ok');
+};
 const browserOnThisPc = () => {
   try { return ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname); }
   catch { return false; }
 };
 
-// The Windows half of the Version card: its row's extra lines, under the
-// version (request, tray, outcome, why not). `onRetry`: the button that
-// asks for the Windows step again.
-const WindowsSideNotes = ({ win, channel, busy, onRetry, requesting }) => {
-  if (!win) return null;
-  const req = win.request;
-  const tray = win.tray || {};
-  const result = !req ? win.result : null;
-  const target = win.target || null;
+// A time the PC side reported, in words: "9:14 AM (5m ago)", with the
+// date when it isn't today.
+const windowsWhen = (iso) => {
+  if (!iso) return null;
+  const t = new Date(iso);
+  if (isNaN(t.getTime())) return null;
+  const today = new Date().toDateString() === t.toDateString();
+  const clock = t.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return `${today ? clock : `${t.toLocaleDateString()} ${clock}`} (${relTime(iso)})`;
+};
+
+// The request's line while it waits: what is really happening, from what
+// the core knows (claimed, the tray's poll, the tray saying it saw it).
+// 2026-11-14: a press from a phone said "click Yes on your PC" while the
+// PC's one 30-second notification had come and gone unseen.
+const windowsRequestWords = (req, tray) => {
+  const asked = windowsWhen(req.at);
+  const waiting = `Waiting for someone at the PC${asked ? ` (asked ${asked})` : ''}.`;
+  if (req.claimed) {
+    return 'Someone at the PC started the Windows part: Windows asks for an administrator’s permission there, and this card shows how it went.';
+  }
+  if (tray.running === false) {
+    return `${waiting} The Domovoi icon on the PC isn’t running, so nothing there shows it: sign in on the PC (the icon beside its clock does the Windows part)${tray.seen_at ? `; it was last heard from ${windowsWhen(tray.seen_at)}` : ''}.`;
+  }
+  if (req.on_this_pc) {
+    return 'Windows asks for an administrator’s permission on this PC next: the Domovoi icon is updating the Windows part.';
+  }
+  if (req.seen_at) {
+    return `${waiting} The Domovoi icon on the PC has seen it (${windowsWhen(req.seen_at)}) and keeps showing it there until someone clicks it; Windows then asks for an administrator’s permission.`;
+  }
+  return `${waiting} The Domovoi icon on the PC is running but hasn’t said it saw the request: click its notification there, or “Finish updating Domovoi” in its menu.`;
+};
+
+// The Mac half of the Version card for a Mac side from before the updater
+// (a Mac install, kind "mac", without "updates"): it changes only from a
+// release's DomovoiSetup-mac.pkg, opened on the Mac by hand, so this is
+// words only, no button (domovoi/windows_side.py, why_not "mac_by_hand").
+// A Mac side with the updater has HostSideNotes, as Windows does.
+const MAC_WHY_NOT = {
+  internet_off: 'The Mac side updates from Domovoi’s releases on the internet, and internet access is turned off here (Settings → Privacy → Internet).',
+  no_release: 'The Mac side updates on releases, and the code this server runs includes none yet.',
+};
+const MacSideNotes = ({ mac }) => {
+  if (!mac) return null;
+  const target = mac.target || null;
+  let line = null;
+  if (mac.why_not === 'mac_by_hand' && target) {
+    // Whether the release carries the Mac package isn't something this
+    // server can see (it knows release tags, not their downloads), so the
+    // line says "when", never "download it".
+    line = `Domovoi ${target.version} is out, and the Mac side is older. When that release includes `
+      + 'DomovoiSetup-mac.pkg, open it on the Mac to update the Mac side (it keeps this server’s settings and data).';
+  } else if (MAC_WHY_NOT[mac.why_not]) {
+    line = MAC_WHY_NOT[mac.why_not];
+  }
+  if (!line) return null;
+  return (
+    <div className="version-mac-notes" style={{ padding: '0 16px 12px', fontSize: 12, color: 'var(--fg-muted)' }}>
+      {line}
+    </div>
+  );
+};
+
+// The Mac side's words for the same outcomes (mac/Sources/DomovoiMacKit/
+// MacUpdate.swift MacOutcome: the tray's words, a package for a Setup).
+const MAC_OUTCOME = {
+  ...WINDOWS_OUTCOME,
+  declined: 'macOS didn’t get an administrator’s password',
+  download_failed: 'the release’s Mac package couldn’t be downloaded',
+  no_signed_setup: 'the release has no signed Mac package',
+  bad_signature: 'the downloaded package didn’t check out against Domovoi’s release key, so it wasn’t installed',
+  not_newer: 'the downloaded package isn’t newer than the Mac side, so it wasn’t installed',
+  no_key: 'the Mac side pins no release key, so it can’t check a package',
+  repair_failed: 'the package couldn’t update the Mac side',
+  not_installed: 'this Mac’s Domovoi wasn’t installed by Domovoi’s Mac package',
+};
+
+// The request's line on a Mac: the Domovoi app in the menu bar claims it
+// (then someone there started it), or isn't running, or is asked to show
+// it. The Mac app doesn't say when it saw a request, so there is no
+// "has seen it" line here.
+const macRequestWords = (req, tray) => {
+  if (req.claimed) {
+    return 'Someone at the Mac started the Mac part: macOS asks for an administrator’s password there, and this card shows how it went.';
+  }
+  if (tray.running === false) {
+    return 'Sign in on the Mac to finish: the Domovoi icon in its menu bar does the Mac part, and nobody '
+      + 'is signed in there now (or its icon isn’t running).';
+  }
+  if (req.on_this_pc) {
+    return 'macOS asks for an administrator’s password on this Mac next: the Domovoi icon is updating the Mac part.';
+  }
+  return 'Finish on your Mac: click the Domovoi notification there (or “Finish updating Domovoi” in its '
+    + 'menu-bar icon’s menu), and macOS asks for an administrator’s password.';
+};
+
+// A host side's words, by kind: the Windows tray's (as they always were)
+// and the Mac app's, which does the same step from the menu bar.
+const HOST_TEXT = {
+  windows: {
+    side: 'Windows side', part: 'Windows part', whyNot: WINDOWS_WHY_NOT, outcome: WINDOWS_OUTCOME,
+    asking: 'Asking the PC…', requestWords: windowsRequestWords,
+    halfDone: 'The update is half done: the Linux part is updated, the Windows part isn’t (Windows didn’t get an administrator’s permission).',
+    declined: 'The Windows part wasn’t updated: Windows didn’t get an administrator’s permission on the PC.',
+    unsigned: (t, v) => `Domovoi ${t} has no signed Windows Setup, so the Windows side stays at ${v} until a release that has one.`,
+    linuxFailed: 'The update from the PC’s Domovoi icon didn’t finish',
+    cancelTitle: 'withdraw the request: the Domovoi icon on the PC stops showing it',
+  },
+  mac: {
+    side: 'Mac side', part: 'Mac part', whyNot: MAC_WHY_NOT, outcome: MAC_OUTCOME,
+    asking: 'Asking the Mac…', requestWords: macRequestWords,
+    halfDone: 'The update is half done: the Linux part is updated, the Mac part isn’t (macOS didn’t get an administrator’s password).',
+    declined: 'The Mac part wasn’t updated: macOS didn’t get an administrator’s password on the Mac.',
+    unsigned: (t, v) => `Domovoi ${t} has no signed Mac package, so the Mac side stays at ${v} until a release that has one.`,
+    linuxFailed: 'The update from the Mac’s Domovoi icon didn’t finish',
+    cancelTitle: 'withdraw the request: the Domovoi icon on the Mac stops showing it',
+  },
+};
+
+// The host half of the Version card (a Windows install, or a Mac install
+// whose Mac side has the updater): its row's extra lines, under the version
+// (request, tray or Mac app, outcome, why not). `onRetry`: the button that
+// asks for the step again; `onCancel`: the one that withdraws a request
+// nobody at the PC (the Mac) has started. Class names say the kind
+// (version-windows-…, version-mac-…).
+const HostSideNotes = ({ host, kind = 'windows', channel, busy, onRetry, requesting, onCancel, cancelling }) => {
+  if (!host) return null;
+  const T = HOST_TEXT[kind] || HOST_TEXT.windows;
+  const cls = (what) => `version-${kind}-${what}`;
+  const req = host.request;
+  const tray = host.tray || {};
+  const result = !req ? host.result : null;
+  // Only the tray menu's Linux part ran: not a host-side outcome at all.
+  const linuxOnly = !!(result && result.kind === 'linux');
+  const target = host.target || null;
   const lines = [];
+  // The last Setup run on the PC didn't finish (DomovoiHost's word, in
+  // side.json): what failed and what to do, here and in the PC's icon, not
+  // only in host.log (2026-11-16). A Mac side reports no Setup run.
+  const setup = kind === 'windows' && host.setup && host.setup.result === 'failed' ? host.setup : null;
+  if (setup) {
+    const when = windowsWhen(setup.at);
+    lines.push(<div key="su" className="version-windows-setup" style={{ color: 'var(--err-ink)', overflowWrap: 'anywhere' }}>
+      {`Domovoi Setup${setup.version ? ` ${setup.version}` : ''} didn’t finish on the PC${when ? ` (${when})` : ''}. It stopped${setup.step ? ` at its “${setup.step}” step` : ''}: ${setup.error}`}
+      <span style={{ display: 'block', color: 'var(--fg-muted)' }}>
+        Domovoi keeps running what it had. Run the newest Domovoi Setup on the PC again; if it stops at the
+        same place, choose “Save logs for support” in the Domovoi icon’s menu on the PC.
+      </span>
+    </div>);
+  }
   if (channel === 'main' && target) {
-    lines.push(<div key="ch" className="version-windows-channel" style={{ color: 'var(--fg-muted)' }}>
-      The Linux side follows every change on main; the Windows side follows releases (the latest this
+    lines.push(<div key="ch" className={cls('channel')} style={{ color: 'var(--fg-muted)' }}>
+      The Linux side follows every change on main; the {T.side} follows releases (the latest this
       code includes: {target.version}).
     </div>);
   }
   if (req && !busy) {
-    lines.push(tray.running === false
-      ? <div key="rq" className="version-windows-request" style={{ color: 'var(--warn-ink)' }}>
-          Sign in on the PC to finish: the Domovoi icon beside its clock does the Windows part, and nobody
-          is signed in there now (or its icon isn’t running).
-        </div>
-      : req.on_this_pc
-        ? <div key="rq" className="version-windows-request" style={{ color: 'var(--warn-ink)' }}>
-            Windows asks for an administrator’s permission on this PC next: the Domovoi icon is updating
-            the Windows part.
-          </div>
-        : <div key="rq" className="version-windows-request" style={{ color: 'var(--warn-ink)' }}>
-            Finish on your PC: click the Domovoi notification there (or “Finish updating Domovoi” in its
-            icon’s menu), and Windows asks for an administrator’s permission.
-          </div>);
+    lines.push(<div key="rq" className={cls('request')} style={{ color: 'var(--warn-ink)' }}>
+      {T.requestWords(req, tray)}
+    </div>);
   }
-  // A failure the Windows side has since caught up with (why_not
-  // up_to_date) is history: the card kept an Oct 31 not_newer refusal in
-  // red for days while the side already ran the release (2026-11-02).
-  const caughtUp = win.why_not === 'up_to_date';
-  if (result && result.outcome && result.outcome !== 'ok' && result.outcome !== 'nothing_new' && !caughtUp) {
+  // Withdraw it: only while nobody at the PC has started it (a started step
+  // carries on whatever this card says, so no button claims to stop it).
+  const cancel = onCancel && req && !req.claimed && !busy;
+  // A failure the host side has since caught up with (why_not up_to_date)
+  // is history: the card kept an Oct 31 not_newer refusal in red for days
+  // while the side already ran the release (2026-11-02).
+  const caughtUp = host.why_not === 'up_to_date';
+  if (linuxOnly) {
+    if (host.step_needed && target && (result.outcome === 'ok' || result.outcome === 'nothing_new')) {
+      lines.push(<div key="rs" className={cls('result')} style={{ color: 'var(--warn-ink)' }}>
+        The Domovoi icon’s update did the Linux part only; the {T.side} is still {host.version}.
+        Update Domovoi below to bring it to {target.version}.
+      </div>);
+    } else if (result.outcome !== 'ok' && result.outcome !== 'nothing_new') {
+      lines.push(<div key="rs" className={cls('result')} style={{ color: 'var(--err-ink)', overflowWrap: 'anywhere' }}>
+        {`${T.linuxFailed}: ${result.detail || T.outcome[result.outcome] || result.outcome}`}
+      </div>);
+    }
+  } else if (result && result.outcome && result.outcome !== 'ok' && result.outcome !== 'nothing_new' && !caughtUp) {
     // Worded by what ran: "half done" only after a press that updated the
     // Linux side first.
     const declined = result.outcome === 'declined';
-    lines.push(<div key="rs" className="version-windows-result" style={{ color: 'var(--err-ink)', overflowWrap: 'anywhere' }}>
+    lines.push(<div key="rs" className={cls('result')} style={{ color: 'var(--err-ink)', overflowWrap: 'anywhere' }}>
       {declined && result.after_linux
-        ? 'The update is half done: the Linux part is updated, the Windows part isn’t (Windows didn’t get an administrator’s permission).'
+        ? T.halfDone
         : declined
-          ? 'The Windows part wasn’t updated: Windows didn’t get an administrator’s permission on the PC.'
-          : `The Windows part didn’t update: ${result.detail || WINDOWS_OUTCOME[result.outcome] || result.outcome}`}
+          ? T.declined
+          : `The ${T.part} didn’t update: ${result.detail || T.outcome[result.outcome] || result.outcome}`}
       {result.log && <span className="mono" style={{ display: 'block', fontSize: 11, color: 'var(--fg-muted)' }}>log: {result.log}</span>}
     </div>);
   } else if (result && result.outcome === 'ok' && result.version) {
-    lines.push(<div key="rs" className="version-windows-result" style={{ color: 'var(--ok-ink)' }}>
-      The Windows side updated to {result.version}.
+    lines.push(<div key="rs" className={cls('result')} style={{ color: 'var(--ok-ink)' }}>
+      The {T.side} updated to {result.version}.
     </div>);
   }
-  if (!win.step_needed && WINDOWS_WHY_NOT[win.why_not]) {
-    lines.push(<div key="wn" className="version-windows-why" style={{ color: 'var(--fg-muted)' }}>{WINDOWS_WHY_NOT[win.why_not]}</div>);
+  if (!host.step_needed && T.whyNot[host.why_not]) {
+    lines.push(<div key="wn" className={cls('why')} style={{ color: 'var(--fg-muted)' }}>{T.whyNot[host.why_not]}</div>);
   }
-  if (!win.step_needed && win.why_not === 'unsigned_release' && target) {
-    lines.push(<div key="us" className="version-windows-why" style={{ color: 'var(--fg-muted)' }}>
-      Domovoi {target.version} has no signed Windows Setup, so the Windows side stays at {win.version} until a
-      release that has one.
+  if (!host.step_needed && host.why_not === 'unsigned_release' && target) {
+    lines.push(<div key="us" className={cls('why')} style={{ color: 'var(--fg-muted)' }}>
+      {T.unsigned(target.version, host.version)}
     </div>);
   }
-  const retry = onRetry && win.step_needed && !req && !busy && result && result.outcome !== 'ok';
-  if (!lines.length && !retry) return null;
+  const retry = onRetry && host.step_needed && !req && !busy && windowsStepFailed(host);
+  if (!lines.length && !retry && !cancel) return null;
   return (
-    <div className="version-windows-notes" style={{ padding: '0 16px 12px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+    <div className={cls('notes')} style={{ padding: '0 16px 12px', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
       {lines}
+      {cancel && (
+        <span>
+          <Button variant="secondary" icon="x" onClick={onCancel} disabled={cancelling}
+                  title={T.cancelTitle}>
+            {cancelling ? 'Cancelling…' : 'Cancel request'}
+          </Button>
+        </span>
+      )}
       {retry && (
         <span>
           <Button variant="secondary" icon="rotate-cw" onClick={onRetry} disabled={requesting}>
-            {requesting ? 'Asking the PC…' : 'Try again'}
+            {requesting ? T.asking : 'Try again'}
           </Button>
         </span>
       )}
@@ -1027,10 +1317,73 @@ const WindowsSideNotes = ({ win, channel, busy, onRetry, requesting }) => {
   );
 };
 
+// Update notices (1.5.0, domovoi/update_notice.py): the `updates` key of the
+// version read and the check. Versions are held to x.y.z (at most 14
+// characters, so they can't break a line) and highlights to three short
+// strings, shown only as text. A highlight is 8 to 80 Unicode code points,
+// the server parser's own rule (domovoi/release_highlights.py, MIN_CHARS and
+// MAX_CHARS): counted with Array.from, not .length (UTF-16 units), so an
+// emoji counts once.
+const UPDATE_VERSION_RE = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
+const UPDATE_HIGHLIGHT_MIN = 8;
+const UPDATE_HIGHLIGHT_MAX = 80;
+const updateVersion = (v) => (typeof v === 'string' && UPDATE_VERSION_RE.test(v) ? v : null);
+const updateHighlightOk = (t) => {
+  if (typeof t !== 'string') return false;
+  const n = Array.from(t).length;
+  return n >= UPDATE_HIGHLIGHT_MIN && n <= UPDATE_HIGHLIGHT_MAX;
+};
+const updateHighlights = (list) => (Array.isArray(list) ? list : []).filter(updateHighlightOk).slice(0, 3);
+
+// "Check for updates by itself": the line under the box, by why it's off.
+const AUTO_CHECK_LINES = {
+  setting_off: 'Off. Domovoi looks only when you press Check for updates.',
+  internet_sometimes: 'Off while the house’s internet setting is Sometimes.',
+  internet_never: 'Off while the house’s internet setting is No.',
+  internet_unanswered: 'Off until the house’s internet setting is Yes.',
+};
+// "3 hours ago", in words.
+const agoWords = (iso) => {
+  const t = Date.parse(iso || '');
+  if (!Number.isFinite(t)) return null;
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  const n = (v, unit) => `${v} ${unit}${v === 1 ? '' : 's'} ago`;
+  if (s < 60) return 'a moment ago';
+  if (s < 3600) return n(Math.round(s / 60), 'minute');
+  if (s < 48 * 3600) return n(Math.round(s / 3600), 'hour');
+  return n(Math.round(s / 86400), 'day');
+};
+const autoCheckLine = (auto, admin) => {
+  const why = auto.why_off || null;
+  let line = why ? (AUTO_CHECK_LINES[why] || '') : 'Once a day and when Domovoi starts. It never installs anything by itself.';
+  if (!why && auto.last_at) {
+    line += auto.last_ok === false
+      ? ' The last look didn’t get through. It tries again within the hour.'
+      : ` Last looked ${agoWords(auto.last_at) || 'recently'}.`;
+  }
+  if (!admin) line += ' Only an admin can change this.';
+  return line;
+};
+
+// A list of highlights, plain text only (a React text node each).
+const UpdateHighlights = ({ title, items }) => (items.length ? (
+  <div className="version-highlights">
+    <div className="version-highlights-title">{title}</div>
+    <ul>{items.map((t, i) => <li key={i}>{t}</li>)}</ul>
+  </div>
+) : null);
+
+// Home's Update lands here: #settings/about/update-now.
+const UPDATE_NOW_MARK = 'update-now';
+const updateNowAsked = () => {
+  const parts = routeParts(currentRoute());
+  return parts[0] === 'settings' && parts[1] === 'about' && parts[2] === UPDATE_NOW_MARK;
+};
+
 const VersionSection = () => {
   const { data: cfg } = useApiObject('/api/config');
   // Checking and pulling talk to the git remote: greyed under "No"
-  // (Settings → Internet). Restarting stays — it never leaves the box.
+  // (Settings → Privacy → Internet). Restarting stays — it never leaves the box.
   const internetOff = internetOffIn(cfg);
   const { data: core, error: coreError, refresh: refreshCore } = useApiObject('/api/config/version');
   // The web answered for the core: it could not reach it (bridge_response's
@@ -1062,11 +1415,12 @@ const VersionSection = () => {
     onSettled: () => { setStatus(null); return refreshCore(); },
   });
 
-  const check = async () => {
+  const check = async ({ quiet = false } = {}) => {
     setChecking(true); setStatus(null);
     try {
       const res = await apiPost('/api/config/version/check', {});
       setStatus(res);
+      if (quiet) return;
       if (res && res.error) {
         fire(`update check failed: ${res.error}`);
       } else if (!res || !res.upstream) {
@@ -1077,11 +1431,34 @@ const VersionSection = () => {
         fire(versionCheckWords(res));
       }
     } catch (e) {
-      reportMutationFailure(fire, 'update check', e);
+      if (!quiet) reportMutationFailure(fire, 'update check', e);
     } finally {
       setChecking(false);
     }
   };
+
+  // The core restarted under this open card (an update started in another
+  // browser, a restart by hand, or this tab's own whose follow it missed):
+  // what the card holds (the old version, "12 commits behind" from a check
+  // against the old code) is stale. The core's start moving (or the commit
+  // it runs) is the signal: drop the old check and ask again. While the
+  // core is away the card asks every few seconds, so it notices the
+  // return without a reload.
+  const bootKey = core ? `${core.started_at == null ? '' : core.started_at}|${core.sha || ''}` : null;
+  const seenBoot = React.useRef(null);
+  React.useEffect(() => {
+    if (bootKey == null) return;
+    const had = seenBoot.current;
+    seenBoot.current = bootKey;
+    if (had == null || had === bootKey) return;
+    setStatus(null);
+    if (!internetOff) check({ quiet: true });
+  }, [bootKey]);
+  React.useEffect(() => {
+    if (!coreDown) return undefined;
+    const t = setInterval(() => { refreshCore(); }, 4000);
+    return () => clearInterval(t);
+  }, [coreDown]);
 
   // Follow the other channel. Nothing moves now: the server makes the
   // local branch at the code it runs and tracks origin/<channel>; the
@@ -1089,7 +1466,7 @@ const VersionSection = () => {
   const [switching, setSwitching] = React.useState(false);
   const switchChannel = async (to) => {
     if (!to || !core || to === core.channel) return;
-    if (!window.confirm(to === 'stable'
+    if (!await askConfirm(to === 'stable'
       ? 'Follow the stable channel: Domovoi releases only?\n\nNothing changes now. ' +
         'The update check then offers each new release. If this server already ' +
         'runs newer code than the latest release, updates resume with the next ' +
@@ -1116,36 +1493,91 @@ const VersionSection = () => {
     }
   };
 
+  // "Keep following main": the server records main as the household's
+  // choice (git config domovoi.intendedChannel; switch_channel to the
+  // channel it already follows does only that), so the stable nudge below
+  // doesn't come back for a house that is on main on purpose.
+  const keepMain = async () => {
+    setSwitching(true);
+    try {
+      const res = await apiPost('/api/config/version/channel', { channel: 'main' });
+      if (res && res.ok) {
+        fire('staying on main');
+        await refreshCore();
+      } else {
+        fire(`not saved: ${(res && res.error) || 'unknown'}`);
+      }
+    } catch (e) {
+      reportMutationFailure(fire, 'channel choice', e);
+    } finally {
+      setSwitching(false);
+    }
+  };
+
   // A Windows install's second half (windows_side, domovoi/windows_side.py).
-  const win = core && core.windows_side && core.windows_side.present ? core.windows_side : null;
+  // A Mac install (kind "mac") has a host side too: with the updater
+  // ("updates") it has the Windows flow, worded for a Mac (macStep); one
+  // from before it gets its row and a line only (the Mac side is updated by
+  // hand there). `host` is the side the one press and the request are for.
+  const hostSide = core && core.windows_side && core.windows_side.present ? core.windows_side : null;
+  const win = hostSide && (hostSide.kind || 'windows') === 'windows' ? hostSide : null;
+  const mac = hostSide && hostSide.kind === 'mac' ? hostSide : null;
+  const macStep = mac && mac.updates ? mac : null;
+  const host = win || macStep;
+  const hostKind = macStep ? 'mac' : 'windows';
   const [requesting, setRequesting] = React.useState(false);
-  // Ask the tray on the PC for the Windows step. afterLinux: this press
-  // updated the Linux side first (the card words a declined prompt by it).
-  // A press while one waits joins it (`joined`): never a second run.
+  // Ask the tray on the PC (the Domovoi app on the Mac) for the host step.
+  // afterLinux: this press updated the Linux side first (the card words a
+  // declined prompt by it). A press while one waits joins it (`joined`):
+  // never a second run.
   const requestWindows = async (afterLinux = false) => {
     setRequesting(true);
     try {
       const res = await apiPost('/api/config/version/windows-request', { after_linux: !!afterLinux });
       if (res && res.ok) {
-        fire(res.joined
-          ? 'the PC has been asked already: finish there'
-          : res.tray && res.tray.running === false
-            ? 'sign in on the PC to finish: its Domovoi icon does the Windows part'
-            : browserOnThisPc()
-              ? 'the Windows part is next: Windows asks for an administrator’s permission on this PC'
-              : 'finish on your PC: click the Domovoi notification there');
+        fire(macStep
+          ? (res.joined
+            ? 'the Mac has been asked already: finish there'
+            : res.tray && res.tray.running === false
+              ? 'sign in on the Mac to finish: its Domovoi icon does the Mac part'
+              : browserOnThisPc()
+                ? 'the Mac part is next: macOS asks for an administrator’s password on this Mac'
+                : 'finish on your Mac: click the Domovoi notification there')
+          : res.joined
+            ? 'the PC has been asked already: finish there'
+            : res.tray && res.tray.running === false
+              ? 'sign in on the PC to finish: its Domovoi icon does the Windows part'
+              : browserOnThisPc()
+                ? 'the Windows part is next: Windows asks for an administrator’s permission on this PC'
+                : 'finish on your PC: click the Domovoi notification there');
       } else {
-        fire(`the Windows part wasn’t asked for: ${(res && (res.detail || res.error)) || 'unknown'}`);
+        fire(`the ${macStep ? 'Mac' : 'Windows'} part wasn’t asked for: ${(res && (res.detail || res.error)) || 'unknown'}`);
       }
     } catch (e) {
-      reportMutationFailure(fire, 'the Windows update', e);
+      reportMutationFailure(fire, macStep ? 'the Mac update' : 'the Windows update', e);
     } finally {
       setRequesting(false);
       refreshCore();
     }
   };
-  // While the PC has a request, follow the tray's progress.
-  const pendingRequest = !!(win && win.request);
+  // Withdraw a request nobody at the PC (or the Mac) has started (the
+  // core's /v1/admin/windows/request/cancel); the tray (the Mac app) stops
+  // showing it at its next poll.
+  const [cancelling, setCancelling] = React.useState(false);
+  const cancelWindows = async () => {
+    setCancelling(true);
+    try {
+      const res = await apiPost('/api/config/version/windows-request/cancel', {});
+      fire(res && res.ok ? `request withdrawn: the ${macStep ? 'Mac' : 'PC'} stops showing it` : `the request wasn’t withdrawn: ${(res && (res.detail || res.error)) || 'unknown'}`);
+    } catch (e) {
+      reportMutationFailure(fire, macStep ? 'cancelling the Mac update' : 'cancelling the Windows update', e);
+    } finally {
+      setCancelling(false);
+      refreshCore();
+    }
+  };
+  // While the PC (or the Mac) has a request, follow the tray's progress.
+  const pendingRequest = !!(host && host.request);
   React.useEffect(() => {
     if (!pendingRequest) return undefined;
     const t = setInterval(() => { refreshCore(); }, 10000);
@@ -1168,12 +1600,22 @@ const VersionSection = () => {
 
   // The one press: pull, then the restart that loads it (asked once, here),
   // then, on a Windows install, the Windows step when the release the Linux
-  // side now includes is newer than the Windows side. On a Linux server
+  // side now includes is newer than the Windows side (on a Mac install with
+  // the updater, the Mac step, the same way). On a Linux server
   // this is the press only where the restart can run unattended through the
   // update unit (backup, migrations, roll back); elsewhere the pull and the
   // restart stay two steps (pull, below).
   const updateOnePress = async () => {
-    if (!window.confirm(win
+    if (!await askConfirm(macStep
+      ? 'Update Domovoi?\n\n' +
+        'First the Linux part: Domovoi pulls the latest code, then backs up, applies it and restarts ' +
+        '(the rooms, phones and this dashboard lose Domovoi for a minute or two; it rolls back if it ' +
+        'doesn’t come back healthy).\n\n' +
+        'Then the Mac part, when the release it now includes has a newer one: ' +
+        (browserOnThisPc()
+          ? 'macOS asks for an administrator’s password on this Mac.'
+          : 'you finish it on the Mac (the Domovoi icon in its menu bar shows a notification; macOS asks for an administrator’s password).')
+      : win
       ? 'Update Domovoi?\n\n' +
         'First the Linux part: Domovoi pulls the latest code, then backs up, applies it and restarts ' +
         '(the rooms, phones and this dashboard lose Domovoi for a minute or two; it rolls back if it ' +
@@ -1205,17 +1647,40 @@ const VersionSection = () => {
     }
     setStatus(null);
     const ok = await restart(false, true);
-    if (!ok || !win) return;
+    if (!ok || !host) return;
     let now = null;
     try { now = await apiGet('/api/config/version', { quiet: true }); } catch { /* the card reads it again */ }
     const w = now && now.windows_side;
     if (w && w.present && w.step_needed) await requestWindows(true);
   };
 
+  // "Update Domovoi" while the Windows step (the Mac step) is needed and nothing says the
+  // Linux side is behind: a check first when there has been none (the
+  // card hides "Check for updates" then), so the one press takes the Linux
+  // side along when it is behind too; else the Windows step alone.
+  const updateWindowsSide = async () => {
+    if (status == null) {
+      let res = null;
+      setChecking(true);
+      try {
+        res = await apiPost('/api/config/version/check', {});
+        setStatus(res);
+      } catch { /* the Windows step needs no check */ } finally {
+        setChecking(false);
+      }
+      const bad = core && core.bad_sha;
+      if (res && res.upstream && !res.error && (res.behind || 0) > 0 && !(bad && res.upstream_sha === bad)) {
+        await updateOnePress();
+        return;
+      }
+    }
+    await requestWindows(false);
+  };
+
   const pull = async () => {
-    if (!window.confirm(
-      'Pull the latest domovoi code (git pull --ff-only)?\n\n' +
-      'This updates the files on the Domovoi host but does not load them — ' +
+    if (!await askConfirm(
+      'Update Domovoi?\n\n' +
+      'This puts the newest version on the Domovoi server but does not start it yet — ' +
       'this panel will then offer the restart that does. Rooms can be ' +
       'upgraded individually afterwards.'
     )) return;
@@ -1255,6 +1720,75 @@ const VersionSection = () => {
     onSettled: () => { setUnderway(false); setStatus(null); return refreshCore(); },
   }).finally(() => { setUnderway(false); setRestarting(null); setRuns(null); });
 
+  // "Check for updates by itself": the admin's config write (the registry's
+  // update_auto_check). Editable only while it is the setting that decides
+  // (on, or off by the admin's choice), never while the internet answer is
+  // what keeps it off.
+  const [savingAuto, setSavingAuto] = React.useState(false);
+  const autoWhy = core && core.updates && core.updates.auto_check ? core.updates.auto_check.why_off : null;
+  const autoEditable = !autoWhy || autoWhy === 'setting_off';
+  const setAutoCheck = async (on) => {
+    setSavingAuto(true);
+    try {
+      const res = await apiPatch('/api/config/editable', { changes: { update_auto_check: !!on } });
+      const rejected = (res && res.rejected) || {};
+      if ('update_auto_check' in rejected) {
+        fire(`not saved: ${rejected.update_auto_check}`);
+      } else {
+        fire(on ? 'Domovoi looks by itself once a day now.' : 'Domovoi won’t look by itself now.');
+        setStatus(null);
+      }
+    } catch (e) {
+      reportMutationFailure(fire, 'the setting', e);
+    } finally {
+      setSavingAuto(false);
+      refreshCore();
+    }
+  };
+
+  // Home's Update (#settings/about/update-now): a quiet check when there is
+  // none, then this card's own one update action, with its usual
+  // confirmation. Nothing to press: said so.
+  const [updateAsked, setUpdateAsked] = React.useState(() => updateNowAsked());
+  React.useEffect(() => {
+    const follow = () => { if (updateNowAsked()) setUpdateAsked(true); };
+    window.addEventListener('hashchange', follow);
+    return () => window.removeEventListener('hashchange', follow);
+  }, []);
+  React.useEffect(() => {
+    if (!updateAsked || !core) return;
+    setUpdateAsked(false);
+    try { window.history.replaceState(null, '', '#settings/about/updates'); } catch { /* the address stays */ }
+    if (!admin) return;
+    (async () => {
+      const bad = core.bad_sha;
+      if (pendingRestart(core).any) {
+        if (core.restart_capable) await restart(false);
+        else fire('Restart Domovoi to finish the update.');
+        return;
+      }
+      let res = status;
+      if (res == null && !internetOff) {
+        setChecking(true);
+        try {
+          res = await apiPost('/api/config/version/check', {});
+          setStatus(res);
+        } catch { res = null; } finally {
+          setChecking(false);
+        }
+      }
+      const behindNow = !!(res && res.upstream && !res.error && (res.behind || 0) > 0
+                           && !(bad && res.upstream_sha === bad));
+      if (behindNow && !internetOff) {
+        await (onePress ? updateOnePress() : pull());
+      } else if (host && host.step_needed && !windowsStepFailed(host) && !host.request) {
+        await updateWindowsSide();
+      } else {
+        fire('Already up to date.');
+      }
+    })();
+  }, [updateAsked, core]);
+
   const webVer = cfg && cfg.web_version;
   // `sha` is the RUNNING code (captured at the core's boot), not whatever is
   // checked out right now — those diverge after a pull without a restart,
@@ -1281,7 +1815,7 @@ const VersionSection = () => {
   const updateUnit = !!(core && core.restart_mode === 'update');
   // One press (pull, then the restart) where the update unit can run the
   // restart unattended, and always on a Windows install; else two steps.
-  const onePress = !!win || (updateUnit && restartCapable);
+  const onePress = !!host || (updateUnit && restartCapable);
   const lastUpdate = core && core.last_update;
   const lastPill = lastUpdate && (UPDATE_RESULT_PILL[lastUpdate.status]
                                   || { tone: 'idle', label: lastUpdate.status });
@@ -1296,6 +1830,12 @@ const VersionSection = () => {
   // 'busy' first: while a restart is under way nothing else may start.
   const mode = serverRuns ? 'busy' : restartPending ? 'restart'
     : ((behind || 0) > 0 ? (upstreamIsBad ? 'held' : 'pull') : 'check');
+  // The Windows step (on a Mac install with the updater, the Mac step) is
+  // known to be pending (needed, and not after a failed run, which gets
+  // "Try again"): then "Check for updates" isn't offered; "Update Domovoi"
+  // (windowsUpdate), or the request the PC (the Mac) has.
+  const windowsPending = (mode === 'check' || mode === 'held') && !!(host && host.step_needed) && !windowsStepFailed(host);
+  const windowsUpdate = windowsPending && !host.request;
   // Restart Domovoi: an admin's, whenever no restart is waiting (that one
   // is the primary action, and it restarts too). On a host that can't
   // restart itself, the command to run instead.
@@ -1321,10 +1861,31 @@ const VersionSection = () => {
   // file. One badge: signed (verified); else what it is, and whether that
   // stops an update (enforced) or only means signing isn't set up yet.
   const sig = core && core.signature;
-  const sigBadge = sig && sig.status && sig.status !== 'unknown' ? (
+  // Update notices: the latest signed release and how this code relates to
+  // it (a fresh check's answer first, else the version read's).
+  const updates = (status && status.updates) || (core && core.updates) || null;
+  const auto = updates && updates.auto_check ? updates.auto_check : null;
+  const latest = updates && updates.latest_release && updates.latest_release.signed
+    && updateVersion(updates.latest_release.version) ? updates.latest_release : null;
+  const latestVersion = latest ? latest.version : null;
+  const latestHighlights = latest ? updateHighlights(latest.highlights) : [];
+  const relation = updates && latest ? updates.relation : 'unknown';
+  const notice = updates && updates.notice && updates.notice.available === true
+    && updateVersion(updates.notice.version) ? updates.notice : null;
+  // On main, line (c) below says where this code stands against the latest
+  // release: it replaces the "not a signed release" badge and the "latest
+  // release" words, so nothing is said twice. Unknown keeps the badge.
+  const mainLine = channel === 'main' && (relation === 'ahead' || relation === 'same' || relation === 'behind');
+  const sigBadge = sig && sig.status && sig.status !== 'unknown'
+    && !(mainLine && !sig.enforced && sig.status !== 'verified') ? (
     sig.status === 'verified'
       ? { tone: 'ok', label: 'signed',
           title: `the checked-out commit is signed by ${sig.signer || 'an allowed key'} (${sig.allowed_signers})` }
+      // On the main channel the checked-out commit is a merge on main, not a
+      // signed release: expected, so say so calmly unless signing is enforced.
+      : (channel === 'main' && !sig.enforced)
+      ? { tone: 'idle', label: 'main channel: not a signed release (expected)',
+          title: 'this server follows main, whose commits are not signed releases; switch to stable for signed releases' }
       : { tone: sig.enforced ? 'err' : 'warn',
           label: sig.status === 'unsigned' ? 'unsigned' : 'signature not verified',
           title: sig.enforced
@@ -1335,11 +1896,14 @@ const VersionSection = () => {
   return (
     <Card title="Version"
           sub="The Domovoi release this server runs, which updates it follows, and the update check.">
-      <div style={{ padding: '12px 16px', display: 'grid', gridTemplateColumns: '140px 1fr',
+      {/* minmax(0, 1fr): the value column may shrink below its content's
+          width, so at 360 px the channel switch fits the card instead of
+          pushing past its edge. */}
+      <div style={{ padding: '12px 16px', display: 'grid', gridTemplateColumns: '140px minmax(0, 1fr)',
                     rowGap: 8, fontSize: 13, alignItems: 'center' }}>
         <div className="label">web build</div>
         <div className="mono" style={{ color: webVer ? 'var(--fg)' : 'var(--fg-faint)' }}>{webVer || '—'}</div>
-        <div className="label">{win ? 'Linux side' : 'domovoi'}</div>
+        <div className="label">{win || mac ? 'Linux side' : 'domovoi'}</div>
         <div className="mono" style={{ color: coreSha ? 'var(--fg)' : 'var(--fg-faint)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {coreLabel && <span className="version-label" style={{ userSelect: 'all' }}>{coreLabel}</span>}
           {(!coreLabel || !labelHasSha(coreLabel, coreSha)) && (
@@ -1373,6 +1937,25 @@ const VersionSection = () => {
             </div>
           </React.Fragment>
         )}
+        {mac && (
+          <React.Fragment>
+            <div className="label">Mac side</div>
+            <div className="version-mac mono" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ userSelect: 'all' }}>{mac.version}</span>
+              {mac.build_commit && (
+                <span style={{ color: 'var(--fg-muted)', userSelect: 'all' }} title={`built from ${mac.build_commit}`}>
+                  ({shortCommit(mac.build_commit)})
+                </span>
+              )}
+              {(mac.why_not === 'mac_by_hand' || mac.step_needed) && mac.target && (
+                <span className="version-mac-behind" title={`the Linux side includes Domovoi ${mac.target.version}`}>
+                  <Pill tone="warn">Mac side is behind: {mac.target.version} is out</Pill>
+                </span>
+              )}
+              <span style={{ color: 'var(--fg-muted)', fontSize: 12, fontFamily: 'var(--font-sans, inherit)' }}>updates on releases</span>
+            </div>
+          </React.Fragment>
+        )}
         {codePending && (
           <React.Fragment>
             <div className="label">checked out</div>
@@ -1394,7 +1977,7 @@ const VersionSection = () => {
                         title={internetOff ? NEEDS_INTERNET_TEXT : 'which updates this server follows; switching moves no code'}
                         style={{ font: 'inherit', fontSize: 12, height: 28, padding: '0 8px',
                                  borderRadius: 'var(--r-sm)', border: '1px solid var(--border)',
-                                 background: 'var(--card)', color: 'var(--fg)', maxWidth: 280 }}>
+                                 background: 'var(--card)', color: 'var(--fg)', maxWidth: 'min(280px, 100%)', minWidth: 0 }}>
                   {!channelChoices.includes(channel) && (
                     <option value={channel || ''} disabled>{channel ? `${channel} (not a channel)` : 'no branch followed'}</option>
                   )}
@@ -1422,6 +2005,15 @@ const VersionSection = () => {
                 </span>
               )}
             </div>
+          </React.Fragment>
+        )}
+        {/* Admins only: the core adds schema_version to an admin's read
+            alone (the highest Flyway migration applied), and leaves it
+            out when it can't read it. Plain text, nothing to press. */}
+        {core && typeof core.schema_version === 'string' && core.schema_version && (
+          <React.Fragment>
+            <div className="label">database schema</div>
+            <div className="version-schema mono" style={{ userSelect: 'all' }}>{core.schema_version}</div>
           </React.Fragment>
         )}
         {core && core.last_watchdog_restart && core.last_watchdog_restart.at && (
@@ -1497,31 +2089,35 @@ const VersionSection = () => {
           <Button variant="primary" icon="download" onClick={onePress ? updateOnePress : pull}
                   disabled={pulling || internetOff || !!restarting || requesting}
                   title={internetOff ? NEEDS_INTERNET_TEXT
+                    : macStep ? 'the Linux part (pull, then the update unit’s restart), then the Mac part when a newer one is out'
                     : win ? 'the Linux part (pull, then the update unit’s restart), then the Windows part when a newer one is out'
                       : onePress ? 'pulls the latest code and restarts with it through the update unit'
                         : 'pulls the latest code onto the server; the restart that loads it comes next'}>
             {pulling ? 'Pulling…' : 'Update Domovoi'}
           </Button>
         )}
-        {(mode === 'check' || mode === 'held') && win && win.step_needed && !win.request && !(win.result && win.result.outcome && win.result.outcome !== 'ok') && (
-          <Button variant="primary" icon="download" onClick={() => requestWindows(false)} disabled={requesting || !!restarting}
-                  title="the Windows part: the tray on the PC downloads the release’s signed Setup, checks it, and runs it behind one Windows permission prompt">
-            {requesting ? 'Asking the PC…' : 'Update Domovoi'}
+        {windowsUpdate && (
+          <Button variant="primary" icon="download" onClick={updateWindowsSide} disabled={requesting || checking || pulling || !!restarting}
+                  title={macStep
+                    ? 'the Mac part: the Domovoi app on the Mac downloads the release’s signed package, checks it, and installs it behind one administrator password (and the Linux part first, when that is behind too)'
+                    : 'the Windows part: the tray on the PC downloads the release’s signed Setup, checks it, and runs it behind one Windows permission prompt (and the Linux part first, when that is behind too)'}>
+            {requesting ? HOST_TEXT[hostKind].asking : checking ? 'Checking…' : pulling ? 'Pulling…' : 'Update Domovoi'}
           </Button>
         )}
-        {(mode === 'check' || mode === 'held') && (
+        {(mode === 'check' || mode === 'held') && !windowsPending && (
           <Button variant="secondary" icon="refresh-cw" onClick={check} disabled={checking || internetOff || !!restarting}
                   title={internetOff ? NEEDS_INTERNET_TEXT : undefined}>
             {checking ? 'Checking…' : 'Check for updates'}
           </Button>
         )}
         {internetOff && mode !== 'restart' && mode !== 'busy' && <NeedsInternetNote compact/>}
-        {mode !== 'restart' && mode !== 'busy' && behind != null && (
+        {mode !== 'restart' && mode !== 'busy' && behind != null && !(notice && status.channel === 'stable' && behind > 0) && (
+          // On stable the notice below says "Domovoi X is available": not twice.
           <span className="version-check-result" style={{ fontSize: 12, color: behind > 0 ? 'var(--warn-ink)' : 'var(--ok-ink)' }}>
             {versionCheckWords(status)}
           </span>
         )}
-        {mode !== 'restart' && mode !== 'busy' && behind != null && status.channel !== 'stable' && status.latest_release && (
+        {mode !== 'restart' && mode !== 'busy' && behind != null && status.channel !== 'stable' && status.latest_release && !mainLine && (
           <span className="version-latest-release" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
             latest release: {status.latest_release}
           </span>
@@ -1536,6 +2132,63 @@ const VersionSection = () => {
           </span>
         )}
       </div>
+      {auto && auto.why_off !== 'no_git' && (
+        // (a) Check for updates by itself. Unticked and greyed whenever
+        // nothing is checking (no misleading controls); the admin's saved
+        // choice comes back with the internet answer Yes.
+        <div className="version-auto-check" style={{ padding: '0 16px 12px', fontSize: 13 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8,
+                          cursor: admin && autoEditable ? 'pointer' : 'default',
+                          color: admin && autoEditable ? 'var(--fg)' : 'var(--fg-muted)' }}>
+            <input type="checkbox" checked={!auto.why_off}
+                   disabled={!admin || !autoEditable || savingAuto}
+                   onChange={(e) => setAutoCheck(e.target.checked)}/>
+            Check for updates by itself
+          </label>
+          <div className="version-auto-check-line" style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 4 }}>
+            {autoCheckLine(auto, admin)}
+          </div>
+        </div>
+      )}
+      {notice && mode !== 'busy' && (
+        // (b) A newer signed release: its words, from the stored notice too
+        // (no press needed), and its highlights.
+        <div className="version-notice" style={{ padding: '0 16px 12px', fontSize: 13, overflowWrap: 'anywhere' }}>
+          <div className="version-notice-title" style={{ fontWeight: 600, color: 'var(--warn-ink)' }}>
+            Domovoi {notice.version} is available
+          </div>
+          <UpdateHighlights title="Highlights" items={updateHighlights(notice.highlights)}/>
+          {channel === 'main' && (
+            <div className="version-notice-main" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+              Updating brings this house to the newest change on main, which includes {notice.version}.
+            </div>
+          )}
+        </div>
+      )}
+      {mainLine && relation !== 'behind' && (
+        // (c) On main: where this code stands against the latest release.
+        <div className="version-main-line" style={{ padding: '0 16px 12px', fontSize: 13, overflowWrap: 'anywhere' }}
+             title="this server follows main, whose commits are not signed releases; switch to stable for signed releases">
+          {relation === 'ahead' ? (
+            <>
+              {updates.changes_since != null && (
+                <div style={{ fontWeight: 600 }}>
+                  {updates.changes_since} change{updates.changes_since === 1 ? '' : 's'} since {latestVersion}
+                </div>
+              )}
+              <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                You are ahead of the latest release on unsigned changes.
+              </div>
+              <UpdateHighlights title={`Highlights of ${latestVersion}`} items={latestHighlights}/>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>This is {latestVersion}, the latest release.</div>
+              <UpdateHighlights title="Highlights" items={latestHighlights}/>
+            </>
+          )}
+        </div>
+      )}
       {underway && (
         <div style={{ padding: '0 16px 14px' }}>
           <RestartUnderwayNote updating={!!(runs && runs.updating)} plain={!!(runs && runs.plain)}/>
@@ -1551,15 +2204,17 @@ const VersionSection = () => {
       )}
       {mode === 'pull' && (
         <div className="mono" style={{ padding: '0 16px 14px', fontSize: 11, color: 'var(--fg-faint)' }}>
-          {win
-            ? 'Update Domovoi pulls, then restarts with the new code, then does the Windows part when a newer one is out.'
+          {host
+            ? `Update Domovoi pulls, then restarts with the new code, then does the ${macStep ? 'Mac' : 'Windows'} part when a newer one is out.`
             : onePress
               ? 'Update Domovoi pulls, then restarts with the new code through the update unit.'
               : 'Update Domovoi pulls the latest onto the host — this panel will then offer the restart that loads it.'}
         </div>
       )}
-      <WindowsSideNotes win={win} channel={channel} busy={mode === 'busy' || !!restarting}
-                        onRetry={admin ? () => requestWindows(false) : null} requesting={requesting}/>
+      <HostSideNotes host={host} kind={hostKind} channel={channel} busy={mode === 'busy' || !!restarting}
+                     onRetry={admin ? () => requestWindows(false) : null} requesting={requesting}
+                     onCancel={admin ? cancelWindows : null} cancelling={cancelling}/>
+      <MacSideNotes mac={macStep ? null : mac}/>
       {status && status.tag_warning && mode !== 'busy' && (
         // A release tag that moved upstream (or tags that didn't arrive):
         // the labels may be off; the check and the pull work as ever.
@@ -1574,6 +2229,11 @@ const VersionSection = () => {
           Domovoi {releaseOut} is out:{' '}
           {canSwitch ? 'switch to stable above to follow releases from now on.'
                      : 'an admin can switch it to stable here.'}
+          {canSwitch && (
+            <>{' '}Or <Button variant="ghost" disabled={mode === 'busy' || switching}
+                             onClick={keepMain}>Keep following main</Button>{' '}
+              if this server is meant to get every change.</>
+          )}
         </div>
       )}
       {aheadOfRelease && mode === 'check' && (
@@ -1617,7 +2277,7 @@ const configLoadMessage = (error) => {
  * help and "test the key". The test asks AcoustID once — about the key
  * typed in the box, else the saved one — and only when the household's
  * internet answer lets song recognition go out: under No there is no
- * button, just a line pointing at Settings → Internet (no dead controls).
+ * button, just a line pointing at Settings → Privacy → Internet (no dead controls).
  * #settings/advanced/acoustid-key (ACOUSTID_KEY_ROUTE) lands here:
  * `marked` lights the block up for a moment.
  *
@@ -1677,7 +2337,7 @@ const AcoustidKeyField = ({ f, value, onChange, internetOff, marked }) => {
       {internetOff ? (
         <div className="config-acoustid-off" style={{ fontSize: 12, color: 'var(--fg-muted)', padding: '0 0 10px' }}>
           Song recognition is off: this box doesn’t use the internet. Change that in{' '}
-          <a href="#settings/internet">Settings → Internet</a>.
+          <a href="#settings/internet">Settings → Privacy → Internet</a>.
         </div>
       ) : canTest && (
         <div className="config-acoustid-test"
@@ -1845,7 +2505,21 @@ const ConfigPanel = ({ setupAsked = false, mark = null, startFolded = false }) =
     // The media paths have their own section (media_folders.jsx), which
     // shows the folder a person can open on every kind of install.
     const paths = list.some((f) => f.group === 'Paths');
-    const grouped = _groupBy(list.filter((f) => f.group !== 'Internet' && f.group !== 'Paths'));
+    // "Keep voice history" is edited in Settings → Privacy (1.5.0): its
+    // group here says what it is and links there, no second control.
+    const keepVoice = list.find((f) => f.name === 'voice_history_keep');
+    // "Updates" is the About & updates card's own checkbox.
+    const grouped = _groupBy(list.filter((f) => f.group !== 'Internet' && f.group !== 'Paths' && f.group !== 'Updates'
+                                               && f.name !== 'voice_history_keep'));
+    if (keepVoice && !grouped[keepVoice.group || 'Privacy']) grouped[keepVoice.group || 'Privacy'] = [];
+    const keepVoiceLine = keepVoice && (
+      <div key="keep-voice-history-pointer" className="config-keep-voice-pointer" style={{ fontSize: 13, padding: '6px 0 8px' }}>
+        <span style={{ fontWeight: 500 }}>{keepVoice.label}: </span>
+        <span>{(keepVoice.choice_labels || {})[keepVoice.value] || keepVoice.value}</span>
+        <span style={{ color: 'var(--fg-muted)' }}> · change it in </span>
+        <a href="#settings/keep-voice-history" className="home-link">Settings → Privacy → Keep voice history</a>
+      </div>
+    );
     const pointer = paths && (
       <div key="media-folders-pointer" className="config-media-pointer" style={{ fontSize: 13, padding: '6px 0 12px' }}>
         <span style={{ fontWeight: 500 }}>Media folders: </span>
@@ -1857,6 +2531,7 @@ const ConfigPanel = ({ setupAsked = false, mark = null, startFolded = false }) =
       <div key={group} style={{ marginBottom: 14 }}>
         <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em',
                       color: 'var(--fg-muted)', fontWeight: 600, marginBottom: 2 }}>{group}</div>
+        {keepVoice && group === (keepVoice.group || 'Privacy') && keepVoiceLine}
         {grouped[group].map(f => (f.name === 'acoustid_api_key'
           ? <AcoustidKeyField key={f.name} f={f} value={valueOf(f)} internetOff={internetOff}
                               marked={marked === f.name} onChange={v => setEdit(f.name, v)}/>
@@ -1872,7 +2547,7 @@ const ConfigPanel = ({ setupAsked = false, mark = null, startFolded = false }) =
              || internetField.value || 'not answered'}</span>
       <span style={{ color: 'var(--fg-muted)' }}> · change it in </span>
       <a href="#settings/internet" className="home-link">
-        Settings → Internet
+        Settings → Privacy → Internet
       </a>
     </div>
   );
@@ -1882,9 +2557,11 @@ const ConfigPanel = ({ setupAsked = false, mark = null, startFolded = false }) =
   return (
     <React.Fragment>
     <div data-settings-mark="admin"><AdminSection setupAsked={setupAsked}/></div>
+    <PhoneGrantsSlot/>
     {/* The server's name on the home network: under Admin, above the
      * configuration (owner, 2026-11-12; it was in About & updates). */}
     <div data-settings-mark="network-name"><NetworkNameCard/></div>
+    <div data-settings-mark="short-address"><ShortAddressCard/></div>
     <Card title="Domovoi configuration"
           sub="Live-editable settings. Some changes apply instantly; those marked “restart” need a Domovoi server restart."
           action={folded && (
@@ -1924,7 +2601,7 @@ const ConfigPanel = ({ setupAsked = false, mark = null, startFolded = false }) =
                   </div>
                   <div style={{ marginTop: 4 }}>
                     {reloadWords
-                      ? `A page reload more than ${reloadWords} after you signed in keeps you signed in for viewing, but forgets the admin sign-in that Advanced and saving changes here need — sign in again to get it back.`
+                      ? `A page reload more than ${reloadWords} after your last admin change keeps you signed in for viewing, but forgets the admin sign-in that Advanced and saving changes here need — sign in again to get it back.`
                       : 'A page reload keeps you signed in for viewing, but forgets the admin sign-in that Advanced and saving changes here need — sign in again after a reload.'}
                   </div>
                   <div style={{ marginTop: 8 }}>
@@ -2361,6 +3038,7 @@ const InternetPanel = () => {
  *   POST   /api/wake-words/{id}/score              · offline max-over-clip scores (needs a ready model)
  *   PATCH  /api/wake-words/{id}                    · rename / threshold / set_default
  *   POST   /api/wake-words/{id}/push               · push the ready model to a room {room_id}
+ *   GET    /api/wake-words/{id}/export             · Download: zip of the model, SHA256SUMS, MODEL_CARD.md, LICENSE-NOTICE.md (ready only)
  *   DELETE /api/wake-words/{id}                    · remove (refuses the default)
  *   PATCH  /api/wake-words/{id} {phrase}           · respell how the training voices say it
  *   POST   /api/wake-words/{id}/synthetic-copy     · a synthetic-voices-only twin, queued to train
@@ -2624,8 +3302,8 @@ const wakePushLabel = (w) => {
 
 const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onRecordStop, onTrain,
                    onRename, onThreshold, onSetDefault, onPush, onDelete, internetOff = false,
-                   trainerOn = true, onTrainStop, preview, onPhrase, onSyntheticCopy,
-                   syntheticCopy = null }) => {
+                   trainerOn = true, trainable = true, onTrainStop, preview, onPhrase, onSyntheticCopy,
+                   syntheticCopy = null, onDownload }) => {
   const [editing, setEditing] = React.useState(false);
   const [name, setName] = React.useState(w.name);
   // "How the voices say it": the phrase the trainer's synthetic voices
@@ -2637,6 +3315,7 @@ const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onR
   const [room, setRoom] = React.useState('');
   const [thr, setThr] = React.useState(w.threshold);
   const [showClips, setShowClips] = React.useState(false);
+  const [downloading, setDownloading] = React.useState(false);
 
   // Live-recording UX. `recActive` flips the moment the operator clicks Record
   // (so the banner shows before the first clip lands) and clears on Stop or when
@@ -2842,6 +3521,10 @@ const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onR
         {/* Training downloads its data the first time: greyed under "No".
             Until training is turned on (the card above) a Train would only
             queue the word, so the button says why it waits. */}
+        {/* A server that can't train at all (an ARM one: the trainer card
+            above says why) gets no Train button, not one that waits for a
+            training that can never be turned on. */}
+        {trainable && (
         <Button variant="primary" icon="cpu" disabled={!canTrain || internetOff || !trainerOn || capturing}
                 title={internetOff ? NEEDS_INTERNET_TEXT
                   : !trainerOn ? 'turn on wake-word training first (above)'
@@ -2849,9 +3532,11 @@ const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onR
                   : synthetic ? 'train on the synthetic voices only; none of your recordings'
                   : retrain ? 'train on all selected clips; the current model stays in use until then' : undefined}
                 onClick={() => onTrain(w)}>{retrain ? 'Train again' : 'Train'}</Button>
+        )}
         {/* A model without anybody's voice, beside this one: its own word
-            and model file, so neither replaces the other. */}
-        {!synthetic && !syntheticCopy && onSyntheticCopy && (
+            and model file, so neither replaces the other. Not on a server
+            that can't train at all. */}
+        {trainable && !synthetic && !syntheticCopy && onSyntheticCopy && (
           <Button variant="ghost" icon="audio-lines"
                   disabled={internetOff || !trainerOn || capturing}
                   title={!trainerOn ? 'turn on wake-word training first (above)'
@@ -2869,7 +3554,7 @@ const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onR
                   title="stop this training; the word keeps its clips and isn't queued again">
             Stop training</Button>
         )}
-        {!internetOff && !trainerOn && canTrain && (
+        {trainable && !internetOff && !trainerOn && canTrain && (
           <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>turn on training above first</span>
         )}
         {/* The push sets the room's Wake sensitivity to this word's value
@@ -2881,7 +3566,22 @@ const WakeRow = ({ w, rooms, minClips = WAKE_MIN_CLIPS, fire, onRecordStart, onR
                   : undefined}
                 onClick={() => onPush(w, roomFor)}>{wakePushLabel(w)}</Button>
         {canPush && !w.is_default &&
-          <Button variant="ghost" onClick={() => onSetDefault(w)}>make default</Button>}
+          <Button variant="ghost" onClick={() => onSetDefault(w)}
+                  title="the word new rooms wake on; rooms you already have keep theirs">
+            make default</Button>}
+        {/* Download: the trained model packed to share (a ready word only). */}
+        {canPush && onDownload && (
+          <React.Fragment>
+            <Button variant="secondary" icon="download" disabled={downloading}
+                    title="the model and a model card, ready to share"
+                    onClick={async () => {
+                      setDownloading(true);
+                      try { await onDownload(w); } finally { setDownloading(false); }
+                    }}>{downloading ? 'Downloading…' : 'Download'}</Button>
+            <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+              the model and a model card, ready to share</span>
+          </React.Fragment>
+        )}
         {!synthetic && (
           <Button variant="ghost" icon={showClips ? 'chevron-down' : 'chevron-right'}
                   onClick={() => setShowClips((s) => !s)}>
@@ -2991,7 +3691,7 @@ const TrainingVoices = ({ phrase, preview, fire }) => {
   );
 };
 
-const AddWakeWord = ({ onAdd, preview, fire }) => {
+const AddWakeWord = ({ onAdd, preview, fire, trainable = true }) => {
   const [name, setName] = React.useState('');
   const [phrase, setPhrase] = React.useState('');
   const [synthetic, setSynthetic] = React.useState(false);
@@ -3014,11 +3714,15 @@ const AddWakeWord = ({ onAdd, preview, fire }) => {
         <Button variant="primary" icon="plus" type="submit">Create</Button>
       </div>
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+        {/* A synthetic-only word is never recorded, only trained: not on a
+            server that can't train (an ARM one, a Mac). */}
+        {trainable && (
         <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
           <input type="checkbox" checked={synthetic} onChange={(e) => setSynthetic(e.target.checked)}/>
           Synthetic voices only
           <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>(no recordings: nobody’s voice is in the model)</span>
         </label>
+        )}
         <TrainingVoices phrase={phrase} preview={preview} fire={fire}/>
       </div>
     </form>
@@ -3217,7 +3921,12 @@ const WakeTrainerCard = ({ status, error, refresh, fire }) => {
 
   let body;
   let sub;
-  if (running) {
+  if (req.unsupported && !status.enabled && !running) {
+    // This server can't train at all (an ARM processor): the reason, and
+    // nothing about memory or disk that would be about the wrong machine.
+    sub = 'Not available on this server.';
+    body = <div style={{ fontSize: 13, color: 'var(--fg-muted)' }}>{req.unsupported}</div>;
+  } else if (running) {
     sub = 'Setting training up. You can leave this page; it carries on.';
     body = <TrainerProgress job={job}/>;
   } else if (status.enabled) {
@@ -3345,6 +4054,233 @@ const WakeTrainerCard = ({ status, error, refresh, fire }) => {
   );
 };
 
+/* ---- The household's wake word (GET/PUT /api/wake-words/default) ----
+ * The word a NEW room is given the first time it connects
+ * (domovoi/wake_default.py). Rooms that already have a word keep it: this
+ * card never changes one by itself; "Use here" is the admin choosing for a
+ * room. A word rooms can't be given right now (the published Domovoi word
+ * not downloaded: internet off, no connection) says why, and the rooms
+ * waiting for it are named. No "Use here" for a word that isn't here. */
+
+const wakeWordName = (st, slug) => {
+  const o = ((st && st.options) || []).find((x) => x.slug === slug);
+  return o ? o.name : slug;
+};
+
+const HouseholdWakeCard = ({ rooms, trained, onPushTrained, fire }) => {
+  const { data: st, refresh } = useApiObject('/api/wake-words/default',
+    { quiet: true, refetchOnAuth: true });
+  const [busy, setBusy] = React.useState(false);
+  if (!st || !st.default) return null;
+  const cur = st.default;
+  const act = async (fn, ok) => {
+    setBusy(true);
+    try {
+      const out = await fn();
+      if (out && out.download && !out.download.ok) fire(out.download.message);
+      else if (ok) fire(ok);
+    } catch (e) {
+      if (!isAuthFailure(e)) fire(isInternetOffError(e) ? INTERNET_OFF_MESSAGE : apiErrorText(e));
+    } finally {
+      setBusy(false);
+      await refresh();
+    }
+  };
+  const choose = (slug) => act(() => apiPut('/api/wake-words/default', { slug }),
+    `new rooms will wake on “${wakeWordName(st, slug)}”`);
+  const download = () => act(() => apiPost('/api/wake-words/default/download', {}),
+    `“${cur.name}” is downloaded`);
+  const useHere = (room) => {
+    if (cur.kind === 'trained') {
+      const w = (trained || []).find((x) => x.slug === cur.slug);
+      return w ? onPushTrained(w, room) : undefined;
+    }
+    return act(() => apiPost('/api/wake-words/use', { room_id: room, slug: cur.slug }),
+      `${room} now wakes on “${cur.name}”`);
+  };
+  const words = st.rooms || {};
+  const waiting = (st.pending || []).map((p) => p.room_id);
+  return (
+    <Card title="Household wake word"
+          sub="The word a new room wakes on. Rooms you already have keep theirs.">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 14px' }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 13 }}>New rooms wake on</span>
+          <select value={cur.slug} disabled={busy} style={_wakeFieldStyle}
+                  onChange={(e) => choose(e.target.value)}>
+            {(st.options || []).map((o) => (
+              <option key={o.slug} value={o.slug}>
+                {o.name}{o.phrase ? ` (“${o.phrase}”)` : ''}{o.available ? '' : ' — not on this server yet'}
+              </option>
+            ))}
+          </select>
+          {cur.available ? <Pill tone="ok">ready</Pill> : <Pill tone="warn">not here yet</Pill>}
+        </label>
+        {st.note && (
+          <div role="status" style={{ fontSize: 12, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
+            {st.note}
+          </div>
+        )}
+        {!cur.available && cur.kind === 'published' && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Button variant="secondary" icon="download" disabled={busy} onClick={download}>
+              {busy ? 'Downloading…' : `Download “${cur.name}” now`}</Button>
+            <span style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+              from Coders Farm’s wake-word release, checked against the copy this version expects</span>
+          </div>
+        )}
+        {waiting.length > 0 && (
+          <div style={{ fontSize: 12 }}>
+            Waiting for “{cur.name}”: {waiting.join(', ')}. They wake on
+            “{wakeWordName(st, st.boot_word)}” until then.
+          </div>
+        )}
+        {rooms.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {rooms.map((r) => {
+              const has = words[r.room_id] || r.wake_word;
+              return (
+                <div key={r.room_id} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="mono" style={{ fontSize: 12, minWidth: 110 }}>{r.room_id}</span>
+                  <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                    {has ? `wakes on “${wakeWordName(st, has)}”` : 'hasn’t said which word it wakes on'}
+                  </span>
+                  {cur.available && has !== cur.slug && satCan(r, 'wake_models') && (
+                    <Button variant="ghost" disabled={busy} onClick={() => useHere(r.room_id)}
+                            title="the room switches to this word and restarts to load it">
+                      Use “{cur.name}” here</Button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+};
+
+/* ---- "Tune Domovoi to your household" (GET/POST /api/wake-words/tuning) ----
+ * A household copy of the published Domovoi word, trained with the house's
+ * own recordings (domovoi/wake_tuning.py). Rooms keep the standard word
+ * until the copy is trained, then switch; "Go back to the standard Domovoi
+ * word" undoes it. The clips and the copy never leave the house. No button
+ * that can't work: when training isn't on here, the card says so instead. */
+
+const TuneDomovoiCard = ({ items, rooms, minClips, onRecordStart, onRecordStop, onTrain, fire }) => {
+  const { data: st, refresh } = useApiObject('/api/wake-words/tuning',
+    { eventTypes: ['wake_words.changed'], quiet: true, refetchOnAuth: true });
+  const [busy, setBusy] = React.useState(false);
+  const [room, setRoom] = React.useState('');
+  if (!st || !st.state) return null;
+  const word = (items || []).find((x) => x.id === st.wake_word_id) || null;
+  const pick = room || (rooms[0] && rooms[0].room_id) || '';
+  const act = async (path, ok) => {
+    setBusy(true);
+    try {
+      const out = await apiPost(path, {});
+      const moved = (out && out.moved && out.moved.moved) || [];
+      fire(moved.length ? `${ok} (${moved.join(', ')} switched)` : ok);
+    } catch (e) {
+      if (!isAuthFailure(e)) fire(apiErrorText(e));
+    } finally {
+      setBusy(false);
+      await refresh();
+    }
+  };
+  const onTuned = st.rooms_on_tuned || [];
+  const onStandard = st.rooms_on_standard || [];
+  const clips = word ? word.clip_count : st.clip_count;
+  const recording = st.state === 'recording' || st.state === 'failed';
+  return (
+    <Card title="Tune Domovoi to your household"
+          sub="Teach the “Domovoi” wake word how the people in this home say it.">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '10px 14px', fontSize: 13 }}>
+        <div style={{ fontSize: 12, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
+          Record a few clips of everyone saying “Domovoi”, in the rooms you use, then train.
+          Your rooms keep the standard word until the tuned one is ready, then switch to it.
+          The recordings and the tuned word stay on this server and its rooms: they are never
+          uploaded or shared.
+        </div>
+        {st.state === 'off' && (st.can_start ? (
+          <div>
+            <Button variant="primary" disabled={busy}
+                    onClick={() => act('/api/wake-words/tuning', 'ready to record “Domovoi”')}>
+              Tune Domovoi to your household</Button>
+          </div>
+        ) : (
+          <div role="status" style={{ fontSize: 12 }}>Not available yet: {st.reason}.</div>
+        ))}
+        {recording && word && (
+          <React.Fragment>
+            <div>
+              {clips} clip{clips === 1 ? '' : 's'} recorded; {minClips} or more to train.
+              Ask each person to say “Domovoi” a few times, at their usual distance.
+            </div>
+            {st.state === 'failed' && st.error && (
+              <div role="alert" style={{ fontSize: 12, color: 'var(--danger, #c0392b)' }}>
+                The last training didn’t finish: {st.error}</div>
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {rooms.length > 0 ? (
+                <React.Fragment>
+                  <select value={pick} disabled={busy} style={_wakeFieldStyle}
+                          onChange={(e) => setRoom(e.target.value)} aria-label="room to record in">
+                    {rooms.map((r) => <option key={r.room_id} value={r.room_id}>{r.room_id}</option>)}
+                  </select>
+                  <Button variant="secondary" disabled={busy || !pick}
+                          onClick={() => onRecordStart(word, pick)}>Record</Button>
+                  <Button variant="ghost" disabled={busy || !pick}
+                          onClick={() => onRecordStop(word, pick)}>Stop</Button>
+                </React.Fragment>
+              ) : (
+                <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                  No room is online to record in.</span>
+              )}
+              {clips >= minClips && (
+                <Button variant="primary" disabled={busy} onClick={() => onTrain(word)}>
+                  Train the tuned word</Button>
+              )}
+            </div>
+          </React.Fragment>
+        )}
+        {st.state === 'training' && (
+          <div role="status">
+            Training the tuned word… Your rooms keep {st.ready ? 'the word they have' : 'the standard word'} until it is done.
+          </div>
+        )}
+        {st.state === 'in_use' && (
+          <React.Fragment>
+            <div>
+              <Pill tone="ok">in use</Pill>{' '}
+              {onTuned.length ? `Rooms on the tuned word: ${onTuned.join(', ')}.` : 'New rooms get the tuned word.'}
+              {onStandard.length > 0 && ` Still switching: ${onStandard.join(', ')} (offline rooms switch when they connect).`}
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <Button variant="secondary" disabled={busy}
+                      onClick={() => act('/api/wake-words/tuning/undo', 'back to the standard Domovoi word')}>
+                Go back to the standard Domovoi word</Button>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+              To improve it, record more clips on “{st.name}” in the list below and train it again.
+            </div>
+          </React.Fragment>
+        )}
+        {st.state === 'standard' && (
+          <React.Fragment>
+            <div>Your rooms use the standard Domovoi word. The tuned word is kept on this server.</div>
+            <div>
+              <Button variant="secondary" disabled={busy}
+                      onClick={() => act('/api/wake-words/tuning/use', 'using the tuned Domovoi word')}>
+                Use the tuned word again</Button>
+            </div>
+          </React.Fragment>
+        )}
+      </div>
+    </Card>
+  );
+};
+
 const WakeWordsPanel = () => {
   // Live clip-count/status updates ride the net-new `wake_words.changed`
   // channel (the streaming clip-write, the trainer, and these CRUD routes all
@@ -3369,6 +4305,9 @@ const WakeWordsPanel = () => {
     '/api/wake-words/trainer', { quiet: true, refetchOnAuth: true });
   const trainerOn = !!(trainer && trainer.enabled);
   const trainerEst = trainer && trainer.requirements && trainer.requirements.estimate;
+  // An ARM server can't train at all (wake_trainer_setup.unsupported_reason).
+  const trainable = !(trainer && !trainer.enabled && trainer.requirements
+                      && trainer.requirements.unsupported);
   const cpuTrainer = trainerOn && trainerEst && trainerEst.device === 'cpu';
 
   // A spare device that declared neither clip recording nor wake models
@@ -3423,12 +4362,33 @@ const WakeWordsPanel = () => {
   const threshold = (w, value) =>
     guard(() => apiPatch(`/api/wake-words/${w.id}`, { threshold: value }), 'wake sensitivity updated');
   const setDefault = (w) =>
-    guard(() => apiPatch(`/api/wake-words/${w.id}`, { set_default: true }), `${w.name} is now the default`);
+    guard(() => apiPatch(`/api/wake-words/${w.id}`, { set_default: true }), `new rooms will wake on “${w.name}”`);
   const push = (w, room) => {
     if (!room) { fire('no room online to push to'); return; }
     const sens = wakePushSensitivity(w);
     return guard(() => apiPost(`/api/wake-words/${w.id}/push`, { room_id: room }),
       sens ? `pushed “${w.name}” to ${room} (wake sensitivity ${sens})` : `pushed “${w.name}” to ${room}`);
+  };
+  // Download: the core packs the model, SHA256SUMS, a model card and the
+  // licence notice into one zip; saved from memory like the documents zip.
+  const download = async (w) => {
+    try {
+      const r = await apiFetchRaw(`/api/wake-words/${w.id}/export`);
+      const blob = await r.blob();
+      const cd = r.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="([^"]+)"/);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = m ? m[1] : `${w.slug}-wake-word.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      fire(`downloaded “${w.name}”: read MODEL_CARD.md before sharing it`);
+    } catch (e) {
+      if (!isAuthFailure(e)) fire(`download failed: ${apiErrorText(e)}`);
+    }
   };
   // Deletes confirm first (F-009): a wake word is recorded clips plus a
   // trained model — the most expensive thing on this page to lose.
@@ -3441,34 +4401,48 @@ const WakeWordsPanel = () => {
 
   return (
     <React.Fragment>
+      <HouseholdWakeCard rooms={rooms} trained={items} onPushTrained={push} fire={fire}/>
+
       <WakeTrainerCard status={trainer} error={trainerError} refresh={refreshTrainer} fire={fire}/>
 
+      <TuneDomovoiCard items={items} rooms={rooms.filter((r) => satCan(r, 'wake_clips'))}
+                       minClips={minClips} onRecordStart={recordStart} onRecordStop={recordStop}
+                       onTrain={train} fire={fire}/>
+
+      {/* A server that can't train (an ARM one, a Mac: the card above says
+          why) says so here too, instead of promising training (Train 1
+          finding 10). */}
       <Card title="Create a wake word"
-            sub="Name it, then record clips in a room and train, or train on synthetic voices only.">
-        <AddWakeWord onAdd={add} preview={preview} fire={fire}/>
+            sub={trainable
+              ? 'Name it, then record clips in a room and train, or train on synthetic voices only.'
+              : "Name it and record clips in a room. Training isn't available on this server (above says why)."}>
+        <AddWakeWord onAdd={add} preview={preview} fire={fire} trainable={trainable}/>
       </Card>
 
       <div style={{ padding: '0 2px 10px', fontSize: 12, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
         ⚠ Record clips on the <strong>same mic board</strong> the room uses at runtime — the
         XVF3800's on-chip beamforming/AGC reshapes the signal, so a model trained from HAT-recorded
-        clips can detect poorly on an XVF array. Training runs on this server once it is turned on
-        above. A model trained here is for this household only: its training data's licences
-        don't allow sharing it (see <code>scripts/wake_word/README.md</code>).
+        clips can detect poorly on an XVF array.{trainable ? <React.Fragment> Training runs on this
+        server once it is turned on above. A model trained here is for this household: its training
+        data's licences restrict sharing it (non-commercial at best, see <code>scripts/wake_word/README.md</code>).
+        Download packs a ready model with a model card and the licence notice it needs if you share it.
+        </React.Fragment> : null}
       </div>
 
       {loading ? null : items.length === 0 ? (
         <Empty title="No wake words yet" sub="Create one above to start recording clips."/>
       ) : (
         <Card title={`Wake words (${items.length})`}
-              sub="Record clips, train, then push a ready model to a room.">
+              sub={trainable ? 'Record clips, train, then push a ready model to a room.'
+                : "Recorded clips are kept with each word; this server can't train them."}>
           {items.map((w) => (
             <WakeRow key={w.id} w={w} rooms={rooms} minClips={minClips} fire={fire}
                      onRecordStart={recordStart} onRecordStop={recordStop} onTrain={train}
                      onRename={rename} onThreshold={threshold} onSetDefault={setDefault}
                      onPush={push} onDelete={remove} internetOff={internetOff}
-                     trainerOn={trainerOn || !trainer} onTrainStop={trainStop}
+                     trainerOn={trainerOn || !trainer} trainable={trainable} onTrainStop={trainStop}
                      preview={preview} onPhrase={sayAs} onSyntheticCopy={syntheticCopy}
-                     syntheticCopy={copyOf(w)}/>
+                     syntheticCopy={copyOf(w)} onDownload={download}/>
           ))}
         </Card>
       )}
@@ -3531,6 +4505,112 @@ const ServerFingerprint = () => {
         will talk to no other server. It is printed on the card &mdash; if the two
         ever disagree, the room is being answered by something else.
       </div>
+      <IdentityBackup/>
+    </div>
+  );
+};
+
+/* The house identity backup (1.5.0, S3-4): this server's PRIVATE key as a
+ * file, so a reinstall can be given it (install.sh --restore-identity, or
+ * Windows Setup's restore) and every room keeps trusting the house. Admins
+ * only, and the server asks for the password again (and a sign-in within
+ * five minutes). The file is handed to the browser and kept nowhere. */
+const IdentityBackup = () => {
+  const [, force] = React.useReducer((n) => n + 1, 0);
+  React.useEffect(() => {
+    try { return Auth.subscribe(force); } catch { return undefined; }
+  }, []);
+  const [open, setOpen] = React.useState(false);
+  const [password, setPassword] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState(null);
+  const [stale, setStale] = React.useState(false);
+  const [done, setDone] = React.useState(false);
+  let admin = false;
+  try { admin = !!Auth.isLoggedIn(); } catch { admin = false; }
+  if (!admin) return null;
+  const close = () => { setOpen(false); setPassword(''); setError(null); setStale(false); };
+  const download = async () => {
+    if (!password || busy) return;
+    setBusy(true); setError(null); setStale(false);
+    try {
+      const r = await apiFetchRaw('/api/config/server-identity/backup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      if (!r.ok) {
+        let detail = `HTTP ${r.status}`;
+        try { const j = await r.json(); if (j && typeof j.detail === 'string') detail = j.detail; } catch { /* not JSON */ }
+        throw new Error(detail);
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'domovoi-house-identity.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setDone(true);
+      close();
+    } catch (e) {
+      const text = (e && e.message) || String(e);
+      setStale(/sign in with the password again/.test(text));
+      setError(text);
+    } finally {
+      setPassword('');
+      setBusy(false);
+    }
+  };
+  return (
+    <div style={{ marginTop: 8 }} data-settings-mark="identity-backup">
+      <div style={{ fontSize: 12, color: 'var(--fg)', marginBottom: 4 }}>House identity backup</div>
+      <div style={{ fontSize: 11, color: 'var(--fg-faint)', marginBottom: 6 }}>
+        Reinstalling Domovoi makes a new identity, and every room set up for this one then
+        refuses it. Keep a backup, and give it to the new install
+        (<code>install.sh --restore-identity</code>, or Setup's restore on Windows): the rooms
+        reconnect by themselves.
+        {done && <strong style={{ color: 'var(--fg)' }}> Downloaded: move it somewhere only you can open.</strong>}
+      </div>
+      {!open ? (
+        <Button icon="download" onClick={() => { setOpen(true); setDone(false); }}>
+          Download house identity backup
+        </Button>
+      ) : (
+        <div role="group" aria-label="Download house identity backup"
+             style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 10,
+                      border: '1px solid var(--border)', borderRadius: 'var(--r-md)',
+                      background: 'var(--warn-soft)' }}>
+          <div style={{ fontSize: 12, color: 'var(--fg)' }}>
+            <strong>This file is the server's private key.</strong> Anyone who has it can
+            pretend to be this house to your rooms. Don't email it, share it or leave it in
+            Downloads: keep it on a USB stick in a drawer or in a password manager.
+          </div>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+            <span>Admin password</span>
+            <input type="password" className="input" autoComplete="current-password" value={password}
+                   autoFocus onChange={(e) => setPassword(e.target.value)}
+                   onKeyDown={(e) => { if (e.key === 'Enter') download(); }}/>
+          </label>
+          {error && <div style={{ color: 'var(--err-ink)', fontSize: 12 }}>{error}</div>}
+          {stale && (
+            <div>
+              <button type="button" className="home-link"
+                      onClick={() => { try { Auth.requestLogin(); } catch { /* no auth module */ } }}>
+                sign in again
+              </button>
+            </div>
+          )}
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button icon="x" onClick={close} disabled={busy}>Cancel</Button>
+            <Button variant="primary" icon="download" disabled={!password || busy} onClick={download}>
+              {busy ? 'Preparing…' : 'Download'}
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -3561,9 +4641,9 @@ const AboutCard = () => (
       </div>
       <div>
         Domovoi's code is MIT. The models, voices and wake words this server downloads have their
-        own licences; two defaults are not permissive: the wake word <code>hey_jarvis</code> (CC
-        BY-NC-SA 4.0, non-commercial) and the answer model <code>llama3.2:3b</code> (the Llama 3.2
-        Community License). Fine at home; the list says what each means for anyone passing them
+        own licences; two defaults are not permissive: the wake word <code>domovoi_v1</code> (CC
+        BY-NC-SA 4.0, non-commercial, like <code>hey_jarvis</code> that older rooms may still use)
+        and the answer model <code>llama3.2:3b</code> (the Llama 3.2 Community License). Fine at home; the list says what each means for anyone passing them
         on: <a href={LICENCES_DOC_URL} target="_blank" rel="noopener noreferrer"
                style={{ color: 'var(--brand-ink)' }}>licences of what Domovoi downloads</a>.
       </div>
@@ -3654,7 +4734,10 @@ const NetworkNameCard = () => {
   const st = LAN_STATE[data.state] || { tone: 'idle', word: data.state };
   const shown = data.fqdn || (data.requested ? `${data.requested}.local` : '');
   const problem = editing ? lanNameProblem(draft) : null;
-  const canEdit = admin && data.state !== 'no_host';
+  // A Mac announces domovoi.local itself (`fixed`): no change or on/off
+  // here, only the name and its state.
+  const fixed = !!data.fixed;
+  const canEdit = admin && data.state !== 'no_host' && !fixed;
 
   const put = async (body, after) => {
     setSaving(true);
@@ -3732,7 +4815,12 @@ const NetworkNameCard = () => {
             </div>
           </div>
         )}
-        {admin && data.state !== 'no_host' && (
+        {fixed && (
+          <div className="lan-name-fixed" style={{ color: 'var(--fg-muted)', paddingLeft: 108 }}>
+            the Mac announces this name itself; it can’t be changed here
+          </div>
+        )}
+        {admin && data.state !== 'no_host' && !fixed && (
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, color: 'var(--fg-muted)', paddingLeft: 108 }}>
             <input type="checkbox" checked={!!data.enabled} disabled={saving}
                    onChange={(e) => put({ enabled: e.target.checked })}/>
@@ -3741,6 +4829,80 @@ const NetworkNameCard = () => {
         )}
         <div style={{ fontSize: 11, color: 'var(--fg-faint)' }}>
           a name on your network isn’t proof — satellites still check the server’s key
+        </div>
+      </div>
+      {node}
+    </Card>
+  );
+};
+
+/* The short address (GET/PUT /api/short-address, web/backend/short_address.py):
+ * port 80 hands browsers over to the dashboard, so "domovoi.local" opens
+ * without ":6369". On by default when nothing else on this computer uses
+ * port 80; off quietly when something does, said here. An admin switches
+ * it off or on (on tries port 80 again). Hidden where it can't exist (a
+ * development box that isn't a Linux server). */
+const SHORT_ADDRESS_STATE = {
+  on: { tone: 'ok', word: 'on' },
+  off: { tone: 'idle', word: 'off' },
+  taken: { tone: 'warn', word: 'off: port 80 in use' },
+  no_permission: { tone: 'warn', word: 'off: not allowed' },
+  failed: { tone: 'err', word: 'off: failed' },
+};
+const ShortAddressCard = () => {
+  const admin = useAdminSignedIn();
+  const { data, error, refresh } = useApiObject('/api/short-address', { quiet: true });
+  const lan = useApiObject('/api/lan-name', { quiet: true }).data;
+  const [fire, node] = useToast();
+  const [saving, setSaving] = React.useState(false);
+  if (error && !data) return null;     // an older server, or not paired
+  if (!data || !SHORT_ADDRESS_STATE[data.state]) return null;
+  const st = SHORT_ADDRESS_STATE[data.state];
+  const name = lan && lan.claimed && ['announced', 'held', 'taken', 'checking'].includes(lan.state)
+    ? (lan.fqdn || `${lan.claimed}.local`) : null;
+  const put = async (enabled) => {
+    setSaving(true);
+    try {
+      const d = await apiFetch('/api/short-address', { method: 'PUT', body: JSON.stringify({ enabled }) });
+      if (d && d.message) fire(d.message);
+      refresh();
+      try { ShareAddressStore.refresh(); } catch { /* the header catches up within a minute */ }
+    } catch (e) {
+      fire(`short address: ${apiErrorText(e)}`);
+    } finally { setSaving(false); }
+  };
+  const retry = data.enabled && ['taken', 'no_permission', 'failed'].includes(data.state);
+  return (
+    <Card title="Short address"
+          sub={`Lets browsers open this server without :${data.dashboard_port}. Links, rooms and the apps keep using :${data.dashboard_port}.`}>
+      <div style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <span style={{ color: 'var(--fg-muted)', minWidth: 96 }}>short address</span>
+          {data.state === 'on' && name
+            ? <a className="mono" href={`http://${name}`} style={{ color: 'var(--brand-ink)' }}>{name}</a>
+            : null}
+          <Pill tone={st.tone}>{st.word}</Pill>
+          {admin && retry && (
+            <Button icon="refresh-cw" disabled={saving} onClick={() => put(true)}>check again</Button>
+          )}
+        </div>
+        {data.state !== 'on' && data.state !== 'off' && (
+          <div style={{ color: 'var(--fg-muted)', paddingLeft: 108 }}>{data.message}</div>
+        )}
+        {data.state === 'on' && !name && (
+          <div style={{ color: 'var(--fg-muted)', paddingLeft: 108 }}>
+            No network name is announced: type this server’s address, without :{data.dashboard_port}.
+          </div>
+        )}
+        {admin && (
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, color: 'var(--fg-muted)', paddingLeft: 108 }}>
+            <input type="checkbox" checked={!!data.enabled} disabled={saving}
+                   onChange={(e) => put(e.target.checked)}/>
+            answer on port 80 and send browsers on to :{data.dashboard_port}
+          </label>
+        )}
+        <div style={{ fontSize: 11, color: 'var(--fg-faint)' }}>
+          port 80 only redirects: it serves nothing else, and only for this server’s own name or address
         </div>
       </div>
       {node}
@@ -3762,10 +4924,13 @@ const AboutPanel = () => {
     const st = Auth.status;
     household = !!(Auth.isPaired() || Auth.isLoggedIn() || (st && (st.authenticated || st.setup_complete === false)));
   } catch { household = false; }
+  const KitUpdateCard = window.OfflineKitUpdateCard;
   return (
     <>
       <AboutCard/>
       <div data-settings-mark="updates">
+        {/* Home's Update lands on the card itself (VersionSection runs its one update action). */}
+        <div data-settings-mark="update-now"/>
         {household ? <VersionSection/> : (
           <Card title="Version and updates" padded>
             <div style={{ fontSize: 13, color: 'var(--fg-muted)' }}>
@@ -3774,6 +4939,9 @@ const AboutPanel = () => {
           </Card>
         )}
       </div>
+      {/* offline_kit.jsx registers it (1.5.0): a house with no internet
+          updates from a newer kit's stick. */}
+      {KitUpdateCard && <div data-settings-mark="offline-update"><KitUpdateCard/></div>}
     </>
   );
 };
@@ -4672,6 +5840,7 @@ const PhoneBarCard = ({ fire }) => {
   const shared = useSharedScreen();
   const manifest = window.DomovoiPluginManifest || { plugins: [] };
   const ai = useAiFeatures();
+  useFacesPage();   // Faces comes and goes with the switch (navItemsFor reads it)
   const items = navItemsFor(manifest, { shared, ai });
   const saved = usePhoneBar();
   const bar = phoneBarRoutes(items, saved);
@@ -4811,6 +5980,7 @@ const NavLayoutCard = ({ fire }) => {
   const saved = useNavLayout();
   const shared = useSharedScreen();
   const ai = useAiFeatures();
+  useFacesPage();   // Faces comes and goes with the switch (navItemsFor reads it)
   const manifest = window.DomovoiPluginManifest || { plugins: [] };
   // Every page this server has (nothing hidden: the layout is the house's),
   // and the ones this screen shows (the preview, as this browser draws it).
@@ -5082,15 +6252,19 @@ const GetTheAppCard = () => {
     return <Card title="Get the Domovoi app" sub={sub}>{note('No app release yet. When there is one, this server offers it here.')}</Card>;
   }
   if (!app.ready) {
-    // Downloaded only on an admin's press (owner decision 2026-10-15).
+    // The install puts it here with its other downloads (owner decision
+    // 2026-11-15); when it couldn't, or on a server set up by hand, an
+    // admin's press or upload does, and until then this card says so.
     return (
       <Card title="Get the Domovoi app" sub={sub}>
         {admin
           ? <div style={{ padding: '12px 16px' }}><AppOnServer onReady={() => setTick(t => t + 1)}/></div>
           : (
             <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--fg-muted)', lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div>The app isn’t on this server yet (Domovoi {app.release.version_name}), so there is no code to scan.
-                An admin puts it here: sign in as admin, then press “Download the app to this server”.</div>
+              <div>The phone app isn’t on this server (Domovoi {app.release.version_name}), so there is no code to
+                scan. To give it to phones that have no internet, this server needs the internet once, at some
+                point, to download it. An admin does that: sign in as admin, then press “Download the app to this
+                server”, or upload its files.</div>
               <div>
                 <Button icon="key" onClick={() => { try { Auth.openModal(); } catch (e) { /* no auth.js */ } }}>
                   sign in as admin
@@ -5384,12 +6558,12 @@ const CapturesPanel = () => {
 const SETTINGS_GROUPS = [
   // "Rooms & devices" until 2026-11-09: its old address still opens it.
   { id: 'household', label: 'Household', icon: 'house', aliases: ['rooms-and-devices'],
-    sections: ['rooms', 'people', 'phones-and-browsers', 'media-folders', 'printers'] },
+    sections: ['rooms', 'people', 'phones-and-browsers', 'home-location', 'calendars', 'media-folders', 'music-mix', 'queue-history', 'printers', 'friend-houses'] },
   { id: 'voice', label: 'Voice', icon: 'audio-lines', sections: ['wake-words', 'voices', 'greetings'] },
-  { id: 'chat-and-ai', label: 'Chat & AI', icon: 'sparkles', sections: ['models', 'search', 'chat'] },
-  { id: 'privacy', label: 'Privacy', icon: 'shield', sections: ['internet', 'voice-history', 'listening-history'] },
+  { id: 'chat-and-ai', label: 'Chat & AI', icon: 'sparkles', sections: ['models', 'search', 'chat', 'photos-and-videos'] },
+  { id: 'privacy', label: 'Privacy', icon: 'shield', sections: ['internet', 'keep-voice-history', 'command-recordings', 'listening-history'] },
   { id: 'documents', label: 'Documents', icon: 'file-text', sections: ['fonts'] },
-  { id: 'system', label: 'System', icon: 'server', sections: ['about', 'health', 'app-layout', 'advanced'] },
+  { id: 'system', label: 'System', icon: 'server', sections: ['about', 'offline-kit', 'health', 'away-chat', 'app-layout', 'advanced', 'support-sessions'] },
 ];
 
 const SETTINGS_SECTIONS = [
@@ -5405,14 +6579,40 @@ const SETTINGS_SECTIONS = [
   { id: 'phones-and-browsers', label: 'Phones & browsers', aliases: ['devices'],
     sub: 'Name this device, get the app, the household token, guests, and who may edit a room’s play queue.',
     words: 'device devices phone phones browser browsers name rename household token pair pairing guest guests queue files shared screen tablet app android' },
+  // home_location.jsx registers it (1.4.1): the household's town, for
+  // weather and local news; "Local news location" in Advanced → News until
+  // then, so its search words came with it.
+  { id: 'home-location', label: 'Home location', optional: true,
+    sub: 'The town weather answers and local news are for.',
+    words: 'news location town city weather home place local' },
+  // calendar.jsx registers it (1.3.0): calendars by link and phones' shared
+  // calendars, read-only.
+  { id: 'calendars', label: 'Calendars', optional: true,
+    sub: 'Show Google, Outlook, iCloud and phone calendars on the household calendar, read-only.',
+    words: 'calendar calendars google outlook icloud ical ics webcal link subscribe phone phones samsung microsoft apple agenda events share sync' },
   // media_folders.jsx registers it (2026-11-11): where the media really
   // is (the Windows folder on the Windows install), open, copy, move.
   { id: 'media-folders', label: 'Media folders', optional: true,
     sub: 'Where your music, videos, pictures, documents, audiobooks and podcasts are kept, and moving them.',
     words: 'media folder folders music videos pictures photos documents audiobooks podcasts path paths directory location where drive move explorer open copy' },
+  // music_mix.jsx registers it (2026-11-14): how Up next picks songs.
+  { id: 'music-mix', label: 'Music mix', optional: true, aliases: ['mix', 'up-next'],
+    sub: 'How Up next picks the songs that follow: discovery or favorites, close or wandering, autoplay, repeats, similar artists.',
+    words: 'music mix up next autoplay shuffle discovery favorites favourites wander similar artists popularity listenbrainz repeats radio station' },
+  // queue_history.jsx registers it (1.4.0): what Up next picked, and why
+  // (admin; read-only).
+  { id: 'queue-history', label: 'Queue history', optional: true,
+    sub: 'What Up next picked in each room and on each phone, why, and how each song went — admins only.',
+    words: 'queue history up next picks picked played skipped why reason session sessions download csv json autoplay' },
   { id: 'printers', label: 'Printers & scanners', optional: true,
     sub: 'Printers and scanners on your network.',
     words: 'printer printers print printing scanner scanners scan scanning ink toner paper' },
+  // friend_houses.jsx registers it (F2): messages and shared lists for the
+  // household; friend files, requests, friends behind the admin sign-in
+  // (off by default).
+  { id: 'friend-houses', label: 'Friend Houses', optional: true,
+    sub: 'Message and share lists with friends’ houses, house to house, with no company server in between.',
+    words: 'friend friends house houses household households friending friend file invite request requests tor fingerprint code verify' },
   { id: 'app-layout', label: 'App layout', aliases: ['phone-bar', 'phonebar'],
     sub: 'The menu every browser on this Domovoi shows (admin), and this browser’s phone bar.',
     words: 'phone bar tabs bottom bar layout menu navigation sidebar group groups media tools rename reorder' },
@@ -5434,12 +6634,25 @@ const SETTINGS_SECTIONS = [
   { id: 'chat', label: 'Chat', optional: true,
     sub: 'A heads-up before shaky results, in this browser.',
     words: 'chat conversation heads-up heads up warning warn warnings trust shaky calculate exactly reliable' },
+  // media_understanding.jsx registers it (1.5.0): what the house works
+  // out about its photos and videos, in the background.
+  { id: 'photos-and-videos', label: 'Photos and videos', optional: true,
+    sub: 'Find photos and videos by what is in them: switches, progress, faces, locations and excluded folders.',
+    words: 'photos photo pictures picture videos video understand understanding captions describe faces face recognize recognise people locations places gps exclude folders backlog night rescan frames' },
   { id: 'internet', label: 'Internet',
     sub: 'Will this Domovoi have internet? It sets the defaults of the online extras.',
     words: 'internet online offline network web connection search helper' },
-  { id: 'voice-history', label: 'Voice history', aliases: ['recordings'],
+  // people.jsx draws it (VoiceHistoryKeepPanel), 1.5.0: "Keep voice
+  // history" (voice_history_keep), here so what is kept and for how long
+  // is in one place; People → Voice history and Advanced point here.
+  { id: 'keep-voice-history', label: 'Keep voice history',
+    sub: 'How long what people say to Domovoi, and what it answered, is kept.',
+    words: 'voice history keep kept retention how long days year forever conversations sessions said transcript privacy delete' },
+  // "Voice history" until 1.5.0 (it is the command recordings): its old
+  // address, and the one before it, still open it.
+  { id: 'command-recordings', label: 'Command recordings', aliases: ['voice-history', 'recordings'],
     sub: 'Commands kept from the rooms you opted in, to tune when Domovoi stops listening — admins only.',
-    words: 'voice history recordings recording captures commands kept audio transcript privacy delete' },
+    words: 'command commands recordings recording captures kept audio transcript privacy delete tuning' },
   // people.jsx draws it (ListeningHistoryPanel), V051 (2026-11-12).
   { id: 'listening-history', label: 'Listening history',
     sub: 'The songs each room, browser and phone played, and for whom: how long they are kept, and deleting them.',
@@ -5450,12 +6663,27 @@ const SETTINGS_SECTIONS = [
   { id: 'about', label: 'About & updates',
     sub: 'What Domovoi is, its name on your network, the version it runs, and its updates.',
     words: 'about version update updates upgrade check pull restart channel stable main release manual licence licences license fingerprint network name local domovoi.local mdns hostname address bonjour' },
+  // offline_kit.jsx registers it (1.5.0): a USB stick for a house with
+  // no internet (admin).
+  { id: 'offline-kit', label: 'Offline kit', optional: true, aliases: ['kit'],
+    sub: 'A USB stick that sets up Domovoi in a house with no internet: the models, the phone app and the installers.',
+    words: 'offline kit usb stick no internet install installer copy models phone app imager raspberry pi image air gapped' },
   { id: 'health', label: 'Health', optional: true,
     sub: 'Every check on this Domovoi, green or not: the server, updates, rooms, plugins, internet and containers.',
     words: 'health status problems problem check checks containers container guard incident incidents tamper disk database server attention' },
+  // away_chat.jsx registers it (1.5.0): household phones chatting with
+  // the house from away, over its own private connection (admin).
+  { id: 'away-chat', label: 'Chat from away', optional: true, aliases: ['away'],
+    sub: 'Household phones chatting with Domovoi when they are away from home: on or off, and which phones have it.',
+    words: 'away chat remote phone phones outside travel tor onion private connection mobile data from away' },
   { id: 'advanced', label: 'Advanced', aliases: ['configuration', 'config'],
     sub: 'The admin account, and every setting of the Domovoi server — for when you know what you are changing.',
     words: 'advanced configuration config settings admin password sign in setup claim database port ports path acoustid' },
+  // support_session.jsx registers it (1.5.0): the audit list of satellite
+  // support sessions and their transcripts (admin).
+  { id: 'support-sessions', label: 'Support sessions', optional: true,
+    sub: 'Every shell an admin opened on a satellite, and its transcript — admins only.',
+    words: 'support session sessions shell terminal ssh satellite transcript audit admin remote' },
 ];
 
 // Cards inside a section the search can jump to (#settings/<section>/<mark>
@@ -5467,9 +6695,12 @@ const SETTINGS_SEARCH_ITEMS = [
   { label: 'Who may edit a room’s queue', section: 'phones-and-browsers', mark: 'queue-access', words: 'queue access block' },
   { label: 'Guest access', section: 'phones-and-browsers', mark: 'guest-access', words: 'guest guests visitor' },
   { label: 'Files access', section: 'phones-and-browsers', mark: 'files-access', words: 'files documents' },
+  { label: 'Your own music mix', section: 'people', mark: 'music-mix', words: 'music mix person own discovery favorites wander' },
   { label: 'Network name', section: 'advanced', mark: 'network-name', words: 'network name local domovoi.local mdns hostname address' },
+  { label: 'Short address', section: 'advanced', mark: 'short-address', words: 'short address port 80 6369 domovoi.local without port redirect url link' },
   { label: 'Updates', section: 'about', mark: 'updates', words: 'update check pull restart version channel' },
   { label: 'User manual', section: 'about', mark: 'manual', words: 'manual help guide' },
+  { label: 'Update from an offline kit', section: 'about', mark: 'offline-update', words: 'offline kit usb stick update no internet newer kit' },
   { label: 'Admin account', section: 'advanced', mark: 'admin', words: 'admin password sign in sign out claim setup' },
   { label: 'Containers', section: 'health', mark: 'containers', words: 'container containers guard incident tamper music player image rebuild' },
 ];
@@ -5498,7 +6729,11 @@ const settingsPanel = (id, marks) => {
     case 'greetings': return <GreetingsPanel/>;
     case 'models': return <ModelsPanel/>;
     case 'internet': return <InternetPanel/>;
-    case 'voice-history': return <CapturesPanel/>;
+    case 'command-recordings': return <CapturesPanel/>;
+    case 'keep-voice-history': {
+      const Panel = window.VoiceHistoryKeepPanel;
+      return typeof Panel === 'function' ? <Panel/> : null;
+    }
     case 'listening-history': {
       const Panel = window.ListeningHistoryPanel;
       return typeof Panel === 'function' ? <Panel/> : null;
@@ -5552,14 +6787,27 @@ const settingsSearchIndex = (groups, fields) => {
   if (shown.has('advanced')) {
     (fields || []).forEach((f) => {
       if (!f || !f.name || !f.label || f.group === 'Internet') return;
+      // "Check for updates by itself" lives on the About & updates card.
+      if (f.group === 'Updates' && shown.has('about')) {
+        out.push({ key: `about/${f.name}`, label: f.label, where: shown.get('about'),
+                   route: 'settings/about/updates',
+                   words: `${f.name.replace(/_/g, ' ')} updates ${(f.keywords || []).join(' ')} ${f.help || ''}` });
+        return;
+      }
+      // "Keep voice history" is its own section in Privacy (1.5.0).
+      if (f.name === 'voice_history_keep' && shown.has('keep-voice-history')) return;
       // The media paths are edited in Household → Media folders.
       if (f.group === 'Paths' && shown.has('media-folders')) {
         out.push({ key: `media-folders/${f.name}`, label: f.label, where: shown.get('media-folders'),
-                   route: 'settings/media-folders', words: `${f.name.replace(/_/g, ' ')} media folders` });
+                   route: 'settings/media-folders',
+                   words: `${f.name.replace(/_/g, ' ')} media folders ${(f.keywords || []).join(' ')}` });
         return;
       }
+      // Found by its name, group title, its own aliases (``keywords`` from
+      // the schema) and the words of its help, not only by its label.
       out.push({ key: `advanced/${f.name}`, label: f.label, where: shown.get('advanced'),
-                 route: `settings/advanced/${f.name}`, words: `${f.name.replace(/_/g, ' ')} ${f.group || ''}` });
+                 route: `settings/advanced/${f.name}`,
+                 words: `${f.name.replace(/_/g, ' ')} ${f.group || ''} ${(f.keywords || []).join(' ')} ${f.help || ''}` });
     });
   }
   return out;
@@ -5567,7 +6815,7 @@ const settingsSearchIndex = (groups, fields) => {
 
 /* The best matches for `query`: every word typed must start a word of
  * the entry; its own name beats its group and its keywords. */
-const settingsSearch = (index, query, limit = 8) => {
+const settingsSearch = (index, query, limit = 12) => {
   const q = settingsWords(query);
   if (!q.length) return [];
   const phrase = q.join(' ');
@@ -5592,13 +6840,17 @@ const SettingsSearch = ({ groups }) => {
   // Advanced's settings join the index the first time someone searches
   // (quiet: a browser that may not read them simply finds fewer).
   const [fields, setFields] = React.useState(null);
-  const asked = React.useRef(false);
+  // A read that failed (not signed in yet, the server busy) is tried again
+  // on the next keystroke after a few seconds, never latched as "no settings".
+  const asked = React.useRef(0);
+  const got = React.useRef(false);
   const askFields = () => {
-    if (asked.current) return;
-    asked.current = true;
+    const now = Date.now();
+    if (got.current || now - asked.current < 4000) return;
+    asked.current = now;
     apiGet('/api/config/editable', { quiet: true })
-      .then((r) => setFields((r && r.fields) || []))
-      .catch(() => setFields([]));
+      .then((r) => { got.current = !!(r && r.fields && r.fields.length); setFields((r && r.fields) || []); })
+      .catch(() => setFields((cur) => cur || []));
   };
   const index = React.useMemo(() => settingsSearchIndex(groups, fields), [groups, fields]);
   const hits = settingsSearch(index, q);

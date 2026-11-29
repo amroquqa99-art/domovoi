@@ -9,10 +9,22 @@ domovoi/windows_side.py; web/static/settings.jsx VersionSection).
 * with only the Windows side behind, "Update Domovoi" asks the tray on the
   PC for the Windows step; behind on Linux too, it is one press: one
   question, the pull, then the restart (not asked again);
-* the card says "Finish on your PC", "sign in on the PC to finish", the
+* while a request waits, the card says what is really happening: when it
+  was asked, and whether the PC's icon has seen it (``seen_at``), runs
+  without saying so, or isn't running; once someone there started it, that;
+  "Cancel request" withdraws it until then (2026-11-14: a phone's press
+  said "finish on your PC" while the PC's one notification went unseen);
+* the card says the
   half-done update after a declined prompt (with "Try again"), the
   tray's failure with its log, why there is no step (internet "never", no
-  signed Setup), and on main that the Windows side follows releases.
+  signed Setup), and on main that the Windows side follows releases;
+* one update action at a time on a Windows install too: while the Windows
+  step is needed, "Update Domovoi" alone (no "Check for updates"; it checks
+  first itself), nothing while the PC has the request, "Try again" and the
+  check after a failed step;
+* the tray menu's Linux part alone (``kind`` "linux", 2026-11-14: a 1.1.0
+  tray's "ok" with no version beside a Windows side still at 1.1.0) is
+  never read as the Windows side updating.
 
 Driven through domovoi/tests/jsx_interact_harness.js. No DB; needs node.
 """
@@ -20,6 +32,7 @@ Driven through domovoi/tests/jsx_interact_harness.js. No DB; needs node.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -103,6 +116,11 @@ def _scenario(version: dict, act: str = NOTHING, check: dict | None = None, extr
             "script": _SCRIPT.replace("__ACT__", act)}
 
 
+def _updates(buttons: list[str]) -> list[str]:
+    """The card's update actions: "Restart Domovoi" is a restart, beside them."""
+    return [b for b in buttons if b != "Restart Domovoi"]
+
+
 _REQ_OK = {"POST /api/config/version/windows-request": {"ok": True, "request": {"id": "a" * 16}, "tray": {"running": True}}}
 
 SCENARIOS = {
@@ -111,17 +129,23 @@ SCENARIOS = {
     "linux_one_press": _scenario(_version({"present": False}), CHECK + UPDATE, _check(behind=2, upstream_version="1.0.2"), {
         "POST /api/config/version/pull": {"pulled": True, "new_sha": "0a1b2c3"},
         "POST /api/config/version/restart": {"ok": False, "error": "no sudoers grant"}}),
-    "already_updating": _scenario(_version(_win()), CHECK + UPDATE, _check(behind=3, upstream_version="1.0.2"), {
+    "already_updating": _scenario(_version(_win()), UPDATE, _check(behind=3, upstream_version="1.0.2"), {
         "POST /api/config/version/pull": {"pulled": False, "error": "a restart or update is under way; pull again once it has finished"}}),
     "windows_behind": _scenario(_version(_win()), UPDATE, extra=_REQ_OK),
     "windows_current": _scenario(_version(_win(step_needed=False, why_not="up_to_date", version="1.0.1"))),
-    "both_behind": _scenario(_version(_win()), CHECK + UPDATE, _check(behind=3, upstream_version="1.0.2"), {
+    "both_behind": _scenario(_version(_win()), UPDATE, _check(behind=3, upstream_version="1.0.2"), {
         "POST /api/config/version/pull": {"pulled": True, "new_sha": "0a1b2c3"},
         "POST /api/config/version/restart": {"ok": False, "error": "no sudoers grant"},
         **_REQ_OK}),
-    "both_behind_declined": _scenario(_version(_win()), CHECK + "w.__answer = false; " + UPDATE,
+    "both_behind_declined": _scenario(_version(_win()), "w.__answer = false; " + UPDATE,
                                       _check(behind=3, upstream_version="1.0.2")),
     "finish_on_pc": _scenario(_version(_win(request={"id": "a" * 16, "on_this_pc": False, "at": "x"}))),
+    "seen_on_pc": _scenario(_version(_win(request={"id": "a" * 16, "on_this_pc": False, "claimed": False,
+                                                   "at": "2026-11-14T15:02:00Z", "seen_at": "2026-11-14T15:02:20Z"})),
+                            "await h.click({ type: 'button', text: 'Cancel request' });",
+                            extra={"POST /api/config/version/windows-request/cancel": {"ok": True}}),
+    "claimed_on_pc": _scenario(_version(_win(request={"id": "a" * 16, "on_this_pc": False, "claimed": True,
+                                                      "at": "2026-11-14T15:02:00Z", "seen_at": "2026-11-14T15:02:20Z"}))),
     "on_this_pc": _scenario(_version(_win(request={"id": "a" * 16, "on_this_pc": True, "at": "x"}))),
     "no_tray": _scenario(_version(_win(request={"id": "a" * 16, "on_this_pc": False, "at": "x"},
                                        tray={"running": False, "seen_at": None, "version": None}))),
@@ -137,6 +161,16 @@ SCENARIOS = {
     "internet_never": _scenario(_version(_win(step_needed=False, why_not="internet_off"))),
     "unsigned": _scenario(_version(_win(step_needed=False, why_not="unsigned_release"))),
     "main_channel": _scenario(_version(_win(), channel="main", version="1.0.1 + 4 (4d6b414)")),
+    # The live card on 2026-11-14 (windows_side as /api/config/version
+    # gave it, with the kind this core now works out).
+    "tray_linux_only": _scenario(_version(_win(
+        version="1.1.0", target={"tag": "v1.2.0", "version": "1.2.0", "commit": C},
+        result={"outcome": "ok", "detail": None, "log": None, "version": None, "at": "2026-11-14T05:53:23Z",
+                "request_id": None, "tag": None, "after_linux": False, "kind": "linux"}),
+        channel="main", version="1.2.0 + 2 (3a0a871)"), UPDATE, extra=_REQ_OK),
+    "tray_linux_failed": _scenario(_version(_win(result={
+        "outcome": "linux_failed", "detail": "The Linux part didn't update: the pull failed.", "log": None,
+        "version": None, "request_id": None, "kind": "linux"}))),
 }
 
 
@@ -160,7 +194,7 @@ def test_a_linux_only_server_without_the_unattended_restart_keeps_two_steps(driv
     o = driven["linux_only"]
     assert o["before"]["windows"] is None and "Windows side" not in o["before"]["text"]
     assert "domovoi" in o["before"]["text"] and "Linux side" not in o["before"]["text"]
-    assert len(o["confirms"]) == 1 and o["confirms"][0].startswith("Pull the latest domovoi code")
+    assert len(o["confirms"]) == 1 and o["confirms"][0].startswith("Update Domovoi?")
     posts = [c for c in o["calls"] if c.startswith("POST")]
     assert posts == ["POST /api/config/version/check", "POST /api/config/version/pull"], "the pull alone"
     assert "pulled — now 0a1b2c3. Restart to apply." in o["after"]["text"]
@@ -186,14 +220,16 @@ def test_a_windows_install_shows_both_halves(driven) -> None:
     assert "Linux side" in b["text"] and "Windows side" in b["text"]
     assert b["windows"].startswith("1.0.1") and "(c0ffee0)" in b["windows"] and "updates on releases" in b["windows"]
     assert b["behind"] is None
-    assert "Update Domovoi" not in b["buttons"]
+    assert _updates(b["buttons"]) == ["Check for updates"], "nothing pending: the check alone"
 
 
 def test_behind_on_windows_only_update_asks_the_pc(driven) -> None:
     o = driven["windows_behind"]
     assert o["before"]["behind"] == "Windows side is behind: 1.0.1 is out"
     assert "Update Domovoi" in o["before"]["buttons"]
-    assert o["calls"] == ['POST /api/config/version/windows-request {"after_linux":false}']
+    assert _updates(o["before"]["buttons"]) == ["Update Domovoi"], "one action: no Check for updates beside it"
+    assert o["calls"] == ["POST /api/config/version/check",
+                          'POST /api/config/version/windows-request {"after_linux":false}'], "checks first itself"
     assert o["confirms"] == [], "asking the PC is not a question here: Windows asks there"
     assert "finish on your PC" in o["after"]["text"]
 
@@ -218,13 +254,34 @@ def test_a_declined_question_does_nothing(driven) -> None:
 
 def test_finish_on_your_pc(driven) -> None:
     b = driven["finish_on_pc"]["before"]
-    assert b["request"].startswith("Finish on your PC: click the Domovoi notification there")
+    assert b["request"].startswith("Waiting for someone at the PC.")
+    assert "The Domovoi icon on the PC is running but hasn’t said it saw the request" in b["request"], "an older icon"
     assert "Update Domovoi" not in b["buttons"], "asked already"
+    assert "Check for updates" not in b["buttons"], "the PC finishes it: nothing to press here"
+    assert "Cancel request" in b["buttons"]
     assert driven["on_this_pc"]["before"]["request"].startswith("Windows asks for an administrator’s permission on this PC")
 
 
+def test_the_card_says_the_pc_has_seen_the_request_and_can_cancel_it(driven) -> None:
+    o = driven["seen_on_pc"]
+    req = o["before"]["request"]
+    # The clock time and how long ago ("just now", "5m ago": the real clock).
+    assert re.match(r"^Waiting for someone at the PC \(asked .*\d:\d\d.* \((just now|\d+[mhd] ago)\)\)\. ", req), req
+    assert "The Domovoi icon on the PC has seen it (" in req and "keeps showing it there until someone clicks it" in req
+    assert _updates(o["before"]["buttons"]) == ["Cancel request"], "the one thing to press here"
+    assert o["calls"] == ["POST /api/config/version/windows-request/cancel"]
+
+
+def test_a_request_someone_at_the_pc_started_has_no_cancel(driven) -> None:
+    b = driven["claimed_on_pc"]["before"]
+    assert b["request"].startswith("Someone at the PC started the Windows part")
+    assert "Cancel request" not in b["buttons"], "a started step carries on: no button that says it stops it"
+
+
 def test_sign_in_on_the_pc_to_finish(driven) -> None:
-    assert driven["no_tray"]["before"]["request"].startswith("Sign in on the PC to finish")
+    req = driven["no_tray"]["before"]["request"]
+    assert req.startswith("Waiting for someone at the PC.")
+    assert "The Domovoi icon on the PC isn’t running" in req and "sign in on the PC" in req
 
 
 def test_a_declined_prompt_is_half_done_with_try_again(driven) -> None:
@@ -243,7 +300,7 @@ def test_a_declined_windows_only_press_is_not_called_half_done(driven) -> None:
 def test_a_failed_repair_names_its_log(driven) -> None:
     r = driven["repair_failed"]["before"]["result"]
     assert "provision.sh failed at venv" in r and "setup.log" in r
-    assert "Try again" in driven["repair_failed"]["before"]["buttons"]
+    assert sorted(_updates(driven["repair_failed"]["before"]["buttons"])) == ["Check for updates", "Try again"]
 
 
 def test_an_update_that_worked_says_so(driven) -> None:
@@ -267,3 +324,24 @@ def test_on_main_the_windows_side_follows_releases(driven) -> None:
     c = driven["main_channel"]["before"]["channel"]
     assert c.startswith("The Linux side follows every change on main; the Windows side follows releases")
     assert "1.0.1" in c
+
+
+def test_the_tray_menus_linux_part_is_not_a_windows_result(driven) -> None:
+    """2026-11-14: the tray's "Update Domovoi" updated the Linux side only
+    (the Windows step wasn't needed when it read the state, before the
+    Linux side included v1.2.0), and its "ok" sat beside "Windows side
+    1.1.0" with both "Update" and "Check for updates" on the card."""
+    o = driven["tray_linux_only"]
+    b = o["before"]
+    assert b["behind"] == "Windows side is behind: 1.2.0 is out"
+    assert b["result"].startswith("The Domovoi icon’s update did the Linux part only; the Windows side is still 1.1.0")
+    assert "updated to" not in b["text"]
+    assert _updates(b["buttons"]) == ["Update Domovoi"], "one action, and it is the Windows step"
+    assert o["calls"][-1] == 'POST /api/config/version/windows-request {"after_linux":false}'
+
+
+def test_the_tray_menus_failed_linux_part_says_so(driven) -> None:
+    b = driven["tray_linux_failed"]["before"]
+    assert b["result"].startswith("The update from the PC’s Domovoi icon didn’t finish: The Linux part didn't update")
+    assert "The Windows part didn’t update" not in b["text"]
+    assert _updates(b["buttons"]) == ["Update Domovoi"], "no failed Windows step: no Try again"

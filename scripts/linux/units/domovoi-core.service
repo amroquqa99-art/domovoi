@@ -31,6 +31,11 @@ TimeoutStartSec=15min
 WatchdogSec=90
 TimeoutStopSec=30
 KillMode=control-group
+# A helper the kernel ends for want of memory (ffmpeg or tesseract reading
+# somebody's video or scan, each also under its own memory cap:
+# domovoi/chat_video/media.py) ends alone and the core keeps running;
+# systemd's default for a service would stop the whole unit.
+OOMPolicy=continue
 # Sandboxing (docs/LINUX_HOST.md, "Sandboxing the units"). Writable: the
 # checkout and its venv (pulls, plugin installs, .env), the service user's
 # home (~/.domovoi, the model caches, the default media folders) and the
@@ -54,8 +59,10 @@ KillMode=control-group
 # implies nothing: a read-only system, a private /tmp, hidden homes,
 # read-only control groups and a 0027 umask.
 # Also left out, for the hardware: ProtectClock and PrivateDevices hide
-# GPU and SDR devices, MemoryDenyWriteExecute breaks the speech stack's
-# JIT compilers (numba, torch, onnxruntime).
+# GPU and SDR devices. MemoryDenyWriteExecute was left out because the
+# speech stack's JIT compilers (numba, torch) need writable executable
+# memory; neither is installed any more (onnxruntime and CTranslate2 are
+# what runs), so whether it could be set now is untested.
 UMask=0027
 PrivateTmp=yes
 ProtectSystem=strict

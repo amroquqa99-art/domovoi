@@ -2,6 +2,7 @@ package com.domovoi.app.assistant
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -96,7 +97,7 @@ class FoldCheckVoiceTest {
         clockStyle = { ClockStyle(la, Locale.US, is24Hour = false) },
         actions = host,
     ).also { c ->
-        scope.launch { c.messages.collect { said += it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { c.messages.collect { said += it } }
         until("ready") { c.state.value.installed && c.state.value.voiceReady }
     }
 
@@ -149,6 +150,9 @@ class FoldCheckVoiceTest {
         until("the card") { !c.ui().replying && c.ui().conversation.messages.lastOrNull()?.card?.state == CardState.OPEN }
         val id = c.ui().conversation.id
         val index = c.ui().conversation.messages.lastIndex
+        // The screen shows the card a moment before the conversation is on
+        // disk (CI run 43808098892: IndexOutOfBounds at it[index]).
+        until("the disk has the card") { (conversations.load(id)?.messages?.size ?: 0) > index }
         val disk = conversations.load(id)!!
         conversations.save(disk.copy(messages = disk.messages.toMutableList().also {
             it[index] = it[index].copy(card = it[index].card!!.copy(state = CardState.DONE))

@@ -30,7 +30,7 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from domovoi.printing import capabilities as caps_mod
 from domovoi.printing import devices, escl, http11, ipp, lan_target, mdns, store
@@ -145,9 +145,21 @@ def _from_mdns(result: mdns.BrowseResult) -> list[Found]:
     return list(devices_.values())
 
 
+def from_home(nets: list[ipaddress.IPv4Network]) -> Callable[[str], bool]:
+    """Whether a packet's source address is on one of ``nets``."""
+    def accept(src: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(src)
+        except ValueError:
+            return False
+        return any(ip in n for n in nets)
+    return accept
+
+
 def browse_mdns() -> mdns.BrowseResult:
-    """Module-level so tests substitute it."""
-    return mdns.browse(lan_target.server_lan_ipv4(), MDNS_SECONDS)
+    """Module-level so tests substitute it. Answers from outside the home
+    network are dropped as they arrive (they would be refused anyway)."""
+    return mdns.browse(lan_target.server_lan_ipv4(), MDNS_SECONDS, accept=from_home(lan_target.home_networks()))
 
 
 async def _tcp_open(address: str, port: int) -> bool:
@@ -170,7 +182,10 @@ def sweep_hosts() -> list[str]:
     if not ip:
         return []
     net = ipaddress.IPv4Network("%s/24" % ip, strict=False)
-    own = lan_target.own_addresses()
+    try:
+        own = lan_target.own_addresses()
+    except lan_target.OwnAddressesUnknown:
+        return []   # can't tell which hosts are this server: no sweep (CORE-45)
     return [str(h) for h in net.hosts() if str(h) not in own]
 
 
@@ -406,7 +421,7 @@ async def add_typed(text: str, *, name: str | None, room_id: str | None, room_la
         escl_target = cand
         break
     if ipp_target is None and escl_target is None:
-        raise devices.DeviceError("Nothing at that address answered like a printer or a scanner.")
+        raise devices.DeviceError(devices.NOT_A_PRINTER)
     operator = admin and any(lan_target.needs_operator(t_) for t_ in (ipp_target, escl_target) if t_ is not None)
     return await devices.add_device(ipp_target=ipp_target, escl_target=escl_target, name=name, room_id=room_id,
                                     room_label=room_label, added_via="typed", operator_allowed=operator)

@@ -390,6 +390,43 @@ def test_a_formatted_document_exports_to_word_from_disk(docs_dir):
     assert [p.text for p in Document(io.BytesIO(r.content)).paragraphs] == ["Two"]
 
 
+def test_the_zip_holds_formatted_documents_as_word_and_the_rest_as_they_are(docs_dir):
+    import zipfile
+
+    from docx import Document
+
+    (docs_dir / "p.html").write_text(richdoc.document_file("<h2>Two</h2>", "p"), encoding="utf-8")
+    (docs_dir / "n.md").write_text("# notes", encoding="utf-8")
+    (docs_dir / "sub").mkdir()
+    (docs_dir / "sub" / "p.html").write_text(richdoc.document_file("<p>Other</p>", "p"), encoding="utf-8")
+    with _client() as c:
+        r = c.post("/api/documents/download-zip",
+                   json={"rel_paths": ["p.html", "n.md", "sub/p.html"]})
+    assert r.status_code == 200
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    assert sorted(z.namelist()) == ["n.md", "p (2).docx", "p.docx"]
+    assert z.read("n.md") == b"# notes"
+    assert [p.text for p in Document(io.BytesIO(z.read("p.docx"))).paragraphs] == ["Two"]
+    assert [p.text for p in Document(io.BytesIO(z.read("p (2).docx"))).paragraphs] == ["Other"]
+
+
+def test_the_zip_keeps_a_formatted_document_it_cannot_convert(docs_dir, monkeypatch):
+    import zipfile
+
+    from web.backend.api import documents as docs_api
+
+    (docs_dir / "p.html").write_text(richdoc.document_file("<p>x</p>", "p"), encoding="utf-8")
+
+    async def boom(markup, title):
+        raise docs_api.HTTPException(status_code=422, detail="no")
+
+    monkeypatch.setattr(docs_api, "_word_copy", boom)
+    with _client() as c:
+        r = c.post("/api/documents/download-zip", json={"rel_paths": ["p.html"]})
+    assert r.status_code == 200
+    assert zipfile.ZipFile(io.BytesIO(r.content)).namelist() == ["p.html"]
+
+
 def test_the_raw_file_is_still_never_rendered_on_the_dashboards_origin(docs_dir):
     (docs_dir / "p.html").write_text(richdoc.document_file("<p>x</p>", "p"), encoding="utf-8")
     with _client() as c:
@@ -734,3 +771,65 @@ def test_the_documents_writing_follows_the_phones_text_size_setting():
     sheet_kind = kinds.split("    Sheet(", 1)[1].split("    );", 1)[0]
     assert "followsTextSize = true," in document_kind
     assert "followsTextSize = false," in sheet_kind
+
+
+# ═══ Word download names and characters (security audit round 6, DOC-14) ═══
+
+def test_a_document_named_in_another_alphabet_downloads_as_word(docs_dir):
+    # Before: 'filename="Письмо бабушке.docx"' couldn't be sent as a header (500).
+    (docs_dir / "Письмо бабушке.html").write_text(richdoc.document_file("<p>Привет</p>", "x"), encoding="utf-8")
+    (docs_dir / "手紙.md").write_text("# こんにちは", encoding="utf-8")
+    (docs_dir / "Таблица.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    with _client() as c:
+        r = c.get("/api/documents/export/doc/Письмо бабушке.html", params={"fmt": "docx"})
+        md = c.get("/api/documents/export/doc/手紙.md", params={"fmt": "docx"})
+        sheet = c.get("/api/documents/export/sheet/Таблица.csv", params={"fmt": "xlsx"})
+    assert r.status_code == 200, r.text
+    cd = r.headers["content-disposition"]
+    assert cd.startswith('attachment; filename="') and cd.isascii()
+    assert "filename*=UTF-8''%D0%9F%D0%B8%D1%81%D1%8C%D0%BC%D0%BE%20" in cd and cd.endswith(".docx")
+    assert md.status_code == 200 and "filename*=UTF-8''%E6%89%8B%E7%B4%99.docx" in md.headers["content-disposition"]
+    assert sheet.status_code == 200 and sheet.headers["content-disposition"].endswith(".xlsx")
+
+
+def test_a_quote_in_a_name_adds_no_header_parameter():
+    from web.backend.api.documents import _download_headers
+
+    cd = _download_headers('a"; filename="evil.exe', ".docx")["Content-Disposition"]
+    # Before: 'attachment; filename="a"; filename="evil.exe.docx"', two names.
+    # Now exactly two parameters, the quoted ASCII name and the encoded one.
+    params = cd.split("; ")
+    assert params[0] == "attachment" and len(params) == 3, cd
+    assert params[1] == 'filename="a _ filename_ evil.exe.docx"'
+    assert params[2] == "filename*=UTF-8''a%20%3B%20filename%3D%20evil.exe.docx"
+    crlf = _download_headers("a\r\nSet-Cookie: x=1", ".docx")["Content-Disposition"]
+    assert "\r" not in crlf and "\n" not in crlf and len(crlf.split("; ")) == 3
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="a quote can't be in a Windows file name")
+def test_a_document_whose_name_holds_a_quote_downloads_with_one_name(docs_dir):
+    (docs_dir / 'a"; filename="evil.exe.md').write_text("# hi", encoding="utf-8")
+    with _client() as c:
+        r = c.get('/api/documents/export/doc/a"; filename="evil.exe.md', params={"fmt": "docx"})
+    assert r.status_code == 200
+    cd = r.headers["content-disposition"]
+    assert len(cd.split("; ")) == 3 and cd.endswith(".docx")
+
+
+def test_a_control_character_in_a_page_no_longer_fails_the_word_export(docs_dir):
+    # Before: python-docx refused the string and the export failed (422/500).
+    (docs_dir / "p.html").write_text(
+        richdoc.document_file("<p>bill\x01 due &#1;&#x0b;today</p>", "p"), encoding="utf-8")
+    (docs_dir / "n.md").write_text("# Notes\x0b\n\nline\x1f one", encoding="utf-8")
+    with _client() as c:
+        r = c.get("/api/documents/export/doc/p.html", params={"fmt": "docx"})
+        md = c.get("/api/documents/export/doc/n.md", params={"fmt": "docx"})
+        conv = c.post("/api/documents/convert/docx", json={"html": "<p>x\x02y</p>", "title": "T\x03"})
+    from docx import Document
+
+    assert r.status_code == 200, r.text
+    assert [p.text for p in Document(io.BytesIO(r.content)).paragraphs] == ["bill due today"]
+    assert md.status_code == 200, md.text
+    assert "Notes" in [p.text for p in Document(io.BytesIO(md.content)).paragraphs]
+    assert conv.status_code == 200, conv.text
+    assert html_to_docx("<p>ok\x00</p>", "t\x1f")[:2] == b"PK"

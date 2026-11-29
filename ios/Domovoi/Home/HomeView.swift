@@ -128,6 +128,15 @@ struct HomeView: View {
     /// the whole batch.
     @State private var busyRooms: Set<String> = []
 
+    /// The household's groups (V060), for the rooms' share menus. Built in
+    /// `.task` for ``home``'s reason; asks nothing on an unpaired phone.
+    @State private var groups: MusicGroupsModel?
+
+    /// The update notice (`GET /api/updates/notice`, update notices 1.5.0):
+    /// device tier, so asked only on a paired phone; re-read on coming back
+    /// at most every ten minutes. Built in `.task` for ``home``'s reason.
+    @State private var updates: UpdateNoticeModel?
+
     /// Whether this view is on screen, as `onAppear`/`onDisappear` report it.
     ///
     /// Not a nicety: Home is a `NavigationStack` root, so it is still in the
@@ -169,6 +178,14 @@ struct HomeView: View {
                 home = HomeModel(in: model.container)
             }
             home?.start()
+            if groups == nil {
+                groups = MusicGroupsModel(container: model.container)
+            }
+            groups?.start(paired: model.isPaired)
+            if updates == nil {
+                updates = UpdateNoticeModel(container: model.container)
+            }
+            updates?.start(paired: model.isPaired)
         }
         .onAppear { visible = true }
         // `repeatOnLifecycle(STARTED)` on Android: the loops stop with the
@@ -176,6 +193,8 @@ struct HomeView: View {
         .onDisappear {
             visible = false
             home?.stop()
+            groups?.stop()
+            updates?.stop()
             // **The announce send is deliberately NOT cancelled here**, and
             // that is a named divergence: Android's runs in the composable's
             // scope and dies with the screen. The toast it produces is the
@@ -200,7 +219,15 @@ struct HomeView: View {
         // the same thing on its own side; two independent mechanisms, because
         // the one-sided version cost Home its socket for whole sessions.
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, visible { home?.cameBackOnScreen() }
+            if phase == .active, visible {
+                home?.cameBackOnScreen()
+                updates?.cameBackOnScreen()
+            }
+        }
+        // Paired or unpaired while Home is up: the notice is device tier, so
+        // it is asked for (or forgotten) then, not on the next visit.
+        .onChange(of: model.isPaired) { _, paired in
+            if visible { updates?.start(paired: paired) }
         }
         // Same guard, same reason: `LaunchedEffect(live, lifecycle)` does not
         // run for a composable that is gone. A socket change missed while Home
@@ -289,7 +316,19 @@ struct HomeView: View {
             state: home.attention(
                 shared: shared,
                 compact: compact,
-                expanded: attentionExpanded
+                expanded: attentionExpanded,
+                // Friend Houses' unread row: the gate's count for this
+                // server, only while Friend houses can be opened here.
+                friendHousesUnread: model.friendHouses.homeUnread(model.inputs.serverURL),
+                // The member's row on every phone: no phone signs an admin in
+                // on this branch, so `admin` (the seam for the admin's
+                // Update) stays false.
+                update: homeUpdateNoticeRow(
+                    notice: updates?.notice,
+                    paired: model.isPaired,
+                    admin: false,
+                    shared: shared
+                )
             ),
             nowMs: home.nowMs,
             onRow: open,
@@ -301,6 +340,10 @@ struct HomeView: View {
             serverNowMs: home.serverNowMs,
             shared: shared,
             onlineRooms: Set(rooms.filter(\.online).map(\.roomID)),
+            // The read landed if it produced rows. A house with no rooms at
+            // all has no timers in rooms either, so the two readings of
+            // "empty" only diverge where it does not matter.
+            roomsKnown: !rooms.isEmpty,
             expanded: timersExpanded,
             onMore: { timersExpanded = true },
             onCancel: { cancel($0, in: home) },
@@ -322,7 +365,11 @@ struct HomeView: View {
             onStopAll: { stopAll(in: home) },
             onTransport: { transport($0, verb: $1, in: home) },
             busy: busyRooms.contains,
-            onOpenRooms: { model.navigate(.satellites) }
+            onOpenRooms: { model.navigate(.satellites) },
+            tools: model.queueTools(),
+            groups: groups?.groups ?? [],
+            groupsShown: groups?.access(paired: model.isPaired).showsControls ?? false,
+            onGroup: { _, choice in group(choice, in: home) }
         )
 
         HomeAnnounceView(
@@ -340,15 +387,9 @@ struct HomeView: View {
                 nowMs: home.nowMs,
                 timeZone: .current,
                 shared: shared,
-                // `HOME_PHONE_ROWS = 3` on a phone, `HOME_TODAY_ROWS = 6`
+                // `HOME_PHONE_ROWS = 3` on a phone, `HOME_NEXT_ROWS = 5`
                 // otherwise, and the cap is applied **before** the grouping.
-                limit: compact ? homePhoneRows : homeTodayRows
-            ),
-            emptyText: todayEmptyText(
-                events: home.calendar.data ?? [],
-                nowMs: home.nowMs,
-                timeZone: .current,
-                shared: shared
+                limit: compact ? homePhoneRows : homeNextRows
             ),
             onOpenCalendar: { model.navigate(.calendar) }
         )
@@ -359,7 +400,8 @@ struct HomeView: View {
             HomeEverythingView(
                 tiles: model.everything,
                 onOpen: { model.navigate($0) },
-                onEditTheBar: { model.openSettingsTab("app-layout") }
+                onEditTheBar: { model.openSettingsTab("app-layout") },
+                badge: { model.badge(for: $0) }
             )
         }
     }
@@ -533,6 +575,27 @@ struct HomeView: View {
                 verb: verb
             )
             busyRooms.remove(room.roomID)
+            // A stop in a room of a group ends its shared queue
+            // (2026-11-15): the share menus re-read, as after a leave —
+            // a household read, never a guest's.
+            if verb == "stop", model.isPaired { groups?.refresh() }
+            home.rooms.refresh()
+        }
+    }
+
+    /// A room card's share menu: share, join or leave (`onGroup`,
+    /// `home.jsx` ~:1401). Every room it touches is busy meanwhile; the
+    /// sentence is the model's, said only for the server it went to, and
+    /// the rooms are re-read either way.
+    private func group(_ choice: GroupChoice, in home: HomeModel) {
+        guard let groups else { return }
+        let touched = choice.touched
+        guard busyRooms.isDisjoint(with: touched) else { return }
+        busyRooms.formUnion(touched)
+        Task { @MainActor in
+            let said = await groups.perform(choice)
+            busyRooms.subtract(touched)
+            if let said { model.showToast(said.text) }
             home.rooms.refresh()
         }
     }
@@ -543,7 +606,9 @@ struct HomeView: View {
     /// draws today (``healthTarget``), and **Home fixes nothing itself**: the
     /// per-check `fix` targets are Health's rows, not Home's.
     private func open(_ row: AttentionRow) {
-        switch row.target {
+        // The update notice opens nothing (its row is not a button).
+        guard let target = row.target else { return }
+        switch target {
         case .settings(let tab):
             model.openSettingsTab(tab)
         case .screen(let route):

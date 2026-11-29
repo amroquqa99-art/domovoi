@@ -58,6 +58,30 @@ def test_credential_values_are_blanked_and_names_kept(line: str, kept: str) -> N
 
 
 @pytest.mark.parametrize(
+    ("line", "kept"),
+    [
+        # A chosen household token may be any printable ASCII. In a query
+        # string a browser sends it through encodeURIComponent: a leading
+        # '#' becomes %23 (the value used to be skipped whole for starting
+        # with '%'), and ' ( ) ! * ~ stay as they are (the value used to
+        # stop at the first ')' or "'", leaving the rest in the line).
+        ('127.0.0.1:5 - "WebSocket /v1/plugins/game/live?token=%23Sarah\'s%20(den)%20key!*" [accepted]',
+         '127.0.0.1:5 - "WebSocket /v1/plugins/game/live?token=***" [accepted]'),
+        ('"GET /api/files/raw?path=a.pdf&device_token=ab)c,d;e HTTP/1.1" 200',
+         '"GET /api/files/raw?path=a.pdf&device_token=*** HTTP/1.1" 200'),
+        ("GET /a?token=%2Fx%3Dy&next=1", "GET /a?token=***&next=1"),
+    ],
+)
+def test_a_query_string_value_is_blanked_whole_whatever_it_holds(line: str, kept: str) -> None:
+    assert scrub(line) == kept
+
+
+def test_a_format_placeholder_is_still_not_a_value() -> None:
+    assert scrub("pairing_token=%s room=%s") == "pairing_token=%s room=%s"
+    assert scrub("GET /a?token=%s") == "GET /a?token=%s"
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "exit returncode=1 tokens_used=512 key=OLLAMA_MODEL",
@@ -212,6 +236,22 @@ def test_the_reviewers_proof_a_real_uvicorn_access_log_carries_no_token() -> Non
 # ─── said(): words at DEBUG only ──────────────────────────────────────────
 
 
+def test_station_directory_search_fields_are_blanked_on_its_host_only(monkeypatch) -> None:
+    """The radio plugin's station searches carry what was said in ``name`` /
+    ``tag`` / ``language``: blanked in a URL on the directory's host at the
+    default level, left alone on any other host and at DEBUG."""
+    monkeypatch.setattr(log_privacy, "_words_hidden", lambda: True)
+    line = ("HTTP Request: GET https://de1.api.radio-browser.info/json/stations/search"
+            "?limit=30&name=smooth+jazz&tag=lounge&language=french&order=clickcount")
+    out = scrub(line)
+    assert "smooth" not in out and "lounge" not in out and "french" not in out
+    assert "name=<words>" in out and "limit=30" in out and "order=clickcount" in out
+    other = "GET https://example.org/list?name=kitchen&tag=v2"
+    assert scrub(other) == other
+    monkeypatch.setattr(log_privacy, "_words_hidden", lambda: False)
+    assert scrub(line) == line
+
+
 def test_said_shows_a_word_count_at_info_and_the_words_at_debug(caplog) -> None:
     caplog.set_level(logging.INFO)
     log = logging.getLogger("domovoi.router")
@@ -279,3 +319,12 @@ def test_no_log_line_at_info_or_above_writes_a_transcript_bare() -> None:
                 if bare:
                     offenders.append(f"{path.relative_to(REPO)}:{node.lineno} {sorted(set(bare))}")
     assert offenders == [], "log what was said through log_privacy.said():\n" + "\n".join(offenders)
+
+
+def test_the_player_relay_token_is_blanked_in_a_request_line() -> None:
+    """L23 (review 2026-11-23): the relay's token is the path's last
+    segment; the access log never holds it."""
+    line = 'GET /v1/player-relay/AbC-123_xyz0123456789abcdefABCDEF HTTP/1.1" 200'
+    assert log_privacy.scrub(line) == 'GET /v1/player-relay/*** HTTP/1.1" 200'
+    assert log_privacy.scrub("http://172.17.0.1:6370/v1/player-relay/tok_en") == (
+        "http://172.17.0.1:6370/v1/player-relay/***")

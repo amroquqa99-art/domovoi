@@ -2,6 +2,7 @@ package com.domovoi.app.ui.screens.satellites
 
 import com.domovoi.app.net.ApiClient
 import com.domovoi.app.ui.components.Tone
+import com.domovoi.app.ui.screens.music.encComponent
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
@@ -135,6 +136,9 @@ data class Satellite(
     // A code upgrade under way or just finished (SatUpgrade.kt); null when
     // there is none, and from an older server.
     val upgrade: SatUpgrade? = null,
+    // What the device declared (S0): null from a Pi, which sends no list
+    // (it can do everything a Pi does), and from an older server.
+    val supports: List<String>? = null,
 ) {
     val online: Boolean get() = status == "online"
 }
@@ -267,19 +271,15 @@ data class SatConfigField(
     val unit: String? = null,
     val help: String? = null,
     val value: JsonElement? = null,
+    // False: the room's software doesn't have this setting yet (upgrade it
+    // first). Absent from an older server: it has.
+    val supported: Boolean? = null,
 )
 
 @Serializable
 data class SatConfigResponse(
     val reported: Boolean = false,
     val fields: List<SatConfigField> = emptyList(),
-)
-
-@Serializable
-data class SatConfigSaveResult(
-    val sent: List<String> = emptyList(),
-    val rejected: Map<String, String> = emptyMap(),
-    val restarting: Boolean = false,
 )
 
 @Serializable
@@ -367,7 +367,12 @@ internal const val TIMER_SCOPE_HELP =
         "and says which room they came from. On: it announces only the ones set in this room. " +
         "The room a timer or reminder was set in always announces it."
 
-internal fun timerScopePath(room: String): String = "/api/satellites/$room/timer-announcements"
+/** `/api/satellites/<room><tail>`, the room id escaped as ONE path segment:
+ *  a `/`, `?`, `#` or `%` in it must not change which URL this is. */
+internal fun satPath(room: String, tail: String = ""): String =
+    "/api/satellites/${encComponent(room)}$tail"
+
+internal fun timerScopePath(room: String): String = satPath(room, "/timer-announcements")
 
 internal fun timerScopeToast(room: String, on: Boolean): String =
     if (on) "$room now announces only its own timers and reminders"

@@ -147,6 +147,10 @@ fun SatellitesScreen(embedded: Boolean = false) {
                         PageHeader("Rooms", summary)
                     }
                 }
+                // Devices asking to join: only while this phone holds admin.
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    JoinRequestsCard()
+                }
                 val err = satsState.error
                 when {
                     satsState.loading && sats.isEmpty() ->
@@ -163,6 +167,10 @@ fun SatellitesScreen(embedded: Boolean = false) {
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     BroadcastComposer(onlineCount)
+                }
+                // Groups (V060): named sets of rooms that play one shared queue.
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    MusicGroupsCard(sats)
                 }
                 // "Use this device as a room" (roommode/).
                 item(span = { GridItemSpan(maxLineSpan) }) {

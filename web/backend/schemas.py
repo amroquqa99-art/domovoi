@@ -11,9 +11,17 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from domovoi.config import Settings as _CoreSettings
 from domovoi.models import MAX_CONFIG_CHANGES
+from domovoi.up_next.service import ContextIn as UpNextContext
+
+# The core default (not the live, possibly overridden, value): the OpenAPI
+# dump must not depend on the machine that ran it.
+_VOICE_MATCH_THRESHOLD_DEFAULT = _CoreSettings.model_fields[
+    "voice_profile_match_threshold"
+].default
 
 
 # ─── Music ────────────────────────────────────────────────────────────────
@@ -35,6 +43,18 @@ class Track(BaseModel):
     added_via: Literal["voice", "manual"] | None = None
     enriched_at: datetime | None = None
     favorited: bool = False
+    # Every artist the file credits (its ARTISTS tag and the like, V058),
+    # in the file's order; [] when it credits nobody beyond ``artist``,
+    # which stays the primary credit as before.
+    artists: list[str] = Field(default_factory=list)
+    # The cover's version (V059): moves whenever the track's art changes (a
+    # Cover Art Archive write, its Undo, a rescan that finds the file or
+    # its album-folder image changed). ``cover_url`` carries it as ``?v=``
+    # so a cached picture is replaced exactly when there is a new one; the
+    # route may still answer 404 (no art). The ``library.cover.changed``
+    # realtime event names the tracks whose version moved.
+    cover_v: int = 0
+    cover_url: str | None = None
 
 
 class Playlist(BaseModel):
@@ -50,6 +70,9 @@ class Playlist(BaseModel):
     description: str | None = None
     cover_color: str | None = None
     cover_emoji: str | None = None
+    # Made from the music files (.m3u files, the songs' PLAYLIST tags; V058):
+    # read-only in Domovoi, "Copy to a new playlist" to change it.
+    imported: bool = False
 
 
 class PlaylistCreate(BaseModel):
@@ -74,8 +97,31 @@ class PlaylistReorder(BaseModel):
     track_ids: list[int]
 
 
+PLAYLIST_BULK_ADD_MAX = 500
+
+
 class PlaylistTrackAdd(BaseModel):
-    track_id: int = Field(..., ge=1)
+    """Add one library song (``track_id``) or many at once (``track_ids``,
+    in order, up to 500: "save the queue as a playlist" in one request
+    instead of one per song). Exactly one of the two."""
+    track_id: int | None = Field(default=None, ge=1)
+    track_ids: list[int] | None = Field(default=None, min_length=1, max_length=PLAYLIST_BULK_ADD_MAX)
+
+    @model_validator(mode="after")
+    def _one_of(self) -> "PlaylistTrackAdd":
+        if (self.track_id is None) == (self.track_ids is None):
+            raise ValueError("send track_id or track_ids, not both")
+        if self.track_ids is not None and any(t < 1 for t in self.track_ids):
+            raise ValueError("track_ids must be library track ids")
+        return self
+
+
+class PlaylistBulkAdded(BaseModel):
+    """What a bulk add did: songs appended, songs already in the playlist
+    (or sent twice: saved once), ids the library doesn't have."""
+    added: int
+    duplicates: int
+    missing: int
 
 
 class TrackPatch(BaseModel):
@@ -233,6 +279,30 @@ class NowPlayingSong(BaseModel):
     duration_sec: int | None = None
 
 
+class NowPlayingListener(BaseModel):
+    """A phone listening along to a room's music (1.5.0, V089): it plays
+    the room's stream itself. ``name`` is the device's name, else
+    "A phone"."""
+    device_id: str
+    name: str
+
+
+class NowPlayingGroup(BaseModel):
+    """The shared queue a room hears (a group, V060): its player is the
+    host's (``host_room``), heard in every room of ``rooms`` (host first).
+    ``name`` is the named group's ("Upstairs"), "Everywhere", or null for
+    rooms joined one by one. ``id`` is the shared queue's (for
+    ``POST /api/music/groups/shared/{id}/end``)."""
+    id: str
+    name: str | None = None
+    host_room: str
+    rooms: list[str]
+    group_id: int | None = None
+    everywhere: bool = False
+    #: The phones listening along to the host's player.
+    listeners: list[NowPlayingListener] = Field(default_factory=list)
+
+
 class NowPlaying(BaseModel):
     room_id: str
     state: Literal["play", "pause", "stop"]
@@ -268,6 +338,13 @@ class NowPlaying(BaseModel):
     # the feature, and anything that reached MPD from outside Domovoi — the
     # UI renders nothing rather than guessing.
     added_by: str | None = None
+    # The shared queue this room hears, or null. A member room's card is
+    # its host's song (state, song, elapsed, stream_url are the host's).
+    group: NowPlayingGroup | None = None
+    # The phones listening along to what this room hears (its own player,
+    # or its shared queue's host's), in the order they joined. Named only
+    # to a caller holding a household credential, like ``added_by``.
+    listeners: list[NowPlayingListener] = Field(default_factory=list)
 
 
 class FavoriteNowPlayingResult(BaseModel):
@@ -311,12 +388,36 @@ class Person(BaseModel):
     # (devices.owner_person_id; claimed on the People page or in the app).
     # Their listens, and later their favourites, are this person's.
     device_count: int = 0
+    # Their voice samples went with the speaker model 1.3.0 replaced (V061)
+    # and they have none of the current one: nobody is named by a voice
+    # until it says "my name is …" again, and the People page asks them to.
+    voice_relearn: bool = False
+
+
+class VoiceIdStatus(BaseModel):
+    """``GET /api/people/voice-id``: whether voice ID can recognize anyone
+    on this server. ``problem``: why not, in words for the household
+    (None when ``ready``). ``relearn``: how many people need to say "my
+    name is …" again after the 1.3.0 speaker-model change."""
+    ready: bool
+    problem: str | None = None
+    relearn: int = 0
 
 
 class PersonRename(BaseModel):
     # What voice ID will call them. Kept to the length an enrolment takes
     # (handlers/voice_profile.py _clean_name); surrounding space is dropped.
     name: str = Field(min_length=1, max_length=60)
+
+
+class VoiceRoom(BaseModel):
+    """Whether one room knows a person's voice (``GET /api/people/{id}/
+    voice-rooms``). A room recognizes a voice best from a sample heard in
+    that room (domovoi/voice_identifier.py, ``room_person_scores``).
+    ``current``: a satellite sample from this room, of the current speaker
+    model."""
+    room_id: str
+    current: bool = False
 
 
 class VoiceProfile(BaseModel):
@@ -414,16 +515,19 @@ class Session(BaseModel):
 
 
 class VoiceMatchInfo(BaseModel):
-    """How voice identification scored a satellite turn (V049). ``outcome``:
+    # An f-string ``__doc__`` (pydantic reads it as the schema description)
+    # so the default threshold quoted here is the config's own, never a copy.
+    __doc__ = f"""How voice identification scored a satellite turn (V049). ``outcome``:
     "confident" | "match" (somebody was named) | "ambiguous" (two people too
     close to tell apart: nobody named) | "no_match" (the closest was under
     the threshold) | "too_short" (the recording was too short to embed) |
     "no_embedding" (the embedder gave nothing) | "no_samples" (nobody
     enrolled yet) | "timeout" | "denylist" (an opted-out voice) | "error".
     The closest person and the runner-up with their scores (cosine, 0..1;
-    the match threshold is ``voice_profile_match_threshold``, 0.75 by
-    default) are set for the first four; a person since forgotten reads
-    null. Names are the people's current names."""
+    the match threshold is ``voice_profile_match_threshold``,
+    {_VOICE_MATCH_THRESHOLD_DEFAULT} by default) are set for the first four
+    and "noisy" (music or a TV under the voice: scored, nobody named;
+    1.3.0); a person since forgotten reads null. Names are the people's current names."""
     outcome: str
     best_person_id: int | None = None
     best_name: str | None = None
@@ -465,10 +569,26 @@ class ConversationTurn(BaseModel):
     # The wake word's peak score, 0..1 (V044; satellites from 2026-11-09,
     # wake-word turns only); None otherwise.
     wake_score: float | None = None
+    # Which of the room's wake words opened the mic (V063; satellites from
+    # 1.4.0, wake-word turns only); None otherwise.
+    wake_word: str | None = None
+    # Its display name ("Domovoi", a trained word's name).
+    wake_word_name: str | None = None
     # How voice identification scored the turn (V049; satellite turns from
     # 2026-11-11). Admins only (web/backend/voice_match.py): null for every
     # other caller, for older rows and for turns not from a satellite.
     voice_match: VoiceMatchInfo | None = None
+    # Rooms with several satellites (V073, 1.5.0): the device that owned
+    # the turn and the one whose microphone was transcribed (the one that
+    # heard the person best). None for older rows.
+    satellite_id: str | None = None
+    mic_satellite_id: str | None = None
+    # The room's name and the transcribed mic's display name ("Kitchen
+    # phone"): set when the room has several satellites or the mic was
+    # not the turn's owner, for "Answered in the Kitchen. Heard best by
+    # Kitchen phone." None otherwise.
+    room_name: str | None = None
+    heard_by: str | None = None
 
 
 class RecentlyPlayed(BaseModel):
@@ -490,6 +610,10 @@ class RecentlyPlayed(BaseModel):
     started_at: datetime
     in_library: bool = False
     can_add: bool = False
+    # The library song this play was, while the library still has it
+    # (media_plays.library_track_id): the drawer offers "play next" /
+    # "add to queue" on it (P5). Null for streams, podcasts and plugins.
+    track_id: int | None = None
 
 
 # ─── Satellites ───────────────────────────────────────────────────────────
@@ -554,6 +678,23 @@ class SatellitePairing(BaseModel):
     paired: bool = False
     paired_at: datetime | None = None
     last_seen_at: datetime | None = None
+
+
+class SatelliteDevice(BaseModel):
+    """One satellite of a room (1.5.0: a room may hold several), for the
+    drawer's device picker: its Diagnostics checks and support session are
+    addressed to it by ``satellite_id``. Every field but the id and name is
+    about the CONNECTED device (false while it is offline), except
+    ``support_allowed`` / ``support_key_pinned``, which are stored."""
+
+    satellite_id: str
+    name: str | None = None
+    connected: bool = False
+    diagnostics: bool = False
+    support_allowed: bool = False
+    support_shell: bool = False
+    support_key_pinned: bool = False
+    support_key_changed: bool = False
 
 
 class Satellite(BaseModel):
@@ -646,6 +787,37 @@ class Satellite(BaseModel):
     # before) and for an offline room.
     board: str | None = None
     supports: list[str] | None = None
+    # The CONNECTED device declared ``diagnostics`` (1.5.0): it answers the
+    # read-only probes, so the drawer offers its Diagnostics tab. False
+    # offline and for a device that didn't declare it (every older one).
+    diagnostics: bool = False
+    # Support sessions (1.5.0): the "Allow support sessions" switch (off by
+    # default) and whether the CONNECTED device declared support_shell (a
+    # Pi on a prepared card whose account can't use sudo).
+    support_allowed: bool = False
+    support_shell: bool = False
+    # Whether a support key is pinned for the device (at its pairing's
+    # approval, or by the switch for one paired before that): when not,
+    # turning the switch on trusts the key it presents then, and the
+    # dashboard's confirm dialog says so. ``support_key_changed``: the
+    # CONNECTED device presents a key other than the pinned one (no
+    # support sessions until it is re-paired; voice use is unaffected).
+    support_key_pinned: bool = False
+    support_key_changed: bool = False
+    # Whether the CONNECTED satellite declared mic_dsp (an XVF3800 with
+    # xvf_host, 1.4.1): only then does its Settings tab offer the admin
+    # Microphone DSP presets (GET/POST /api/satellites/{room}/mic_dsp).
+    mic_dsp: bool = False
+    # The room's connected satellites that declared mic_dsp, by satellite id
+    # (1.5.0: a shared room may hold several XVF3800s, each with its own
+    # presets at /api/satellites/{satellite_id}/mic_dsp). ``mic_dsp`` is
+    # whether this list is non-empty.
+    mic_dsp_satellites: list[str] = Field(default_factory=list)
+    # The room's satellites (1.5.0), by id, each with its own diagnostics
+    # and support-session facts (SatelliteDevice). The drawer shows a device
+    # picker when there is more than one; empty from an older server, and
+    # then everything above is about the room's speaker, as before.
+    devices: list[SatelliteDevice] = Field(default_factory=list)
     # A code upgrade under way or just finished (SatelliteUpgrade), from the
     # Domovoi server snapshot; null when there is none. While ``state`` is
     # ``running`` the dashboard and the app keep the room's Upgrade button
@@ -662,10 +834,50 @@ class Satellite(BaseModel):
     # registry (null for the built-in words). The user manual says these.
     wake_word: str | None = None
     wake_phrase: str | None = None
+    # Which word the room wakes on, by name, for the room's card and drawer
+    # ("Wakes on: Domovoi"): the model the room device reported loading, else
+    # the server's record of the word it gave the room (RoomWakeWord).
+    wakes_on: RoomWakeWord | None = None
     # A phone room's battery (domovoi/room_battery.py, V040): its last
     # report, kept after it goes offline. Null for every other room (a Pi
     # has no battery; a laptop's stays on its Health card).
     battery: RoomBattery | None = None
+
+
+class RoomWakeWordItem(BaseModel):
+    """One of a room's wake words (V063). ``running``: the room's device is
+    listening for it (false: the server gave it, but the device runs fewer
+    words or hasn't loaded it yet)."""
+    slug: str
+    name: str
+    running: bool = True
+
+
+class RoomWakeWord(BaseModel):
+    """Which wake word a room answers to (domovoi/wake_default.py
+    ``room_word``). ``source``: ``device`` — the model the room device
+    reported loading (its health sample, else its hello); ``assigned`` /
+    ``chosen`` — no report, the household default the server gave it / the
+    word an admin pushed; ``pending`` — it is waiting for this word's model;
+    ``unknown`` — nothing says (a room older than the household default, on
+    software that doesn't report its word): ``name`` is null and ``text``
+    says so. ``pending_*``: the word a room that reports its own is still
+    waiting to be given. ``text``: the line the dashboard shows after
+    "Wakes on:"."""
+    slug: str | None = None
+    name: str | None = None
+    source: Literal["device", "assigned", "chosen", "pending", "unknown"] = "unknown"
+    pending_slug: str | None = None
+    pending_name: str | None = None
+    text: str
+    # Several words per room (1.4.0, V063): the room's words, main word
+    # first; how many its device said it can run (null: it never said, an
+    # older device, which runs one), what it runs (``limit``), and the most
+    # a room may have (``max_words``).
+    words: list[RoomWakeWordItem] = Field(default_factory=list)
+    device_max: int | None = None
+    limit: int = 1
+    max_words: int = 5
 
 
 class RoomBattery(BaseModel):
@@ -879,6 +1091,127 @@ class CalendarEvent(BaseModel):
     source: str | None = None
     external_id: str | None = None
     last_synced_at: datetime | None = None
+    # 1.3.0 (V055). An all-day event's bounds are its local midnights,
+    # written with the household's offset so the text carries the date.
+    all_day: bool = False
+    # The calendar it comes from (a link or a phone), None for the
+    # household's own; such an event is read_only.
+    calendar_id: int | None = None
+    calendar_name: str | None = None
+    calendar_color: str | None = None
+    calendar_kind: str | None = None
+    owner_name: str | None = None
+    read_only: bool = False
+    # A private event a phone shared as busy: ``title`` is "Busy", no place.
+    busy: bool = False
+    # The same event (same iCalendar UID and start) from other calendars,
+    # listed once: the other calendars' names ("Family · Galaxy").
+    also_in: list[str] = Field(default_factory=list)
+
+
+class CalendarSource(BaseModel):
+    """A calendar the house reads from elsewhere (``GET /api/calendar/sources``).
+    A link's address is never here: ``url_display`` is its host and "…"."""
+
+    id: int
+    kind: Literal["link", "phone"]
+    name: str
+    color: str
+    person_id: int | None = None
+    owner_name: str | None = None
+    url_display: str | None = None
+    # A phone's device id: admins only (None for everyone else).
+    device_id: str | None = None
+    device_name: str | None = None
+    # No longer returned (always None): kept so older clients still parse.
+    account_name: str | None = None
+    event_count: int = 0
+    last_refreshed_at: datetime | None = None
+    last_attempt_at: datetime | None = None
+    next_refresh_at: datetime | None = None
+    last_error: str | None = None
+    last_error_words: str | None = None
+    # ``stale``: a phone not heard from for a day (it sends every 6 h).
+    status: Literal["ok", "error", "waiting", "internet_off", "stale"] = "ok"
+    # A phone's calendar leaves the house at this time unless it sends again.
+    expires_at: datetime | None = None
+
+
+class CalendarSourceCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    name: str = Field(..., min_length=1, max_length=80)
+    color: str | None = Field(default=None, max_length=7)
+    person_id: int | None = None
+
+
+class CalendarSourcePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    color: str | None = Field(default=None, max_length=7)
+    person_id: int | None = None
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
+class CalendarSourceRefresh(BaseModel):
+    source: CalendarSource
+    ok: bool
+    events: int | None = None
+
+
+class PhoneCalendarEvent(BaseModel):
+    uid: str = Field(..., min_length=1, max_length=300)
+    title: str | None = Field(default=None, max_length=200)
+    starts_at_ms: int
+    ends_at_ms: int | None = None
+    all_day: bool = False
+    location: str | None = Field(default=None, max_length=200)
+    # Optional (V057). The event's iCalendar UID (CalendarContract UID_2445):
+    # the same event shared by two phones is listed once.
+    ical_uid: str | None = Field(default=None, max_length=300)
+    # A private or confidential event: stored and shown as "Busy", with no
+    # title or place (whatever is sent in them is dropped).
+    busy: bool = False
+
+
+class PhoneCalendar(BaseModel):
+    calendar_id: str = Field(..., min_length=1, max_length=200)
+    name: str = Field(..., min_length=1, max_length=200)
+    # Accepted and ignored (V057: never stored or shown).
+    account_name: str | None = Field(default=None, max_length=200)
+    color: str | None = Field(default=None, max_length=9)
+    events: list[PhoneCalendarEvent] = Field(default_factory=list)
+
+
+class PhoneCalendarSnapshot(BaseModel):
+    """``PUT /api/calendar/phones/{device_id}``: everything a phone shares."""
+
+    phone_name: str | None = Field(default=None, max_length=80)
+    # Which app sent it: the phone's devices row (made with ``phone_name``
+    # when this server hasn't met the phone) records it. Absent is
+    # "android", for app builds from before the iPhone app.
+    platform: Literal["android", "ios"] = "android"
+    window_start_ms: int | None = None
+    window_end_ms: int | None = None
+    # Optional (V057): a number that only grows on this phone (e.g. the
+    # epoch ms the snapshot was read). A snapshot at or below the
+    # generation sharing was turned off at is refused (410), one older than
+    # a stored one too (409).
+    generation: int | None = Field(default=None, ge=0)
+    # Caps (25 calendars, 5000 events each, 20000 in all) answer 413 in the route.
+    calendars: list[PhoneCalendar] = Field(default_factory=list)
+
+
+class PhoneCalendarStored(BaseModel):
+    calendars: int
+    events: int
+    # Handed out ONCE, on the first snapshot this server stores from the
+    # phone (or the first after an admin removed its calendars): the phone
+    # keeps it and sends it as X-Domovoi-Calendar-Key on every later PUT
+    # and DELETE. None otherwise.
+    calendar_key: str | None = None
 
 
 class CalendarEventCreate(BaseModel):
@@ -922,7 +1255,7 @@ class HouseholdListItem(BaseModel):
     added_by_person_id: int | None = None
     added_by_name: str | None = None
     added_by_room: str | None = None
-    added_via: Literal["voice", "screen"]
+    added_via: Literal["voice", "screen", "friend"]  # friend: added by a friend house on a shared list
     created_at: datetime
     updated_at: datetime
 
@@ -1011,8 +1344,16 @@ class SpareDeviceEnrolRequest(BaseModel):
     second network card). The answer is the enrolment payload, the Linux
     install command and what the QR code carries."""
 
-    room: str = Field(..., min_length=1, max_length=64)
+    room: str | None = Field(default=None, max_length=64)
     core: str | None = Field(default=None, max_length=256)
+    # "Add a satellite to the Kitchen" (1.5.0): the existing room's id. The
+    # server then names the device itself ("Kitchen 2", or `room` again
+    # when it names a code made before) and the payload carries `in=`. The
+    # core's rule for a room id from outside (domovoi/room_ids.py
+    # ACCEPTED_RE), so a room the Wi-Fi setup portal named ("living-room")
+    # can be joined too. Pydantic's pattern engine reads `$` as the end of
+    # the text (no trailing-newline match).
+    in_room: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
 class SatelliteApproveRequest(BaseModel):
@@ -1024,6 +1365,11 @@ class SatelliteApproveRequest(BaseModel):
     compares it in constant time and counts the attempt."""
 
     code: str = Field(..., min_length=1, max_length=16, pattern=r"^[0-9]+$")
+    # 1.5.0, "Which room is it in?": an existing room's id OR a name for a
+    # new room (not both). Neither: the room the device asked for, if it
+    # exists, else a room of its own.
+    room_id: str | None = Field(default=None, max_length=120)
+    new_room_name: str | None = Field(default=None, max_length=120)
 
 
 class AdoptRequest(BaseModel):
@@ -1090,6 +1436,17 @@ class PlayTrackRequest(BaseModel):
     # refused here too. Optional — the server also reads X-Device-Id,
     # ?device_id= and the registration cookie (files.caller_device_id).
     device_id: str | None = Field(default=None, max_length=64)
+    # The song starts the room's Up next (phase P4). ``context``: the list the song was clicked in
+    # (the /api/music/up-next shape); ``listener_person_id`` /
+    # ``as_household``: whose taste the room's mix follows (else this
+    # device's claimed person, unless it is a shared screen); ``autoplay``:
+    # the player's switch; ``up_next: false`` plays without one.
+    context: UpNextContext | None = None
+    listener_person_id: int | None = Field(default=None, ge=1)
+    as_household: bool = False
+    # Absent: the household's Music mix default.
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 class CastTracksRequest(BaseModel):
@@ -1114,13 +1471,27 @@ class CastTracksRequest(BaseModel):
     # refused here too. Optional — the server also reads X-Device-Id,
     # ?device_id= and the registration cookie (files.caller_device_id).
     device_id: str | None = Field(default=None, max_length=64)
+    # Up next (phase P4). ``up_next_session_id``: this phone's or browser's
+    # session, which carries on in the room (its picks are among
+    # ``track_ids``). Without one the room arms a session that adds similar
+    # songs once what was cast is nearly over (``context``: the list it is;
+    # else "this queue"). ``listener_person_id`` / ``as_household`` /
+    # ``autoplay`` / ``up_next`` as for play-track.
+    up_next_session_id: str | None = Field(default=None, max_length=64)
+    context: UpNextContext | None = None
+    listener_person_id: int | None = Field(default=None, ge=1)
+    as_household: bool = False
+    # Absent: the household's Music mix default.
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 class PlayPlaylistRequest(BaseModel):
-    """Direct play of a playlist by id. ``playlist_id == 0`` is the
-    virtual Favorites view. ``shuffle=True`` randomizes the pick;
-    otherwise playback starts at the first track and ``next``
-    advances by position."""
+    """Play a playlist in a room by id. ``playlist_id == 0`` is the
+    virtual Favorites view. The whole playlist becomes the room's queue
+    (2026-11-12), in order, or shuffled with ``shuffle=True``; the room's
+    queue tools then edit it like any queue (a copy: the playlist itself
+    never changes)."""
     room_id: str
     playlist_id: int = Field(..., ge=0)
     shuffle: bool = False
@@ -1129,6 +1500,13 @@ class PlayPlaylistRequest(BaseModel):
     # refused here too. Optional — the server also reads X-Device-Id,
     # ?device_id= and the registration cookie (files.caller_device_id).
     device_id: str | None = Field(default=None, max_length=64)
+    # Up next, as for play-tracks: a session armed with the playlist as its
+    # source adds similar songs once it is nearly over. All optional.
+    listener_person_id: int | None = Field(default=None, ge=1)
+    as_household: bool = False
+    # Absent: the household's Music mix default.
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 class AddByQueryRequest(BaseModel):
@@ -1168,6 +1546,15 @@ class HealthResponse(BaseModel):
     # one), "unavailable" (nothing loaded), "stub" (tests) or "not_loaded".
     # None when the core did not answer. Never makes `status` degraded.
     stt: str | None = None
+    # Who hears the turns, when the core uses a speech service on the host
+    # (a Mac's graphics chip; mac-installer PHASE8A-STT.md): {active: host |
+    # local, host_state: ok | down | unknown | refused, local_standby,
+    # use_host, down_since, shares_gpu, last_engine: host | local | null
+    # (who heard the latest turn), last_reason (why it was local:
+    # gpu_shared_llm_busy | host_down | host_failed | switched_off),
+    # last_at}. None everywhere else, and when the core did not answer.
+    # `stt` keeps meaning the core's own Whisper.
+    stt_engine: dict[str, Any] | None = None
     # The core's turn watchdog on speech recognition (domovoi/turn_watchdog.py
     # speech_health): `state` ok | slow | stalled, `workers`,
     # `stuck_workers`, `stuck_for_s`, `last_timeout` ({stage, at} or null).
@@ -1204,7 +1591,7 @@ class ConfigResponse(BaseModel):
     # "summary" (household members see one neutral line) or "admins"
     # (only an admin sees any). HOME_PROBLEMS_VISIBILITY, admin-set.
     home_problems_visibility: Literal["everyone", "summary", "admins"] = "everyone"
-    # The household's internet answer (INTERNET_ACCESS, Settings → Internet):
+    # The household's internet answer (INTERNET_ACCESS, Settings → Privacy → Internet):
     # "" = not answered yet (today's behaviour; an admin's Home row asks),
     # "always", "sometimes" or "never". Open like the rest of this
     # response: the Home page and every "needs internet" greying read it.
@@ -1218,6 +1605,18 @@ class RoomVoiceRequest(BaseModel):
     voice: str | None = Field(default=None, min_length=1, max_length=80)
 
 
+class MicDspRequest(BaseModel):
+    """An XVF3800 DSP preset, by NAME only (the Domovoi server checks it
+    against its list; the satellite against its fixed table)."""
+    preset: str = Field(..., min_length=1, max_length=32)
+
+
+class MicDspMarkRequest(BaseModel):
+    """A test marker for the satellite's and the server's logs. The Domovoi
+    server escapes control characters and cuts it to 120 characters."""
+    text: str = Field(..., min_length=1, max_length=1000)
+
+
 class ConfigUpdateRequest(BaseModel):
     """A batch of domovoi config edits from the settings gear, keyed by
     Settings field name. Validated/coerced server-side by the Domovoi core."""
@@ -1225,7 +1624,7 @@ class ConfigUpdateRequest(BaseModel):
     # bound is on the NUMBER of keys (pydantic's max_length for a dict);
     # the transport cap on the whole body is in domovoi/transport_guard.py.
     changes: dict[str, Any] = Field(..., max_length=MAX_CONFIG_CHANGES)
-    # Settings → Internet: hand-set settings that should follow the
+    # Settings → Privacy → Internet: hand-set settings that should follow the
     # household's internet answer again (their .env line is commented out).
     follow_internet: list[str] = Field(default_factory=list, max_length=16)
 

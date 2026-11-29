@@ -105,9 +105,12 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     ("core", "POST", "/v1/admin/music/queue/{room_id}/add"): _GUEST,
     ("core", "POST", "/v1/admin/music/queue/{room_id}/remove"): _GUEST,
     ("core", "POST", "/v1/admin/music/queue/{room_id}/move"): _GUEST,
+    # The queue's "play this one" jump (Up next P4, 2026-11-12): the skip's tier.
+    ("core", "POST", "/v1/admin/music/queue/{room_id}/play"): _GUEST,
     ("web", "POST", "/api/music/queue/{room_id}/add"): _GUEST + "; blocks/bans/switch at this hop",
     ("web", "POST", "/api/music/queue/{room_id}/remove"): _GUEST + "; blocks/bans/switch at this hop",
     ("web", "POST", "/api/music/queue/{room_id}/move"): _GUEST + "; blocks/bans/switch at this hop",
+    ("web", "POST", "/api/music/queue/{room_id}/play"): _GUEST + "; blocks/bans/switch at this hop",
     ("web", "POST", "/api/music/previous/{room_id}"): _GUEST + "; bans/switch at this hop",
     ("core", "POST", "/v1/admin/music/add-by-url"): (
         "outbound-fetch tier — check_outbound_fetch inside the handler (admin "
@@ -129,6 +132,11 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "the Windows tray's outcome of a Windows step: loopback peer only with no forwarding "
         "headers; only the tray that claimed a request may answer it (test_windows_side.py)"
     ),
+    ("core", "POST", "/v1/host/media-changed"): (
+        "the host's media watcher: loopback peer only with no forwarding headers; only "
+        "library paths are taken, and the work is the bounded post-upload index plus a "
+        "room-player folder read, less than the 'rescan my library' intent (test_host_media.py)"
+    ),
     ("core", "POST", "/v1/windows/update/claim"): (
         "one tray takes the admin's request: loopback peer only with no forwarding headers, "
         "first caller only (O_EXCL), the token it gets is what its result must carry (test_windows_side.py)"
@@ -142,8 +150,29 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "how the tray's open went, for the page: loopback peer only with no forwarding headers, only "
         "for the request this tray claimed, known outcomes only (test_media_folders.py)"
     ),
+    ("core", "POST", "/v1/mac/update/claim"): (
+        "the Mac app's twin of /v1/windows/update/claim: loopback peer only with no forwarding "
+        "headers, 409 off a Mac install, then the same first-caller claim (test_mac_update.py)"
+    ),
+    ("core", "POST", "/v1/mac/update/result"): (
+        "the Mac app's twin of /v1/windows/update/result: loopback peer only with no forwarding "
+        "headers, 409 off a Mac install; only the claimer may answer (test_mac_update.py)"
+    ),
     ("web", "DELETE", "/api/auth/sessions/{token_hash}"): "checks the Bearer inside the handler",
     ("web", "POST", "/api/auth/password"): "checks the Bearer inside the handler",
+    ("web", "POST", "/api/auth/phone-grant"): (
+        "checks the household token, an admin Bearer and a password sign-in in the "
+        "last 5 minutes inside the handler (test_phone_grants.py)"
+    ),
+    ("web", "POST", "/api/auth/phone-grant/exchange"): (
+        "IS the auth surface — household token + the grant, behind the login backoff "
+        "(test_phone_grants.py)"
+    ),
+    ("web", "POST", "/api/auth/phone-grant/revoke"): (
+        "holding the grant IS the credential; it can only delete that grant, and the "
+        "answer is the same whether or not it existed (test_phone_grants.py)"
+    ),
+    ("web", "DELETE", "/api/auth/phone-grants/{grant_id}"): "checks the Bearer inside the handler",
     # ── web: proxies whose gate is applied by the core (auth forwarded) ─
     ("web", "POST", "/api/plugins/install"): "proxy — core require_admin (fail-closed) gates it",
     ("web", "POST", "/api/plugins/install/{staged_id}/confirm"): "proxy — core require_admin gates it",
@@ -151,6 +180,7 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     ("web", "POST", "/api/plugins/{slug}/disable"): "proxy — core require_admin gates it",
     ("web", "POST", "/api/plugins/{slug}/uninstall"): "proxy — core require_admin gates it",
     ("web", "POST", "/api/plugins/{slug}/upgrade"): "proxy — core require_admin gates it",
+    ("web", "POST", "/api/plugins/updates/check"): "proxy — core require_admin gates it",
     ("web", "POST", "/api/music/add-by-url"): "proxy — core check_outbound_fetch gates it",
     # The document editor's "Download → Word" (editors v1, 2026-10-27):
     # a POST only because the editor's content is the body; nothing is
@@ -159,6 +189,13 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     ("web", "POST", "/api/documents/convert/docx"): (
         "a read: converts the posted content to Word and returns it, writes nothing; "
         "require_device_read, the conversion runs in its own capped process"
+    ),
+    # The Files page's Download (2026-11): a POST only so the link it mints
+    # cannot be made by another origin; it changes nothing on disk.
+    ("web", "POST", "/api/files/download-ticket"): (
+        "a read: mints a one-use, 60-second link for GET /api/files/download "
+        "after that download's own checks; require_device_read + "
+        "require_requested_with, a folder still needs the admin session"
     ),
     # ── web: the video satellite's kiosk transport row (FE-3) ─────────
     # The owner's decision: the kiosk renders unattended, with nobody in the
@@ -275,6 +312,9 @@ SECURITY_TIER_ROUTES = [
     # CORE-14: an HTTP-opened drop-in is a live microphone; no pre-setup
     # grace for it (the phone socket's twin is in test_ws_gates).
     ("core", "POST", "/v1/admin/dropin/start"),
+    # A wake-word take opens the room's mic for a long capture run.
+    ("core", "POST", "/v1/admin/wake/record/start"),
+    ("web", "POST", "/api/wake-words/{wake_word_id}/record/start"),
     ("core", "POST", "/v1/admin/device-token"),
     ("core", "POST", "/v1/admin/device-token/rotate"),
     # REV-32 (2026-10-08): approving a parked satellite binds a room to a
@@ -313,6 +353,22 @@ SECURITY_TIER_ROUTES = [
     # "Delete all listening history" (V051, Up next P1, 2026-11-12):
     # everyone's songs, the household's too, like "Delete all voice history".
     ("web", "POST", "/api/music/listens/delete-all"),
+    # Satellite support sessions (1.5.0): opening a shell and turning the
+    # per-satellite switch ON (each also needs a password sign-in within
+    # 5 minutes, checked inside), and deleting transcripts.
+    ("core", "POST", "/v1/admin/satellites/{satellite_id}/support/allow"),
+    ("core", "POST", "/v1/admin/satellites/{satellite_id}/support/open"),
+    ("core", "DELETE", "/v1/admin/support-sessions/{session_id}"),
+    ("core", "DELETE", "/v1/admin/support-sessions"),
+    ("web", "POST", "/api/satellites/{satellite_id}/support/allow"),
+    ("web", "POST", "/api/satellites/{satellite_id}/support/open"),
+    ("web", "DELETE", "/api/support-sessions/{session_id}"),
+    ("web", "DELETE", "/api/support-sessions"),
+    # The house identity backup (1.5.0, S3-4): this server's private key.
+    # Each hop also needs a password sign-in within 5 minutes, and the core
+    # the password typed again (checked inside).
+    ("core", "POST", "/v1/admin/server-identity/backup"),
+    ("web", "POST", "/api/config/server-identity/backup"),
 ]
 
 
@@ -397,6 +453,15 @@ SPEECH_READS_ADMIN: list[tuple[str, str]] = [
     ("web", "/api/satellites/{room_id}/logs"),
 ]
 
+# Recent problems (Settings → System → Health, 2026-11-28): the last
+# warnings and errors either process logged. A security-tier read at both
+# hops, like the library's tag changes: an admin Bearer, 501 before setup
+# (no pre-setup grace), never the cookie alone or the household token.
+RECENT_PROBLEMS_READS: list[tuple[str, str]] = [
+    ("core", "/v1/admin/health/recent-problems"),
+    ("web", "/api/health/recent-problems"),
+]
+
 # Speech gated at the SECURITY tier: the opt-in command recordings (owner
 # decision 2026-09-28) are raw audio of whoever spoke near a satellite an
 # admin opted in, kept to tune end-of-turn detection. An admin reads them
@@ -412,7 +477,6 @@ SPEECH_READS_SECURITY: list[tuple[str, str]] = [
 # decision. Pinned open so that gating one is a recorded decision (here,
 # in docs/SECURITY_PRIVACY.md and docs/API_REFERENCE.md), not a drive-by.
 SPEECH_ADJACENT_LEFT_OPEN: dict[tuple[str, str], str] = {
-    ("web", "/api/people/{person_id}/profiles"): "voice-profile enrolment metadata, never an embedding",
     ("web", "/api/satellites/{room_id}/timers"): (
         "household state: a room's countdowns; rule M1 — every reminder answers without its "
         "words (masked) unless the caller passes the device check"
@@ -452,12 +516,15 @@ HOUSEHOLD_STATE_READS: dict[tuple[str, str], str] = {
     ("web", "/api/people"): "the roster: names, last_seen_at (presence), the people.notes column",
     ("web", "/api/people/{person_id}"): "one roster row, with last_seen_at",
     ("web", "/api/people/{person_id}/sessions"): "when and in which room a person spoke",
+    ("web", "/api/people/{person_id}/profiles"): "voice-sample metadata, never an embedding",
     ("web", "/api/satellites"): "every room: presence, Wi-Fi SSID, hardware, code SHA, in_call_with",
     ("web", "/api/satellites/{room_id}"): "one room's row (the kiosk's label and idle mode)",
     ("web", "/api/satellites/pending"): "a satellite being adopted: MAC, board, model",
     ("web", "/api/satellites/{room_id}/sessions"): "a room's sessions, with the person who spoke",
     ("web", "/api/calendar/events"): "the household's appointments: titles, places, descriptions",
     ("web", "/api/calendar/events/{event_id}"): "one appointment",
+    # Calendars by link and phones' shared calendars (V055, 1.3.0).
+    ("web", "/api/calendar/sources"): "the calendars the house reads: names, owners, phones, link hosts",
     # Household lists (V048, 2026-11-11): what the house needs to buy and do.
     ("web", "/api/lists"): "the household's lists: names and how many things are on each",
     ("web", "/api/lists/{list_id}"): "one list's items, with who added each and in which room",
@@ -512,7 +579,54 @@ HOUSEHOLD_STATE_READS: dict[tuple[str, str], str] = {
         "a device's Up next: the songs it will play next and the person whose "
         "taste the mix follows"
     ),
+    # Faces and people (1.5.0, owner 2026-11-22): who is in which photo is
+    # the most sensitive thing the house keeps; guests get nothing (and
+    # shared screens are refused inside, test_media_faces.py).
+    ("web", "/api/faces/status"): "whether faces are on, and how many faces and people",
+    ("web", "/api/faces/people"): "the people with faces, and the unnamed groups",
+    ("web", "/api/faces/hidden"): "the hidden (strangers') groups; admin inside",
+    ("web", "/api/faces/groups/{group_id}"): "one group's faces: which photos, where in them",
+    ("web", "/api/faces/people/{person_id}/items"): "every photo and video a person is in",
+    ("web", "/api/faces/denylist"): "the forgotten faces' ids and dates; admin inside",
 }
+
+# Faces training (1.5.0): every write is the device tier at the gate, with
+# the admin-only cases (named people's merge and split, unhide, forget for
+# anyone but yourself) checked inside; guests never get past the gate.
+FACES_DEVICE_WRITES = [
+    ("POST", "/api/faces/groups/{group_id}/name"),
+    ("POST", "/api/faces/groups/{group_id}/hide"),
+    ("POST", "/api/faces/face/{face_id}/confirm"),
+    ("POST", "/api/faces/face/{face_id}/not-this-person"),
+    ("POST", "/api/faces/merge"),
+    ("POST", "/api/faces/split"),
+    ("POST", "/api/faces/people/{person_id}/forget"),
+    ("DELETE", "/api/faces/denylist/{entry_id}"),           # admin inside
+]
+
+
+@pytest.mark.parametrize(("method", "path"), FACES_DEVICE_WRITES,
+                         ids=[f"web {m} {p}" for m, p in FACES_DEVICE_WRITES])
+def test_faces_writes_are_the_device_tier_and_refuse_shared_screens(method, path) -> None:
+    from web.backend.api import faces as faces_api
+
+    by_key = {(a, m, p): d for a, m, p, d in ROUTES}
+    assert ("web", method, path) in by_key, f"web {method} {path} is missing"
+    calls = list(_dependency_calls(by_key[("web", method, path)]))
+    assert admin_auth.require_device in calls, f"web {method} {path} must wear require_device"
+    assert faces_api.refuse_shared_screen in calls
+
+
+def test_every_faces_route_is_on_a_faces_list() -> None:
+    from web.backend.api import faces as faces_api
+
+    reads = {p for (a, p) in HOUSEHOLD_STATE_READS if p.startswith("/api/faces")}
+    writes = {p for _m, p in FACES_DEVICE_WRITES}
+    for app_label, method, path, dep in ROUTES:
+        if app_label != "web" or not path.startswith("/api/faces"):
+            continue
+        assert path in (reads if method == "GET" else writes), f"{method} {path} is on no faces list"
+        assert faces_api.refuse_shared_screen in list(_dependency_calls(dep)), path
 
 # Up next's writes (V053, phase P3): the household device tier, never the
 # guest gate (a guest has no Up next) nor an admin-only one.
@@ -521,6 +635,10 @@ UP_NEXT_DEVICE_WRITES = [
     ("POST", "/api/music/up-next/sessions/{session_id}/next"),
     ("POST", "/api/music/up-next/sessions/{session_id}/feedback"),
     ("PATCH", "/api/music/up-next/sessions/{session_id}"),
+    # P4 (rooms): casting carries a session to a room and back; a room's
+    # queue saved as a playlist is a playlist write like any other.
+    ("POST", "/api/music/up-next/sessions/{session_id}/move"),
+    ("POST", "/api/music/queue/{room_id}/save-playlist"),
 ]
 
 
@@ -604,6 +722,21 @@ def test_command_recordings_are_security_tier_reads(label, path) -> None:
     calls = _get_gates((label, path))
     assert admin_auth.require_admin_security_read in calls, (
         f"{label} GET {path} serves command recordings — it must depend on "
+        f"require_admin_security_read (admin only, 501 before setup)"
+    )
+    for weaker in (admin_auth.require_device_read, admin_auth.require_device,
+                   admin_auth.require_admin_read):
+        assert weaker not in calls, f"{label} GET {path} must not drop to {weaker.__name__}"
+
+
+@pytest.mark.parametrize(
+    ("label", "path"), RECENT_PROBLEMS_READS,
+    ids=[f"{a} GET {p}" for a, p in RECENT_PROBLEMS_READS],
+)
+def test_recent_problems_are_security_tier_reads(label, path) -> None:
+    calls = _get_gates((label, path))
+    assert admin_auth.require_admin_security_read in calls, (
+        f"{label} GET {path} serves the house's warning lines — it must depend on "
         f"require_admin_security_read (admin only, 501 before setup)"
     )
     for weaker in (admin_auth.require_device_read, admin_auth.require_device,
@@ -798,6 +931,10 @@ RADIO_ROUTE_TIERS: dict[tuple[str, str, str], str] = {
     ("web", "DELETE", "/stations/{station_id}"): "device",
     ("web", "POST", "/stations/{station_id}/resolve-simulcast"): "device",
     ("core", "POST", "/stations/{station_id}/resolve-simulcast"): "device",
+    # Playing a station in a room (1.4.0): the same household action as
+    # the dashboard's other room plays.
+    ("web", "POST", "/stations/{station_id}/play-in-room"): "device",
+    ("core", "POST", "/stations/{station_id}/play-in-room"): "device",
     # A long server-side job, like the core's library sweeps.
     ("web", "POST", "/fcc-import"): "admin",
     ("core", "POST", "/fcc-import"): "admin",
@@ -856,3 +993,77 @@ def test_radio_opens_nothing_to_the_whole_lan() -> None:
 
     opened = [k for k, fn in _radio_mutations().items() if is_open_endpoint(fn)]
     assert opened == []
+
+
+# ─── Satellite support sessions (1.5.0) ───────────────────────────────────
+# Opening and turning the switch on are security tier (above). Turning it
+# OFF only removes power: any admin. Ending one only removes power too:
+# any paired household device (owner answer 6, 22 Nov). The banner's read
+# is the household tier (owner answer 8); the audit list and transcripts
+# are security-tier reads, Bearer only, like the command recordings.
+
+SUPPORT_ADMIN_WRITES = [
+    ("core", "POST", "/v1/admin/satellites/{satellite_id}/support/disallow"),
+    ("web", "POST", "/api/satellites/{satellite_id}/support/disallow"),
+]
+SUPPORT_DEVICE_WRITES = [
+    ("core", "POST", "/v1/admin/support-sessions/{session_id}/end"),
+    ("web", "POST", "/api/support-sessions/{session_id}/end"),
+]
+SUPPORT_SECURITY_READS = [
+    ("core", "/v1/admin/support-sessions"),
+    ("core", "/v1/admin/support-sessions/{session_id}/transcript"),
+    ("web", "/api/support-sessions"),
+    ("web", "/api/support-sessions/{session_id}/transcript"),
+    ("web", "/api/support-sessions/{session_id}/transcript.cast"),
+]
+SUPPORT_HOUSEHOLD_READS = [
+    ("core", "/v1/admin/support-sessions/active"),
+    ("web", "/api/support-sessions/active"),
+]
+
+
+@pytest.mark.parametrize(("label", "method", "path"), SUPPORT_ADMIN_WRITES)
+def test_turning_support_sessions_off_takes_any_admin(label, method, path) -> None:
+    by_key = {(a, m, p): d for a, m, p, d in ROUTES}
+    calls = list(_dependency_calls(by_key[(label, method, path)]))
+    assert admin_auth.require_admin_mutation in calls
+    assert admin_auth.require_device not in calls
+
+
+@pytest.mark.parametrize(("label", "method", "path"), SUPPORT_DEVICE_WRITES)
+def test_any_household_device_may_end_a_support_session(label, method, path) -> None:
+    by_key = {(a, m, p): d for a, m, p, d in ROUTES}
+    calls = list(_dependency_calls(by_key[(label, method, path)]))
+    assert admin_auth.require_device in calls
+
+
+@pytest.mark.parametrize(("label", "path"), SUPPORT_SECURITY_READS)
+def test_support_transcripts_are_security_tier_reads(label, path) -> None:
+    calls = _get_gates((label, path))
+    assert admin_auth.require_admin_security_read in calls
+    for weaker in (admin_auth.require_device_read, admin_auth.require_device,
+                   admin_auth.require_admin_read):
+        assert weaker not in calls
+
+
+@pytest.mark.parametrize(("label", "path"), SUPPORT_HOUSEHOLD_READS)
+def test_the_support_banner_is_a_household_read(label, path) -> None:
+    assert admin_auth.require_device_read in _get_gates((label, path))
+
+
+# ─── Media understanding search (1.5.0, slice 2) ──────────────────────────
+# What is in the family's photos and videos (captions, the words on a
+# letter in a picture) is household content: paired devices only, like
+# the history, never an open page.
+
+MEDIA_HOUSEHOLD_READS = [
+    ("web", "/api/media/search"),
+    ("web", "/api/media/items/{item_id}/details"),
+    ("web", "/api/media-understanding"),
+]
+
+
+@pytest.mark.parametrize(("label", "path"), MEDIA_HOUSEHOLD_READS)
+def test_media_understanding_reads_are_household_reads(label, path) -> None:
+    assert admin_auth.require_device_read in _get_gates((label, path))

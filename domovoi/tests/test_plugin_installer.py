@@ -240,6 +240,8 @@ async def test_stage_returns_preview() -> None:
     ]
     assert p["migration_count"] == 1
     assert "full access" in p["trust_statement"]
+    # The same words the trust screen shows, browser half included.
+    assert "every household browser" in p["trust_statement"]
     assert (staged.root / "domovoi-plugin.toml").is_file()
     installer._drop_staged(staged)
 
@@ -461,7 +463,7 @@ async def test_bundled_uninstall_tombstones_and_never_resurrects() -> None:
     # with the plugin present in the bundled dir.
     from domovoi.plugins_runtime import loader as loader_mod
 
-    bundled_dir = loader_mod.bundled_root()
+    loader_mod.bundled_root()
     await LOADER.discover_and_load_all()
     assert SLUG not in LOADER.loaded
     row = await reg.get_plugin(SLUG)

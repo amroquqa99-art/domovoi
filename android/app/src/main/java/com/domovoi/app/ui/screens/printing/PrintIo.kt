@@ -58,8 +58,9 @@ internal class PrintIo(private val api: ApiClient) {
 
     suspend fun testPage(id: Long): PrintJob = api.post("/api/printers/$id/test-page").decode()
 
-    suspend fun jobs(printerId: Long, limit: Int = 10): List<PrintJob> =
-        api.get("/api/print/jobs?printer_id=$printerId&limit=$limit").decode<PrintJobsResponse>().jobs
+    /** A printer's recent print jobs and the scans made on it (each with its reading). */
+    suspend fun jobLog(printerId: Long, limit: Int = 10): PrintJobsResponse =
+        api.get("/api/print/jobs?printer_id=$printerId&limit=$limit").decode()
 
     suspend fun job(id: Long): PrintJob = api.get("/api/print/jobs/$id").decode()
 
@@ -93,6 +94,14 @@ internal class PrintIo(private val api: ApiClient) {
     suspend fun scanFinish(id: String): ScanJob = api.post("/api/scan/jobs/${enc(id)}/finish").decode()
     suspend fun scanCancel(id: String): ScanJob = api.post("/api/scan/jobs/${enc(id)}/cancel").decode()
 
+    // "What does it say?" (the scan reader): the paths are ScanRead.kt's.
+    suspend fun scanReadFor(documentsPath: String): ScanReadLookup = api.get(scanReadLookupPath(documentsPath)).decode()
+    suspend fun startScanRead(documentsPath: String): ScanRead =
+        api.post(SCAN_READ_START_PATH, scanReadStartBody(documentsPath)).decode()
+    suspend fun scanRead(id: String): ScanRead = api.get(scanReadPath(id)).decode()
+    suspend fun scanReadSummary(id: String): ScanReadSummary = api.get(scanReadSummaryPath(id)).decode()
+    suspend fun scanReadText(id: String): ScanReadText = api.get(scanReadTextPath(id)).decode()
+
     private fun enc(s: String) = android.net.Uri.encode(s)
 
     private fun tri(v: Boolean?) = if (v == null) JsonNull else JsonPrimitive(v)
@@ -106,6 +115,9 @@ internal sealed interface PrintTarget {
     val submitPath: String
     fun body(printerId: Long?, options: PrintOptions): JsonObject
 
+    /** What a failed preview or print says. */
+    fun failureText(action: String, e: Throwable): String = printFailureText(action, e)
+
     data class File(val libraryId: String, val path: String) : PrintTarget {
         override val previewPath = "/api/print/preview"
         override val submitPath = "/api/print/jobs"
@@ -117,7 +129,22 @@ internal sealed interface PrintTarget {
         override val submitPath = "/api/chat/drafts/$draftId/print/jobs"
         override fun body(printerId: Long?, options: PrintOptions) = printBody(null, null, printerId, options, version)
     }
+
+    /** A file attached in a home-server chat, printed from the reply that
+     *  offered it ("print this", 1.4.1): `/api/chat/attachments/{token}/print`.
+     *  A 404 means the attachment is gone from the server. */
+    data class ChatAttachment(val token: String) : PrintTarget {
+        override val previewPath = "/api/chat/attachments/$token/print/preview"
+        override val submitPath = "/api/chat/attachments/$token/print/jobs"
+        override fun body(printerId: Long?, options: PrintOptions) = printBody(null, null, printerId, options)
+        override fun failureText(action: String, e: Throwable): String =
+            if ((e as? com.domovoi.app.net.ApiException)?.status == 404) ATTACHMENT_GONE
+            else printFailureText(action, e)
+    }
 }
+
+/** A chat attachment that is no longer on the server. */
+internal const val ATTACHMENT_GONE = "this attachment isn't on the server any more, so it can't be printed"
 
 internal fun printBody(libraryId: String?, path: String?, printerId: Long?, options: PrintOptions, version: Int? = null): JsonObject =
     buildJsonObject {

@@ -52,6 +52,10 @@ import com.domovoi.app.update.AppUpdateCard
 import com.domovoi.app.update.rememberAppUpdateNotice
 import com.domovoi.app.ui.screens.manual.ManualRepository
 import com.domovoi.app.ui.screens.manual.startPhrase
+import com.domovoi.app.ui.screens.music.MusicGroupsApi
+import com.domovoi.app.ui.screens.music.RoomQueueSheet
+import com.domovoi.app.ui.screens.music.groupsFor
+import com.domovoi.app.ui.screens.music.rememberMusicGroups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -70,7 +74,7 @@ import java.time.ZoneId
  *   timers           every timer and reminder in the house, counting down
  *   rooms            one row per room: pause / resume / stop / play
  *   announce         say something in every room
- *   today            today's and tomorrow's events
+ *   today / next     the coming week's next events, every calendar
  *   everything       every screen that is not one of the bottom bar's tabs
  *
  * A wide pane (a tablet in landscape) gets the web desktop's two columns:
@@ -79,8 +83,10 @@ import java.time.ZoneId
  * phone gets "everything".
  *
  * No home endpoint: the screen composes reads the dashboard already has,
- * all of them open. The app has no admin session, so the admin-only
- * problem rows are never asked for. Never on Home: transcripts, voice
+ * all of them open but two household reads, asked only when paired: Friend
+ * Houses' unread count (a count only, no names) and the update notice
+ * (HomeUpdateNotice.kt). The app has no admin session, so the
+ * admin-only problem rows are never asked for. Never on Home: transcripts, voice
  * notes, memories, people's names, chat titles, Wi-Fi names. A shared
  * screen (LocalSharedScreen) also hides calendar titles, reminder text and
  * the problem rows (one neutral line at most); the shell drops the personal
@@ -128,6 +134,7 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
     // only schedules the re-read of it (below), so a fresh read never
     // renders against a stale second.
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var queueRoom by remember { mutableStateOf<String?>(null) }
     val nowMs = maxOf(tick, System.currentTimeMillis())
 
     // ── reads (all open) ──
@@ -141,6 +148,31 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
     // under way drops out of it. The push only says "re-read".
     val dayStart = dayStartMs(nowMs, zone)
     val cal = rememberApi(dayStart, eventTypes = CAL_EVENTS) { HomeApi.calendar(it.api, dayStart, zone) }
+    // Named groups (V060) for the rooms' share menus: a household read,
+    // never asked by an unpaired phone. A refusal or an older server hides
+    // the menus without a word.
+    val musicGroups = rememberMusicGroups()
+    val groupsNow = groupsFor(musicGroups.data, serverUrl, paired)
+    // Friend Houses' unread count (GET /api/friend-houses/unread), only
+    // where tapping its row can open the messages: paired, and Friend
+    // houses shown on this server (the shell's gate). Read again when the
+    // gate's own count moves, on the health tick and on coming back.
+    val fhGate by app.friendHouses.state.collectAsState()
+    val fhShown = paired && fhGate.shownFor(serverUrl) != null
+    val fhUnread = rememberApi(fhShown, fhGate.shownFor(serverUrl)?.unread) {
+        if (fhShown) it.friendHouses.api.unread() else null
+    }
+    // A new signed Domovoi release (GET /api/updates/notice, update
+    // notices 1.5.0): a device-tier read, so only a paired phone asks.
+    // Read on arrival and, like the web, again on coming back at most every
+    // ten minutes. An older server's 404 or a bad body is no row; a read
+    // that got no answer keeps the last one (UpdateNotices.read).
+    // The server is read before the request and travels with its answer, so
+    // one house's notice is never shown for another.
+    val updateNotice = rememberApi(paired) {
+        if (paired) ServerNotice(it.prefs.serverUrl.value, UpdateNotices.read(it.api)) else null
+    }
+    var noticeAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     // When the rooms and the timers were last read (each read is a new object).
     val satsAt = remember(sats.data) { System.currentTimeMillis() }
@@ -202,6 +234,7 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
                 delay(HOME_HEALTH_MS)
                 health.refresh()
                 cfg.refresh()
+                fhUnread.refresh()
             }
         }
     }
@@ -211,7 +244,11 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
         val now = System.currentTimeMillis()
         if (now - lastFocus >= HOME_FOCUS_GAP_MS) {
             lastFocus = now
-            cfg.refresh(); health.refresh(); cal.refresh()
+            cfg.refresh(); health.refresh(); cal.refresh(); fhUnread.refresh()
+            if (now - noticeAt > HOME_UPDATE_NOTICE_GAP_MS) {
+                noticeAt = now
+                updateNotice.refresh()
+            }
             if (!live) {
                 roomsDirty = false; sats.refresh(); timers.refresh()
             } else if (roomsDirty) {
@@ -273,7 +310,15 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
     // The container guard's incidents, from the shell's one read (alerts/IncidentAlerts.kt).
     val guard by app.containerAlerts.state.collectAsState()
     val rows = attentionRows(health.data, rooms, plugins.data, acq.data, guard)
-    val attention = attentionView(rows, cfg.data?.home_problems_visibility, shared, cfg.answered())
+    val attention = withRow(
+        withRow(
+            attentionView(rows, cfg.data?.home_problems_visibility, shared, cfg.answered()),
+            fhUnreadRow(if (fhShown) fhUnread.data else null),
+        ),
+        // The member's row on every phone: the app has no admin sign-in
+        // here yet, so `admin` (the seam for the admin's Update) stays false.
+        updateNoticeRow(updateNotice.data?.noticeFor(serverUrl), paired, admin = false, shared = shared),
+    )
 
     // First run: a house with nothing in it yet gets one hint, taken from
     // the manual. Only then is the manual asked for. The answer is wrapped
@@ -304,6 +349,9 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
                     toast(failureText(verb, e))
                 } finally {
                     busy.remove(room)
+                    // A stop in a room of a group ends its shared queue
+                    // (2026-11-15): the share menus re-read, as after a leave.
+                    if (verb == "stop") musicGroups.refresh()
                     refetchRooms()
                 }
             }
@@ -321,6 +369,30 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
                 } finally {
                     list.forEach { busy.remove(it) }
                     stoppingAll = false
+                    refetchRooms()
+                }
+            }
+        }
+    }
+    // Groups (V060): another room hears this one, this one joins another, or
+    // it leaves its group. Every room it touches is busy meanwhile. The
+    // answer is said only while the app still talks to the server it went
+    // to (read-after-await).
+    val onGroup: (String, GroupChoice) -> Unit = { room, c ->
+        if (c.touched.none { busy[it] == true }) {
+            val at = app.prefs.serverUrl.value
+            c.touched.forEach { busy[it] = true }
+            scope.launch {
+                try {
+                    MusicGroupsApi(app.api).send(c.path, c.body)
+                    if (app.prefs.serverUrl.value == at) toast(groupChoiceDoneToast(room, c))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (app.prefs.serverUrl.value == at) toast(groupChoiceFailedToast(c, e))
+                } finally {
+                    c.touched.forEach { busy.remove(it) }
+                    musicGroups.refresh()
                     refetchRooms()
                 }
             }
@@ -429,6 +501,9 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
             onOpenRoom = { navigate(Route.Satellites) },
             onAct = onAct,
             onStopAll = onStopAll,
+            onOpenQueue = { queueRoom = it },
+            musicGroups = groupsNow?.groups,
+            onGroup = onGroup,
         )
     }
     val announceSec: @Composable () -> Unit = {
@@ -506,6 +581,8 @@ fun HomeScreen(navigate: (Route) -> Unit, counts: SidebarCounts = SidebarCounts(
             }
         }
     }
+    // A room row's queue button: that room's queue (batch 2 §2).
+    queueRoom?.let { r -> RoomQueueSheet(r) { queueRoom = null } }
 }
 
 /** The manual read on a first run: [manual] is null when it failed. */

@@ -18,7 +18,7 @@ import pytest
 from domovoi import net_safety
 from domovoi.printing import capabilities as caps_mod
 from domovoi.printing import escl, http11, ipp, lan_target, mdns, options
-from domovoi.printing.client import IppClient, IppError, Printer
+from domovoi.printing.client import IppClient, Printer
 from domovoi.tests.printing_fakes import FakeIppPrinter, FakeScanner, scan_page_jpeg
 
 # ─── mDNS ─────────────────────────────────────────────────────────────────
@@ -68,6 +68,37 @@ def test_compressed_names_and_pointer_loops():
         mdns.parse_packet(bytes(loop))
 
 
+def test_a_name_pointer_must_point_backwards():
+    # A name whose pointer jumps forward (to a name later in the packet) is refused.
+    hdr = struct.pack("!HHHHHH", 0, 0x8400, 0, 2, 0, 0)
+    first = b"\xc0\x1c" + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton("192.168.1.50")
+    assert len(hdr + first) == 0x1c   # the second record's name starts where the pointer points
+    second = _name("office.local") + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton("192.168.1.50")
+    with pytest.raises(mdns.MdnsParseError):
+        mdns.parse_packet(hdr + first + second)
+
+
+def test_one_packet_reads_a_bounded_number_of_labels():
+    # Many records whose names each point back at one long name: every
+    # pointer re-reads its labels, so the packet's label budget runs out.
+    long_name = _name(".".join(["a"] * 60))
+    hdr = struct.pack("!HHHHHH", 0, 0x8400, 0, 150, 0, 0)
+    first = long_name + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton("192.168.1.50")
+    rest = (b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 1, 4) + socket.inet_aton("192.168.1.50")) * 149
+    with pytest.raises(mdns.MdnsParseError, match="too many labels"):
+        mdns.parse_packet(hdr + first + rest)
+    # An ordinary answer is well inside the budget.
+    assert mdns.parse_packet(_answer())[0]
+
+
+def test_discovery_keeps_mdns_answers_from_the_home_network_only():
+    from domovoi.printing import discovery
+
+    accept = discovery.from_home([ipaddress.IPv4Network("192.168.1.0/24")])
+    assert accept("192.168.1.50")
+    assert not accept("192.168.64.1") and not accept("10.0.0.5") and not accept("not an address")
+
+
 @pytest.mark.parametrize("cut", [13, 30, 60])
 def test_truncated_packets_are_dropped_not_raised_through(cut):
     res = mdns.collect([(_answer()[:cut], "192.168.1.50", "unicast")])
@@ -81,6 +112,151 @@ def test_srv_before_ptr_still_pairs_up():
     res = mdns.collect([(full, "192.168.1.50", "unicast"), (ptr_only, "192.168.1.50", "multicast")])
     [svc] = res.services
     assert svc.heard_on == {"unicast", "multicast"}
+
+
+# ─── mDNS: both ways in one window, on fake sockets (no traffic) ─────────
+
+
+class _FakeUdp:
+    """Stands in for a UDP socket: records options, binds and sends; after
+    its first send, hands back the answers queued for its kind."""
+
+    made: list["_FakeUdp"] = []
+    answers: dict[str, list[tuple[bytes, str]]] = {}
+    refuse_5353 = False
+
+    def __init__(self, *_a):
+        self.opts: list[tuple[int, int]] = []
+        self.bound = None
+        self.opts_at_bind: list[tuple[int, int]] = []
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.queue: list[tuple[bytes, tuple[str, int]]] = []
+        self.closed = False
+        _FakeUdp.made.append(self)
+
+    @property
+    def kind(self) -> str:
+        return "group" if self.bound and self.bound[1] == mdns.PORT else "legacy"
+
+    def setsockopt(self, level, opt, _val):
+        self.opts.append((level, opt))
+
+    def bind(self, addr):
+        if addr[1] == mdns.PORT and _FakeUdp.refuse_5353:
+            raise OSError(98, "Address already in use")
+        self.bound = addr
+        self.opts_at_bind = list(self.opts)
+
+    def setblocking(self, _flag):
+        pass
+
+    def sendto(self, data, addr):
+        if not self.sent:
+            self.queue.extend((pkt, (src, 5353)) for pkt, src in _FakeUdp.answers.get(self.kind, []))
+        self.sent.append((data, addr))
+
+    def recvfrom(self, _n):
+        return self.queue.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def fake_net(monkeypatch):
+    import time as _time
+    import types
+
+    _FakeUdp.made = []
+    _FakeUdp.answers = {}
+    _FakeUdp.refuse_5353 = False
+    fake_socket = types.SimpleNamespace(**{k: getattr(socket, k) for k in dir(socket) if k.isupper()})
+    fake_socket.socket = _FakeUdp
+    fake_socket.inet_aton = socket.inet_aton
+    fake_socket.inet_ntoa = socket.inet_ntoa
+    fake_socket.inet_ntop = socket.inet_ntop
+
+    def fake_select(r, _w, _x, _t):
+        _time.sleep(0.005)
+        return [s for s in r if s.queue], [], []
+
+    monkeypatch.setattr(mdns, "socket", fake_socket)
+    monkeypatch.setattr(mdns, "select", types.SimpleNamespace(select=fake_select))
+    return _FakeUdp
+
+
+def test_group_and_legacy_ask_in_the_same_window(fake_net):
+    """2026-11-16 follow-up: the two ways are not a fallback chain. Both
+    send at once, so a window shorter than the 1 s resend still sends
+    each once; group mode shares 5353, legacy never binds it."""
+    res = mdns.browse("192.168.1.20", 0.3)
+    group, legacy = fake_net.made
+    assert group.kind == "group" and group.bound == ("", mdns.PORT)
+    assert (socket.SOL_SOCKET, socket.SO_REUSEADDR) in group.opts_at_bind
+    assert legacy.bound == ("192.168.1.20", 0)
+    assert [a for _d, a in group.sent] == [(mdns.GROUP, mdns.PORT)]
+    assert [a for _d, a in legacy.sent] == [(mdns.GROUP, mdns.PORT)]
+    assert group.closed and legacy.closed
+    assert res.services == [] and res.errors == []
+
+
+def test_5353_held_exclusively_still_finds_by_legacy_unicast(fake_net):
+    fake_net.refuse_5353 = True
+    fake_net.answers = {"legacy": [(_answer(), "192.168.1.50")]}
+    res = mdns.browse("192.168.1.20", 0.3)
+    assert len(fake_net.made) == 2 and fake_net.made[0].bound is None and fake_net.made[0].closed
+    assert any(e.startswith("multicast: couldn't listen on port 5353") for e in res.errors)
+    [svc] = res.services
+    assert svc.heard_on == {"unicast"} and svc.address == "192.168.1.50"
+
+
+def test_each_socket_says_what_it_heard(fake_net):
+    fake_net.answers = {
+        "group": [(_answer(), "192.168.1.50")],
+        "legacy": [(_answer(instance="Den Printer._ipp._tcp.local", host="den.local", ip="192.168.1.51"),
+                    "192.168.1.51")],
+    }
+    res = mdns.browse("192.168.1.20", 0.3)
+    heard = {s.label: s.heard_on for s in res.services}
+    assert heard == {"Office Printer": {"multicast"}, "Den Printer": {"unicast"}}
+    assert res.heard == {"192.168.1.50": {"multicast"}, "192.168.1.51": {"unicast"}}
+
+
+def test_the_by_hand_look_prints_what_each_way_heard(monkeypatch, capsys):
+    import json
+
+    asked = {}
+
+    def fake_browse(iface, secs, modes):
+        asked.update(iface=iface, secs=secs, modes=modes)
+        return mdns.collect([(_answer(), "192.168.1.50", "multicast"), (_answer(), "192.168.1.50", "unicast")])
+
+    monkeypatch.setattr(mdns, "browse", fake_browse)
+    assert mdns.main(["--iface", "192.168.1.20", "--mode", "group", "--secs", "4"]) == 0
+    assert asked == {"iface": "192.168.1.20", "secs": 4.0, "modes": ("group",)}
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert lines[0]["heard_by"] == ["group (multicast)", "legacy (unicast)"]
+    assert lines[0]["address"] == "192.168.1.50" and lines[0]["port"] == 631
+    assert lines[-1] == {"modes": ["group"], "services": 1, "heard_by_group": 1, "heard_by_legacy": 1}
+    monkeypatch.setattr(mdns, "browse", lambda *_a: mdns.BrowseResult([], {}, ["multicast: couldn't listen"]))
+    assert mdns.main(["--iface", "192.168.1.20"]) == 1
+
+
+def test_mdns_py_runs_on_its_own():
+    """The P0-A check copies this one file into a throwaway VM: standard
+    library imports only."""
+    import ast
+    import sys
+    from pathlib import Path
+
+    tree = ast.parse(Path(mdns.__file__).read_text(encoding="utf-8"))
+    mods = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            mods.add((node.module or "").split(".")[0])
+    assert mods <= set(sys.stdlib_module_names) | {"__future__"}, mods
 
 
 # ─── The LAN-only check ──────────────────────────────────────────────────
@@ -142,16 +318,117 @@ def test_ports_are_limited_unless_an_admin_typed_the_url(home):
 
 
 def test_the_operator_allowlist_needs_an_exact_port_and_an_admin(home, monkeypatch):
-    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("127.0.0.1", 8631), ("127.0.0.1", None)))
-    t = lan_target.vet("ipp", "127.0.0.1", 8631, "/ipp/print", allow_any_port=True, operator_ok=True)
-    assert t.address == "127.0.0.1" and lan_target.needs_operator(t)
+    """The hatch still works for what it is for: a printer an admin typed on
+    another private subnet (not loopback: see the next test)."""
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("10.9.9.9", 8631), ("10.9.9.9", None)))
+    t = lan_target.vet("ipp", "10.9.9.9", 8631, "/ipp/print", allow_any_port=True, operator_ok=True)
+    assert t.address == "10.9.9.9" and lan_target.needs_operator(t)
     with pytest.raises(lan_target.NotOnLan):
-        lan_target.vet("ipp", "127.0.0.1", 631, "/ipp/print", operator_ok=True)
+        lan_target.vet("ipp", "10.9.9.9", 631, "/ipp/print", operator_ok=True)   # no port, no entry
     # Without an admin (a household device, discovery, the sweep): refused.
     with pytest.raises(lan_target.NotOnLan):
-        lan_target.vet("ipp", "127.0.0.1", 8631, "/ipp/print")
+        lan_target.vet("ipp", "10.9.9.9", 8631, "/ipp/print")
     with pytest.raises(lan_target.NotOnLan):
-        lan_target.check_address("127.0.0.1", 8631)
+        lan_target.check_address("10.9.9.9", 8631)
+
+
+@pytest.mark.parametrize("host,port", [
+    ("127.0.0.1", 631), ("127.1", 631), ("0x7f000001", 631), ("127.0.0.2", 60000), ("::1", 631),
+    ("::ffff:127.0.0.1", 631), ("0.0.0.0", 631), ("localhost", 631), ("192.168.1.20", 631),
+])
+def test_an_allowlisted_loopback_or_own_address_is_still_refused(home, monkeypatch, host, port):
+    """Owner, 2026-11-16 (Q20 closed): no local CUPS or ipp-usb queue, ever.
+    Loopback and the server's own addresses are refused even for an admin's
+    typed full URL whose exact host:port OUTBOUND_ALLOW_HOSTS lists."""
+    canon = net_safety._canonical_host
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: ((canon(host), port), ("127.0.0.1", 631)))
+    monkeypatch.setattr(lan_target, "resolve_name", lambda h: ["127.0.0.1"] if h == "localhost" else [])
+    with pytest.raises(lan_target.NotOnLan):
+        lan_target.vet("ipp", host, port, "/ipp/print", allow_any_port=True, operator_ok=True)
+    with pytest.raises(lan_target.NotOnLan):
+        lan_target.vet("http", host, port, "/eSCL", allow_any_port=True, operator_ok=True)
+
+
+@pytest.mark.parametrize("host", [
+    # CORE-45 (round 6): these passed with an exact OUTBOUND_ALLOW_HOSTS
+    # entry and an admin's typed URL; the first two are the server itself.
+    "fd00::20", "fe80::20", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::c0a8:114",
+    "2002:7f00:1::1", "2001:0:4136:e378:8000:63bf:80ff:fffe", "::", "::1", "fd12:3456::1",
+    # The IPv4 forms the audit tried, refused before and still.
+    "127.0.0.1", "2130706433", "0x7f000001", "0177.0.0.1", "::ffff:127.0.0.1", "0.0.0.0",
+    "localhost", "192.168.1.20", "::ffff:192.168.1.20", "127.0.0.2",
+])
+def test_an_allowlisted_ipv6_or_own_address_is_refused_for_an_admin(home, monkeypatch, host):
+    canon = net_safety._canonical_host
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: ((canon(host), 631),))
+    monkeypatch.setattr(lan_target, "resolve_name", lambda h: ["127.0.0.1"] if h == "localhost" else [])
+    with pytest.raises(lan_target.NotOnLan):
+        lan_target.vet("ipp", host, 631, "/ipp/print", allow_any_port=True, operator_ok=True)
+
+
+def test_an_unlisted_interface_table_fails_closed(home, monkeypatch):
+    """CORE-45: when the interfaces can't be read the own-address list was
+    silently short. Now nothing is dialled, and the sweep doesn't run."""
+    import psutil
+
+    from domovoi.printing import discovery
+
+    monkeypatch.undo()   # the real own_addresses, not the fixture's
+    monkeypatch.setattr(lan_target, "server_lan_ipv4", lambda: "192.168.1.20")
+    monkeypatch.setattr(lan_target, "home_networks", lambda: [ipaddress.IPv4Network("192.168.1.0/24")])
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("10.9.9.9", 8631),))
+
+    def broken():
+        raise PermissionError("no access to the interface table")
+
+    monkeypatch.setattr(psutil, "net_if_addrs", broken)
+    with pytest.raises(lan_target.OwnAddressesUnknown):
+        lan_target.own_addresses()
+    with pytest.raises(lan_target.NotOnLan, match="couldn't check this server's own addresses"):
+        lan_target.check_address("10.9.9.9", 8631, operator_ok=True)
+    with pytest.raises(lan_target.NotOnLan):
+        lan_target.check_address("192.168.1.50", 631)
+    assert discovery.sweep_hosts() == []
+
+
+def test_allowlisted_127_0_0_1_631_is_refused_with_a_plain_reason(home, monkeypatch):
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("127.0.0.1", 631),))
+    with pytest.raises(lan_target.NotOnLan, match="not USB or local ones"):
+        lan_target.check_address("127.0.0.1", 631, host="127.0.0.1", operator_ok=True)
+    t = lan_target.parse_typed("ipp://127.0.0.1:631/ipp/print")
+    with pytest.raises(lan_target.NotOnLan):
+        lan_target.vet(t.scheme, t.host, t.port, t.path, allow_any_port=True, operator_ok=True)
+
+
+def test_a_saved_loopback_row_stops_working(home, monkeypatch):
+    """A row an admin saved through the allowlist before the rule can't be
+    dialled any more: every connection checks the stored address again."""
+    from domovoi.printing import devices
+
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("127.0.0.1", 631), ("127.0.0.1", 80)))
+    row = {"name": "local queue", "ipp_address": "127.0.0.1", "ipp_port": 631, "ipp_path": "/ipp/print",
+           "escl_address": "127.0.0.1", "escl_port": 80, "operator_allowed": True}
+    with pytest.raises(devices.DeviceError, match="isn't on the home network any more"):
+        devices.ipp_printer(row)
+    with pytest.raises(devices.DeviceError, match="isn't on the home network any more"):
+        devices.escl_client(row)
+
+
+def test_the_loopback_test_switch_needs_use_stubs(home, monkeypatch):
+    """ALLOW_LOOPBACK_UNDER_STUBS is a module constant (no .env, no Settings)
+    and does nothing unless USE_STUBS is on, as a real install never is."""
+    from domovoi.config import settings
+
+    monkeypatch.setattr(net_safety, "allow_entries", lambda: (("127.0.0.1", 631),))
+    monkeypatch.setattr(lan_target, "ALLOW_LOOPBACK_UNDER_STUBS", True)
+    monkeypatch.setattr(settings, "use_stubs", False)
+    with pytest.raises(lan_target.NotOnLan, match="not USB or local ones"):
+        lan_target.check_address("127.0.0.1", 631, operator_ok=True)
+    monkeypatch.setattr(settings, "use_stubs", True)
+    lan_target.check_address("127.0.0.1", 631, operator_ok=True)      # the test fakes' way in
+    assert not hasattr(settings, "allow_loopback_under_stubs")
+    with pytest.raises(lan_target.NotOnLan):                          # never the server's own address
+        lan_target.check_address("192.168.1.20", 631, operator_ok=True)
 
 
 def _announce(addr: str, port: int, path: bytes = b"rp=feed") -> mdns.BrowseResult:
@@ -315,6 +592,49 @@ def test_linux_routes_use_the_default_interface_only(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(lan_target, "PROC_ROUTE", route)
     assert lan_target._linux_routes() == [ipaddress.IPv4Network("192.168.1.0/24")]
+
+
+def _vm_routes(tmp_path):
+    # Two NAT interfaces, each with a default route (gateways 192.168.64.1, 192.168.5.2).
+    route = tmp_path / "route"
+    route.write_text(
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+        "eth0\t00000000\t0140A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+        "eth0\t0040A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        "lima0\t00000000\t0205A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0\n"
+        "lima0\t0005A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+    )
+    return route
+
+
+def test_a_mac_vm_takes_home_from_the_host_address_and_never_dials_the_mac(tmp_path, monkeypatch):
+    import psutil
+
+    class A:
+        def __init__(self, a):
+            self.family, self.address = socket.AF_INET, a
+
+    monkeypatch.setattr(lan_target, "PROC_ROUTE", _vm_routes(tmp_path))
+    monkeypatch.setattr(lan_target.sys, "platform", "linux")
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: {"eth0": [A("192.168.64.2")], "lima0": [A("192.168.5.15")]})
+    monkeypatch.setattr(lan_target, "server_lan_ipv4", lambda: "192.168.1.20")
+
+    def no_name(*a, **k):
+        raise OSError("no lookup in this test")
+
+    monkeypatch.setattr(lan_target.socket, "getaddrinfo", no_name)
+    # Without a host side: the routes decide, and the gateways aren't listed.
+    monkeypatch.setattr(lan_target, "_host_side_lan", lambda: None)
+    assert ipaddress.IPv4Network("192.168.64.0/24") in lan_target.home_networks()
+    assert "192.168.64.1" not in lan_target.own_addresses()
+    # A Mac install (lan.json): home is the Mac's LAN only; the Mac's VM-side addresses are the server's.
+    monkeypatch.setattr(lan_target, "_host_side_lan", lambda: "192.168.1.20")
+    assert lan_target.home_networks() == [ipaddress.IPv4Network("192.168.1.0/24")]
+    assert {"192.168.64.1", "192.168.5.2"} <= lan_target.own_addresses()
+    for addr in ("192.168.64.1", "192.168.64.7", "192.168.5.2"):
+        with pytest.raises(lan_target.NotOnLan):
+            lan_target.check_address(addr, 631)
+    lan_target.check_address("192.168.1.50", 631)
 
 
 # ─── HTTP/1.1 ────────────────────────────────────────────────────────────

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import random
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import off_answers
 from domovoi.capabilities import (
     CAPABILITIES,
     STREAMING_SEARCH_PROVIDER,
@@ -17,13 +20,23 @@ from domovoi.clients.mpd import (
     get_mpd_client_for,
     iter_mpd_clients,
     mpd_stream_url_for,
+    prepare_library_track,
 )
 from domovoi.db.repositories import SessionRepository
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.handlers.music_choice import MUSIC_CHOICE_KIND, MusicChoiceMixin
+from domovoi.handlers.music_queue_voice import ROOM_SUFFIXABLE as _QUEUE_ROOM_PATTERNS
+from domovoi.handlers.music_queue_voice import MusicQueueMixin
 from domovoi.handlers.music_rooms import (
+    GROUP_JOIN_RE,
+    GROUP_LEAVE_RE,
+    GROUP_PLACE_RE,
+    GROUP_SHARE_RE,
+    GROUP_WHICH_RE,
     ROOM_OR_TITLE_KIND,
     ROOM_PLAY_RE,
+    STOP_HERE_RE,
+    STOP_ONLY_RE,
     MusicRoomsMixin,
     control_room_patterns,
 )
@@ -31,8 +44,6 @@ from domovoi.handlers.shared import phone_play
 from domovoi import music_listens
 from domovoi.handlers.shared.play_history import record_media_play
 from domovoi.models import Context, Intent, Response
-from domovoi.log_privacy import said
-from domovoi.log_privacy import said
 from domovoi.log_privacy import said
 from domovoi.music_pause import note_paused_by_person
 
@@ -47,6 +58,48 @@ _LAST_STREAM_QUERY_KEY = "last_stream_query"
 _LAST_STREAM_TITLE_KEY = "last_stream_title"
 
 log = logging.getLogger(__name__)
+
+
+def _stream_listener(ctx: Context):
+    """Around a provider's stream: Up next follows it with the speaker's
+    taste (None: an unrecognised voice, the household) when it ends
+    (domovoi/up_next/rooms.py ``follow_stream``)."""
+    from domovoi.up_next import rooms as up_next_rooms
+
+    return up_next_rooms.listening_as(getattr(ctx, "person_id", None))
+
+
+#: How long a play request's online search may take before the room hears
+#: :data:`STILL_LOOKING_TEXT`, and the line itself. It never names where
+#: the search goes.
+STILL_LOOKING_AFTER_SEC = 3.0
+STILL_LOOKING_TEXT = "Still looking…"
+
+
+async def _still_looking_after(ctx: Context, handler: str, work: Any) -> Any:
+    """Await ``work`` (a provider's search-and-play), saying
+    :data:`STILL_LOOKING_TEXT` in the room through the turn's interim line
+    (``ctx.speak_interim``: a voice turn only, once per turn, shared with
+    the cold-start notice) when it isn't done after
+    :data:`STILL_LOOKING_AFTER_SEC`. The work carries on meanwhile and its
+    result or error comes back as is."""
+    task = asyncio.ensure_future(work)
+    try:
+        speak = getattr(ctx, "speak_interim", None)
+        if callable(speak):
+            done, _ = await asyncio.wait({task}, timeout=STILL_LOOKING_AFTER_SEC)
+            if not done:
+                try:
+                    spoke = await speak(STILL_LOOKING_TEXT, handler=handler)
+                except Exception as e:  # noqa: BLE001 - the play goes on
+                    log.warning("still-looking line failed: %s", e)
+                    spoke = False
+                if spoke is True and isinstance(getattr(ctx, "interim_said", None), list):
+                    ctx.interim_said.append(STILL_LOOKING_TEXT)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
 
 
 class _PlayerUnreachable(Exception):
@@ -121,8 +174,9 @@ _LYRIC_FIND_RE = re.compile(
 
 # What a lyric request says when it plays nothing (contract [V10]). Never
 # the words themselves: Domovoi does not say, show or log a lyric back.
+_LYRIC_OFF_LEAD = "Finding songs by their words is turned off."
 _LYRIC_NONE_TEXT = {
-    "disabled": "Finding songs by their words is turned off.",
+    "disabled": off_answers.with_turn_on(_LYRIC_OFF_LEAD, off_answers.LYRICS_SEARCH),
     "no_lyrics": "I don't have the words to your songs yet.",
     "too_short": "Tell me a few more of the words and I'll look.",
     "too_common": "A lot of your songs have those words. Tell me a few more of them.",
@@ -132,6 +186,17 @@ _LYRIC_NOT_FOUND_TEXT = "I couldn't find a song in your library with those words
 _LYRIC_CARRIERS = ("the song ", "song ", "the track ", "track ", "the one ")
 
 _PLAY_ARTIST_RE = re.compile(r"^play (.+?) (?:by|from) (.+)$")
+# The artist first, then the song: "play lil seeto, the song glitch
+# again", "play holla cheese the song bff4l". Read as a title and an
+# artist, so "the song" and the comma never reach a search, and a title
+# holding " by " ("stand by me") is not split. Never "play the song …"
+# itself, nor a line of lyrics ("… the song that goes", lyric search).
+_PLAY_ARTIST_SONG_RE = re.compile(
+    r"^play (?!the (?:song|track) )(.+?),? the (?:song|track) "
+    r"(?:called |named )?(?!(?:that|where|which|who|about|with)\b)(.+)$"
+)
+# "Play me the song X": "me" names no artist.
+_NOT_AN_ARTIST = frozenset({"me", "us", "for me", "for us"})
 # Random / shuffle / "just play something." Anchored variants so a stray
 # "play a song" doesn't fall through to _PLAY_ANY_RE and hit an external
 # provider searching for the literal string "a song" (garbage; see the
@@ -192,7 +257,18 @@ def _podcast_show_candidate(query: dict) -> str:
     cand = (query.get("artist") or query.get("any") or query.get("title") or "").strip()
     return _RECENCY_PREFIX_RE.sub("", cand).strip()
 _PAUSE_RE = re.compile(r"^(?:pause|pause the music|pause music)$")
-_RESUME_RE = re.compile(r"^(?:resume|resume the music|continue|continue the music)$")
+# A bare "play" after a pause is "carry on" (owner, 2026-11-15: "Domovoi,
+# play" fell through to Q&A). Never "play music" / "play something", which
+# the random paths own.
+_RESUME_RE = re.compile(
+    r"^(?:resume|resume the music|continue|continue the music|continue playing"
+    r"|unpause|unpause the music|resume playing"
+    r"|start the music again|play the music again)$"
+)
+# Bare "play" / "play again" resume too, but as their own path: inside the
+# room-control pattern built from _RESUME_RE, "play in the garage" would
+# steal a song called "In the Garage".
+_PLAY_BARE_RE = re.compile(r"^(?:play|play again)$")
 _STOP_RE = re.compile(r"^(?:stop|stop the music|stop music)$")
 # Includes "skip this / skip it / skip this one / skip this song / skip
 # this track" — voice-natural ways of saying "next" without saying the
@@ -203,9 +279,22 @@ _NEXT_RE = re.compile(
     r"|skip (?:this|it|this one|this song|this track)"
     r")$"
 )
+# "skip this" alone: the same skip, on the longer hold, because it also
+# starts "skip this artist" (music_queue_voice.py). Its path comes before
+# _NEXT_RE's, which still matches it.
+_SKIP_THIS_RE = re.compile(r"^skip this$")
+# "play next" / "play the next song" are a skip, never "play <X> next"
+# (music_queue_voice.PLAY_NEXT_RE) nor a search for a song called "next".
+# Its own path, never an early commit: "play the next" also starts "play
+# the next episode".
+_PLAY_NEXT_SKIP_RE = re.compile(r"^play (?:the )?next(?: song| track| one)?(?: please)?$")
 _PREV_RE = re.compile(r"^(?:previous|back|previous song|previous track|go back)$")
+# "Who is this?" with music on means the song (2026-11-17 live: the Q&A
+# model answered a member room's "who is this?" with a made-up singer).
 _NOW_PLAYING_RE = re.compile(
-    r"^(?:what(?:'s| is) playing|what song is this|what is this song|who sang that|who sings this)$"
+    r"^(?:what(?:'s| is) playing|what song is this|what is this song|who sang that|who sings this"
+    r"|who(?:'s| is) this|who(?:'s| is) singing|who(?:'s| is) this singing"
+    r"|what am i listening to)$"
 )
 _VOLUME_SET_RE = re.compile(r"^(?:set (?:the )?volume to|volume) (\d{1,3})$")
 # Volume is among the most-said things in the house, so it must stay on the
@@ -233,9 +322,12 @@ _VOLUME_DOWN_RE = re.compile(
 # _CONTROL_HEAD_RE is the control alone, for telling the command from its
 # place when the words split more than one way.
 # _ROOM_FIRST_RE: the place said first — "in the garage, play some jazz".
+# The queue's closed commands (music_queue_voice.py) take a room too:
+# "what's next in the garage", "clear the queue in the office".
 _ROOM_CONTROL_RE, _CONTROL_HEAD_RE, _ROOM_FIRST_RE = control_room_patterns([
     _PLAY_RANDOM_RE, _PAUSE_RE, _RESUME_RE, _STOP_RE, _NEXT_RE, _PREV_RE,
     _NOW_PLAYING_RE, _VOLUME_SET_RE, _VOLUME_UP_RE, _VOLUME_DOWN_RE,
+    *_QUEUE_ROOM_PATTERNS,
 ])
 
 # Volume is presented to the user as a 1-10 knob — people say "set it to 5",
@@ -367,7 +459,7 @@ def _format_song(song: dict) -> str:
     return title
 
 
-class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
+class MusicHandler(MusicRoomsMixin, MusicQueueMixin, MusicChoiceMixin, Handler):
     name = "music"
     # band rationale: greedy "^play (.+)$" catch-all — after every anchored media band
     #   (spoken_audio 270, radio plugin 280, playlist 290).
@@ -436,9 +528,33 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             # "by" split and the catch-all, which would search for "jazz in
             # the garage". A place that isn't one ("the boys in the band")
             # runs the paths below unchanged. Open slots: never early.
+            # Groups (rooms sharing one queue, music_rooms.py): "share this
+            # with the garage", "play this in the office too", "join the
+            # kitchen", "leave the group", "which rooms are playing this" —
+            # closed phrasings, before the place paths would read "the
+            # office too" as a room.
+            FastPath(GROUP_SHARE_RE, MusicHandler._group_share_from_match),
+            FastPath(GROUP_JOIN_RE, MusicHandler._group_join_from_match),
+            FastPath(GROUP_LEAVE_RE, MusicHandler._group_leave_from_match),
+            FastPath(GROUP_WHICH_RE, MusicHandler._group_which_from_match),
+            # "Stop here" / "stop the music in the office only": that room
+            # alone (it leaves its group); a bare "stop" stops the group.
+            # Closed phrasings, before the place paths would read "here
+            # only" or "the office only" as a room.
+            FastPath(STOP_HERE_RE, MusicHandler._stop_here_from_match),
+            FastPath(STOP_ONLY_RE, MusicHandler._stop_only_from_match),
             FastPath(ROOM_PLAY_RE, MusicHandler._room_play_from_match),
             FastPath(_ROOM_CONTROL_RE, MusicHandler._room_control_from_match),
             FastPath(_ROOM_FIRST_RE, MusicHandler._room_first_from_match),
+            # A named group said with no "in": "play jazz upstairs". Matches
+            # only when the house has a group of that name.
+            FastPath(GROUP_PLACE_RE, MusicHandler._room_group_from_match),
+            # The room's queue and Up next (music_queue_voice.py, plan §7):
+            # before the "by" split and the catch-all, so "play jazz next"
+            # isn't a search for "jazz next", nor "play something like
+            # this" one for "something like this".
+            *self.queue_fast_paths(),
+            FastPath(_PLAY_ARTIST_SONG_RE, MusicHandler._play_artist_song_from_match),
             FastPath(_PLAY_ARTIST_RE, MusicHandler._play_artist_from_match),
             # Random/shuffle BEFORE _PLAY_ANY_RE so "play a song" hits the
             # local-library random pick rather than falling through to
@@ -450,8 +566,11 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             # The one-word forms ("stop", "next", "resume") are held as "B".
             FastPath(_PAUSE_RE, MusicHandler._pause_from_match, early_commit="A"),
             FastPath(_RESUME_RE, MusicHandler._resume_from_match, early_commit="A"),
+            FastPath(_PLAY_BARE_RE, MusicHandler._resume_from_match, early_commit="A"),
             FastPath(_STOP_RE, MusicHandler._stop_from_match, early_commit="A"),
+            FastPath(_SKIP_THIS_RE, MusicHandler._next_from_match, early_commit="B"),
             FastPath(_NEXT_RE, MusicHandler._next_from_match, early_commit="A"),
+            FastPath(_PLAY_NEXT_SKIP_RE, MusicHandler._next_from_match),
             FastPath(_PREV_RE, MusicHandler._prev_from_match, early_commit="B"),
             FastPath(_NOW_PLAYING_RE, MusicHandler._now_playing_from_match, early_commit="A"),
             FastPath(_VOLUME_SET_RE, MusicHandler._volume_set_from_match, early_commit="B"),
@@ -563,6 +682,17 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             said=_clean_capture(m.group(0)[len("play "):]),
         )
 
+    async def _play_artist_song_from_match(self, m, ctx, session):
+        artist, title = _clean_capture(m.group(1)), _clean_capture(m.group(2))
+        if artist.lower() in _NOT_AN_ARTIST:
+            return await self._play({"any": title}, ctx, session)
+        return await self._play(
+            {"title": title, "artist": artist},
+            ctx,
+            session,
+            said=_clean_capture(m.group(0)[len("play "):]),
+        )
+
     async def _play_any_from_match(self, m, ctx, session):
         return await self._play({"any": _clean_capture(m.group(1))}, ctx, session)
 
@@ -576,6 +706,21 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         return await self._simple_ack("resume", ctx)
 
     async def _stop_from_match(self, m, ctx, session):
+        # A bare "stop" while a timer or an alarm is going off in this room
+        # silences that first, as the room display's stop button does
+        # (1.4.0); the next "stop" stops the music. Only the bare word said
+        # in a room: "stop the music" (the dashboard's Stop sends it too)
+        # always means the music, and with nothing ringing "stop" is the
+        # music's as before. A test's stand-in session is not asked.
+        if (
+            m.group(0) == "stop"
+            and ctx.satellite_room_id is not None
+            and isinstance(session, AsyncSession)
+        ):
+            from domovoi.room_display import stop_ringing_by_voice
+
+            if await stop_ringing_by_voice(session, ctx.satellite_room_id, ctx.app) is not None:
+                return Response(text="Okay.", session_id=ctx.session_id, matched_handler=self.name)
         return await self._simple_ack("stop", ctx)
 
     async def _next_from_match(self, m, ctx, session):
@@ -904,6 +1049,17 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             artist=row.artist or first.get("artist"),
             library_track_id=row.id,
         )
+        # Up next (plan §5): a song starts a library session seeded by it;
+        # an artist or an album stays the queue it is, with a continue
+        # session armed for when it is nearly over.
+        if ref.type in ("title", "track") or n <= 1:
+            await self._start_room_up_next(ctx, mpd, track_id=int(row.id))
+        else:
+            await self._start_room_up_next(
+                ctx, mpd, track_id=int(row.id), whole_list=True,
+                context={"kind": "ids", "track_ids": [int(r.id) for r in rows][:500],
+                         "name": name},
+            )
         text_ = self._candidate_text(
             ref, n, row.title or first.get("title"), name, said_artist, lyrics_note=lyrics_note,
         )
@@ -917,6 +1073,27 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             music_action="start",
             music_stream_url=mpd_stream_url_for(ctx.room_id),
         )
+
+    async def _start_room_up_next(
+        self, ctx: Context, mpd: Any, *, track_id: int, context: dict | None = None,
+        whole_list: bool = False,
+    ) -> None:
+        """Start the room's Up next after a voice play replaced its queue
+        (domovoi/up_next/rooms.py): the mix is for the person who spoke
+        (None: an unrecognised voice, the household). Best-effort: a play
+        never fails for it."""
+        if ctx.from_phone or not ctx.room_id:
+            return
+        try:
+            from domovoi.up_next import rooms as up_next_rooms
+
+            await up_next_rooms.start_from_request(
+                ctx.room_id, track_id=track_id, context=context,
+                person_id=getattr(ctx, "person_id", None), autoplay=None,  # the household's
+                client=mpd, whole_list=whole_list,
+            )
+        except Exception as e:  # noqa: BLE001 — the music plays without it
+            log.warning("up next: %s's session didn't start: %s", ctx.room_id, e)
 
     @staticmethod
     def _candidate_text(
@@ -949,7 +1126,11 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
     ) -> None:
         """What a room's play records, for a phone's: the session's last
         track (for "add it to my library" and "what's this") and one
-        media_plays row under the phone's own room id."""
+        media_plays row under the phone's own room id. Nothing for a client
+        with no player of its own (``ctx.no_player``, the dashboard's typed
+        chat): nothing will play there."""
+        if ctx.no_player:
+            return
         get = row.get if isinstance(row, dict) else (lambda k, d=None: getattr(row, k, d))
         song = {"title": get("title"), "artist": get("artist"), "file": get("file_path")}
         if ctx.session_id:
@@ -1019,7 +1200,7 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         ``other``: the same song by another artist (a ``Candidate``; the
         resolver's "other_artist" answer), offered instead of the artist
         (owner, 2026-11-11): "I don't have Let Em Know by T.I. I have one
-        by Bryson Tiller. Want that instead?" — "yes" plays that one."""
+        by Bryson Tiller. Want me to play that instead?" — "yes" plays that one."""
         title = str(query.get("title") or "").strip()
         artist = str(query.get("artist") or "").strip()
         if other is not None and other.ref not in avoid:
@@ -1036,7 +1217,7 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             have = f"I have one by {by}." if by else "I have another version."
             if allow_choice:
                 reply = await self.offer_instead(
-                    other, f"{statement} {have} Want that instead?",
+                    other, f"{statement} {have} Want me to play that instead?",
                     heard=f"{title} by {artist}", query=query, ctx=ctx, session=session,
                 )
                 if reply is not None:
@@ -1049,7 +1230,7 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             name = await self._choice_phrase(offer, session)
             if why == "offline":
                 statement = f"I don't have {title}, and I can't look it up while Domovoi is offline."
-                question = f"Want {name} instead?"
+                question = f"Want me to play {name} instead?"
             elif why == "not_found":
                 statement = f"I couldn't find {title} anywhere."
                 question = f"Want me to shuffle {name} instead?"
@@ -1070,7 +1251,12 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             return self._reply(
                 ctx, f"I don't have {q_display}, and I can't look it up while Domovoi is offline."
             )
-        return self._reply(ctx, f"I couldn't find anything called {q_display}.")
+        # The words as heard, quoted, and where it looked (2026-11-28: "play
+        # should be here" — speech-to-text lost the "you" — must say plainly
+        # that the library has no such song, never play something else).
+        if why == "not_found":
+            return self._reply(ctx, f'I couldn\'t find "{q_display}" in the library or online.')
+        return self._reply(ctx, f'I couldn\'t find "{q_display}" in the library.')
 
     async def _stream_or_not_in_library(
         self,
@@ -1100,7 +1286,12 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             return await self._not_in_library(query, q_display, "offline", ctx, session, **kw)
         stream_response: Response | None = None
         try:
-            stream_response = await provider.stream(ctx.room_id, query=q_display)
+            with _stream_listener(ctx):
+                # A plugin's slow search: "Still looking…" in the room
+                # after a few seconds, never naming the source.
+                stream_response = await _still_looking_after(
+                    ctx, self.name, provider.stream(ctx.room_id, query=q_display),
+                )
         except Exception as e:
             # The request itself is left out of the line (privacy).
             log.warning(
@@ -1222,6 +1413,10 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
                 streamed = await self._stream_lyric_request(phrase, artist, ctx, session)
                 if streamed is not None:
                     return streamed
+            if res.reason == "disabled":
+                # Where to turn it on: the steps for a proven admin (words only).
+                return self._reply(ctx, off_answers.with_turn_on(
+                    _LYRIC_OFF_LEAD, off_answers.LYRICS_SEARCH, admin=ctx.proven_admin))
             return self._reply(ctx, _LYRIC_NONE_TEXT.get(res.reason, _LYRIC_NOT_FOUND_TEXT))
         if mode == "identify":
             return await self.tell_lyric_match(res, phrase, ctx, session)
@@ -1299,7 +1494,8 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             return None
         query = f"song that goes {phrase}" + (f" by {artist}" if artist else "")
         try:
-            response = await provider.stream(ctx.room_id, query=query)
+            with _stream_listener(ctx):
+                response = await provider.stream(ctx.room_id, query=query)
         except Exception as e:
             log.warning("streaming provider %r failed for a lyric request (%s)",
                         getattr(provider, "slug", "?"), type(e).__name__)
@@ -1310,8 +1506,13 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         await self._stamp_stream_play(ctx, session, provider, query, response)
         return response
 
-    async def _play_random(self, ctx: Context, session: AsyncSession) -> Response:
+    async def _play_random(
+        self, ctx: Context, session: AsyncSession, *, up_next: bool = True,
+    ) -> Response:
         """Pick a random track from ``library_tracks`` and play via MPD.
+
+        In a room it starts the room's Up next (``library`` mode, seeded by
+        the song; ``up_next=False`` for the skip cascade).
 
         Used by "play a song / play something / shuffle / surprise me."
         Bypasses the external-provider fallthrough — random play that
@@ -1347,44 +1548,37 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
                 data={"song": {"title": picked.get("title"), "artist": picked.get("artist")}},
             )
         mpd = get_mpd_client_for(ctx.room_id)
-        # Three-stage search, falling back on each miss:
-        #   1. Tag search by title+artist — works only when the file's
-        #      ID3 tags are populated AND MPD's tag DB has indexed
-        #      them. For manually-placed files with empty ID3, this
-        #      almost always misses.
-        #   2. Filename substring search using parsed title+artist as
-        #      substrings — works when both fragments appear in the
-        #      filename (e.g. row title="Sunny Day" + artist="Akon"
-        #      against file "Akon - Sunny Day.mp3").
-        #   3. Filename substring search using the basename of
-        #      `file_path` (the indexer stamped this when we walked
-        #      MUSIC_DIR). Bulletproof — the basename is exactly what
-        #      MPD sees in its file URI, so this always matches as
-        #      long as MPD's DB has the file. Last-resort fallback.
+        # The row's exact file first, then the three-stage search (tag →
+        # filename substrings → basename) only when the player refuses
+        # that path: see domovoi.clients.mpd.prepare_library_track. The
+        # exact path is what plays a row whose title metadata enrichment
+        # rewrote, or whose file name carries a bracketed video id.
+        # Up to three picks, not one: a room's player can lag the library
+        # (a file its database hasn't indexed yet), and one miss shouldn't
+        # fail "play something" (owner's 1.3.0 device check, basement).
         try:
             song: dict[str, Any] | None = None
-            if row.title and row.artist:
-                song = await mpd.prepare_search({"title": row.title, "artist": row.artist})
-            elif row.title:
-                song = await mpd.prepare_search({"title": row.title})
-            if song is None:
-                substrings = [s for s in (row.title, row.artist) if s]
-                if substrings:
-                    song = await mpd.prepare_filename(*substrings)
-            if song is None and row.file_path:
-                # Final fallback: basename of the host path. MPD inside
-                # Docker sees the same file at `/music/<basename>`, so
-                # substring-matching the basename against MPD's URIs
-                # always works as long as the file is indexed.
-                from pathlib import PurePath
-                basename = PurePath(row.file_path).name
-                if basename:
-                    log.info(
-                        "play_random: tag + parsed-substring missed for "
-                        "%r by %r; falling back to basename %r",
-                        row.title, row.artist, basename,
-                    )
-                    song = await mpd.prepare_filename(basename)
+            tried = [row.id]
+            for attempt in range(3):
+                if attempt:
+                    nxt = (
+                        await session.execute(
+                            text(
+                                "SELECT id, title, artist, file_path FROM library_tracks "
+                                "WHERE NOT (id = ANY(:tried)) ORDER BY RANDOM() LIMIT 1"
+                            ),
+                            {"tried": tried},
+                        )
+                    ).first()
+                    if nxt is None:
+                        break
+                    row = nxt
+                    tried.append(row.id)
+                song = await prepare_library_track(
+                    mpd, title=row.title, artist=row.artist, file_path=row.file_path,
+                )
+                if song:
+                    break
         except Exception as e:
             log.warning("MPD random play failed: %s", e)
             return self._unreachable(ctx)
@@ -1416,6 +1610,8 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             artist=song.get("artist") or row.artist,
             library_track_id=row.id,
         )
+        if up_next:
+            await self._start_room_up_next(ctx, mpd, track_id=int(row.id))
         return Response(
             text=f"Playing {_format_song(song)}.",
             session_id=ctx.session_id,
@@ -1441,22 +1637,15 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
 
         **The smart skip is for a room whose queue holds one song (or
         none)**, which is how every other start leaves it — a spoken
-        "play X" or "play something", a play-track click, a playlist
-        (core plays one song at a time and advances it here), a
-        provider's stream. MPD's next would just end the music there, so:
+        "play X" or "play something", a play-track click, a provider's
+        stream. (A playlist in a room is its whole queue since
+        2026-11-12, so its "next" is the queue's.) MPD's next would just end the music there, so:
 
         * **An external stream from a registered streaming-search
           provider is active** (``last_play_source`` matches the
           provider's slug) — search the same query again via the
           capability seam and stream the first result that isn't
           ``likely_same`` as the current title.
-        * **A playlist is active in this room** —
-          ``app.state.current_playlist[room_id]`` is set AND its
-          stored ``last_file_path`` matches MPD's currentsong (so
-          the entry isn't stale from a prior playlist play). In
-          ``ordered`` mode advance by position (loop at end); in
-          ``shuffle`` mode pick a random track from the playlist
-          excluding the just-played one.
         * **Local library track is playing (not in a playlist)** —
           pick another random library track. Detected via session
           context (``last_play_source == "local"``) or by
@@ -1508,14 +1697,6 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         else:
             source = None
 
-        # Playlist branch — checks per-room state with a freshness
-        # guard against MPD's currentsong, so an entry from a prior
-        # playlist play that's been superseded by some other source
-        # in the same room is correctly ignored.
-        playlist_response = await self._maybe_skip_in_playlist(ctx, session)
-        if playlist_response is not None:
-            return playlist_response
-
         local_play = source == "local"
         if not local_play:
             try:
@@ -1528,7 +1709,9 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
                 log.debug("smart_skip: MPD inspect failed: %s", e)
 
         if local_play:
-            return await self._play_random(ctx, session)
+            # The one-song cascade starts no Up next of its own (plan §5:
+            # with Autoplay off, or no session, "next" is what it was).
+            return await self._play_random(ctx, session, up_next=False)
         return await self._simple_ack("next", ctx)
 
     async def _queue_place(self, room_id: str | None) -> tuple[int, int] | None:
@@ -1593,6 +1776,9 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
                 session_id=ctx.session_id,
                 matched_handler=self.name,
                 music_action="stop",
+                # Phones listening along hear "ended", not "stopped": the
+                # queue is over (domovoi/music_listeners.py).
+                data={"queue_ended": True},
             )
         return Response(
             text="Next track.",
@@ -1619,137 +1805,6 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
             session_id=ctx.session_id,
             matched_handler=self.name,
             failure="not_playing",
-        )
-
-    async def _maybe_skip_in_playlist(
-        self, ctx: Context, session: AsyncSession
-    ) -> Response | None:
-        """If ``app.state.current_playlist[ctx.room_id]`` is set AND
-        passes the MPD-file freshness check, advance within the
-        playlist and return the resulting Response. Otherwise return
-        None and let ``_smart_skip`` continue to its other branches.
-
-        Reuses :func:`domovoi.handlers.shared.playlist_pick.
-        pick_next_track` so the SELECT logic is identical to the
-        ``play-playlist`` admin endpoint's first-pick path.
-        """
-        if ctx.app is None or not ctx.room_id:
-            return None
-        entry = None
-        try:
-            entry = ctx.app.state.current_playlist.get(ctx.room_id)
-        except Exception:
-            return None
-        if not isinstance(entry, dict):
-            return None
-
-        # Freshness check: MPD's currentsong should still be the
-        # track we last played from this playlist. If anything else
-        # has taken over the room, drop the entry and let the rest of
-        # _smart_skip handle the new source.
-        try:
-            mpd_inspect = get_mpd_client_for(ctx.room_id)
-            current = (await mpd_inspect.current_song()) or {}
-            current_file = current.get("file") or ""
-        except Exception as e:
-            log.debug("smart_skip playlist freshness check failed: %s", e)
-            return None
-        if current_file != entry.get("last_file_path"):
-            try:
-                ctx.app.state.current_playlist.pop(ctx.room_id, None)
-            except Exception:
-                pass
-            return None
-
-        from pathlib import PurePath
-
-        from domovoi.handlers.shared.playlist_pick import (
-            persist_resume_position,
-            pick_next_track,
-        )
-
-        playlist_id = int(entry.get("playlist_id", 0))
-        playlist_name = str(entry.get("name") or "playlist")
-        mode = str(entry.get("mode") or "ordered")
-        last_track_id = entry.get("last_track_id")
-        last_position = entry.get("last_position")
-
-        picked = await pick_next_track(
-            session=session,
-            playlist_id=playlist_id,
-            mode=mode,
-            last_track_id=last_track_id,
-            last_position=last_position,
-        )
-        if picked is None:
-            return self._reply(
-                ctx, f"The {playlist_name} playlist is empty."
-            )
-
-        mpd = get_mpd_client_for(ctx.room_id)
-        song: dict[str, Any] | None = None
-        try:
-            if picked.title and picked.artist:
-                song = await mpd.prepare_search(
-                    {"title": picked.title, "artist": picked.artist}
-                )
-            elif picked.title:
-                song = await mpd.prepare_search({"title": picked.title})
-            if song is None:
-                substrings = [s for s in (picked.title, picked.artist) if s]
-                if substrings:
-                    song = await mpd.prepare_filename(*substrings)
-            if song is None and picked.file_path:
-                basename = PurePath(picked.file_path).name
-                if basename:
-                    song = await mpd.prepare_filename(basename)
-        except Exception as e:
-            log.warning("smart_skip playlist play failed: %s", e)
-            return self._unreachable(ctx)
-        if not song:
-            return self._reply(
-                ctx,
-                f"I picked {picked.title or 'a track'} but the music "
-                "player couldn't find it. Try 'rescan my library'.",
-            )
-
-        # Update the room's playlist state with the new pick.
-        try:
-            ctx.app.state.current_playlist[ctx.room_id] = {
-                "playlist_id": playlist_id,
-                "name": playlist_name,
-                "mode": mode,
-                "last_track_id": picked.track_id,
-                "last_position": picked.position,
-                "last_file_path": str(song.get("file", "")),
-            }
-        except Exception as e:
-            log.debug("smart_skip: couldn't update current_playlist: %s", e)
-
-        # Durable resume — guarded inside the helper to ordered + non-Favorites
-        # (this stamp block also runs for shuffle, which must NOT persist).
-        await persist_resume_position(session, playlist_id, mode, picked.position)
-
-        await record_media_play(
-            session,
-            room_id=ctx.room_id,
-            source="playlist",
-            title=picked.title,
-            artist=picked.artist,
-            library_track_id=picked.track_id,
-        )
-        return Response(
-            text=f"Next in {playlist_name}.",
-            session_id=ctx.session_id,
-            matched_handler=self.name,
-            music_action="start",
-            music_stream_url=mpd_stream_url_for(ctx.room_id),
-            data={
-                "playlist_id": playlist_id,
-                "playlist_name": playlist_name,
-                "mode": mode,
-                "track_id": picked.track_id,
-            },
         )
 
     def _reply(self, ctx: Context, text_: str) -> Response:
@@ -1828,7 +1883,8 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
                 seen_current = True
                 continue
             try:
-                response = await provider.stream(ctx.room_id, candidate)
+                with _stream_listener(ctx):
+                    response = await provider.stream(ctx.room_id, candidate)
             except Exception as e:
                 log.warning("smart_skip: provider stream failed: %s", e)
                 continue
@@ -1846,8 +1902,8 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         # Exhausted — no more different-titled results.
         return Response(
             text=(
-                f"I've run out of fresh {query} results — that "
-                "was the last one I had. Want to try a different search?"
+                f"I've run out of fresh {query} results. That "
+                "was the last one I had. Do you want to try a different search?"
             ),
             session_id=ctx.session_id,
             matched_handler=self.name,
@@ -1923,11 +1979,25 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
     async def _simple_ack(self, action: str, ctx: Context) -> Response:
         if ctx.from_phone:
             return phone_play.phone_transport(self.name, ctx, action)
+        if action == "stop":
+            # A room in a group stops with its group, as it pauses with it
+            # (owner, 2026-11-15); "stop here" is _stop_here.
+            grouped = await self._stop_group(ctx)
+            if grouped is not None:
+                return grouped
+        resend = self._resend_url(action, ctx)
         mpd = get_mpd_client_for(ctx.room_id)
         try:
             if action == "pause":
                 await mpd.pause()
                 text = "Paused."
+            elif action == "resume" and resend is not None:
+                # The room's satellite said its music isn't playing: MPD's
+                # state says nothing about the room then, and resuming it
+                # alone changes nothing there. The music_start below makes
+                # the satellite join the stream again; its music_ready
+                # resumes MPD (domovoi/streaming.py, 2026-11-22).
+                text = "Resuming."
             elif action == "resume":
                 await mpd.resume()
                 text = "Resuming."
@@ -1970,11 +2040,113 @@ class MusicHandler(MusicRoomsMixin, MusicChoiceMixin, Handler):
         # HTTP stream open (MPD just stops sending audio frames during pause)
         # so no Pi-side state change needed.
         music_action: str | None = "stop" if action == "stop" else None
+        if resend is not None:
+            return Response(
+                text=text,
+                session_id=ctx.session_id,
+                matched_handler=self.name,
+                music_action="start",
+                music_stream_url=resend,
+            )
         return Response(
             text=text,
             session_id=ctx.session_id,
             matched_handler=self.name,
             music_action=music_action,
+        )
+
+    @staticmethod
+    def _resend_url(action: str, ctx: Context) -> str | None:
+        """For a "play"/"resume": the room's stream when its satellite
+        reported its music not playing (`satellite_music_silent`), so the
+        reply sends music_start again even though MPD may say "playing".
+        None otherwise — the plain resume, as before."""
+        if action != "resume" or ctx.app is None:
+            return None
+        from domovoi.streaming import satellite_music_silent
+
+        if not satellite_music_silent(ctx.app, ctx.room_id):
+            return None
+        resumable = getattr(ctx.app.state, "resumable_music", None) or {}
+        return resumable.get(ctx.room_id)
+
+    async def _stop_group(self, ctx: Context) -> Response | None:
+        """ "Stop" in a room that shares a queue (a group, "everywhere"
+        included): every room of it stops, as a pause pauses every room of
+        it (owner, 2026-11-15, reversing "stop is per room" of 2026-11-14;
+        domovoi/music_groups.py). The shared queue ends — as it does when
+        its host's player stops by itself (``music_groups.upkeep``) and on
+        "stop everywhere" —; the host's player keeps its queue, stopped. A
+        named group stays: "play X upstairs" starts it again. None when
+        the room shares nothing (an ordinary stop)."""
+        from domovoi import music_groups
+        from domovoi.clients.mpd import own_mpd_client
+        from domovoi.handlers.shared.rooms import say_rooms_by_id
+        from domovoi.room_music import deliver_later
+
+        sh = music_groups.share_of(ctx.room_id)
+        if sh is None or ctx.app is None:
+            return None
+        rooms, host, everywhere = list(sh.rooms), sh.host, sh.everywhere
+        await music_groups.end(ctx.app, sh.id, silence_members=False)
+        try:
+            await own_mpd_client(host).stop()
+        except MPDNotPlaying:
+            pass
+        except Exception as e:  # noqa: BLE001 — the rooms still go quiet
+            log.warning("MPD stop failed for group host room=%s: %s", host, e)
+        resumable = getattr(getattr(ctx.app, "state", None), "resumable_music", None)
+        for room in rooms:
+            note_paused_by_person(ctx.app, room, False)
+            if room == ctx.room_id:
+                continue  # this room's stop is the reply's music_action
+            if resumable is not None:
+                resumable.pop(room, None)
+            deliver_later(ctx.app, room, music_action="stop")
+        return Response(
+            text="Stopped everywhere." if everywhere else f"Stopped in {say_rooms_by_id(rooms)}.",
+            session_id=ctx.session_id,
+            matched_handler=self.name,
+            music_action="stop",
+            data={"stopped_group": sh.id, "rooms": rooms},
+        )
+
+    async def _stop_here(self, ctx: Context) -> Response:
+        """ "Stop here", "stop the music in here", "only stop this room":
+        this room alone stops — it leaves its group, the others play on. A
+        room in no group: an ordinary stop."""
+        if ctx.from_phone:
+            return phone_play.phone_transport(self.name, ctx, "stop")
+        left = await self._leave_group(ctx)
+        if left is not None:
+            return left
+        return await self._simple_ack("stop", ctx)
+
+    async def _leave_group(self, ctx: Context) -> Response | None:
+        """ "Stop here" or "leave the group" in a room that shares a queue
+        (a group): only this room stops — it leaves the group, the others
+        play on (domovoi/music_groups.py). None when the room shares
+        nothing (an ordinary stop)."""
+        from domovoi import music_groups
+        from domovoi.handlers.shared.rooms import say_rooms_by_id
+
+        if music_groups.share_of(ctx.room_id) is None:
+            return None
+        left = await music_groups.leave(ctx.app, ctx.room_id)  # type: ignore[arg-type]
+        if left is None:
+            return None
+        note_paused_by_person(ctx.app, ctx.room_id, False)
+        others = [r for r in left.share.rooms if r != ctx.room_id]
+        where = say_rooms_by_id(others)
+        text = "Stopped."
+        if where and not ctx.asked_from_room:
+            text = f"Stopped here. The music plays on in {where}."
+        return Response(
+            text=text,
+            session_id=ctx.session_id,
+            matched_handler=self.name,
+            music_action="stop",
+            data={"left_group": left.share.id},
         )
 
     async def _now_playing(self, ctx: Context) -> Response:

@@ -4,14 +4,14 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import quote
+from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 # Bootstrap NVIDIA DLLs BEFORE any import that transitively loads ctranslate2 /
 # faster-whisper. Safe no-op on non-Windows / when USE_STUBS=true.
@@ -39,11 +39,20 @@ from sqlalchemy import text  # noqa: E402
 
 from domovoi import admin_auth as admin_auth_mod  # noqa: E402
 from domovoi import git_version  # noqa: E402
+from domovoi import update_notice  # noqa: E402
 from domovoi import self_restart  # noqa: E402
 from domovoi import local_peer, windows_side  # noqa: E402
 from domovoi import voice_activity  # noqa: E402
+from domovoi import chat_access  # noqa: E402
 from domovoi import turn_watchdog  # noqa: E402
-from domovoi import server_identity  # noqa: E402
+from domovoi import join_problems, server_identity  # noqa: E402
+from domovoi import room_ids  # noqa: E402
+from domovoi.room_devices import require_id_paths  # noqa: E402
+from domovoi import crypto_backend  # noqa: E402
+try:  # noqa: E402 — the satellite tree ships beside the core (it serves it to rooms)
+    from satellite.pairing_proof import VERSION as PAIRING_PROOF_VERSION
+except ImportError:  # pragma: no cover — a core without it advertises no proof
+    PAIRING_PROOF_VERSION = None
 from domovoi.container_guard import freeze as container_freeze  # noqa: E402
 from domovoi.admin_auth import (  # noqa: E402
     GUEST_PLAYING_ENTRY_DETAIL,
@@ -62,13 +71,14 @@ from domovoi.admin_auth import (  # noqa: E402
 from domovoi.canned_sounds import _SOUNDS_DIR as SOUNDS_DIR  # noqa: E402
 from domovoi.canned_sounds import regenerate_if_needed as regenerate_canned_sounds  # noqa: E402
 from domovoi.canned_sounds import voice_dir  # noqa: E402
-from domovoi.db.repositories import SatelliteApprovalRepository
+from domovoi.db.repositories import RoomsRepository, SatelliteApprovalRepository, SatellitesRepository  # noqa: E402
 from domovoi.db.repositories import (  # noqa: E402
     SatelliteHealthRepository,
     SatelliteOutageRepository,
 )
 from domovoi.db.repositories import VoicesRepository  # noqa: E402
 from domovoi import satellite_abilities, satellite_health  # noqa: E402
+from domovoi import satellite_diagnostics  # noqa: E402
 from domovoi import satellite_upgrades  # noqa: E402
 from domovoi.guest_queue import (  # noqa: E402
     GUEST_ADD_MAX_TRACKS,
@@ -96,10 +106,10 @@ from domovoi.models import (  # noqa: E402
     Intent,
     Response,
 )
-from domovoi.acquisitions import ACQUISITIONS  # noqa: E402
+from domovoi.acquisitions import ACQUISITIONS, redact_for_household  # noqa: E402
 from domovoi.capabilities import CAPABILITIES  # noqa: E402
 from domovoi.now_playing import NOW_PLAYING  # noqa: E402
-from domovoi.router import route  # noqa: E402
+from domovoi.router import TURN_FAILED_TEXT, route  # noqa: E402
 from domovoi.streaming import StreamSession  # noqa: E402
 from domovoi.transport_guard import (  # noqa: E402
     BodyLimitMiddleware,
@@ -125,6 +135,12 @@ logging.basicConfig(
 from domovoi import log_privacy  # noqa: E402
 
 log_privacy.install()
+# Recent problems (Settings → System → Health): the last warnings and
+# errors, in memory only, redacted like the lines above
+# (domovoi/recent_problems.py).
+from domovoi import recent_problems  # noqa: E402
+
+recent_problems.install()
 log = logging.getLogger(__name__)
 
 
@@ -270,6 +286,15 @@ def _register_core_reapply_hooks() -> None:
             _W.start_worker("core", "wake_word_trainer")
 
     reapply.on_reapply("wake_word_trainer_enabled", _start_wake_trainer)
+    # Friend Houses (domovoi/friend_houses/service.py): turning it on or off,
+    # and the internet answer, start or stop its Tor daemon ("never" stops
+    # the container, not just the calls).
+    from domovoi.friend_houses import service as friend_houses_service
+
+    reapply.on_reapply("friend_houses_enabled", friend_houses_service.schedule_reconcile)
+    reapply.on_reapply(
+        "internet_access", friend_houses_service.schedule_reconcile, key="friend_houses"
+    )
     # Saving the internet answer starts the local search helper (SearXNG)
     # for always / sometimes and stops it for never, in the background
     # (domovoi/searxng_service.py). At boot only the stop under never runs
@@ -348,6 +373,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from domovoi import image_safety
 
     image_safety.configure_pillow()
+
+    # Which library signs and checks signatures here, said once at boot:
+    # INFO with the cryptography and OpenSSL versions, ERROR on an install
+    # without it (then nothing is signed; domovoi/crypto_backend.py).
+    crypto_backend.backend()
 
     # Domovoi's own help (the manual, FAQ, troubleshooting) as the first
     # lookup source (domovoi/lookup.py, SDK 1.8): local, always on.
@@ -513,6 +543,39 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except OSError as e:
             log.warning("could not create wake dir %s: %s", _wake_dir, e)
 
+    # The household's published wake word (domovoi/wake_default.py): a copy
+    # that doesn't match its pin is dropped before any room can be served
+    # it, and a new install fetches it now (the internet gate permitting),
+    # then gives it to rooms that connected while it was missing.
+    app.state.wake_default_task = asyncio.create_task(
+        _wake_default_boot(), name="wake-default-boot")
+
+    # 1.4.1: the old news_location setting becomes the Home location, once
+    # (domovoi/home_location.py); later boots only read it into the cache.
+    try:
+        from domovoi import home_location
+
+        async with session_scope() as _s:
+            await home_location.carry_over(_s, settings.news_location)
+            await home_location.load(_s)
+    except Exception as e:  # noqa: BLE001 — never blocks startup
+        log.warning("home location carry-over failed: %s", e)
+    # The offline kit's job state is in memory: a kit a restart cut short
+    # leaves its half-made image and maybe its package container, removed
+    # here (domovoi/kit_builder/jobs.py). In the background, off the loop.
+    if not settings.use_stubs:
+        from domovoi.kit_builder import jobs as kit_jobs
+
+        app.state.offline_kit_tidy_task = asyncio.create_task(
+            asyncio.to_thread(kit_jobs.tidy_at_start), name="offline-kit-tidy")
+        # An update from an offline kit that the update unit just applied:
+        # the kit's phone app goes in and the uploaded copy goes
+        # (domovoi/kit_update.py settle).
+        from domovoi import kit_update
+
+        app.state.offline_kit_update_settle_task = asyncio.create_task(
+            asyncio.to_thread(kit_update.settle_at_start), name="offline-kit-update-settle")
+
     # Re-render the satellite-side canned MP3s (network_issues.mp3 today)
     # if the configured TTS voice has changed since the last render.
     # No-op when up-to-date; doesn't hit the network when nothing needs
@@ -565,10 +628,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Under INTERNET_ACCESS=never: a room's MPD resumes whatever its
         # state file holds after a container restart, internet stations
         # included. Take those out of every queue, in the background
-        # (a no-op for any other answer; domovoi/mpd_internet.py).
-        from domovoi import mpd_internet
+        # (a no-op for any other answer; domovoi/mpd_internet.py). Then,
+        # under every answer, an internet entry that isn't relayed is
+        # rewritten to a relay URL or removed (L20; domovoi/relay_queue.py,
+        # which runs the purge first, room by room).
+        from domovoi import relay_queue
 
-        mpd_internet.schedule_boot_purge()
+        relay_queue.schedule_boot_scan()
         # The same answer, by hand in .env: stop the search helper that
         # `restart: unless-stopped` brought back (background, cheap).
         from domovoi import searxng_service
@@ -578,6 +644,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from domovoi import wake_trainer_setup
 
         wake_trainer_setup.on_internet_answer()
+        # Friend Houses (off by default): start its Tor daemon and listener
+        # when it's on and wanted, or stop a daemon left running when it
+        # isn't (domovoi/friend_houses/service.py). Background, and quiet
+        # on a house that never turned it on.
+        from domovoi.friend_houses import service as _friend_houses
+
+        _friend_houses.schedule_reconcile()
+    # Groups (domovoi/music_groups.py): the named groups, and the shared
+    # queues that were playing before the restart (best-effort).
+    from domovoi import music_groups
+
+    await music_groups.load()
+    # Listen along (domovoi/music_listeners.py): the phones that listened
+    # before the restart, each given a minute to send its heartbeat.
+    from domovoi import music_listeners
+
+    await music_listeners.load()
     # §12 milestone: MPD image/room warm has been attempted (best-effort
     # by design) — plugin hooks with after="core.mpd_provisioner" run.
     _WORKERS_EARLY.mark_core_hook_done("core.mpd_provisioner")
@@ -588,12 +671,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # music_action so playback can auto-resume after non-music turns
     # like "what time is it" — wake-word capture kills the Pi's mpg123
     # to free the mic, so without a resume frame the music stays dead.
-    # In-memory by design: server restart wipes it, which lines
-    # up with the user's mental model since restart kills music too.
+    # In memory, but a core restart does NOT kill the music: the rooms'
+    # players and the satellites' players run on. So the rooms whose
+    # player (or shared queue's host's player) is still playing get their
+    # stream back below, or the first turn after a restart leaves them
+    # silent (room_music.restore_resume_intents).
     app.state.resumable_music = {}
     # Rooms whose music a person paused (domovoi/music_pause.py): the
     # music_ready handshake leaves their MPD paused.
     app.state.music_paused_by_person = set()
+    try:
+        from domovoi import room_music
+
+        if not settings.use_stubs or room_music.RESTORE_AT_STARTUP_IN_STUBS:
+            await room_music.restore_resume_intents(app)
+    except Exception as e:  # noqa: BLE001 — best-effort; the next play sets it
+        log.warning("room music: couldn't restore what was playing: %s", e)
 
     # room_id → {"url": str, "task": asyncio.Task} for the music_ready
     # handshake. Populated when the streaming layer sends `music_start`
@@ -620,6 +713,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from domovoi.sdk import speech as _sdk_speech
 
     _sdk_speech.bind_active_sessions(lambda: app.state.active_sessions)
+    # 1.5.0: every live device by its own id, and the room registry over
+    # both maps plus where each known device is (domovoi/room_devices.py).
+    app.state.active_satellites = {}
+    from domovoi import room_devices as _room_devices
+
+    try:
+        await _room_devices.registry(app).refresh()
+    except Exception as e:  # noqa: BLE001 — filled in as devices say hello
+        log.warning("rooms: could not load the satellites' rooms: %s", e)
+    # sdk.speech.render reads each room's voice from here (SDK 1.9).
+    _sdk_speech.bind_room_voices(lambda: app.state.satellite_voice)
 
     # "Read me …" (documents plan D7) decides from an in-memory index of
     # Documents' titles: walk it once now, in a worker thread, so the
@@ -634,26 +738,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # sdk.playback.play_url, the streaming layer clears it generically
     # on music_stop, and the playback-state sweeper prunes stale stamps.
     # No per-provider app.state dict exists anymore.
-
-    # room_id → playlist playback state, populated by
-    # PlaylistHandler / the play-playlist admin endpoint and read by
-    # MusicHandler._smart_skip so "next" stays inside the current
-    # playlist. Entry shape:
-    #   {
-    #     "playlist_id": int,           # 0 == virtual Favorites
-    #     "name":        str,
-    #     "mode":        "ordered" | "shuffle",
-    #     "last_track_id":   int,
-    #     "last_position":   int | None,  # None for favorites — uses
-    #                                     # library_tracks.id as the
-    #                                     # ordering key instead
-    #     "last_file_path":  str,         # freshness check vs MPD
-    #                                     # currentsong.file
-    #   }
-    # Cleared by _admin_dispatch_music / streaming._send_response on
-    # music_action="stop", and pruned by the music-source sweeper
-    # when MPD's currentsong drifts away from last_file_path.
-    app.state.current_playlist = {}
 
     # room_id → most-recent WiFi self-report from that room's Pi. Pushed
     # by the satellite's WiFiWatcher every poll (default 60 s) as a
@@ -695,6 +779,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ({on, kiosk_alive, brightness, idle_mode}) — drives the dashboard's
     # Display controls. Cleared on disconnect.
     app.state.satellite_display = {}
+    # Per-room XVF3800 DSP preset + read-back each satellite that declared
+    # mic_dsp reports via mic_dsp_state (domovoi/mic_dsp.py). Cleared on
+    # disconnect.
+    app.state.satellite_mic_dsp = {}
     # Per-room health telemetry (domovoi/satellite_health.py): the latest
     # `health` sample ({received_at, sample}) and the last outage report a
     # hello carried as `prev_health` ({reported_at, prev_boot_id, report}).
@@ -733,6 +821,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # the user manual's "say ...". Kept across a disconnect: a room's last
     # known word (streaming.py).
     app.state.satellite_wake_word = {}
+    # Several words per room (1.4.0): the words each satellite's hello said
+    # it listens for, and how many it can run (None: it didn't say, so one).
+    # Kept across a disconnect, like the word above.
+    app.state.satellite_wake_words = {}
+    app.state.satellite_wake_max = {}
+    # "Tune Domovoi": the trainer worker moves the rooms to the household's
+    # copy when it finishes training (domovoi/wake_tuning.py).
+    from domovoi import wake_tuning as _wake_tuning
+
+    _wake_tuning.attach(app)
     # The satellite upgrades this core asked for and how each ended
     # (domovoi/satellite_upgrades.py): room → record, from the request until
     # the satellite says hello again, then kept a while. NOT cleared on
@@ -763,13 +861,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     #
     # Registration order is the canonical start order (shutdown reverses it):
     #   timer_watcher → playback_state_sweeper → media_plays_pruner →
-    #   listen_logger → music_listens_pruner →
+    #   up_next_extender → music_listens_pruner →
     #   memory_extractor → lyrics_index → news_fetcher → wake_word_trainer →
-    #   podcast_feed_poller → audiobook_indexer → room_book_positions →
-    #   command_capture_pruner → guests_seen_pruner → printer_status → print_jobs →
+    #   podcast_feed_poller → calendar_feed_refresher → plugin_update_check →
+    #   audiobook_indexer →
+    #   room_book_positions →
+    #   command_capture_pruner → support_session_pruner →
+    #   acquisition_budget_sweeper → guests_seen_pruner →
+    #   printer_status → print_jobs →
     #   print_history → voice_history_pruner → container_guard →
+    #   media_catalog → media_understanding → scan_reader →
+    #   listenbrainz_fetch →
     #   library_alias_fetch → lyrics_scan → lyrics_fetch →
-    #   library_tag_backfill → library_year_fetch.
+    #   library_tag_backfill → library_year_fetch → library_cover_art.
     #
     # Per-worker rationale lives on each class (workers/*.py); the radio
     # feature (stations, passive detection, SDR/FM, FCC import) is a
@@ -795,11 +899,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     WORKERS.add_worker(PlaybackStateSweeper(app), owner="core")
     WORKERS.add_worker(MediaPlaysPruner(), owner="core")
     # The listening history (V051, Up next P1): each room's songs as they
-    # end, and the retention (domovoi/music_listens.py).
-    from domovoi.workers.listen_logger import ListenLogger
+    # end, and the retention (domovoi/music_listens.py). The extender is the
+    # listen logger with the rooms' Up next on top (V053, P4): one read of
+    # each room's player per tick for both.
     from domovoi.workers.music_listens_pruner import MusicListensPruner
+    from domovoi.workers.up_next_extender import UpNextExtender
 
-    WORKERS.add_worker(ListenLogger(), owner="core")
+    WORKERS.add_worker(UpNextExtender(), owner="core")
     WORKERS.add_worker(MusicListensPruner(), owner="core")
     WORKERS.add_worker(MemoryExtractor(), owner="core")
     # Lyric search's line index (V021 track_lyric_lines; domovoi/workers/lyrics_index.py).
@@ -809,6 +915,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     WORKERS.add_worker(NewsFetcher(app=app), owner="core")
     WORKERS.add_worker(WakeWordTrainer(), owner="core")
     WORKERS.add_worker(PodcastFeedPoller(), owner="core")
+    # Calendars added by link (V055): read on schedule through the outbound
+    # gate, never under INTERNET_ACCESS=never (domovoi/calendar_feeds.py).
+    from domovoi.workers.calendar_feed_refresher import CalendarFeedRefresher
+
+    WORKERS.add_worker(CalendarFeedRefresher(), owner="core")
+    # Plugin update checks: a GitHub-installed plugin's repo, once a day,
+    # api.github.com only, never under "never" (workers/plugin_update_check.py).
+    from domovoi.workers.plugin_update_check import PluginUpdateChecker
+
+    WORKERS.add_worker(PluginUpdateChecker(), owner="core")
+    # Update notices (1.5.0): a new signed Domovoi release, looked for once
+    # a day and at start, only under the internet answer Yes and with
+    # "Check for updates by itself" ticked (workers/update_notice_check.py).
+    # Its own settings source: the first wait is the 2-minute start delay.
+    from domovoi.workers.update_notice_check import UpdateNoticeChecker
+
+    _update_notice_worker = UpdateNoticeChecker()
+    WORKERS.add_worker(_update_notice_worker, owner="core", settings_source=_update_notice_worker)
     WORKERS.add_worker(AudiobookIndexer(), owner="core")
     # The place in the book of a room playing one, every 30 s
     # (domovoi/workers/room_book_positions.py).
@@ -818,6 +942,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Opt-in command recordings: 14-day retention, the disk cap, and the
     # sweep of rooms no longer opted in (domovoi/command_captures.py).
     WORKERS.add_worker(CommandCapturePruner(), owner="core")
+    # Support sessions (1.5.0): a row left open by the last run ends as
+    # "server restarted"; transcripts kept 30 days and 200 MB in all
+    # (domovoi/support_sessions.py).
+    from domovoi import support_sessions as _support_sessions
+    from domovoi.workers.support_session_pruner import SupportSessionPruner
+
+    try:
+        await _support_sessions.mark_left_open()
+    except Exception as e:  # noqa: BLE001
+        log.warning("support sessions: startup cleanup failed: %s", e)
+    WORKERS.add_worker(SupportSessionPruner(), owner="core")
+    # The acquisition time budget: a claimed acquisition past
+    # acquisition_max_seconds fails for good (domovoi/acquisitions.py).
+    from domovoi.workers.acquisition_budget import AcquisitionBudgetSweeper
+
+    WORKERS.add_worker(AcquisitionBudgetSweeper(), owner="core")
     # Guests seen (V023): a guest's id, address and user agent, deleted 30
     # days after its last action (domovoi/workers/guests_seen_pruner.py).
     from domovoi.workers.guests_seen_pruner import GuestsSeenPruner
@@ -839,6 +979,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from domovoi.workers.container_guard import ContainerGuardWorker
 
     WORKERS.add_worker(ContainerGuardWorker(), owner="core")
+    # Media understanding (V078): the stat()-only catalogue of Pictures and
+    # Videos, and one runner for all understanding work, voice first. It
+    # runs the videos attached in chat (V064) first, then library work in
+    # the night window and the daytime trickle
+    # (domovoi/media_understanding/; it replaced the chat_video worker).
+    from domovoi.workers.media_understanding import MediaCatalogWorker
+    from domovoi.workers.media_understanding import MediaUnderstandingWorker
+
+    WORKERS.add_worker(MediaCatalogWorker(), owner="core")
+    WORKERS.add_worker(MediaUnderstandingWorker(), owner="core")
+    # Reading scans (V065): Tesseract OCR first, the vision model for a page
+    # OCR can't read, one read at a time, holding off for voice the same way
+    # (domovoi/scan_reader/runner.py). Registered as the scan reader the
+    # "scan this" flow and the Scan sheet use; whether a scan can be read
+    # is asked per scan (tesseract may arrive with an update after start).
+    from domovoi.printing import scans as _scans
+    from domovoi.scan_reader import answer_for_voice as _scan_answer
+    from domovoi.workers.scan_reader import ScanReaderWorker
+
+    WORKERS.add_worker(ScanReaderWorker(), owner="core")
+    _scans.register_reader(_scan_answer)
+    # Up next P7 (V056): similar artists and song popularity from
+    # ListenBrainz, each behind its own switch, the internet answer and the
+    # probe; the ONLY code that asks ListenBrainz (the picker reads the
+    # stored answers). domovoi/workers/listenbrainz_fetch.py
+    from domovoi.workers.listenbrainz_fetch import ListenBrainzFetch
+
+    WORKERS.add_worker(ListenBrainzFetch(), owner="core")
     # Opt-in (off by default) MusicBrainz "also called" names for the
     # library's artists; self-gated per tick on music_alias_fetch_enabled
     # and the connectivity probe (domovoi/workers/library_alias_fetch.py).
@@ -862,6 +1030,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     WORKERS.add_worker(LibraryTagBackfill(), owner="core")
     WORKERS.add_worker(LibraryYearFetch(), owner="core")
+    # Cover art from the Cover Art Archive for identified tracks (V058),
+    # written into MP3 / FLAC files; self-gated per tick on
+    # library_cover_art_enabled, INTERNET_ACCESS and the probe
+    # (domovoi/workers/library_cover_art.py).
+    from domovoi.workers.library_cover_art import LibraryCoverArt
+
+    WORKERS.add_worker(LibraryCoverArt(), owner="core")
     # (The former office-suite stale-lock sweeper is gone with the
     # OnlyOffice/Collabora engines — the homegrown editors don't lock.)
 
@@ -942,12 +1117,32 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await LOADER.discover_and_load_all()
     except Exception as e:
         log.error("plugin discovery failed: %s", e)
+    if not settings.use_stubs:
+        # Friend Houses plugin mail (1.5.0): a fresh restore marker (M1),
+        # then mail found mid-work from an unclean stop is charged (H1)
+        # before the dispatcher runs. Background; never blocks startup.
+        from domovoi.friend_houses import plugin_mail as _fh_plugin_mail
+        from domovoi.friend_houses import service as _fh_service
+
+        async def _fh_plugin_mail_start() -> None:
+            await _fh_service.refresh_marker()
+            await _fh_plugin_mail.start()
+
+        app.state.fh_plugin_mail_task = asyncio.create_task(_fh_plugin_mail_start())
 
     # Chat-tool milestone (§12): boot performs no eager Letta resync —
     # the install/enable/disable pipeline resyncs on change and
     # /v1/admin/chat/resync is the manual trigger — so the milestone
     # fires once plugin loading has settled the handler registry.
     WORKERS.mark_core_hook_done("core.letta_sync")
+
+    # Tell the plugins just loaded about voice history deleted while the
+    # core was down (People -> delete person in the web process): SDK 1.18,
+    # core.voice_history_deleted. In the background; the hourly
+    # voice-history tick retries (domovoi/voice_history.py).
+    from domovoi import voice_history as _voice_history
+
+    _voice_history.schedule_announce()
 
     # Load the voice models into Ollama in the background, now that plugin
     # handlers are registered and the router's tool list is final — so the
@@ -963,6 +1158,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from domovoi.speech_warmup import cancel_speech_warm_up, schedule_speech_warm_up
 
     schedule_speech_warm_up("boot")
+    # The Mac's speech service, when one is configured: a /health look every
+    # whisper_remote_probe_sec, so Health follows it between turns
+    # (domovoi/clients/whisper_remote.py). No task anywhere else.
+    from domovoi.clients.whisper_remote import cancel_probe as cancel_stt_probe, schedule_probe as schedule_stt_probe
+
+    schedule_stt_probe()
 
     # The Android app phones install from here: after an update brought a
     # new release, fetch it in the background where the household allows
@@ -1003,12 +1204,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         signal_shutdown("lifespan teardown")  # no-op after a signal
         from domovoi.wake_preview import shutdown as wake_preview_shutdown
         from domovoi.wake_trainer_setup import shutdown as wake_trainer_setup_shutdown
+        from domovoi.friend_houses.service import shutdown as friend_houses_shutdown
 
         teardown_started = asyncio.get_running_loop().time()
         await lifecycle.run_teardown(
             [
                 ("LLM warm-up", cancel_warm_up, 1.0),
                 ("speech warm-up", cancel_speech_warm_up, 1.0),
+                ("speech service probe", cancel_stt_probe, 1.0),
                 ("Android app refresh", _android_app.cancel_auto_refresh, 1.0),
                 # The goodbye for the network name, so caches drop it now.
                 ("network name", _lan_name.stop, 2.0),
@@ -1023,6 +1226,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 ("wake-word training setup", wake_trainer_setup_shutdown, 3.0),
                 # "Hear the training voices": its container stops too.
                 ("wake-word voice preview", wake_preview_shutdown, 3.0),
+                # Friend Houses' listener process (its Tor container stays up
+                # so a restart doesn't take the house offline).
+                ("Friend Houses listener", friend_houses_shutdown, 12.0),
                 # Announcements still in flight stop here; their rows stay
                 # pending/sending and the next boot resumes them.
                 ("timer delivery", app.state.timer_delivery.shutdown, 2.0),
@@ -1044,6 +1250,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Voice Domovoi", lifespan=lifespan)
 
+# CORE-42. Innermost: an admin write restarts the idle hour only once the
+# route answered 2xx; a refused write (422, 404, 409...) changes nothing.
+app.add_middleware(admin_auth_mod.AdminActivityMiddleware)
 # CORE-8. The core has no browser UI of its own, which is exactly why it
 # was reachable: a page anywhere on the internet could point a name it
 # owns at this box (DNS rebinding) and then read /v1/admin/snapshot,
@@ -1061,11 +1270,58 @@ from domovoi.plugins_runtime.installer import plugins_admin_router  # noqa: E402
 
 app.include_router(plugins_admin_router)
 
+# Plugin update checks (domovoi/plugins_runtime/update_check.py): the open
+# read of each GitHub-sourced plugin's answer, and the admin's "check now".
+from domovoi.plugins_runtime.update_check import update_check_router  # noqa: E402
+
+app.include_router(update_check_router)
+
 # Printers, printing and scanning (domovoi/printing/routes.py): device-read,
 # device and admin tiers on their own routes.
 from domovoi.printing.routes import router as printing_router  # noqa: E402
 
 app.include_router(printing_router)
+
+# Reading scans (domovoi/scan_reader/routes.py): "What does it say?".
+from domovoi.scan_reader.routes import router as scan_reader_router  # noqa: E402
+
+app.include_router(scan_reader_router)
+
+# Groups: named sets of rooms and the shared queues (domovoi/music_groups.py,
+# domovoi/music_groups_routes.py).
+from domovoi.music_groups_routes import router as music_groups_router  # noqa: E402
+
+app.include_router(music_groups_router)
+
+# A room's player fetching a remote stream or file through the core (SDK
+# 1.17, domovoi/player_relay.py): open, the one-use token is the credential.
+from domovoi.player_relay import router as player_relay_router  # noqa: E402
+from domovoi.player_relay import redact as redact_relay  # noqa: E402
+
+app.include_router(player_relay_router)
+
+# Satellite support sessions (1.5.0): an admin's shell on one satellite
+# (domovoi/support_sessions.py, domovoi/support_routes.py).
+from domovoi.support_routes import router as support_router  # noqa: E402
+
+app.include_router(support_router)
+
+# The house identity backup (1.5.0, S3-4; domovoi/identity_backup_routes.py).
+from domovoi.identity_backup_routes import router as identity_backup_router  # noqa: E402
+
+app.include_router(identity_backup_router)
+
+# Away chat (1.5.0, domovoi/away/routes.py): the web says the phones
+# changed, and asks whether the away onion is up.
+from domovoi.away.routes import router as away_router  # noqa: E402
+
+app.include_router(away_router)
+
+# Recent problems (Settings → System → Health): this process's last
+# warnings and errors, an admin read (domovoi/recent_problems_routes.py).
+from domovoi.recent_problems_routes import router as recent_problems_router  # noqa: E402
+
+app.include_router(recent_problems_router)
 
 
 @app.get("/v1/voice/activity", dependencies=[Depends(require_device)])
@@ -1098,8 +1354,25 @@ async def post_intent(intent: Intent):
     # A voice turn in progress for its routing (voice_activity.py): a
     # home-server document job waits between its parts while it runs.
     async with voice_activity.turn("intent"):
-        async with session_scope() as s:
-            response = await route(intent, ctx, s)
+        try:
+            async with session_scope() as s:
+                response = await route(intent, ctx, s)
+        except Exception:
+            # route() answers a handler's or a plugin's failure itself; this
+            # is what is left (the commit, the database gone): the same
+            # honest line in the ordinary reply, not a 500 with a traceback
+            # (capability N5). Not a cancellation: that stays one.
+            from domovoi.log_privacy import said
+
+            log.exception("POST /v1/intent: the turn %r failed", said(intent.transcript))
+            response = Response(
+                text=TURN_FAILED_TEXT,
+                session_id=intent.session_id,
+                matched_handler=None,
+                matched_path="error",
+                online=ctx.online,
+                expect_followup=False,
+            )
 
     if not intent.synthesize:
         return response
@@ -1139,6 +1412,7 @@ async def phone_voice_turn(
     # False: the phone speaks the reply itself (its own voice pick), so no
     # audio is rendered for it. Default true, as before.
     speak: bool = Form(True),
+    viewer: Any = chat_access.VIEWER,
 ) -> Any:
     """One push-to-talk turn from the app's chat mic: speech-to-text, voice
     identification, the router satellites use, text-to-speech (unless
@@ -1156,6 +1430,66 @@ async def phone_voice_turn(
             audio=data,
             player=phone_voice.parse_player(player),
             speak=speak,
+            viewer=viewer,
+        )
+    except phone_voice.PhoneTurnRefused as e:
+        return JSONResponse(status_code=e.status, content={"detail": e.detail, "code": e.code})
+
+
+class _PhoneTextBody(BaseModel):
+    # What was typed (domovoi/phone_voice.py MAX_TEXT_CHARS).
+    text: str = Field(..., max_length=2000)
+    # The app's device id: names the routing session (phone-<id>), as on
+    # the voice turn; a caller with a device key may only name its own.
+    phone_id: str = Field(..., max_length=64)
+    # chat_threads.id is a BIGINT: anything past it is refused (422).
+    thread_id: int = Field(..., ge=1, le=2**63 - 1)
+    # The typed row already in the thread (the web's send wrote it): only
+    # the reply is written. Omitted: both rows are.
+    user_message_id: int | None = Field(None, ge=1, le=2**63 - 1)
+    # What the client's own player is doing ({"title", "artist", "kind",
+    # "playing"}), for "what's playing".
+    player: dict[str, Any] | None = None
+    # True: the client plays the returned actions itself, as the app does
+    # for the mic. False (the web): media for a phone's player isn't
+    # played, and the reply says so.
+    plays_here: bool = False
+    # True (the web's typed chat): only the router's fast tiers (a parked
+    # question, a core or plugin fast path), never a model and never the
+    # chat's own handlers; a turn none takes is not answered here
+    # (handled: false, nothing written) and the client's model answers it.
+    fast_paths_only: bool = False
+
+
+@app.post(
+    "/v1/phone/text",
+    # The voice turn's gate: the device tier without the pre-setup grace.
+    dependencies=[Depends(admin_auth_mod.require_device_after_setup)],
+)
+async def phone_text_turn(body: _PhoneTextBody, request: Request, viewer: Any = chat_access.VIEWER) -> Any:
+    """One TYPED turn from a chat, answered as the chat mic answers a
+    spoken one (``/v1/phone/voice``) without speech-to-text or
+    text-to-speech: the same router, the phone's session for this thread,
+    confirmations, guests and private chats. The web's typed send hands
+    house commands here (web/backend/api/chat.py). See
+    ``domovoi/phone_voice.py`` ``run_phone_text_turn``."""
+    from domovoi import phone_voice
+
+    try:
+        # The web's hop for a phone's away turn names the device its away
+        # key proved (chat_access.bridge_viewer); anyone else is as resolved.
+        viewer = await chat_access.bridge_viewer(request, viewer)
+        player = phone_voice.parse_player(json.dumps(body.player)) if body.player else {}
+        return await phone_voice.run_phone_text_turn(
+            app,
+            phone_id=body.phone_id,
+            thread_id=body.thread_id,
+            text_=body.text,
+            player=player,
+            viewer=viewer,
+            user_message_id=body.user_message_id,
+            plays_here=body.plays_here,
+            fast_paths_only=body.fast_paths_only,
         )
     except phone_voice.PhoneTurnRefused as e:
         return JSONResponse(status_code=e.status, content={"detail": e.detail, "code": e.code})
@@ -1174,6 +1508,9 @@ class _LookupBody(BaseModel):
     # the person allowed the internet for this lookup.
     internet: bool = True
     limit: int = Field(3, ge=1, le=3)
+    # With internet: the web sources only (a second round when the first
+    # found nothing that answers).
+    web_only: bool = False
 
 
 @app.post(
@@ -1222,7 +1559,8 @@ async def phone_lookup(body: _LookupBody, request: Request) -> Any:
         if url:
             outcome = await lookup_web.read_page(url, query=query)
         else:
-            outcome = await lookup_web.run_lookup(query, internet=body.internet, limit=body.limit)
+            outcome = await lookup_web.run_lookup(query, internet=body.internet, limit=body.limit,
+                                                   web_only=body.web_only and body.internet)
     except egress.InternetTurnedOff:
         raise egress.http_exception("a lookup")
     except lookup_web.LookupRefused as e:
@@ -1328,9 +1666,39 @@ async def alive() -> dict[str, Any]:
     return {"alive": True, "pid": os.getpid()}
 
 
+def _arrival_ports(request: Any) -> set[int] | None:
+    """The port a request reached this core at (the listening socket's), or
+    None when it cannot be told (a direct call): the identity proof is
+    signed for this box's own addresses at that port only."""
+    try:
+        server = request.scope.get("server") if request is not None else None
+        port = int(server[1]) if server and server[1] else None
+    except (AttributeError, TypeError, ValueError, IndexError):
+        port = None
+    return {port} if port else None
+
+
+def _room_device_source(conn: Any) -> str | None:
+    """The address one room device is calling from, for the "set up for a
+    different server" inference (join_problems.identity_checked), or None
+    when it can't be told. A trusted proxy with no forwarded address (the
+    web process, a host's forwarder) stands for every device at once, and
+    naming it would be wrong. Never raises."""
+    try:
+        if conn is None or conn.client is None:
+            return None
+        if (conn.client.host in admin_auth_mod.TRUSTED_PROXIES
+                and not conn.headers.get("x-forwarded-for")):
+            return None
+        return admin_auth_mod.request_source(conn)
+    except Exception:  # noqa: BLE001 — a hint must never break the caller
+        return None
+
+
 @app.get("/v1/health")
 async def health(
-    challenge: str | None = None, addr: str | None = None
+    challenge: str | None = None, addr: str | None = None,
+    request: Request = None,  # type: ignore[assignment] — injected; None when called directly
 ) -> dict[str, Any]:
     """Liveness, plus this install's cryptographic identity.
 
@@ -1349,9 +1717,22 @@ async def health(
     the core will not sign for the relay's address, and an answer signed
     for the core's own address does not match what the satellite dialed.
     A refused address comes back as ``addr_refused`` with no signature.
+    The address's PORT counts too (SAT-13): an address of this box is
+    signed for only at the port this request arrived at (the core's own),
+    so something else on this machine listening elsewhere and forwarding
+    here is refused like any other relay; a host vouches for a changed
+    port explicitly (``server_identity.VOUCHED_ADDRESS_SOURCES``).
     The bare ``challenge`` form is still answered, for satellites running
     code from before the binding; they take the new code on their next
     upgrade.
+
+    A challenge that starts with ``pairing-proof.`` (1.4.0 devices) asks
+    for the approval-proof advert to be signed: the bound answer then
+    carries ``pairing_proof`` (the exchange version, 0 for none) and the
+    signature covers ``pairing_proof=N`` as a last line, so a host in the
+    middle that strips the field breaks the signature rather than passing
+    this server off as one that cannot prove an approval. It rides in the
+    challenge because a separate flag could be stripped too.
 
     The pre-identity fields are untouched, so a satellite that predates
     this (and any other caller) reads exactly what it always read.
@@ -1382,6 +1763,24 @@ async def health(
         # and time. No room names: this answer is open.
         "speech": turn_watchdog.speech_health(),
     }
+    # Who hears the turns, only when a speech service on the host is
+    # configured (the Mac): Health says "on this Mac's graphics chip" or why
+    # not. Absent everywhere else, so their answer is what it was.
+    from domovoi.clients.whisper import engine_status
+
+    _engine = engine_status()
+    if _engine is not None:
+        doc["stt_engine"] = {k: _engine.get(k) for k in (
+            "active", "host_state", "local_standby", "use_host", "down_since",
+            # Who heard the latest turn and why (a Mac whose speech service
+            # shares the graphics chip hears a turn on the processor while
+            # the language model is busy: gpu_shared_llm_busy).
+            "shares_gpu", "last_engine", "last_reason", "last_at")}
+    if PAIRING_PROOF_VERSION:
+        # 1.4.0: this server can PROVE an approval to a room device — the
+        # exchange in satellite/pairing_proof.py. A device that asks every
+        # server it finds for approval asks only those that say so.
+        doc["pairing_proof"] = PAIRING_PROOF_VERSION
     global _UNBOUND_CHALLENGE_SEEN
     if challenge is not None and len(challenge) > server_identity.CHALLENGE_MAX_LEN:
         raise HTTPException(status_code=400, detail="challenge is too long")
@@ -1396,6 +1795,13 @@ async def health(
         identity = server_identity.load_or_create()
         if not challenge:
             doc["identity"] = identity.public_document()
+        elif addr is None and server_identity.asks_for_pairing_proof(challenge):
+            # Every device that asks this form also names the address it
+            # dialed: an unbound answer to it is only ever useful to
+            # something in between, so it is not signed.
+            block = identity.public_document()
+            block["challenge"] = challenge
+            doc["identity"] = block
         elif addr is None:
             if not _UNBOUND_CHALLENGE_SEEN:
                 _UNBOUND_CHALLENGE_SEEN = True
@@ -1406,22 +1812,42 @@ async def health(
                     "upgrade (this is logged once per start)"
                 )
             doc["identity"] = identity.health_answer(challenge)
-        elif server_identity.dialed_address_is_ours(addr):
-            doc["identity"] = identity.health_answer(challenge, addr=addr)
+        elif server_identity.dialed_address_is_ours(addr, listen_ports=_arrival_ports(request)):
+            signed_proof = None
+            if server_identity.asks_for_pairing_proof(challenge):
+                signed_proof = int(PAIRING_PROOF_VERSION or 0)
+                doc["pairing_proof"] = signed_proof
+            doc["identity"] = identity.health_answer(
+                challenge, addr=addr, pairing_proof=signed_proof,
+            )
+            if signed_proof is None:
+                # A room device checking the server it is pinned to before
+                # it connects. One that never connects afterwards was set
+                # up for a different server (S3-4): said in Settings → Rooms.
+                source = _room_device_source(request)
+                if source is not None:
+                    join_problems.identity_checked(source)
         else:
             log.warning(
                 "refused to sign the identity proof for %s: it is not an "
-                "address of this server. If satellites reach this server "
-                "through that address (a name, a NAT or a port-forward), list "
-                "it in TRUSTED_HOSTS; otherwise something between a "
-                "satellite and this server is relaying its questions.", addr,
+                "address of this server. Only if someone set a satellite up "
+                "with that address (a name, a NAT or a port-forward that "
+                "reaches this server) does it belong in TRUSTED_HOSTS; "
+                "otherwise something between a satellite and this server may "
+                "be relaying its questions, and it must not be listed.", addr,
             )
+            # And where an admin looks: Settings → Rooms says it too.
+            join_problems.addr_refused(addr)
             block: dict[str, Any] = identity.public_document()
             block["challenge"] = challenge
             block["addr_refused"] = addr
             doc["identity"] = block
     except OSError as e:      # pragma: no cover — read-only config dir
         log.warning("could not load the server identity: %s", e)
+    except crypto_backend.CryptoUnavailable as e:
+        # Liveness still answers; the identity is missing, which every
+        # satellite refuses, and the boot log said why at ERROR.
+        log.error("no server identity: %s", e)
     return doc
 
 
@@ -1439,6 +1865,62 @@ async def server_time() -> dict[str, Any]:
     from domovoi.host_time import server_time_document
 
     return server_time_document()
+
+
+@app.get("/v1/music/cover/{track_id}")
+async def music_cover(track_id: int, request: Request) -> Any:
+    """A library track's cover art, for a room's screen (the room display,
+    domovoi/room_display.py: its ``now_playing.art``).
+
+    Open, as the dashboard's ``/api/music/library/{id}/cover`` is: an image
+    request carries no credential, and a room phone holds only its room
+    key, which no HTTP route takes. It IS that route: the same bytes, the
+    same content type sniffed from the picture's first bytes, the same
+    strong ``ETag`` / ``Cache-Control`` and ``304``. A library track only:
+    the id is looked up in ``library_tracks`` and its file is
+    containment-checked inside MUSIC_DIR (an integer id, so no path from
+    the caller ever reaches the disk). ``404`` for an unknown id, a track
+    with no cover, or a server without the web package."""
+    if not 1 <= track_id <= 2**31 - 1:
+        raise HTTPException(status_code=404, detail=f"track {track_id} not found")
+    try:
+        from web.backend.api.music import track_cover
+    except Exception as e:  # noqa: BLE001 — a core installed without web/
+        log.debug("cover route: the web package is not importable: %s", e)
+        raise HTTPException(status_code=404, detail="no cover art") from None
+    return await track_cover(track_id, request, size=None)
+
+
+@app.get("/v1/room-media/{token}")
+async def room_media_thumb(token: str) -> Any:
+    """A photo or video result's thumbnail for a room's screen (1.5.0,
+    domovoi/room_media.py: the ``room_display`` frame's ``media.items[].thumb``).
+
+    Open, as ``/v1/music/cover`` is: a room phone holds only its room key,
+    which no HTTP route takes, so the token IS the credential. It is random,
+    names one item of results shown in one room, lives in this process only
+    and works for 10 minutes. The bytes are the dashboard's own thumbnail
+    (a photo) or poster frame (a video). ``404`` for anything else."""
+    from domovoi import room_media
+
+    return await room_media.serve(token)
+
+
+@app.get(
+    "/v1/admin/room-media/{room_id}",
+    dependencies=[Depends(require_device_read), Depends(room_ids.require_room_id_path)],
+)
+async def admin_room_media(room_id: str) -> dict[str, Any]:
+    """Photo and video results on a room's screen now (1.5.0,
+    domovoi/room_media.py :func:`web_media`): ``{"media": null | {id, said,
+    count, more, expires_in_ms, items}}`` for the dashboard's
+    ``GET /api/satellites/{room}/media`` (the video satellite's kiosk).
+
+    Device read tier: what was said, captions, dates and file paths. The
+    open snapshot carries only ``{room: results id}``."""
+    from domovoi import room_media
+
+    return {"media": room_media.web_media(room_id)}
 
 
 @app.get(
@@ -1819,9 +2301,11 @@ async def satellite_windows_file(name: str) -> FileResponse:
 @app.get("/v1/admin/satellite-windows", dependencies=[Depends(require_admin_read)])
 async def admin_satellite_windows() -> dict[str, Any]:
     """Whether this server holds every Windows runtime file, and the fetch's state."""
-    from domovoi import satellite_windows
+    from domovoi import kit_rooms, satellite_windows
 
-    return await asyncio.to_thread(satellite_windows.status, _windows_lock())
+    st = await asyncio.to_thread(satellite_windows.status, _windows_lock())
+    st["kit_note"] = kit_rooms.note("the Windows room's Python and packages", ready=st.get("ready", False))
+    return st
 
 
 @app.post("/v1/admin/satellite-windows/fetch", dependencies=[Depends(require_admin_mutation)])
@@ -2178,12 +2662,46 @@ async def satellite_linux_file(name: str) -> FileResponse:
     return FileResponse(path, media_type="application/octet-stream")
 
 
-@app.get("/v1/admin/satellite-linux", dependencies=[Depends(require_admin_read)])
-async def admin_satellite_linux() -> dict[str, Any]:
-    """Whether this server holds the Linux satellite's Python, and the fetch's state."""
+@app.get("/v1/satellite-linux/wheels/{lock}/")
+async def satellite_linux_wheel_index(lock: str) -> FastAPIResponse:
+    """A Linux room's Python packages from this server (offline kit, P6):
+    pip's ``--find-links`` page for ``satellite/locks/<lock>.txt``, only
+    when this server holds a wheel the lock allows for every package; 404
+    otherwise (install-pc.sh then uses PyPI). Open on the LAN like the
+    Python itself: public files pip checks against the lock's hashes."""
+    await container_freeze.require_unfrozen("satellite_channel", public=True)
     from domovoi import satellite_linux
 
-    return await asyncio.to_thread(satellite_linux.status, _linux_lock())
+    parsed = satellite_linux.pc_lock(SATELLITE_CODE_DIR / "locks", lock)
+    page = None if parsed is None else await asyncio.to_thread(satellite_linux.wheel_index, parsed)
+    if page is None:
+        raise HTTPException(status_code=404, detail="this server holds no packages for that lock")
+    return FastAPIResponse(content=page, media_type="text/html")
+
+
+@app.get("/v1/satellite-linux/wheels/{lock}/{name}")
+async def satellite_linux_wheel(lock: str, name: str) -> FileResponse:
+    """One wheel of that page: only a file the lock allows for its package."""
+    await container_freeze.require_unfrozen("satellite_channel", public=True)
+    from domovoi import satellite_linux
+
+    parsed = satellite_linux.pc_lock(SATELLITE_CODE_DIR / "locks", lock)
+    path = None if parsed is None else await asyncio.to_thread(satellite_linux.cached_wheel, parsed, name)
+    if path is None:
+        raise HTTPException(status_code=404, detail="not cached on this server")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+@app.get("/v1/admin/satellite-linux", dependencies=[Depends(require_admin_read)])
+async def admin_satellite_linux() -> dict[str, Any]:
+    """Whether this server holds the Linux satellite's Python (and, from an
+    offline kit, its packages for each lock), and the fetch's state."""
+    from domovoi import kit_rooms, satellite_linux
+
+    st = await asyncio.to_thread(satellite_linux.status, _linux_lock())
+    st["wheels"] = await asyncio.to_thread(satellite_linux.wheels_status, SATELLITE_CODE_DIR / "locks")
+    st["kit_note"] = kit_rooms.note("a Linux room's Python", ready=st.get("ready", False))
+    return st
 
 
 @app.post("/v1/admin/satellite-linux/fetch", dependencies=[Depends(require_admin_mutation)])
@@ -2368,6 +2886,235 @@ async def usb_stick_manifest(build_id: str) -> FastAPIResponse:
     )
 
 
+# ─── The offline kit (release 1.5.0) ──────────────────────────────────────
+# Settings → System → Offline kit (admins): the server makes a FAT32 image
+# of everything an install would download (domovoi/kit_builder/, format in
+# domovoi/offline_kit/), and serves it with a Raspberry Pi Imager list at
+# /v1/offline-kit/<id>/… without a login, like the room stick: Imager and a
+# browser download can't send one, and a plain kit holds a public release
+# and public models (no household data, design section 7). A kit with
+# household items ticked (the house's own models, trained wake words) is
+# served only to the admin's Bearer, or to a single-use download ticket the
+# Bearer mints (5 minutes, one kit), so the card's download goes straight to
+# disk through the dashboard (web/backend/api/offline_kit.py).
+
+
+class _OfflineKitBody(BaseModel):
+    targets: list[str] = Field(default_factory=lambda: ["pc-x86_64"], max_length=4)
+    includes: list[str] = Field(default_factory=lambda: ["ai", "vision", "rooms"], max_length=8)
+    household: list[str] = Field(default_factory=list, max_length=64)
+    stick_gb: int | None = None
+    force: bool = False
+    core: str | None = Field(default=None, max_length=256)
+
+
+def _kit_core(core: str | None) -> str:
+    """The server's address as phones and Imager reach it (the dashboard
+    sends it), checked to be a plain http(s) origin."""
+    import re as _re
+
+    if core and _re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]{1,200}", core.rstrip("/")):
+        return core.rstrip("/")
+    return ""
+
+
+@app.get("/v1/admin/offline-kit", dependencies=[Depends(require_admin_read)])
+async def admin_offline_kit(
+    targets: str | None = Query(default=None, max_length=200),
+    includes: str | None = Query(default=None, max_length=200),
+    household: str | None = Query(default=None, max_length=4000),
+    stick_gb: int | None = Query(default=None),
+) -> dict[str, Any]:
+    """The card for the boxes ticked (comma-separated ``targets``,
+    ``includes``, ``household`` ids; the defaults: PC ticked, Mac not, AI,
+    pictures and rooms ticked, no household items): the release, the
+    sizes, the fit check for ``stick_gb``, the first refusal, the
+    behind-the-latest warning, the job and the finished kit. Reads only."""
+    from domovoi.kit_builder import service
+
+    body: dict[str, Any] = {"stick_gb": stick_gb}
+    for key, raw in (("targets", targets), ("includes", includes), ("household", household)):
+        if raw is not None:
+            body[key] = [x for x in raw.split(",") if x]
+    return await asyncio.to_thread(service.status, body)
+
+
+@app.post("/v1/admin/offline-kit/build", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_build(body: _OfflineKitBody) -> dict[str, Any]:
+    """Start making the kit in the background. 409 ``{reason, message}``
+    when it can't (the card says why; ``behind`` needs ``force``). Answers
+    at once; poll the status."""
+    await container_freeze.require_unfrozen("offline_kit")
+    from domovoi.kit_builder import service
+
+    started, view = await asyncio.to_thread(service.start, body.model_dump(), _kit_core(body.core))
+    if not started:
+        raise HTTPException(status_code=409, detail=view.get("refusal") or {"reason": "failed",
+                                                                            "message": "not started"})
+    return {"started": True, **view}
+
+
+@app.post("/v1/admin/offline-kit/cancel", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_cancel() -> dict[str, Any]:
+    """Stop the kit being made; nothing it made is kept."""
+    from domovoi.kit_builder import jobs as kit_jobs
+
+    return {"cancelling": await asyncio.to_thread(kit_jobs.cancel), "job": kit_jobs.job_state()}
+
+
+@app.delete("/v1/admin/offline-kit/builds/{build_id}", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_delete(build_id: str) -> dict[str, Any]:
+    """Remove a finished kit image from this server (it frees its size)."""
+    from domovoi.kit_builder import jobs as kit_jobs
+    from domovoi.kit_builder import service
+
+    if not await asyncio.to_thread(kit_jobs.delete_build, build_id):
+        raise HTTPException(status_code=404, detail="no such kit")
+    return await asyncio.to_thread(service.status, None)
+
+
+@app.post("/v1/admin/offline-kit/builds/{build_id}/ticket", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_ticket(build_id: str) -> dict[str, Any]:
+    """A single-use download ticket for this kit's image (5 minutes):
+    ``GET /v1/offline-kit/{build_id}/<image>?ticket=…`` then needs no
+    Bearer, so a browser can download it straight to disk."""
+    from domovoi.kit_builder import jobs as kit_jobs
+
+    doc = await asyncio.to_thread(_offline_kit_or_404, build_id)
+    ticket, expires = kit_jobs.mint_ticket(build_id)
+    return {"ticket": ticket, "expires": expires, "image_name": kit_jobs.image_name(doc["domovoi_version"])}
+
+
+def _offline_kit_or_404(build_id: str) -> dict[str, Any]:
+    from domovoi.kit_builder import jobs as kit_jobs
+
+    doc = kit_jobs.build_info(build_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return doc
+
+
+@app.get("/v1/offline-kit/{build_id}/{name}")
+async def offline_kit_file(
+    build_id: str, name: str, request: Request,
+    ticket: str | None = Query(default=None, max_length=128),
+) -> FastAPIResponse:
+    """One kit's image, its Imager list (``os-list.json``) or its Imager
+    manifest. Public by its random id (see above), but a kit carrying
+    household items needs the admin's Bearer, or for the image a live
+    ``ticket`` minted for this kit (used up here); 401 without. 423 while
+    the container guard's freeze is on."""
+    await container_freeze.require_unfrozen("offline_kit", public=True)
+    from domovoi.kit_builder import jobs as kit_jobs
+
+    doc = await asyncio.to_thread(_offline_kit_or_404, build_id)
+    allowed = not kit_jobs.needs_admin(doc) or (
+        name == kit_jobs.image_name(doc["domovoi_version"]) and kit_jobs.use_ticket(ticket, build_id)
+    ) or await check_admin_request(request) in ("ok", "pre-setup")
+    if not allowed:
+        raise HTTPException(status_code=401, detail=(
+            "This kit carries items this house added, so it downloads only with the admin "
+            "sign-in, from the Offline kit card."))
+    if name == kit_jobs.OS_LIST:
+        return JSONResponse(kit_jobs.os_list(doc), headers={"Cache-Control": "no-store"})
+    if name == kit_jobs.MANIFEST:
+        return FastAPIResponse(
+            content=json.dumps(kit_jobs.os_list(doc), indent=2).encode("utf-8"),
+            media_type="application/vnd.raspberrypi.imager-manifest+json",
+            headers={"Content-Disposition": f'attachment; filename="{kit_jobs.MANIFEST}"',
+                     "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+    if name == kit_jobs.image_name(doc["domovoi_version"]):
+        path = await asyncio.to_thread(kit_jobs.image_file, build_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(path, media_type="application/octet-stream", filename=name,
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+    raise HTTPException(status_code=404, detail="not found")
+
+
+# ─── Updating from a newer offline kit (release 1.5.0, P5) ────────────────
+# About & updates → Update from an offline kit (admins): the dashboard sends
+# the newer kit's kit.json, then each file the server lacks in resumable
+# chunks, then asks to apply: the release signature, the bundle's commit and
+# the checkout move here, then the update unit runs with the uploaded folder
+# as its offline source (domovoi/kit_update.py; scripts/linux/apply-update.sh).
+# Nothing reaches the internet, so it works under INTERNET_ACCESS=never.
+
+
+def _kit_refusal(e: Any) -> HTTPException:
+    return HTTPException(status_code=e.status, detail=e.detail())
+
+
+@app.get("/v1/admin/offline-kit/update", dependencies=[Depends(require_admin_read)])
+async def admin_offline_kit_update_status() -> dict[str, Any]:
+    """The update from a kit: what was sent, its state, the last error."""
+    from domovoi import kit_update
+
+    return await asyncio.to_thread(kit_update.status)
+
+
+@app.post("/v1/admin/offline-kit/update", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_update_begin(request: Request) -> dict[str, Any]:
+    """The body is the newer kit's kit.json, as on the stick. 409/422
+    ``{reason, message}`` when the kit can't update this server (older or
+    the same release, another machine, no room on the disk, ...); else the
+    files to send, with what the server already holds of each."""
+    from domovoi import kit_update
+
+    raw = await request.body()
+    try:
+        return await asyncio.to_thread(kit_update.begin, raw)
+    except kit_update.Refusal as e:
+        raise _kit_refusal(e) from None
+
+
+@app.put("/v1/admin/offline-kit/update/{sid}/file", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_update_file(
+    sid: str, request: Request,
+    path: str = Query(..., max_length=1024),
+    offset: int = Query(..., ge=0),
+) -> dict[str, Any]:
+    """One chunk (the raw body, at most 16 MiB) of one kit file at
+    ``offset``. 409 ``offset`` with ``received`` when the server holds
+    another amount (send from there); 422 ``pin`` when the finished file
+    isn't the one kit.json names (it is thrown away)."""
+    from domovoi import kit_update
+
+    body = await request.body()
+    try:
+        return await asyncio.to_thread(kit_update.receive, sid, path, offset, body)
+    except kit_update.Refusal as e:
+        raise _kit_refusal(e) from None
+
+
+@app.post("/v1/admin/offline-kit/update/{sid}/apply", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_update_apply(sid: str) -> dict[str, Any]:
+    """Every file is here: check the release, move the checkout to the
+    kit's release and start the update unit with the kit as its source."""
+    await container_freeze.require_unfrozen("offline_kit")
+    from domovoi import kit_update, self_restart
+
+    try:
+        view = await asyncio.to_thread(kit_update.prepare_apply, sid)
+    except kit_update.Refusal as e:
+        raise _kit_refusal(e) from None
+    restart = await self_restart.restart()
+    if not restart.get("ok"):
+        await asyncio.to_thread(kit_update.restart_failed, sid, str(restart.get("error") or "not started"))
+    return {**view, "restart": restart}
+
+
+@app.delete("/v1/admin/offline-kit/update", dependencies=[Depends(require_admin_mutation)])
+async def admin_offline_kit_update_cancel() -> dict[str, Any]:
+    """Stop the update from a kit and remove what was uploaded."""
+    from domovoi import kit_update
+
+    try:
+        return await asyncio.to_thread(kit_update.cancel)
+    except kit_update.Refusal as e:
+        raise _kit_refusal(e) from None
+
+
 # ─── Satellite plugin-payload channel ──────────────────────────────────────
 # A fourth file channel, parallel to /v1/sounds, /v1/satellite-code, and
 # /v1/wake-models — but for ENABLED plugins' [satellite] payloads (files a
@@ -2468,20 +3215,32 @@ async def wake_models_manifest_signed() -> dict[str, Any]:
 
 
 @app.get("/v1/wake-models/{path:path}")
-async def wake_models_file(path: str) -> FileResponse:
+async def wake_models_file(path: str, request: Request) -> FileResponse:
     """Serve one wake-model file (.onnx / .onnx.json). Guarded against
     path-traversal and locked to the allowlisted extensions. The
     extension/existence check runs before the traversal check, mirroring
-    sounds_file / satellite_code_file."""
+    sounds_file / satellite_code_file. A model trained here (shaped by the
+    household's recordings) goes only to a room's address, a household
+    device or an admin: 403 otherwise (CORE-43,
+    :mod:`domovoi.wake_model_access`)."""
+    from domovoi import wake_model_access
+
     root = Path(settings.wake_models_dir).resolve()
     target = (root / path).resolve()
     if target.suffix not in _WAKE_MODEL_EXT_ALLOW or not target.is_file():
         raise HTTPException(status_code=404, detail="not found")
     try:
-        target.relative_to(root)
+        rel = target.relative_to(root).as_posix()
     except ValueError:
         raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(target, media_type="application/octet-stream")
+    if not await wake_model_access.may_download(request, rel):
+        raise HTTPException(
+            status_code=403,
+            detail="this wake model was trained on this household's voices: "
+                   "only its rooms, household devices and an admin may download it",
+        )
+    return FileResponse(target, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
 
 
 # A fifth file channel, for spare-device satellites (an Android phone in room
@@ -2534,6 +3293,12 @@ class _AdminPlayBody(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
 
 
+def _room_media_snapshot() -> dict[str, Any]:
+    from domovoi import room_media
+
+    return room_media.snapshot()
+
+
 @app.get("/v1/admin/snapshot")
 async def admin_snapshot() -> dict[str, Any]:
     """Process-state snapshot for the web UI's poll loop.
@@ -2545,14 +3310,24 @@ async def admin_snapshot() -> dict[str, Any]:
     """
     import time
 
+    from domovoi.models import PHONE_ROOM_PREFIX
     from domovoi.workers.lyrics_index import lyrics_index_status
     # active_dropins is keyed by room_id in both directions; emit one row
     # per call (the initiator side) so the web UI can list live drop-ins
     # and offer a Hang-up button.
+    # This route is open: a phone leg is named "phone", never by the device
+    # id the app uses to recognise itself.
+    def _leg(name: Any) -> Any:
+        if isinstance(name, str) and name.startswith(PHONE_ROOM_PREFIX) and (
+            name not in app.state.active_sessions
+        ):
+            return "phone"
+        return name
+
     active_dropins = [
         {
-            "initiator": room,
-            "target": v["peer"],
+            "initiator": _leg(room),
+            "target": _leg(v["peer"]),
             "started_at": v.get("started_at"),
         }
         for room, v in app.state.active_dropins.items()
@@ -2563,6 +3338,10 @@ async def admin_snapshot() -> dict[str, Any]:
 
     return {
         "active_rooms": list(app.state.active_sessions.keys()),
+        # Every connected satellite by its own id (1.5.0): a room may hold
+        # several, and the room drawer picks one of them for its
+        # per-device checks. A device from before 1.5.0 has its room's id.
+        "active_satellites": sorted(getattr(app.state, "active_satellites", None) or {}),
         "resumable_music": dict(app.state.resumable_music),
         "wifi_status": dict(app.state.wifi_status),
         # A DIGEST of the health state per room — when the latest sample
@@ -2580,7 +3359,6 @@ async def admin_snapshot() -> dict[str, Any]:
         # opaque data, mirrored for the dashboard's attribution pill.
         # Deliberately never carries elapsed_sec (dossier §7 inv. 8).
         "now_playing": NOW_PLAYING.snapshot(),
-        "current_playlist": dict(app.state.current_playlist),
         "active_dropins": active_dropins,
         # Lyric search's line index (status only, never a lyric).
         "lyrics_index": lyrics_index_status(),
@@ -2603,6 +3381,30 @@ async def admin_snapshot() -> dict[str, Any]:
             for room, sess in app.state.active_sessions.items()
             if (declared := satellite_abilities.session_abilities(sess).declared_list()) is not None
         },
+        # Connected satellites that declared `diagnostics` (1.5.0), by
+        # SATELLITE id: each device of a shared room is checked on its own
+        # (the drawer's device picker). A device from before 1.5.0 has its
+        # room's id, so an older reader looking a room up still finds it.
+        "satellite_diagnostics": sorted(
+            sid for sid, sess in (getattr(app.state, "active_satellites", None) or {}).items()
+            if satellite_abilities.session_abilities(sess).allows("diagnostics")
+        ),
+        # Rooms whose connected device declared `support_shell` (1.5.0),
+        # and the support sessions open now (the banner every dashboard
+        # shows; domovoi/support_sessions.py). Ids and times only.
+        # Keyed by satellite id (a device connects by its own id since the
+        # rooms work); the room's speaker by room id too, for older readers.
+        "satellite_support_shell": sorted(
+            {sid for sid, sess in (getattr(app.state, "active_satellites", None) or {}).items()
+             if satellite_abilities.session_abilities(sess).allows("support_shell")}
+            | {room for room, sess in app.state.active_sessions.items()
+               if satellite_abilities.session_abilities(sess).allows("support_shell")}
+        ),
+        # Connected satellites presenting a support key other than the one
+        # pinned at their approval: the room drawer says to re-pair them
+        # (support sessions only; voice use is unaffected).
+        "satellite_support_key_changed": _support_key_changed(),
+        "support_sessions": _support_active(),
         "satellite_board": {
             room: board
             for room, sess in app.state.active_sessions.items()
@@ -2619,6 +3421,22 @@ async def admin_snapshot() -> dict[str, Any]:
         # idle_mode}) video satellites report via display_status — drives
         # the dashboard's Display block and dead-kiosk warning.
         "satellite_display": dict(app.state.satellite_display),
+        # Which rooms show photo and video results now (1.5.0,
+        # domovoi/room_media.py): {room: results id} only. This route is
+        # open; the results themselves are device-read
+        # (GET /v1/admin/room-media/{room_id}).
+        "room_media": _room_media_snapshot(),
+        # Connected satellites that declared mic_dsp (an XVF3800 with
+        # xvf_host), by SATELLITE id (1.5.0): each one in a shared room gets
+        # its own Microphone DSP block, not just the room's speaker. Every
+        # device from before 1.5.0 has its room's id, so older readers that
+        # look a room up here still find it. The preset state itself is read
+        # on the admin tier (GET /v1/admin/satellite/{satellite}/mic_dsp),
+        # not here.
+        "satellite_mic_dsp": sorted(
+            sid for sid, sess in (getattr(app.state, "active_satellites", None) or {}).items()
+            if "mic_dsp" in satellite_abilities.session_abilities(sess).names
+        ),
         # Per-room active TTS voice (what each Pi reported via voice_status),
         # so the web UI can show which voice a device is actually speaking in.
         # None for a room means it's on the registry default.
@@ -2635,6 +3453,11 @@ async def admin_snapshot() -> dict[str, Any]:
         # Per-room wake word (the slug each satellite named in its hello,
         # last known), so the manual names the words the rooms answer to.
         "satellite_wake_word": dict(getattr(app.state, "satellite_wake_word", None) or {}),
+        # Several words per room (1.4.0): each room's words as its hello
+        # named them (main word first), and how many its device can run
+        # (null: it didn't say, so it runs one).
+        "satellite_wake_words": dict(getattr(app.state, "satellite_wake_words", None) or {}),
+        "satellite_wake_max": dict(getattr(app.state, "satellite_wake_max", None) or {}),
         # Per-room satellite upgrades under way or just finished
         # (domovoi/satellite_upgrades.py: running | done | rolled_back |
         # no_news), so every dashboard and the app lock a room's Upgrade
@@ -2673,8 +3496,14 @@ async def admin_snapshot() -> dict[str, Any]:
         # The opt-in MusicBrainz alias fetch's live state (off / offline /
         # running / done ...), for the dashboard's "Also-called names" card.
         "music_alias_fetch": alias_fetch_status(),
+        # Up next P7: the ListenBrainz switches and the fetch's state
+        # (Settings → Music mix reads the switches from here).
+        "listenbrainz_fetch": _listenbrainz_status(),
         # Lyrics: the local scan and the LRCLIB fetch (status only, never a lyric).
         "lyrics": lyrics_status(),
+        # The settings the web's chat reads its house facts from
+        # (domovoi/house_facts.py): its own copy goes stale on a save.
+        "house_facts": _house_facts_settings(),
     }
 
 
@@ -2812,6 +3641,47 @@ async def admin_dropin_end(body: _AdminDropInEndBody) -> dict[str, Any]:
     return {"ended": True, "peer": peer_room}
 
 
+def _live_device(any_id: str) -> Any | None:
+    """The live session of a satellite by its id, else the speaker of the
+    room by that id (1.5.0, domovoi/room_devices.py). The device routes
+    take a satellite id; every device from before 1.5.0 has its room's."""
+    from domovoi import room_devices
+
+    return room_devices.registry(app).session_for(any_id)
+
+
+def _live_devices() -> list[Any]:
+    """Every live satellite session once (a fan-out to devices, not rooms)."""
+    from domovoi import room_devices
+
+    reg = room_devices.registry(app)
+    seen: dict[int, Any] = {}
+    for sess in [*reg.satellites.values(), *reg.sessions.values()]:
+        seen.setdefault(id(sess), sess)
+    return list(seen.values())
+
+
+def _support_key_changed() -> list[str]:
+    """Connected satellites (and their rooms' speakers, by room id) whose
+    support key is not the pinned one (domovoi/support_sessions.py
+    ``note_key_changed``)."""
+    def changed(sess: Any) -> bool:
+        return getattr(sess, "support_key_changed", False) is True
+
+    return sorted(
+        {sid for sid, sess in (getattr(app.state, "active_satellites", None) or {}).items()
+         if changed(sess)}
+        | {room for room, sess in (getattr(app.state, "active_sessions", None) or {}).items()
+           if changed(sess)}
+    )
+
+
+def _support_active() -> list[dict[str, Any]]:
+    from domovoi import support_sessions
+
+    return support_sessions.get_manager(app).active()
+
+
 def _require_declared(target: Any, ability: str, what: str) -> None:
     """409 when the connected device's hello declared `supports` without
     ``ability`` (domovoi/satellite_abilities.py): the action is a frame it
@@ -2849,7 +3719,7 @@ async def admin_satellite_restart(body: _AdminSatelliteRestartBody) -> dict[str,
     sessions: dict[str, Any] = app.state.active_sessions
     if not sessions:
         raise HTTPException(status_code=503, detail="no rooms connected")
-    target = sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -2899,7 +3769,7 @@ async def admin_satellite_set_volume(body: _AdminSetVolumeBody) -> dict[str, Any
     sessions: dict[str, Any] = app.state.active_sessions
     if not sessions:
         raise HTTPException(status_code=503, detail="no rooms connected")
-    target = sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -2949,7 +3819,7 @@ async def admin_satellite_display(body: _AdminSatelliteDisplayBody) -> dict[str,
     sessions: dict[str, Any] = app.state.active_sessions
     if not sessions:
         raise HTTPException(status_code=503, detail="no rooms connected")
-    target = sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -3001,7 +3871,7 @@ async def admin_satellite_display(body: _AdminSatelliteDisplayBody) -> dict[str,
     # service user.
     dependencies=[Depends(require_device_read)],
 )
-async def admin_version() -> dict[str, Any]:
+async def admin_version(request: Request = None) -> dict[str, Any]:  # type: ignore[assignment]
     """What this process is RUNNING, and what's checked out on disk.
 
     ``sha``/``running_sha`` is captured at boot, so it reflects the code
@@ -3028,6 +3898,10 @@ async def admin_version() -> dict[str, Any]:
     # ({at, reason, pid, log}), or None: the Version card says when and
     # why, and where the stacks are (domovoi/loop_watchdog.py).
     state["last_watchdog_restart"] = await asyncio.to_thread(loop_watchdog.last_stall)
+    # Which library signs and checks signatures ({backend, cryptography,
+    # openssl, signing}; domovoi/crypto_backend.py): "pure" with signing
+    # false is an install missing its cryptography package.
+    state["crypto"] = crypto_backend.info()
     # A Windows install's other half (domovoi/windows_side.py): the Windows
     # side's version as DomovoiHost reported it, the release this code
     # includes, whether the Windows step is needed, the dashboard's request,
@@ -3038,7 +3912,35 @@ async def admin_version() -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001 — the version card must still render
         log.warning("windows side unreadable: %s", e)
         state["windows_side"] = {"present": False}
+    # Update notices (1.5.0, domovoi/update_notice.py): the automatic check,
+    # the latest signed release and its highlights, how this code relates
+    # to it, and the notice Home shows. No fetch here.
+    try:
+        state["updates"] = await update_notice.updates_state()
+    except Exception as e:  # noqa: BLE001 — the version card must still render
+        log.warning("update notice state unreadable: %s", e)
+        state["updates"] = None
+    # "Database schema: V086" (1.5.0, owner 2026-11-25): for an admin only
+    # (a live sign-in, or the dashboard cookie that renders), never for a
+    # member's device; absent when flyway_schema_history can't be read.
+    if await _admin_reads(request):
+        from domovoi import schema_version
+
+        found = schema_version.label(await schema_version.read())
+        if found is not None:
+            state["schema_version"] = found
     return state
+
+
+async def _admin_reads(request: Request) -> bool:
+    """An admin's read: a live Bearer, or the admin cookie (renders only).
+    Not "no admin set up yet". False when the check can't run."""
+    if request is None:  # a direct call from code (no HTTP request): never an admin read
+        return False
+    try:
+        return await admin_auth_mod.check_admin_request(request) in ("ok", "cookie-only")
+    except Exception:  # noqa: BLE001 — can't tell: not an admin
+        return False
 
 
 @app.post(
@@ -3050,8 +3952,30 @@ async def admin_version() -> dict[str, Any]:
 async def admin_version_check() -> dict[str, Any]:
     """Fetch the upstream and report how far behind/ahead HEAD is. Best-effort
     — offline / no tracking branch comes back with upstream=False and an error
-    string rather than a 500. Read-only: never mutates the tree."""
-    return await git_version.commits_behind()
+    string rather than a 500. Read-only: never mutates the tree.
+
+    Since 1.5.0 it is the update notice's check too
+    (``update_notice.run_check``): after the fetch, the latest release's
+    signed manifest, and the answer carries ``updates`` (as the version
+    read does), freshly computed. A press during the automatic check waits
+    for it and answers its result."""
+    return await update_notice.run_check("manual")
+
+
+@app.get(
+    "/v1/updates/notice",
+    # The device tier's read half: every paired phone and browser, and an
+    # admin (the dashboard cookie after a reload too), never an unpaired
+    # guest: an open read would tell any device on the network that this
+    # house runs an older release (owner decision 2026-11-25).
+    dependencies=[Depends(require_device_read)],
+)
+async def updates_notice() -> dict[str, Any]:
+    """Home's "Domovoi 1.5.0 is available": ``{available, version,
+    highlights, found_by, found_at, updating}``, or ``{available: false,
+    updating: false}``. Only a signed release makes one; hidden under the
+    internet answer No. No SHA, no channel, no error text."""
+    return await update_notice.notice()
 
 
 @app.post(
@@ -3149,16 +4073,20 @@ _NOT_LOCAL = {"detail": "this is answered only to the Domovoi tray on the server
 
 
 @app.get("/v1/windows/update")
-async def windows_update_state(request: Request, tray: str | None = None) -> JSONResponse:
+async def windows_update_state(request: Request, tray: str | None = None, seen: str | None = None) -> JSONResponse:
     """The tray's poll: the Windows side DomovoiHost reported, the release
     this code includes (``target``), whether a Windows step is needed and
     why not, the internet answer, whether an update is under way, and the
     admin's request (``{id, on_this_pc, at}``) when there is one. Answered
     to a loopback peer that sent no forwarding header only (403
-    ``not_local``); ``tray`` (its version) records that a tray is there."""
+    ``not_local``); ``tray`` (its version) records that a tray is there;
+    ``seen`` (a request id) that it noticed that request and is reminding
+    someone at the PC (``request.seen_at``, words for the card only)."""
     if not local_peer.from_this_pc(request):
         return JSONResponse(_NOT_LOCAL, status_code=403, headers={"Cache-Control": "no-store"})
     windows_side.note_tray(tray)
+    if seen:
+        await asyncio.to_thread(windows_side.note_seen, seen[:64])
     return JSONResponse(await windows_side.tray_state(), headers={"Cache-Control": "no-store"})
 
 
@@ -3192,6 +4120,11 @@ class _TrayResultBody(BaseModel):
     detail: str | None = Field(default=None, max_length=1000)
     log: str | None = Field(default=None, max_length=300)
     version: str | None = Field(default=None, max_length=64)
+    # What ran (windows_side.RESULT_KINDS): a tray that doesn't say has it
+    # worked out from its outcome.
+    kind: str | None = Field(default=None, max_length=16)
+    # The menu run's Windows part came after its Linux part (words only).
+    after_linux: bool = False
 
 
 @app.post("/v1/windows/update/result")
@@ -3212,6 +4145,96 @@ async def windows_update_result(body: _TrayResultBody, request: Request) -> JSON
         raise HTTPException(status_code=403, detail=str(e)) from e
     log.info("windows update: the tray reports %s", doc["outcome"])
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+# The Mac's twin of the three routes above (mac-installer PLAN 4.12): the
+# Domovoi app on a Mac install polls, claims and reports here, over Lima's
+# loopback forward (a LAN client arrives through pf with its own address,
+# never as loopback). Same rule, same files; they answer only on a Mac.
+
+_NOT_LOCAL_MAC = {"detail": "this is answered only to the Domovoi app on the server's own Mac", "reason": "not_local"}
+_NO_MAC_SIDE = {"detail": "this server isn't a Mac install", "reason": "no_mac_side"}
+
+
+@app.get("/v1/mac/update")
+async def mac_update_state(request: Request, app_version: str | None = Query(default=None, alias="app")) -> JSONResponse:
+    """The Mac app's poll: as ``GET /v1/windows/update``, with the side under
+    ``"mac"`` (null, ``why_not: no_mac_side`` and no request on a server
+    that isn't a Mac install). ``app`` (its version) records that the app
+    is there, for the card's "sign in on the Mac to finish"."""
+    if not local_peer.from_this_pc(request):
+        return JSONResponse(_NOT_LOCAL_MAC, status_code=403, headers={"Cache-Control": "no-store"})
+    state = await windows_side.agent_state("mac")
+    # Only the app says who it is: the helper's own wait on the update unit
+    # (HelperUpdate.swift) polls without ``app`` and is no app.
+    if state["mac"] is not None and app_version is not None:
+        windows_side.note_tray(app_version)
+    return JSONResponse(state, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/mac/update/claim")
+async def mac_update_claim(body: _TrayClaimBody, request: Request) -> JSONResponse:
+    """One Mac app (of the accounts signed in on the Mac) takes the admin's
+    request: as ``/v1/windows/update/claim``. 409 ``no_mac_side`` on a
+    server that isn't a Mac install."""
+    if not local_peer.from_this_pc(request):
+        return JSONResponse(_NOT_LOCAL_MAC, status_code=403, headers={"Cache-Control": "no-store"})
+    if (await windows_side.agent_state("mac"))["mac"] is None:
+        return JSONResponse(_NO_MAC_SIDE, status_code=409, headers={"Cache-Control": "no-store"})
+    return await windows_update_claim(body, request)
+
+
+@app.post("/v1/mac/update/result")
+async def mac_update_result(body: _TrayResultBody, request: Request) -> JSONResponse:
+    """The Mac app's outcome of a Mac step (the tray's words; the log a path
+    in Domovoi's own folders on the Mac). 409 ``no_mac_side`` on a server
+    that isn't a Mac install."""
+    if not local_peer.from_this_pc(request):
+        return JSONResponse(_NOT_LOCAL_MAC, status_code=403, headers={"Cache-Control": "no-store"})
+    state = await windows_side.agent_state("mac")
+    if state["mac"] is None:
+        return JSONResponse(_NO_MAC_SIDE, status_code=409, headers={"Cache-Control": "no-store"})
+    target = (state.get("target") or {}).get("tag")
+    try:
+        doc = await asyncio.to_thread(windows_side.record_result, body.model_dump(), target, "mac")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    log.info("mac update: the Mac app reports %s", doc["outcome"])
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+# ─── Media the host changed (domovoi/host_media.py) ──────────────────────
+# A VM's media folders are a share from its host, and the host's own file
+# changes raise no inotify event in here: the host side's watcher (FSEvents
+# on a Mac) says which paths changed. Loopback only, like the tray's routes:
+# the host's helper reaches it through the VM's loopback forward.
+
+_NOT_LOCAL_HOST = {"detail": "this is answered only to Domovoi's own helper on the server's host", "reason": "not_local"}
+
+
+class _HostMediaBody(BaseModel):
+    paths: list[str] = Field(..., max_length=256)
+
+
+@app.post("/v1/host/media-changed")
+async def host_media_changed(body: _HostMediaBody, request: Request) -> JSONResponse:
+    """The host's media watcher: these paths (as this machine names them,
+    under the library folders) changed. The audio files that exist are
+    indexed and every room's player reads their folders, in the background
+    (``domovoi/host_media.py``); a library folder itself asks for that
+    whole library. ``202 {queued, refused, libraries}``. Loopback peer with
+    no forwarding header only (403 ``not_local``)."""
+    from domovoi import host_media
+
+    if not local_peer.from_this_pc(request):
+        return JSONResponse(_NOT_LOCAL_HOST, status_code=403, headers={"Cache-Control": "no-store"})
+    try:
+        out = host_media.accept(body.paths)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return JSONResponse(out, status_code=202, headers={"Cache-Control": "no-store"})
 
 
 class _WindowsRequestBody(BaseModel):
@@ -3237,10 +4260,18 @@ async def admin_windows_request(body: _WindowsRequestBody) -> dict[str, Any]:
     (``joined: true``, the same request): never a second run.
     ``{ok, request, joined, tray}``: ``tray.running`` false means no tray has
     polled for two minutes (remembered across core restarts), so nobody is
-    signed in on the PC."""
+    signed in on the PC.
+
+    On a Mac install whose Mac side has the updater it is the same request,
+    for the Domovoi app on the Mac (``on_this_pc``: a browser on that Mac;
+    macOS asks for an administrator's password there); a Mac side from
+    before the updater is refused, ``mac_by_hand``, in words."""
     await container_freeze.require_unfrozen("update_apply")
     st = await windows_side.card_state()
     if not st.get("present") or not st.get("step_needed"):
+        if st.get("kind") == "mac":
+            why = st.get("why_not") or "mac_by_hand"
+            raise HTTPException(status_code=409, detail=_MAC_WHY_NOT.get(why, "there is nothing to update on the Mac"))
         why = st.get("why_not") or "no_windows_side"
         raise HTTPException(status_code=409, detail=_WINDOWS_WHY_NOT.get(why, "there is nothing to update on the PC"))
     req, joined = await asyncio.to_thread(windows_side.make_request, body.on_this_pc, body.after_linux)
@@ -3253,6 +4284,14 @@ _WINDOWS_WHY_NOT = {
     "no_release": "the code this server runs includes no release yet",
     "up_to_date": "the Windows side is up to date",
     "unsigned_release": "that release has no signed Windows Setup",
+    "mac_by_hand": "this server runs on a Mac: its Mac side updates only when a release includes DomovoiSetup-mac.pkg, opened on the Mac",
+}
+_MAC_WHY_NOT = {
+    "internet_off": "internet access is turned off, and the Mac side updates from Domovoi's releases on the internet",
+    "no_release": "the code this server runs includes no release yet",
+    "up_to_date": "the Mac side is up to date",
+    "unsigned_release": "that release has no signed Mac package",
+    "mac_by_hand": _WINDOWS_WHY_NOT["mac_by_hand"],
 }
 
 
@@ -3469,7 +4508,7 @@ async def admin_satellite_upgrade(
     sessions: dict[str, Any] = app.state.active_sessions
     if not sessions:
         raise HTTPException(status_code=503, detail="no rooms connected")
-    target = sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -3563,6 +4602,22 @@ class _AdminWakeRecordStopBody(BaseModel):
     wake_word_id: int | None = None
 
 
+async def _wake_default_boot() -> None:
+    from domovoi import wake_default
+
+    try:
+        await asyncio.to_thread(wake_default.remove_unverified_published)
+        async with session_scope() as s:
+            slug = await wake_default.household_default(s)
+        if slug in wake_default.PUBLISHED and not wake_default.published_ready(slug):
+            ok, msg = await wake_default.ensure_published(slug, force=True)
+            log.info("wake default: %s", msg)
+            if ok:
+                await wake_default.give_pending(app.state.active_sessions)
+    except Exception as e:  # noqa: BLE001 - never stops the core starting
+        log.warning("wake default: start-up check failed: %s", e)
+
+
 class _AdminWakePushBody(BaseModel):
     room_id: str
     wake_word_id: int
@@ -3575,6 +4630,502 @@ class _AdminWakeScoreBody(BaseModel):
 class _AdminChatToolBody(BaseModel):
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
+
+
+# ─── Friend Houses (domovoi/friend_houses/) ───────────────────────────────
+# "Serverless messaging and friend system between households". Every route
+# is admin security tier, GETs included: friend files are bearer secrets,
+# and who this house's friends are is the household's business
+# (threat-model finding 10). FriendingError / BadFriendFile messages are
+# written for the person at the dashboard.
+
+_FH_READ = [Depends(require_admin_security_read)]
+_FH_WRITE = [Depends(require_admin_security)]
+# What everyone in the household may do with existing friends (owner
+# decision 17, for the apps, which carry only the household token; widened
+# 2026-11-23 to the dashboard's Friend Houses page): read the house inbox
+# and send, see the friends, and see, take, decline and stop sharing
+# lists with existing friends. Starting a share stays admin. Header credentials
+# only (the household token or an admin Bearer): no cookie, no query token,
+# since these carry message text. Trust and household settings stay above.
+# No pre-setup grace: after --reset-admin the friends and messages are still
+# there, so the routes answer 501 until an admin exists again.
+_FH_HOUSEHOLD = [Depends(admin_auth_mod.require_device_after_setup)]
+
+
+def _fh_error(e: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(e))
+
+
+class _FhSettingsBody(BaseModel):
+    house_name: str | None = None
+    invite_days: int | None = None
+
+
+class _FhInviteBody(BaseModel):
+    days: int | None = None
+    label: str | None = None
+
+
+class _FhFileBody(BaseModel):
+    # Plain str: a validation error must never echo a friend file back.
+    file: str
+    name: str | None = None
+
+
+class _FhNameBody(BaseModel):
+    name: str
+
+
+@app.get("/v1/admin/friend-houses", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_status() -> dict[str, Any]:
+    """Friend Houses at a glance: whether its private connection runs, why
+    not, this house's public fingerprint and name, the default friend-file
+    length and the limits. No keys, no addresses."""
+    from domovoi.friend_houses import friending
+    from domovoi.friend_houses import service as friend_houses_service
+
+    out = friend_houses_service.status()
+    from domovoi.friend_houses import messages
+
+    out["house_name"] = await friending.house_name()
+    out["unread"] = await messages.unread_total()
+    out["invite_days"] = await friending.invite_days_default()
+    out["changes"] = await friending.recent_changes()  # new friends, shared lists (R6 FH-8)
+    out["notice"] = await friending.notice()  # e.g. a friend file closed after failed tries
+    out["limits"] = {"min_days": friending.MIN_DAYS, "max_days": friending.MAX_DAYS,
+                     "max_open_files": friending.MAX_OPEN_INVITES}
+    return out
+
+
+@app.delete("/v1/admin/friend-houses/notice", dependencies=_FH_WRITE)
+async def admin_friend_houses_dismiss_notice() -> dict[str, Any]:
+    """Dismiss the Friend Houses page's notice (making a friend file clears
+    it too)."""
+    from domovoi.friend_houses import friending
+
+    await friending.dismiss_notice()
+    return {"dismissed": True}
+
+
+@app.put("/v1/admin/friend-houses/settings", dependencies=_FH_WRITE)
+async def admin_friend_houses_settings(body: _FhSettingsBody) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    try:
+        if body.house_name is not None:
+            await friending.set_house_name(body.house_name)
+        if body.invite_days is not None:
+            await friending.set_invite_days_default(body.invite_days)
+    except friending.FriendingError as e:
+        raise _fh_error(e) from e
+    return {"house_name": await friending.house_name(),
+            "invite_days": await friending.invite_days_default()}
+
+
+@app.get("/v1/admin/friend-houses/invites", dependencies=_FH_READ)
+async def admin_friend_houses_invites() -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    return {"invites": await friending.list_invites()}
+
+
+@app.post("/v1/admin/friend-houses/invites", dependencies=_FH_WRITE)
+async def admin_friend_houses_make_invite(body: _FhInviteBody) -> dict[str, Any]:
+    """Make a friend file. ``file`` is null while the pairing address is
+    still being set up (the first time, the Tor image is built): fetch it
+    again from ``GET .../invites/{id}``."""
+    from domovoi.friend_houses import friending
+
+    try:
+        return await friending.make_invite(days=body.days, label=body.label, created_by="admin")
+    except friending.FriendingError as e:
+        raise _fh_error(e) from e
+
+
+@app.get("/v1/admin/friend-houses/invites/{invite_id}", dependencies=_FH_READ)
+async def admin_friend_houses_invite(invite_id: str) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    try:
+        return await friending.invite_with_file(invite_id)
+    except friending.FriendingError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.delete("/v1/admin/friend-houses/invites/{invite_id}", dependencies=_FH_WRITE)
+async def admin_friend_houses_cancel_invite(invite_id: str) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    if not await friending.cancel_invite(invite_id):
+        raise HTTPException(status_code=404,
+                            detail="That friend file is already used, cancelled or expired.")
+    return {"cancelled": True}
+
+
+@app.post("/v1/admin/friend-houses/preview", dependencies=_FH_WRITE)
+async def admin_friend_houses_preview(body: _FhFileBody) -> dict[str, Any]:
+    """What a friend file says. Nothing is sent (POST, so the file never
+    sits in a URL or an access log)."""
+    from domovoi.friend_houses import friend_file, friending
+
+    try:
+        return await friending.preview(body.file)
+    except (friending.FriendingError, friend_file.BadFriendFile) as e:
+        raise _fh_error(e) from e
+
+
+@app.post("/v1/admin/friend-houses/requests", dependencies=_FH_WRITE)
+async def admin_friend_houses_send_request(body: _FhFileBody) -> dict[str, Any]:
+    from domovoi.friend_houses import friend_file, friending
+
+    try:
+        return await friending.send_request(body.file, local_name=body.name or "", by="admin")
+    except (friending.FriendingError, friend_file.BadFriendFile) as e:
+        raise _fh_error(e) from e
+
+
+@app.get("/v1/admin/friend-houses/requests", dependencies=_FH_READ)
+async def admin_friend_houses_requests() -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    return {"requests": await friending.list_requests()}
+
+
+@app.post("/v1/admin/friend-houses/requests/{request_id}/accept", dependencies=_FH_WRITE)
+async def admin_friend_houses_accept(request_id: str, body: _FhNameBody) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    try:
+        return await friending.accept(request_id, local_name=body.name, by="admin")
+    except friending.FriendingError as e:
+        raise _fh_error(e) from e
+
+
+@app.post("/v1/admin/friend-houses/requests/{request_id}/decline", dependencies=_FH_WRITE)
+async def admin_friend_houses_decline(request_id: str) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    if not await friending.decline(request_id):
+        raise HTTPException(status_code=404, detail="That request isn't waiting any more.")
+    return {"declined": True}
+
+
+@app.delete("/v1/admin/friend-houses/requests/{request_id}", dependencies=_FH_WRITE)
+async def admin_friend_houses_withdraw(request_id: str) -> dict[str, Any]:
+    """Take back a request this house sent, before the other house accepts."""
+    from domovoi.friend_houses import friending
+
+    if not await friending.withdraw(request_id):
+        raise HTTPException(status_code=404, detail="That request can't be taken back any more.")
+    return {"withdrawn": True}
+
+
+@app.get("/v1/admin/friend-houses/friends", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_friends() -> dict[str, Any]:
+    """The friends, and ``quiet_hours``: null, or which connected rooms are
+    in quiet hours now (``rooms``: all | some), ``until`` ("HH:MM", the
+    house's clock) and ``read_later`` (true: a message that comes meanwhile
+    is said in each of those rooms when its quiet hours end, if still unread)."""
+    from domovoi.friend_houses import friending, messages
+
+    return {"friends": await friending.list_friends(),
+            "quiet_hours": await messages.quiet_hours_now()}
+
+
+@app.post("/v1/admin/friend-houses/friends/{friend_id}/verified", dependencies=_FH_WRITE)
+async def admin_friend_houses_verified(friend_id: str) -> dict[str, Any]:
+    """Someone compared the 4-digit codes and they matched."""
+    from domovoi.friend_houses import friending
+
+    if not await friending.mark_verified(friend_id):
+        raise HTTPException(status_code=404, detail="No such friend house.")
+    return {"verified": True}
+
+
+@app.patch("/v1/admin/friend-houses/friends/{friend_id}", dependencies=_FH_WRITE)
+async def admin_friend_houses_rename(friend_id: str, body: _FhNameBody) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    try:
+        renamed = await friending.rename(friend_id, body.name)
+    except friending.FriendingError as e:
+        raise _fh_error(e) from e
+    if not renamed:
+        raise HTTPException(status_code=404, detail="No such friend house.")
+    return {"renamed": True}
+
+
+@app.delete("/v1/admin/friend-houses/friends/{friend_id}", dependencies=_FH_WRITE)
+async def admin_friend_houses_unfriend(friend_id: str) -> dict[str, Any]:
+    from domovoi.friend_houses import friending
+
+    if not await friending.unfriend(friend_id):
+        raise HTTPException(status_code=404, detail="No such friend house.")
+    return {"removed": True}
+
+
+# ─── Apps with friends (SDK 1.19, plugin mail): the security tier ─────────
+# "Apps with this friend" (design FRIEND-HOUSES-PLUGINS §6.11): an admin's
+# toggle per friend, then each plugin holding the permission allowed or not.
+# Reads and writes alike wear the security tier, here and at the dashboard.
+
+
+class _FhAppsBody(BaseModel):
+    on: bool
+    apps: list[str] | None = None
+
+
+class _FhAppBody(BaseModel):
+    allowed: bool
+
+
+@app.get("/v1/admin/friend-houses/apps/notices", dependencies=_FH_READ)
+async def admin_friend_houses_app_notices() -> dict[str, Any]:
+    """Every notice about apps with friends, for the Friend Houses page and
+    Home: paused (friend, app) pairs with their cause, apps waiting for an
+    admin to allow them with a friend, an app failing with several friends,
+    and a Docker problem. Logged, never spoken."""
+    from domovoi.friend_houses import plugin_mail
+
+    return {"notices": await plugin_mail.notices()}
+
+
+@app.get("/v1/admin/friend-houses/friends/{friend_id}/apps", dependencies=_FH_READ)
+async def admin_friend_houses_apps(friend_id: str) -> dict[str, Any]:
+    """The toggle, each plugin with the permission (allowed, whether both
+    houses have it, paused and why), and the notices for this friend."""
+    from domovoi.friend_houses import plugin_mail
+
+    view = await plugin_mail.apps_view(friend_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail="No such friend house.")
+    return view
+
+
+@app.put("/v1/admin/friend-houses/friends/{friend_id}/apps", dependencies=_FH_WRITE)
+async def admin_friend_houses_set_apps(friend_id: str, body: _FhAppsBody) -> dict[str, Any]:
+    """Turn "Apps with this friend" on (with the plugins the admin ticked;
+    the friend's house will see which of them this house has) or off (its
+    queued and stored app mail is deleted)."""
+    from domovoi.friend_houses import plugin_mail
+
+    view = await plugin_mail.set_apps(friend_id, body.on, body.apps, by="admin")
+    if view is None:
+        raise HTTPException(status_code=404, detail="No such friend house.")
+    return view
+
+
+@app.put("/v1/admin/friend-houses/friends/{friend_id}/apps/{slug}", dependencies=_FH_WRITE)
+async def admin_friend_houses_set_app(friend_id: str, slug: str, body: _FhAppBody) -> dict[str, Any]:
+    """Allow (or confirm, after a new install) or revoke one plugin with one friend."""
+    from domovoi.friend_houses import plugin_mail
+
+    try:
+        view = await plugin_mail.set_pair(friend_id, slug, body.allowed, by="admin")
+    except ValueError as e:
+        raise _fh_error(e) from e
+    if view is None:
+        raise HTTPException(status_code=404, detail="No such friend house or app.")
+    return view
+
+
+@app.post("/v1/admin/friend-houses/friends/{friend_id}/apps/{slug}/resume", dependencies=_FH_WRITE)
+async def admin_friend_houses_resume_app(friend_id: str, slug: str) -> dict[str, Any]:
+    """Resume mail from this friend to this plugin after a pause."""
+    from domovoi.friend_houses import plugin_mail
+
+    view = await plugin_mail.resume(friend_id, slug) if len(slug) <= 32 else None
+    if view is None:
+        raise HTTPException(status_code=404, detail="No such friend house or app.")
+    return view
+
+
+class _FhMessageBody(BaseModel):
+    friend_id: str
+    text: str
+
+
+class _FhAlertBody(BaseModel):
+    alert: str
+
+
+def _fh_house(house: str) -> bytes:
+    try:
+        raw = bytes.fromhex(house)
+    except ValueError:
+        raw = b""
+    if len(raw) != 32:
+        raise HTTPException(status_code=404, detail="No such conversation.")
+    return raw
+
+
+@app.get("/v1/admin/friend-houses/conversations", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_conversations() -> dict[str, Any]:
+    """The house inbox: every friend (or former friend) with messages, its
+    unread count and how many of ours weren't delivered."""
+    from domovoi.friend_houses import messages
+
+    return {"conversations": await messages.conversations(),
+            "unread": await messages.unread_total()}
+
+
+@app.get("/v1/admin/friend-houses/unread", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_unread() -> dict[str, Any]:
+    """How many messages in the house inbox are unread, and nothing else:
+    for Home's "needs attention" (no names, no text)."""
+    from domovoi.friend_houses import messages
+
+    return {"unread": await messages.unread_total()}
+
+
+@app.get("/v1/admin/friend-houses/conversations/{house}", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_conversation(house: str, before: int | None = None,
+                                           limit: int = 50) -> dict[str, Any]:
+    from domovoi.friend_houses import messages
+
+    return {"messages": await messages.conversation(_fh_house(house), before=before, limit=limit)}
+
+
+@app.post("/v1/admin/friend-houses/conversations/{house}/read", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_mark_read(house: str) -> dict[str, Any]:
+    from domovoi.friend_houses import messages
+
+    return {"marked": await messages.mark_read(_fh_house(house))}
+
+
+@app.get("/v1/admin/friend-houses/conversations/{house}/export", dependencies=_FH_READ)
+async def admin_friend_houses_export(house: str) -> dict[str, Any]:
+    """Every message with one house, each with its signed envelope (proof of
+    what was said; checkable against the sender's public house key)."""
+    from domovoi.friend_houses import messages
+
+    return await messages.export(_fh_house(house))
+
+
+@app.delete("/v1/admin/friend-houses/conversations/{house}", dependencies=_FH_WRITE)
+async def admin_friend_houses_delete_conversation(house: str) -> dict[str, Any]:
+    from domovoi.friend_houses import messages
+
+    return {"deleted": await messages.delete_conversation(_fh_house(house))}
+
+
+@app.post("/v1/admin/friend-houses/messages", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_send(body: _FhMessageBody) -> dict[str, Any]:
+    from domovoi.friend_houses import messages
+
+    try:
+        return await messages.send(body.friend_id, body.text)
+    except messages.MessageError as e:
+        raise _fh_error(e) from e
+
+
+@app.put("/v1/admin/friend-houses/friends/{friend_id}/alert", dependencies=_FH_WRITE)
+async def admin_friend_houses_alert(friend_id: str, body: _FhAlertBody) -> dict[str, Any]:
+    """What a new message from this friend does: ``inbox`` (the default),
+    ``sender`` (the rooms hear who it's from) or ``read`` (and the message)."""
+    from domovoi.friend_houses import messages
+
+    try:
+        if not await messages.set_alert(friend_id, body.alert):
+            raise HTTPException(status_code=404, detail="No such friend house.")
+    except messages.MessageError as e:
+        raise _fh_error(e) from e
+    return {"alert": body.alert}
+
+
+class _FhShareBody(BaseModel):
+    list_id: int
+    friend_id: str
+
+
+class _FhAcceptListBody(BaseModel):
+    name: str | None = None
+
+
+@app.get("/v1/admin/friend-houses/shared-lists", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_shared_lists() -> dict[str, Any]:
+    """Lists shared with friend houses: ours they have, theirs we have, and
+    theirs waiting here (``state`` invited)."""
+    from domovoi.friend_houses import shared_lists
+
+    return {"shared_lists": await shared_lists.overview()}
+
+
+@app.post("/v1/admin/friend-houses/shared-lists", dependencies=_FH_WRITE)
+async def admin_friend_houses_share_list(body: _FhShareBody) -> dict[str, Any]:
+    from domovoi.friend_houses import shared_lists
+
+    try:
+        return await shared_lists.share(body.list_id, body.friend_id)
+    except shared_lists.SharedListError as e:
+        raise _fh_error(e) from e
+
+
+@app.post("/v1/admin/friend-houses/shared-lists/{space}/accept", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_accept_list(space: str, body: _FhAcceptListBody) -> dict[str, Any]:
+    from domovoi.friend_houses import shared_lists
+
+    try:
+        return await shared_lists.accept(space, name=body.name)
+    except shared_lists.SharedListError as e:
+        raise _fh_error(e) from e
+
+
+@app.post("/v1/admin/friend-houses/shared-lists/{space}/decline", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_decline_list(space: str) -> dict[str, Any]:
+    from domovoi.friend_houses import shared_lists
+
+    if not await shared_lists.decline(space):
+        raise HTTPException(status_code=404, detail="That shared list isn't waiting any more.")
+    return {"declined": True}
+
+
+@app.delete("/v1/admin/friend-houses/shared-lists/{space}", dependencies=_FH_HOUSEHOLD)
+async def admin_friend_houses_leave_list(space: str) -> dict[str, Any]:
+    """Stop sharing. Both houses keep their copy as an ordinary list."""
+    from domovoi.friend_houses import shared_lists
+
+    if not await shared_lists.leave(space):
+        raise HTTPException(status_code=404, detail="No such shared list.")
+    return {"stopped": True}
+
+
+class _FhBlockBody(BaseModel):
+    keep_messages: bool = True
+    new_address: bool = True
+
+
+@app.post("/v1/admin/friend-houses/friends/{friend_id}/block", dependencies=_FH_WRITE)
+async def admin_friend_houses_block(friend_id: str, body: _FhBlockBody) -> dict[str, Any]:
+    """Block a friend house: it is removed and refused for good, and (by
+    default) this house moves to a new address its remaining friends are
+    told about. The conversation is kept unless ``keep_messages`` is false."""
+    from domovoi.friend_houses import blocking
+
+    try:
+        return await blocking.block(friend_id, keep_messages=body.keep_messages,
+                                    new_address=body.new_address)
+    except blocking.BlockError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.get("/v1/admin/friend-houses/blocked", dependencies=_FH_READ)
+async def admin_friend_houses_blocked() -> dict[str, Any]:
+    from domovoi.friend_houses import blocking
+
+    return {"blocked": await blocking.blocked()}
+
+
+@app.delete("/v1/admin/friend-houses/blocked/{house}", dependencies=_FH_WRITE)
+async def admin_friend_houses_unblock(house: str) -> dict[str, Any]:
+    """Unblock a house. It isn't a friend again: it can ask with a new
+    friend file, and an admin can accept."""
+    from domovoi.friend_houses import blocking
+
+    if not await blocking.unblock(house):
+        raise HTTPException(status_code=404, detail="That house isn't blocked.")
+    return {"unblocked": True}
 
 
 @app.get(
@@ -3621,6 +5172,13 @@ async def admin_set_device_token(body: _AdminDeviceTokenBody) -> dict[str, Any]:
         # The message, never the value.
         raise HTTPException(status_code=400, detail=str(e))
     admin_auth_mod.write_device_token_file(token)
+    from domovoi import calendar_feeds
+
+    await calendar_feeds.after_device_token_change(session_scope)
+    # A new household token cuts off chat from away (domovoi/away/store.py).
+    from domovoi.friend_houses import service as _fh_service
+
+    _fh_service.schedule_reconcile()
     log.info("device token set by an admin")
     return {"token": token, "header": admin_auth_mod.DEVICE_TOKEN_HEADER, "rotated": True}
 
@@ -3638,6 +5196,13 @@ async def admin_rotate_device_token() -> dict[str, Any]:
     async with session_scope() as s:
         token = await admin_auth_mod.rotate_device_token(s)
     admin_auth_mod.write_device_token_file(token)
+    from domovoi import calendar_feeds
+
+    await calendar_feeds.after_device_token_change(session_scope)
+    # A new household token cuts off chat from away (domovoi/away/store.py).
+    from domovoi.friend_houses import service as _fh_service
+
+    _fh_service.schedule_reconcile()
     log.info("device token rotated by an admin")
     return {"token": token, "header": admin_auth_mod.DEVICE_TOKEN_HEADER, "rotated": True}
 
@@ -3666,7 +5231,10 @@ async def admin_chat_tool(body: _AdminChatToolBody) -> dict[str, str]:
     """
     from domovoi.letta_tools import dispatch_tool
 
-    text = await dispatch_tool(body.tool, body.args or {}, app=app)
+    # The tool works for the chat-mode turn that called it back: its model
+    # calls don't wait for voice (that turn), voice_first.py.
+    with voice_activity.exempt():
+        text = await dispatch_tool(body.tool, body.args or {}, app=app)
     return {"text": text}
 
 
@@ -3691,9 +5259,10 @@ async def admin_chat_resync() -> dict[str, Any]:
 
 @app.post(
     "/v1/admin/wake/record/start",
-    # Admin tier: opens the room's mic for a long capture run that adds
-    # clips to the word. The dashboard hop is admin-gated too.
-    dependencies=[Depends(require_admin_mutation)],
+    # Security tier: opens the room's mic for a long capture run that adds
+    # clips to the word, so no pre-setup grace (501 until an admin exists,
+    # as for a drop-in). The dashboard hop wears the same gate.
+    dependencies=[Depends(require_admin_security)],
 )
 async def admin_wake_record_start(
     body: _AdminWakeRecordStartBody,
@@ -3709,7 +5278,7 @@ async def admin_wake_record_start(
     on a send failure."""
     from domovoi.db.repositories import WakeWordsRepository
 
-    target = app.state.active_sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -3848,7 +5417,7 @@ async def admin_wake_record_stop(
             if rec is not None and rec.wake_word_id == body.wake_word_id:
                 targets[rid] = sess
     if not targets:
-        target = app.state.active_sessions.get(body.room_id)
+        target = _live_device(body.room_id)
         if target is None:
             raise HTTPException(
                 status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -3880,7 +5449,7 @@ async def admin_wake_push(body: _AdminWakePushBody) -> dict[str, Any]:
     502 on a send failure."""
     from domovoi.db.repositories import WakeWordsRepository
 
-    target = app.state.active_sessions.get(body.room_id)
+    target = _live_device(body.room_id)
     if target is None:
         raise HTTPException(
             status_code=404, detail=f"room {body.room_id!r} not connected"
@@ -3898,6 +5467,11 @@ async def admin_wake_push(body: _AdminWakePushBody) -> dict[str, Any]:
             detail=f"wake word {body.wake_word_id} is not trained (status={row['status']!r})",
         )
 
+    # The word becomes the room's main word; extra words an admin added
+    # stay after it (1.4.0, domovoi/wake_default.py).
+    from domovoi import wake_default
+
+    slugs, words = await _room_words_with_main(body.room_id, row["slug"])
     try:
         # set_wake_word already triggers a model sync + restart on the Pi;
         # sending wake_models_changed too would just race a second concurrent
@@ -3905,19 +5479,267 @@ async def admin_wake_push(body: _AdminWakePushBody) -> dict[str, Any]:
         # the satellite writes it into its [wake] threshold, the room's Wake
         # sensitivity setting, so its Settings tab shows the value in use.
         await target.request_set_wake_word(
-            slug=row["slug"], threshold=row.get("threshold")
+            slug=row["slug"], threshold=row.get("threshold"), words=words
         )
     except Exception as e:
         log.warning("admin wake push to room=%s failed: %s", body.room_id, e)
         raise HTTPException(
             status_code=502, detail=f"couldn't reach the room device: {e}"
         ) from e
+    # The room's own choice now: the household default never applies to it.
+    async with session_scope() as s:
+        await wake_default.mark_chosen(s, body.room_id, row["slug"], slugs)
     return {
         "pushed": True,
         "room_id": body.room_id,
         "wake_word_id": body.wake_word_id,
         "slug": row["slug"],
     }
+
+
+# ─── The household's default wake word (domovoi/wake_default.py) ──────────
+
+class _AdminWakeDefaultBody(BaseModel):
+    slug: str
+
+
+class _AdminWakeUseBody(BaseModel):
+    room_id: str
+    slug: str
+
+
+def _wake_room_words() -> dict[str, str]:
+    return dict(getattr(app.state, "satellite_wake_word", None) or {})
+
+
+def _wake_room_lists() -> dict[str, list[str]]:
+    return dict(getattr(app.state, "satellite_wake_words", None) or {})
+
+
+async def _room_words_with_main(room_id: str, slug: str) -> tuple[list[str], list[dict] | None]:
+    """A room's words after ``slug`` is pushed the old way (one word): it
+    becomes the main word, the extras stay. ``(slugs, words)``: ``words``
+    is the push's list with thresholds, None when the room has one word
+    (or an extra can't be given now: then only the main word goes)."""
+    from domovoi import wake_default
+
+    async with session_scope() as s:
+        row = await wake_default.room_state(s, room_id)
+        slugs = wake_default.with_main_word((row or {}).get("slugs"), slug)
+        if len(slugs) == 1:
+            return slugs, None
+        try:
+            return slugs, await wake_default.word_payload(s, slugs)
+        except ValueError as e:
+            log.info("wake push to %s: only the main word goes (%s)", room_id, e)
+            return [slug], None
+
+
+class _AdminWakeRoomBody(BaseModel):
+    room_id: str = Field(..., max_length=64)
+    # CORE-47: bounded here, before anything walks the list (the dashboard's
+    # own body says the same, wake_words.py). wake_default.MAX_ROOM_WORDS.
+    slugs: list[str] = Field(..., min_length=1, max_length=5)
+
+
+@app.put("/v1/admin/wake/room", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_room(body: _AdminWakeRoomBody) -> dict[str, Any]:
+    """Set a connected room's wake words (1.4.0): 1 to 5, main word first,
+    each a built-in, published or trained word that is here. The room's
+    device is sent no more than it said it can run: 409 when the list is
+    longer (the dashboard doesn't offer it). The device keeps the list,
+    syncs the models and restarts to load them. The room's own choice from
+    then on. 404 when the room isn't connected; 409 when a word can't be
+    given; 502 on a send failure."""
+    from domovoi import wake_default
+
+    try:
+        slugs = wake_default.check_word_list(body.slugs)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    target = _live_device(body.room_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"room {body.room_id!r} not connected")
+    _require_declared(target, "wake_models", "a wake-word model")
+    declared = getattr(target, "wake_max", None)
+    limit = wake_default.device_limit(declared)
+    if len(slugs) > limit:
+        raise HTTPException(status_code=409, detail=(
+            f"{body.room_id}'s device can run {limit} wake word{'s' if limit != 1 else ''}"
+            + ("" if declared else ": its software is older than several words per room, "
+               "and upgrading it lets it run more")))
+    for slug in slugs:
+        if slug in wake_default.PUBLISHED and not wake_default.published_ready(slug):
+            await wake_default.ensure_published(slug, force=True)
+    try:
+        async with session_scope() as s:
+            words = await wake_default.word_payload(s, slugs)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    try:
+        await target.request_set_wake_word(
+            slug=slugs[0], threshold=words[0]["threshold"],
+            words=words if len(words) > 1 else None)
+    except Exception as e:
+        log.warning("admin wake room words to room=%s failed: %s", body.room_id, e)
+        raise HTTPException(
+            status_code=502, detail=f"couldn't reach the room device: {e}"
+        ) from e
+    async with session_scope() as s:
+        await wake_default.mark_chosen(s, body.room_id, slugs[0], slugs)
+    log.info("wake words: room %s now wakes on %s", body.room_id, ", ".join(slugs))
+    return {"pushed": True, "room_id": body.room_id, "slugs": slugs, "limit": limit}
+
+
+@app.get("/v1/admin/wake/default", dependencies=[Depends(require_admin_read)])
+async def admin_wake_default_status() -> dict[str, Any]:
+    """The word new rooms are given, the words it can be, rooms waiting for
+    it, and a sentence when rooms can't be given it (or can't wake at all)."""
+    from domovoi import wake_default
+
+    async with session_scope() as s:
+        return await wake_default.status(s, _wake_room_words())
+
+
+@app.put("/v1/admin/wake/default", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_default_set(body: _AdminWakeDefaultBody) -> dict[str, Any]:
+    """Set the word NEW rooms are given. Rooms that already have a word keep
+    it; rooms still waiting for the old default are given the new one."""
+    from domovoi import wake_default
+
+    try:
+        async with session_scope() as s:
+            word = await wake_default.set_household_default(s, body.slug.strip())
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    if word["kind"] == "published" and not word["available"]:
+        await wake_default.ensure_published(word["slug"], force=True)
+    await wake_default.give_pending(app.state.active_sessions)
+    async with session_scope() as s:
+        return await wake_default.status(s, _wake_room_words())
+
+
+@app.post("/v1/admin/wake/default/download", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_default_download() -> dict[str, Any]:
+    """Download the household's published wake word now (refused under
+    internet access "never", with the reason), then give it to the rooms
+    waiting for it."""
+    from domovoi import wake_default
+
+    async with session_scope() as s:
+        slug = await wake_default.household_default(s)
+    if slug not in wake_default.PUBLISHED:
+        raise HTTPException(status_code=409, detail="the household word isn't one to download")
+    ok, msg = await wake_default.ensure_published(slug, force=True)
+    if ok:
+        await wake_default.give_pending(app.state.active_sessions)
+    async with session_scope() as s:
+        out = await wake_default.status(s, _wake_room_words())
+    out["download"] = {"ok": ok, "message": msg}
+    return out
+
+
+@app.post("/v1/admin/wake/use", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_use(body: _AdminWakeUseBody) -> dict[str, Any]:
+    """Give a connected room a built-in or published word ("Hey Jarvis",
+    "Domovoi"); a trained word goes through /v1/admin/wake/push. The room's
+    own choice from then on."""
+    from domovoi import wake_default
+
+    slug = body.slug.strip()
+    if slug not in wake_default.BUILTIN_WORDS and slug not in wake_default.PUBLISHED:
+        raise HTTPException(status_code=404, detail=f"no built-in or published word {slug!r}")
+    target = _live_device(body.room_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"room {body.room_id!r} not connected")
+    _require_declared(target, "wake_models", "a wake-word model")
+    async with session_scope() as s:
+        word = await wake_default.describe(s, slug)
+    if not word["available"] and word["kind"] == "published":
+        ok, _ = await wake_default.ensure_published(slug, force=True)
+        word["available"] = ok
+    if not word["available"]:
+        raise HTTPException(status_code=409, detail=f"{word['name']}: {word['reason']}")
+    slugs, words = await _room_words_with_main(body.room_id, slug)
+    try:
+        await target.request_set_wake_word(slug=slug, threshold=None, words=words)
+    except Exception as e:
+        log.warning("admin wake use to room=%s failed: %s", body.room_id, e)
+        raise HTTPException(
+            status_code=502, detail=f"couldn't reach the room device: {e}"
+        ) from e
+    async with session_scope() as s:
+        await wake_default.mark_chosen(s, body.room_id, slug, slugs)
+    return {"pushed": True, "room_id": body.room_id, "slug": slug}
+
+
+# ─── "Tune Domovoi to your household" (domovoi/wake_tuning.py) ───────────
+# A household copy of the published Domovoi word, trained with the house's
+# own recordings, used only in this house. Same tier as the trainer's own
+# create/train routes (admin mutation; reading it is an admin read).
+
+
+@app.get("/v1/admin/wake/tuning", dependencies=[Depends(require_admin_read)])
+async def admin_wake_tuning_status() -> dict[str, Any]:
+    """Whether the household can tune Domovoi, its copy's state, and which
+    rooms wake on the standard word and on the copy."""
+    from domovoi import wake_tuning
+
+    async with session_scope() as s:
+        return await wake_tuning.status(s, _wake_room_words(), _wake_room_lists())
+
+
+@app.post("/v1/admin/wake/tuning", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_tuning_start() -> dict[str, Any]:
+    """Start tuning: the copy's word is made (ready for clips: record
+    everyone saying "Domovoi", then Train). Rooms keep the standard word
+    until the copy is trained. 409 with the reason when it can't start."""
+    from domovoi import wake_tuning
+
+    async with session_scope() as s:
+        st = await wake_tuning.status(s, _wake_room_words(), _wake_room_lists())
+        if not st["can_start"] and st["wake_word_id"] is None:
+            raise HTTPException(status_code=409, detail=st["reason"])
+        try:
+            await wake_tuning.start(s, st["base"])
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        await s.execute(text("SELECT pg_notify('wake_words_changed', 'tuning')"))
+    moved = await wake_tuning.apply(app.state.active_sessions, _wake_room_words(), _wake_room_lists())
+    async with session_scope() as s:
+        out = await wake_tuning.status(s, _wake_room_words(), _wake_room_lists())
+    out["moved"] = moved
+    return out
+
+
+async def _wake_tuning_use(use: bool) -> dict[str, Any]:
+    from domovoi import wake_tuning
+
+    async with session_scope() as s:
+        if await wake_tuning.set_use(s, use) is None:
+            raise HTTPException(status_code=409,
+                                detail="Domovoi hasn't been tuned to this household")
+        await s.execute(text("SELECT pg_notify('wake_words_changed', 'tuning')"))
+    moved = await wake_tuning.apply(app.state.active_sessions, _wake_room_words(), _wake_room_lists())
+    async with session_scope() as s:
+        out = await wake_tuning.status(s, _wake_room_words(), _wake_room_lists())
+    out["moved"] = moved
+    return out
+
+
+@app.post("/v1/admin/wake/tuning/undo", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_tuning_undo() -> dict[str, Any]:
+    """"Go back to the standard Domovoi word": every room on the copy is
+    given the published word again (an offline room on its next hello), and
+    the household default goes back with them. The copy and its clips stay."""
+    return await _wake_tuning_use(False)
+
+
+@app.post("/v1/admin/wake/tuning/use", dependencies=[Depends(require_admin_mutation)])
+async def admin_wake_tuning_use() -> dict[str, Any]:
+    """Use the tuned copy again (after an undo): rooms on the standard word
+    move to it, once it is trained."""
+    return await _wake_tuning_use(True)
 
 
 @app.post(
@@ -3971,20 +5793,65 @@ async def admin_wake_score(body: _AdminWakeScoreBody) -> dict[str, Any]:
             except Exception:
                 pass  # a sidecar hiccup mustn't drop the score result
         silence = _we.silence_score(model)
+        summary = _we.summarize(clip_scores, threshold=threshold, silence=silence)
+        # Kept for the model card (Download), tied to this model file.
+        try:
+            from domovoi import wake_model_card
+
+            wake_model_card.record_score(slug, summary)
+        except Exception:  # noqa: BLE001 - the card is best effort
+            log.warning("admin wake score: could not keep the score for slug=%s", slug)
         return {
             "available": True,
             "slug": slug,
             "threshold": threshold,
             "clips": clip_scores,
-            "summary": _we.summarize(
-                clip_scores, threshold=threshold, silence=silence
-            ),
+            "summary": summary,
         }
 
     try:
         return await asyncio.to_thread(_run)
     except _we.WakeEvalUnavailable as e:
         raise HTTPException(status_code=501, detail=str(e)) from e
+
+
+@app.get(
+    "/v1/admin/wake/export/{wake_word_id}",
+    # An admin READ, so the dashboard's Download works from the cookie as
+    # well as the Bearer. The model itself is served to satellites without
+    # auth; the card adds what the household trained it on (counts only).
+    dependencies=[Depends(require_admin_read)],
+)
+async def admin_wake_export(wake_word_id: int) -> FastAPIResponse:
+    """One trained wake word, packed to share: a zip of ``<slug>.onnx``
+    (and ``.onnx.json`` when there is one), ``SHA256SUMS``, ``MODEL_CARD.md``
+    and ``LICENSE-NOTICE.md`` (domovoi/wake_model_card.py). 404 when the
+    word doesn't exist, 409 when it isn't ready or its model file is gone."""
+    from domovoi import wake_model_card
+    from domovoi.db.repositories import WakeWordsRepository
+
+    async with session_scope() as s:
+        row = await WakeWordsRepository(s).get(wake_word_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"wake word {wake_word_id} not found")
+    if row["status"] != "ready" or not row["model_ref"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"“{row['name']}” has no trained model to download (status {row['status']})",
+        )
+    try:
+        data = await asyncio.to_thread(wake_model_card.build_bundle, row)
+    except (FileNotFoundError, ValueError) as e:
+        raise HTTPException(
+            status_code=409,
+            detail=f"“{row['name']}”'s model file is missing on the server: train it again",
+        ) from e
+    name = wake_model_card.bundle_name(row["slug"])
+    return FastAPIResponse(
+        content=data, media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{name}"',
+                 "Cache-Control": "no-store"},
+    )
 
 
 # ─── Wake-word training: Settings → Wake words → "Turn on" ────────────────
@@ -4159,9 +6026,12 @@ async def admin_wake_forget(body: _AdminWakeForgetBody) -> dict[str, Any]:
     copies of its recordings) leave the trainer's cache volume; a training
     of it is stopped first. The dashboard calls this after a delete; the
     worker's first sweep after a start removes whatever a missed call
-    left. Runs in the background."""
+    left. Runs in the background. The model card's record goes at once."""
+    from domovoi import wake_model_card
     from domovoi.workers import wake_word_trainer as wwt
 
+    # The model card's record of its training and score (slug-guarded).
+    wake_model_card.forget(body.slug)
     task = asyncio.get_running_loop().create_task(
         asyncio.to_thread(wwt.forget_word, body.slug),
         name=f"wake-forget-{body.slug}",
@@ -4179,7 +6049,7 @@ _BACKGROUND_TASKS: set = set()
     # Device READ tier (2026-10-08, REV-11), like the dashboard's proxy:
     # a 200 or 404 says whether the room's satellite is connected, and the
     # body is the hardware it reported (mic, Wi-Fi, audio devices).
-    dependencies=[Depends(require_device_read)],
+    dependencies=[Depends(require_device_read), Depends(room_ids.require_room_id_path)],
 )
 async def admin_get_satellite_config(room_id: str) -> dict[str, Any]:
     """Editable satellite config (the schema joined with the values the Pi
@@ -4195,7 +6065,7 @@ async def admin_get_satellite_config(room_id: str) -> dict[str, Any]:
     from domovoi.config_schema import widget_payload
     from domovoi.satellite_config_schema import EDITABLE_FIELDS
 
-    target = app.state.active_sessions.get(room_id)
+    target = _live_device(room_id)
     if target is None:
         raise HTTPException(status_code=404, detail=f"room {room_id!r} not connected")
     # A device that declared `supports` (S0) is shown only the settings it
@@ -4222,6 +6092,103 @@ async def admin_get_satellite_config(room_id: str) -> dict[str, Any]:
     return {"room_id": room_id, "reported": bool(reported), "fields": fields}
 
 
+class _AdminMicDspBody(BaseModel):
+    # A preset NAME; checked against domovoi/mic_dsp.PRESETS below (and
+    # again on the satellite). Never parameters.
+    preset: str = Field(..., min_length=1, max_length=32)
+
+
+class _AdminMicDspMarkBody(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+
+
+def _mic_dsp_target(room_id: str) -> Any:
+    target = _live_device(room_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"room {room_id!r} not connected")
+    # Declared only: an older satellite, a 2-Mic HAT or a spare computer
+    # never gets the control (its hello didn't name mic_dsp).
+    if "mic_dsp" not in satellite_abilities.session_abilities(target).names:
+        raise HTTPException(
+            status_code=409,
+            detail=satellite_abilities.unsupported_detail(
+                room_id, getattr(target, "board", None), "mic DSP presets", "mic_dsp"),
+        )
+    return target
+
+
+@app.get(
+    "/v1/admin/satellite/{room_id}/mic_dsp",
+    # Admin tier, like the rest of the room's settings.
+    dependencies=[Depends(require_admin_read), Depends(room_ids.require_room_id_path)],
+)
+async def admin_get_satellite_mic_dsp(room_id: str) -> dict[str, Any]:
+    """The room's XVF3800 DSP preset as its satellite last reported it
+    (``state`` null until it has), and the presets it may be set to. 404
+    offline, 409 a satellite that didn't declare mic_dsp."""
+    from domovoi import mic_dsp
+
+    _mic_dsp_target(room_id)
+    state = (getattr(app.state, "satellite_mic_dsp", {}) or {}).get(room_id)
+    return {
+        "room_id": room_id,
+        "presets": [{"name": n, "label": mic_dsp.PRESET_LABELS[n]} for n in mic_dsp.PRESETS],
+        "state": state,
+    }
+
+
+@app.post(
+    "/v1/admin/satellite/{room_id}/mic_dsp",
+    # Admin tier: it changes how the room's microphone hears the house.
+    dependencies=[Depends(require_admin_mutation), Depends(room_ids.require_room_id_path)],
+)
+async def admin_set_satellite_mic_dsp(room_id: str, body: _AdminMicDspBody) -> dict[str, Any]:
+    """Send a DSP preset NAME to an XVF3800 satellite (set_mic_dsp). The
+    satellite applies it from its fixed table at runtime (never to the
+    chip's flash) and reports the read-back via mic_dsp_state; read it with
+    the GET. 422 an unknown preset (nothing sent), 404 offline, 409 a
+    satellite without mic_dsp, 502 a dead socket."""
+    from domovoi import mic_dsp
+
+    if body.preset not in mic_dsp.PRESETS:
+        raise HTTPException(status_code=422, detail=f"unknown preset; one of {', '.join(mic_dsp.PRESETS)}")
+    target = _mic_dsp_target(room_id)
+    try:
+        await target.send_mic_dsp(body.preset)
+    except Exception as e:
+        log.warning("admin set_mic_dsp room=%s failed: %s", room_id, e)
+        raise HTTPException(status_code=502, detail=f"couldn't reach the room device: {e}") from e
+    log.info("mic_dsp room=%s preset=%s sent", room_id, body.preset)
+    return {"room_id": room_id, "preset": body.preset, "sent": True}
+
+
+@app.post(
+    "/v1/admin/satellite/{room_id}/mic_dsp/mark",
+    # Admin tier: it writes into the satellite's and the server's logs.
+    dependencies=[Depends(require_admin_mutation), Depends(room_ids.require_room_id_path)],
+)
+async def admin_mark_satellite_mic_dsp(room_id: str, body: _AdminMicDspMarkBody) -> dict[str, Any]:
+    """Stamp a test marker ("block 2, 1m") into this server's log and the
+    satellite's, each with a timestamp. Plain text: control characters
+    escaped, at most 120 characters. 422 when nothing is left of it."""
+    from datetime import datetime, timezone
+
+    from domovoi import mic_dsp
+
+    text_ = mic_dsp.clean_mark(body.text)
+    if not text_:
+        raise HTTPException(status_code=422, detail="the marker is empty")
+    target = _mic_dsp_target(room_id)
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    log.info("mic_dsp mark room=%s at=%s text=%s", room_id, at, text_)
+    try:
+        await target.send_mic_dsp_mark(text_)
+    except Exception as e:
+        log.warning("admin mic_dsp_mark room=%s failed: %s", room_id, e)
+        raise HTTPException(status_code=502, detail=f"couldn't reach the room device: {e}") from e
+    return {"room_id": room_id, "text": text_, "at": at}
+
+
 class _AdminSatelliteVoiceBody(BaseModel):
     # A registered voice's name; null: the server's own voice (only for a
     # room whose device keeps no voice of its own).
@@ -4232,7 +6199,7 @@ class _AdminSatelliteVoiceBody(BaseModel):
     "/v1/admin/satellite/{room_id}/voice",
     # Admin tier, as the room's other settings (/config): it changes what
     # a room sounds like for the whole household.
-    dependencies=[Depends(require_admin_mutation)],
+    dependencies=[Depends(require_admin_mutation), Depends(room_ids.require_room_id_path)],
 )
 async def admin_set_satellite_voice(
     room_id: str, body: _AdminSatelliteVoiceBody
@@ -4260,9 +6227,11 @@ class _AdminSatelliteConfigBody(BaseModel):
 
 @app.post(
     "/v1/admin/satellite/{room_id}/config",
-    # Admin tier: this rewrites the Pi's config.toml and restarts it to
-    # apply — it decides whether that room has a working microphone.
-    dependencies=[Depends(require_admin_mutation)],
+    # Security tier: this rewrites the Pi's config.toml and restarts it to
+    # apply — it decides whether and how much that room's microphone
+    # hears, so like the wake-word take it waits for an admin (501 before
+    # setup and after --reset-admin).
+    dependencies=[Depends(require_admin_security), Depends(room_ids.require_room_id_path)],
 )
 async def admin_update_satellite_config(
     room_id: str, body: _AdminSatelliteConfigBody
@@ -4280,7 +6249,7 @@ async def admin_update_satellite_config(
         spec_for_board,
     )
 
-    target = app.state.active_sessions.get(room_id)
+    target = _live_device(room_id)
     if target is None:
         raise HTTPException(status_code=404, detail=f"room {room_id!r} not connected")
     _require_declared(target, "config", "remote settings")
@@ -4349,7 +6318,7 @@ SATELLITE_LOG_MAX_BYTES = 10 * 1024 * 1024
     # so this returns room conversation, not just diagnostics. The
     # dashboard hop has always been gated; this is the same gate on the
     # route that actually holds the data. Bearer or the dashboard cookie.
-    dependencies=[Depends(require_admin_read)],
+    dependencies=[Depends(require_admin_read), Depends(room_ids.require_room_id_path)],
 )
 async def admin_get_satellite_logs(
     room_id: str,
@@ -4394,7 +6363,7 @@ async def admin_get_satellite_logs(
         except Exception as e:  # noqa: BLE001 — V022 missing or DB down
             log.debug("last outage for %s unavailable: %s", room_id, e)
 
-    target = app.state.active_sessions.get(room_id)
+    target = _live_device(room_id)
     # A connected device whose hello declared `supports` without "logs"
     # (S0) has no ring to pull: it is answered like an offline room, with
     # what the core retains, and `live_supported: false` says why.
@@ -4470,13 +6439,81 @@ async def admin_get_satellite_logs(
     }
 
 
+# Read-only diagnostics (owner decision 2026-11-22): one named probe or all
+# of them, from the allowlist in domovoi/satellite_diagnostics.py. Admin
+# tier: the recent-logs probe carries the satellite's log lines, which
+# hold what the room heard.
+DIAG_LIMITER = satellite_diagnostics.RateLimiter()
+
+
+def _diag_target(room_id: str, runs: int) -> Any:
+    # A satellite by its own id first, else the speaker of the room by
+    # that id (an older dashboard addresses the room).
+    target = _live_device(room_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"room {room_id!r} not connected")
+    _require_declared(target, "diagnostics", "diagnostics")
+    wait = DIAG_LIMITER.take(room_id, runs)
+    if wait:
+        raise HTTPException(
+            status_code=429,
+            detail=f"too many diagnostics runs for {room_id}; try again in {int(wait) + 1} s",
+            headers={"Retry-After": str(int(wait) + 1)},
+        )
+    return target
+
+
+async def _run_diag(target: Any, probe: str) -> dict[str, Any]:
+    try:
+        return await target.request_diagnostic(probe)
+    except (TimeoutError, asyncio.TimeoutError):
+        return satellite_diagnostics.failed_result(probe, "the satellite didn't answer in time")
+    except ConnectionError:
+        return satellite_diagnostics.failed_result(probe, "the satellite disconnected")
+
+
+@app.post(
+    "/v1/admin/satellite/{room_id}/diagnostics",
+    dependencies=[Depends(require_admin_mutation), Depends(room_ids.require_room_id_path)],
+)
+async def admin_run_satellite_diagnostics(room_id: str) -> dict[str, Any]:
+    """Run every probe on a connected satellite that declared
+    ``diagnostics``. 404 offline, 409 not declared, 429 over the
+    per-satellite rate limit. A probe that gets no answer is in the list
+    with ``ok: false``. ``room_id`` is a satellite id (1.5.0), or a room
+    id for the room's speaker."""
+    target = _live_device(room_id)
+    probes = satellite_diagnostics.probes_for(satellite_abilities.session_abilities(target))
+    target = _diag_target(room_id, len(probes))
+    results = await asyncio.gather(*(_run_diag(target, p) for p in probes))
+    return {"room_id": room_id, "probes": probes, "results": list(results)}
+
+
+@app.post(
+    "/v1/admin/satellite/{room_id}/diagnostics/{probe}",
+    dependencies=[Depends(require_admin_mutation), Depends(room_ids.require_room_id_path)],
+)
+async def admin_run_satellite_diagnostic(room_id: str, probe: str) -> dict[str, Any]:
+    """Run one probe by name. 404 for a name not in the allowlist (nothing
+    is sent), otherwise as the run-all route."""
+    if probe not in satellite_diagnostics.PROBES:
+        raise HTTPException(status_code=404, detail="unknown probe")
+    target = _diag_target(room_id, 1)
+    needed = satellite_diagnostics.PROBE_ABILITY.get(probe)
+    if needed:
+        _require_declared(target, needed, f"the {probe} probe")
+    result = await _run_diag(target, probe)
+    probes = satellite_diagnostics.probes_for(satellite_abilities.session_abilities(target))
+    return {"room_id": room_id, "probes": probes, "results": [result]}
+
+
 @app.get(
     "/v1/admin/satellite/{room_id}/health",
     # Device READ tier (the READ half of the device tier, like the room's
     # reported config under REV-11): memory, CPU, temperature, link and
     # reachability numbers, never speech. A paired device or a signed-in
     # dashboard reads it; nothing less.
-    dependencies=[Depends(require_device_read)],
+    dependencies=[Depends(require_device_read), Depends(room_ids.require_room_id_path)],
 )
 async def admin_get_satellite_health(room_id: str) -> dict[str, Any]:
     """The room's latest health sample, its last outage report and a 24 h
@@ -4505,7 +6542,7 @@ async def admin_get_satellite_health(room_id: str) -> dict[str, Any]:
         log.debug("satellite health history for %s unavailable: %s", room_id, e)
     return {
         "room_id": room_id,
-        "connected": room_id in app.state.active_sessions,
+        "connected": _live_device(room_id) is not None,
         "latest": latest,
         "last_outage": last_outage,
         "outages": outages,
@@ -4535,6 +6572,49 @@ async def admin_satellite_approvals() -> list[dict[str, Any]]:
 
 class _ApproveSatelliteBody(BaseModel):
     code: str = Field(default="", max_length=64)
+    # 1.5.0, "Which room is it in?": an existing room's id, or a name for a
+    # new room. Neither: the room the device asked for when that room
+    # exists, else a room of its own named by its id (as before 1.5.0).
+    room_id: str | None = Field(default=None, max_length=120)
+    new_room_name: str | None = Field(default=None, max_length=120)
+
+
+class _RoomChoiceRefused(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+async def _room_choice(
+    s: Any, room_id: str | None, new_room_name: str | None
+) -> tuple[str | None, bool]:
+    """``(room id, created)`` for a room picker's answer: an existing room
+    (404 when it isn't one), or a new room made from the name. ``(None,
+    False)`` when neither was given."""
+    from domovoi import room_devices
+    from domovoi.db.repositories import RoomsRepository
+
+    if room_id is not None and new_room_name is not None:
+        raise _RoomChoiceRefused(422, "send room_id or new_room_name, not both")
+    rooms = RoomsRepository(s)
+    if room_id is not None:
+        if not room_ids.is_room_id(room_id):
+            raise _RoomChoiceRefused(422, "not a room id")
+        if await rooms.get(room_id) is None:
+            raise _RoomChoiceRefused(404, f"no room {room_id!r}")
+        return room_id, False
+    if new_room_name is not None:
+        name = new_room_name.strip()
+        if not name:
+            raise _RoomChoiceRefused(422, "a new room needs a name")
+        rid = await room_devices.new_room_id(s, name)
+        await rooms.create(rid, name)
+        return rid, True
+    return None, False
+
+
+class _ApprovalNotTaken(Exception):
+    """Rolls the room choice back when the approval did not go through."""
 
 
 # Five tries per room per five minutes. Six digits is a million
@@ -4592,7 +6672,7 @@ def approval_throttled_detail() -> str:
     # pairing the default, the pre-setup grace let any LAN host that parked
     # its own satellite on an unclaimed core approve it — the one pre-setup
     # write that minted a lasting trust relationship.
-    dependencies=[Depends(require_admin_security)],
+    dependencies=[Depends(require_admin_security), Depends(room_ids.require_room_id_path)],
 )
 async def admin_satellite_approve(
     room_id: str, body: _ApproveSatelliteBody
@@ -4625,14 +6705,48 @@ async def admin_satellite_approve(
             status_code=400,
             detail="send the numeric code the room device is showing",
         )
+    if body.room_id is not None and body.new_room_name is not None:
+        raise HTTPException(status_code=422, detail="send room_id or new_room_name, not both")
     if not APPROVAL_CODE_LIMITER.allow(f"approve:{room_id}"):
         log.warning("pairing: room=%s approval attempts throttled", room_id)
         # The sentence, and why it says what it says, live on
         # approval_throttled_detail() — one definition the dashboard's
         # tests can send through the real rendering path.
         raise HTTPException(status_code=429, detail=approval_throttled_detail())
-    async with session_scope() as s:
-        result = await SatelliteApprovalRepository(s).approve(room_id, code)
+    from domovoi import room_devices
+
+    into: str | None = None
+    try:
+        async with session_scope() as s:
+            try:
+                into, _created = await _room_choice(s, body.room_id, body.new_room_name)
+            except _RoomChoiceRefused as e:
+                raise HTTPException(status_code=e.status, detail=e.detail) from None
+            if into is None:
+                pending = await SatelliteApprovalRepository(s).get(room_id)
+                asked = (pending or {}).get("requested_room")
+                if asked and await RoomsRepository(s).get(asked) is not None:
+                    into = asked
+            if into is not None:
+                why = await room_devices.tokenless_refusal(
+                    s, into, [room_id], paired={room_id})
+                if why is not None:
+                    raise HTTPException(status_code=409, detail=why)
+            result = await SatelliteApprovalRepository(s).approve(room_id, code, into=into)
+            if result not in ("approved", "entered"):
+                # Nothing bound: a room made for it and the choice go too.
+                raise _ApprovalNotTaken(result)
+    except _ApprovalNotTaken as e:
+        result = str(e)
+    where = into
+    if result == "approved":
+        try:
+            async with session_scope() as s:
+                where = await SatellitesRepository(s).room_of(room_id) or into
+        except Exception as e:  # noqa: BLE001 — the device's hello says it again
+            log.debug("rooms: could not read %s's room after approval: %s", room_id, e)
+        if where is not None:
+            room_devices.registry(app).note(room_id, where)
     if result == "not_pending":
         raise HTTPException(status_code=409, detail="nothing pending for that room")
     if result == "no_code":
@@ -4642,6 +6756,23 @@ async def admin_satellite_approve(
                 "that request carries no code — power-cycle the room device "
                 "so it asks again with one"
             ),
+        )
+    if result == "entered":
+        # A device that proves approvals (1.4.0) never sent its code: the
+        # core cannot say yet whether this one is right. The DEVICE checks
+        # it on its next visit (every ten seconds while it waits), and the
+        # room is bound only if it confirms. Not "approved", so the
+        # dashboard does not say so before it is true.
+        log.info(
+            "pairing: room=%s code typed; waiting for the device to confirm it",
+            room_id,
+        )
+        return {"approved": False, "waiting_for_device": True, "room_id": room_id,
+                "satellite_id": room_id, "into_room_id": into}
+    if result == "malformed":
+        raise HTTPException(
+            status_code=422,
+            detail="an approval code is six digits — type the six the room device is saying",
         )
     if result != "approved":
         log.warning("pairing: room=%s approval code did not match", room_id)
@@ -4656,15 +6787,44 @@ async def admin_satellite_approve(
                 "room device is showing and saying, and try again"
             ),
         )
-    log.info("pairing: room=%s APPROVED by an operator", room_id)
-    return {"approved": True, "room_id": room_id}
+    log.info("pairing: room=%s APPROVED by an operator (into %s)", room_id, where)
+    return {"approved": True, "room_id": room_id, "satellite_id": room_id,
+            "into_room_id": where}
+
+
+@app.get(
+    "/v1/admin/satellites/join-problems",
+    # Admin READ, like the approvals list: the lines name rooms and the
+    # addresses devices dialled.
+    dependencies=[Depends(require_admin_read)],
+)
+async def admin_satellite_join_problems() -> dict[str, Any]:
+    """Why room devices could not join lately, newest first — the reasons
+    only the server knows (domovoi/join_problems.py): it would not sign its
+    identity for the address a device dialled, the room is paired with a
+    different device, too many requests from one address. At most five
+    lines, each kept a day; a restart clears them."""
+    from datetime import datetime, timezone
+
+    return {
+        "problems": [
+            {
+                "kind": p["kind"],
+                "subject": p["subject"],
+                "text": p["text"],
+                "count": p["count"],
+                "at": datetime.fromtimestamp(p["at"], timezone.utc).isoformat(),
+            }
+            for p in join_problems.recent()
+        ]
+    }
 
 
 @app.post(
     "/v1/admin/satellites/approvals/{room_id}/reject",
     # Security tier like approve: the two decisions on a parked device take
     # the same credential, and neither has a pre-setup grace.
-    dependencies=[Depends(require_admin_security)],
+    dependencies=[Depends(require_admin_security), Depends(room_ids.require_room_id_path)],
 )
 async def admin_satellite_reject(room_id: str) -> dict[str, Any]:
     """Drop a pending request.
@@ -4674,6 +6834,24 @@ async def admin_satellite_reject(room_id: str) -> dict[str, Any]:
     async with session_scope() as s:
         ok = await SatelliteApprovalRepository(s).reject(room_id)
     return {"rejected": bool(ok), "room_id": room_id}
+
+
+async def _close_room_session(room_id: str) -> bool:
+    """Close the satellite's live socket, if one is open: a device whose
+    pairing or record was just removed must not keep its room's audio and
+    announcements until its socket happens to drop. ``room_id`` is the
+    satellite id (the path segment of these routes since 1.5.0), so the
+    device is looked up in ``active_satellites``, not the room's speaker
+    slot. Its own teardown unregisters it; a device that is still wanted
+    reconnects and is checked like any other."""
+    sess = (getattr(app.state, "active_satellites", None) or {}).get(room_id)
+    if sess is None:
+        return False
+    try:
+        await sess.ws.close(code=1008)
+    except Exception:  # noqa: BLE001 — already gone
+        pass
+    return True
 
 
 @app.delete(
@@ -4689,22 +6867,30 @@ async def admin_reset_satellite_pairing(room_id: str) -> dict[str, Any]:
     that room re-pairs trust-on-first-use. Needed after re-flashing a Pi or
     moving a room to a new device (the old device's token no longer matches).
 
-    Works whether or not the room is currently connected — the pairing lives
-    in the DB, not the live session. Returns whether a row was actually
-    removed (``reset``: false means the room had no pairing to clear)."""
+    Works whether or not the room is currently connected; a live socket for
+    the room is closed, so the device that held it reconnects and is checked
+    against the reset pairing. Returns whether a row was actually removed
+    (``reset``: false means the room had no pairing to clear)."""
     from domovoi.db.repositories import SatellitePairingRepository
 
     async with session_scope() as s:
         removed = await SatellitePairingRepository(s).reset_pairing(room_id)
+    closed = await _close_room_session(room_id)
     log.info(
-        "pairing: admin reset room=%s (row_existed=%s)", room_id, removed
+        "pairing: admin reset room=%s (row_existed=%s, closed_live=%s)",
+        room_id, removed, closed,
     )
+    # An unpaired satellite's support session ends with its pairing.
+    from domovoi import support_sessions
+
+    await support_sessions.get_manager(app).end_for_satellite(room_id, "unpaired")
     return {"room_id": room_id, "reset": removed}
 
 
 # Room ids are used as WS paths, MPD container-name components, and config
-# values — keep them boring. Mirrored client-side by the AdoptModal.
-_ROOM_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+# values — keep them boring (domovoi/room_ids.py). Mirrored client-side by
+# the AdoptModal.
+_ROOM_ID_RE = room_ids.ROOM_ID_RE
 
 
 class _PreseedPairingBody(BaseModel):
@@ -4721,7 +6907,7 @@ class _PreseedPairingBody(BaseModel):
     # Pre-seeding mints the room's WS-auth token — a SECURITY op like the
     # reset above: Bearer-only, 501 before setup, credentials forwarded by
     # the web.
-    dependencies=[Depends(require_admin_security)],
+    dependencies=[Depends(require_admin_security), Depends(room_ids.require_room_id_path)],
 )
 async def admin_preseed_satellite_pairing(
     room_id: str, body: _PreseedPairingBody
@@ -4859,6 +7045,15 @@ async def admin_delete_satellite(
         if purge:
             removed_approval = await SatelliteApprovalRepository(s).reject(room_id)
 
+    await _close_room_session(room_id)
+    if removed_meta:
+        from domovoi import room_devices
+
+        room_devices.registry(app).note(room_id, None)
+    # A removed satellite's support session ends with it.
+    from domovoi import support_sessions
+
+    await support_sessions.get_manager(app).end_for_satellite(room_id, "removed")
     removed_mpd = {}
     if purge and provisioned is not None:
         from domovoi import mpd_provisioner
@@ -4898,7 +7093,7 @@ class _RoomLabelBody(BaseModel):
 @app.post(
     "/v1/admin/satellites/{room_id}/label",
     # Device tier: cosmetic grouping label.
-    dependencies=[Depends(require_device)],
+    dependencies=[Depends(require_device), Depends(room_ids.require_room_id_path)],
 )
 async def admin_set_satellite_label(
     room_id: str, body: _RoomLabelBody
@@ -4914,6 +7109,421 @@ async def admin_set_satellite_label(
     return {"room_id": room_id, "room_label": label or None}
 
 
+# ─── Rooms and their satellites (1.5.0) ─────────────────────────────────────
+#
+# A room is the place, a satellite a device in one room (V073,
+# domovoi/room_devices.py). The read is the household's (the Rooms screens
+# on the phones and the web); changing which device is in which room, and
+# naming or removing rooms, is the admin's. Spec: docs/API_REFERENCE.md,
+# "Rooms and satellites".
+
+
+# The drawer's writes: the admin tier, and ids in the path that follow the
+# one id rule (domovoi/room_ids.py), answered 422 before anything is read.
+_ROOM_ADMIN = [Depends(require_admin_mutation), Depends(require_id_paths)]
+
+
+class _RoomNameBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+class _SatelliteNameBody(BaseModel):
+    # null or blank clears the display name.
+    name: str | None = Field(default=None, max_length=120)
+
+
+class _MoveSatelliteBody(BaseModel):
+    room_id: str | None = Field(default=None, max_length=120)
+    new_room_name: str | None = Field(default=None, max_length=120)
+
+
+class _MergeRoomsBody(BaseModel):
+    rooms: list[str] = Field(..., min_length=1, max_length=50)
+
+
+def _satellite_view(row: dict[str, Any]) -> dict[str, Any]:
+    from domovoi import room_devices
+
+    reg = room_devices.registry(app)
+    sid = row["satellite_id"]
+    live = reg.satellites.get(sid)
+    if live is None:
+        speaker = reg.sessions.get(row["room_id"])
+        live = speaker if getattr(speaker, "satellite_id", None) == sid else None
+    return {
+        "satellite_id": sid,
+        "name": row.get("name"),
+        "sat_type": row.get("sat_type"),
+        "board": row.get("board"),
+        "paired": bool(row.get("paired")),
+        "connected": live is not None,
+        "speaks_for_room": live is not None and reg.sessions.get(row["room_id"]) is live,
+        "output_latency_us": row.get("output_latency_us"),
+        "calibrated_at": (row["calibrated_at"].isoformat()
+                          if row.get("calibrated_at") is not None else None),
+        # A live listener in a room that takes one turn per wake word, on
+        # software that can't claim (an older phone app or image): it still
+        # works, its duplicate turns are dropped, and the drawer nudges
+        # "Update the app on this phone." (owner answer Q6).
+        "needs_update": _cannot_claim(live, row["room_id"]),
+    }
+
+
+def _cannot_claim(live: Any, room_id: str) -> bool:
+    from domovoi import wake_claims
+
+    if live is None or not getattr(live, "mic_enabled", True):
+        return False
+    abilities = getattr(live, "abilities", None)
+    if abilities is None or abilities.allows(wake_claims.ABILITY):
+        return False
+    try:
+        return wake_claims.arbiter(app).claim_flag(room_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _rooms_payload(s: Any) -> dict[str, Any]:
+    from domovoi import room_devices
+
+    reg = room_devices.registry(app)
+    repo = RoomsRepository(s)
+    rooms = await repo.list()
+    devices = (await s.execute(text(
+        "SELECT s.satellite_id, s.room_id, s.name, s.sat_type, s.board, "
+        "s.output_latency_us, s.calibrated_at, "
+        "(p.satellite_id IS NOT NULL) AS paired FROM satellites s "
+        "LEFT JOIN satellite_pairings p USING (satellite_id) ORDER BY s.satellite_id"
+    ))).mappings().all()
+    by_room: dict[str, list[dict[str, Any]]] = {}
+    for d in devices:
+        reg.note(d["satellite_id"], d["room_id"])
+        by_room.setdefault(d["room_id"], []).append(_satellite_view(dict(d)))
+    out = []
+    names: dict[str, list[dict[str, Any]]] = {}
+    from domovoi.room_calibration import get_calibration
+
+    cal = get_calibration(app)
+    for r in rooms:
+        sats = by_room.get(r["room_id"], [])
+        out.append({
+            "room_id": r["room_id"],
+            "name": r["name"],
+            "satellites": sats,
+            "shared": len(sats) > 1,
+            "linked_rooms": await repo.linked(r["room_id"]),
+            # Speaker tuning: how many live speakers can take part, and
+            # the last run's outcome (kept until the core restarts).
+            "tunable_speakers": len(cal.participants(r["room_id"])),
+            "calibration": cal.last.get(r["room_id"]),
+        })
+        names.setdefault(r["name"].strip().casefold(), []).append(r)
+    # Rooms that share a name (label-grouped before 1.5.0): offered as a
+    # merge, never merged on their own (owner answer Q11).
+    offers = [{"name": rs[0]["name"], "rooms": [r["room_id"] for r in rs]}
+              for rs in names.values() if len(rs) > 1]
+    # Rooms whose satellites keep waking on the same "hey Domovoi": offered
+    # as "can hear each other" until linked or dismissed (owner answer Q3).
+    from domovoi import room_hear_suggestions
+
+    try:
+        suggest = await room_hear_suggestions.suggestions(s)
+    except Exception as e:  # noqa: BLE001 — the list never fails on this
+        log.warning("rooms: link suggestions unreadable: %s", e)
+        suggest = []
+    return {"rooms": out, "merge_offers": offers, "link_suggestions": suggest}
+
+
+@app.get("/v1/admin/rooms", dependencies=[Depends(require_device_read)])
+async def admin_list_rooms() -> dict[str, Any]:
+    """Every room with its satellites, and the merges on offer."""
+    async with session_scope() as s:
+        return await _rooms_payload(s)
+
+
+@app.post("/v1/admin/rooms", dependencies=[Depends(require_admin_mutation)])
+async def admin_create_room(body: _RoomNameBody) -> dict[str, Any]:
+    """Add an empty room ("Add a room"); its id comes from the name."""
+    from domovoi import room_devices
+
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="a room needs a name")
+    async with session_scope() as s:
+        rid = await room_devices.new_room_id(s, name)
+        await RoomsRepository(s).create(rid, name)
+    return {"room_id": rid, "name": name}
+
+
+@app.patch("/v1/admin/rooms/{room_id}", dependencies=_ROOM_ADMIN)
+async def admin_rename_room(room_id: str, body: _RoomNameBody) -> dict[str, Any]:
+    """Rename a room. Its id never changes."""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="a room needs a name")
+    async with session_scope() as s:
+        if not await RoomsRepository(s).rename(room_id, name):
+            raise HTTPException(status_code=404, detail=f"no room {room_id!r}")
+    return {"room_id": room_id, "name": name}
+
+
+@app.delete("/v1/admin/rooms/{room_id}", dependencies=_ROOM_ADMIN)
+async def admin_delete_room(room_id: str) -> dict[str, Any]:
+    """Delete an EMPTY room (409 while it has satellites: move them
+    first). Its history keeps the id.
+
+    An older id from before the one id rule (domovoi/room_ids.py) passes
+    the path check here only (so a room re-keyed from such a satellite can
+    still be removed) and is refused 422 when it names no room."""
+    async with session_scope() as s:
+        repo = RoomsRepository(s)
+        if not room_ids.is_room_id(room_id) and await repo.get(room_id) is None:
+            raise HTTPException(status_code=422, detail="not a room id")
+        result = await repo.delete(room_id)
+    if result == "missing":
+        raise HTTPException(status_code=404, detail=f"no room {room_id!r}")
+    if result == "has_satellites":
+        raise HTTPException(
+            status_code=409, detail="the room still has satellites — move them first")
+    return {"room_id": room_id, "deleted": True}
+
+
+async def _after_moves(moves: list[tuple[str, str]]) -> list[str]:
+    """Tell the registry (and through it room playout) and each moved live
+    device; returns the ids that were live."""
+    from domovoi import room_devices
+
+    reg = room_devices.registry(app)
+    live: list[str] = []
+    for sid, room in moves:
+        sess = reg.moved(sid, room)
+        if sess is not None:
+            live.append(sid)
+            try:
+                await sess.moved_to(room)
+            except Exception as e:  # noqa: BLE001 — it reconnects into the new room
+                log.warning("rooms: telling %s about its move failed: %s", sid, e)
+    return live
+
+
+@app.post("/v1/admin/rooms/{room_id}/merge", dependencies=_ROOM_ADMIN)
+async def admin_merge_rooms(room_id: str, body: _MergeRoomsBody) -> dict[str, Any]:
+    """Move every satellite of ``rooms`` into this room and delete those
+    rooms. Only ever on an admin's request (the list offers merges). The
+    moved devices drop their learned voice samples, like any move."""
+    from domovoi import room_devices
+    from domovoi.db.repositories import VoiceProfilesRepository
+
+    others = [r for r in dict.fromkeys(body.rooms) if r != room_id]
+    if not all(room_ids.is_room_id(r) for r in others):
+        raise HTTPException(status_code=422, detail="not a room id")
+    if not others:
+        raise HTTPException(status_code=422, detail="name at least one other room")
+    async with session_scope() as s:
+        rooms = RoomsRepository(s)
+        for r in (room_id, *others):
+            if await rooms.get(r) is None:
+                raise HTTPException(status_code=404, detail=f"no room {r!r}")
+        joining = [
+            d["satellite_id"] for r in others
+            for d in await SatellitesRepository(s).in_room(r)
+        ]
+        why = await room_devices.tokenless_refusal(s, room_id, joining)
+        if why is not None:
+            raise HTTPException(status_code=409, detail=why)
+        moved = await rooms.merge(room_id, others)
+        dropped = 0
+        for sid in moved:
+            dropped += await VoiceProfilesRepository(s).drop_learned_by(sid)
+            # Calibration belongs to the room around the device.
+            await s.execute(text(
+                "UPDATE satellites SET output_latency_us = NULL, calibrated_at = NULL "
+                "WHERE satellite_id = :s"), {"s": sid})
+    await _after_moves([(sid, room_id) for sid in moved])
+    log.info("rooms: merged %s into %s (moved %s)", others, room_id, moved)
+    return {"room_id": room_id, "merged": others, "moved_satellites": moved,
+            "learned_samples_dropped": dropped}
+
+
+class _LinkRoomBody(BaseModel):
+    room_id: str = Field(..., min_length=1, max_length=120)
+
+
+async def _after_link_change() -> None:
+    """The wake groups changed: the arbiter reads the links again, and
+    every live 1.5.0 device whose ``room.claim`` flag changed hears its
+    ``room`` frame again."""
+    from domovoi import room_devices, wake_claims
+
+    claims = wake_claims.arbiter(app)
+    try:
+        await claims.refresh_links()
+    except Exception as e:  # noqa: BLE001 — read again on the next hello
+        log.warning("rooms: re-reading hear-links failed: %s", e)
+        return
+    for sess in list(room_devices.registry(app).satellites.values()):
+        if not getattr(sess, "knows_rooms", False):
+            continue
+        told = getattr(sess, "_claim_flag_sent", None)
+        if told is None or told == claims.claim_flag(sess.room_id):
+            continue
+        try:
+            await sess._safe_send_text({"type": "room", "room": await sess._room_info()})
+        except Exception as e:  # noqa: BLE001
+            log.warning("rooms: telling %s its claim flag failed: %s", sess.satellite_id, e)
+
+
+async def _two_rooms(s: Any, room_id: str, other: str) -> None:
+    if other == room_id:
+        raise HTTPException(status_code=422, detail="a room always hears itself")
+    if not room_ids.is_room_id(other):
+        raise HTTPException(status_code=422, detail="not a room id")
+    rooms = RoomsRepository(s)
+    for r in (room_id, other):
+        if await rooms.get(r) is None:
+            raise HTTPException(status_code=404, detail=f"no room {r!r}")
+
+
+@app.post("/v1/admin/rooms/{room_id}/links", dependencies=_ROOM_ADMIN)
+async def admin_link_rooms(room_id: str, body: _LinkRoomBody) -> dict[str, Any]:
+    """"Rooms that can hear this one": mark two rooms as hearing each other.
+    One "hey Domovoi" heard in both is then one turn (domovoi/wake_claims.py)."""
+    from domovoi import room_hear_suggestions
+
+    other = body.room_id
+    async with session_scope() as s:
+        await _two_rooms(s, room_id, other)
+        added = await RoomsRepository(s).link(room_id, other)
+        await room_hear_suggestions.forget(s, room_id, other)
+        linked = await RoomsRepository(s).linked(room_id)
+    await _after_link_change()
+    log.info("rooms: %s and %s hear each other (%s)", room_id, other,
+             "new" if added else "already")
+    return {"room_id": room_id, "linked_rooms": linked, "added": added}
+
+
+@app.delete("/v1/admin/rooms/{room_id}/links/{other_room_id}", dependencies=_ROOM_ADMIN)
+async def admin_unlink_rooms(room_id: str, other_room_id: str) -> dict[str, Any]:
+    """Two rooms no longer count as hearing each other."""
+    async with session_scope() as s:
+        await _two_rooms(s, room_id, other_room_id)
+        removed = await RoomsRepository(s).unlink(room_id, other_room_id)
+        linked = await RoomsRepository(s).linked(room_id)
+    await _after_link_change()
+    return {"room_id": room_id, "linked_rooms": linked, "removed": removed}
+
+
+@app.post("/v1/admin/rooms/{room_id}/links/{other_room_id}/dismiss",
+          dependencies=_ROOM_ADMIN)
+async def admin_dismiss_link_suggestion(room_id: str, other_room_id: str) -> dict[str, Any]:
+    """"Not now" on a link suggestion: that pair is never suggested again
+    (linking it by hand still works)."""
+    from domovoi import room_hear_suggestions
+
+    async with session_scope() as s:
+        await _two_rooms(s, room_id, other_room_id)
+        await room_hear_suggestions.dismiss(s, room_id, other_room_id)
+    return {"rooms": sorted((room_id, other_room_id)), "dismissed": True}
+
+
+class _InviteBody(BaseModel):
+    # The name a code made before used (asking again for the same code).
+    name: str | None = Field(default=None, max_length=64)
+
+
+@app.post("/v1/admin/rooms/{room_id}/invite", dependencies=_ROOM_ADMIN)
+async def admin_invite_satellite(room_id: str, body: _InviteBody) -> dict[str, Any]:
+    """"Add a satellite to the Kitchen": a unique device name for the
+    enrolment payload's ``room=`` ("Kitchen 2") and the id a device makes
+    of it, remembered so the approval card pre-selects this room even for
+    a device that never reads ``in=`` (domovoi/room_invites.py)."""
+    from domovoi import room_invites
+
+    async with session_scope() as s:
+        room = await RoomsRepository(s).get(room_id)
+        if room is None:
+            raise HTTPException(status_code=404, detail=f"no room {room_id!r}")
+        made = await room_invites.invite(s, room_id, room["name"], name=body.name)
+    return {"room_id": room_id, "room_name": room["name"], **made}
+
+
+@app.post("/v1/admin/rooms/{room_id}/calibrate", dependencies=_ROOM_ADMIN)
+async def admin_calibrate_room(room_id: str) -> dict[str, Any]:
+    """"Tune the speakers": every speaker of the room plays a chirp in turn
+    while the others listen, and each one's output latency is measured
+    (domovoi/room_calibration.py). Takes a few seconds per speaker.
+    ``409`` with a sentence when it cannot run (one speaker, the room
+    playing, a run already going)."""
+    from domovoi.room_calibration import CalibrationRefused, get_calibration
+
+    async with session_scope() as s:
+        room = await RoomsRepository(s).get(room_id)
+        if room is None:
+            raise HTTPException(status_code=404, detail=f"no room {room_id!r}")
+        names = {d["satellite_id"]: d.get("name")
+                 for d in await SatellitesRepository(s).in_room(room_id)}
+    try:
+        return await get_calibration(app).calibrate(room_id, names=names)
+    except CalibrationRefused as e:
+        raise HTTPException(status_code=e.status, detail=e.message) from None
+
+
+@app.post(
+    "/v1/admin/satellites/{satellite_id}/room",
+    dependencies=_ROOM_ADMIN,
+)
+async def admin_move_satellite(satellite_id: str, body: _MoveSatelliteBody) -> dict[str, Any]:
+    """Move a satellite to another room (an existing one, or a new one by
+    name). Its id never changes and its history stays where it happened;
+    its learned voice samples are dropped (enrolled ones kept, owner
+    answer Q7) and its speaker calibration cleared. A connected 1.5.0
+    device gets a ``room`` frame; an older one is closed 1001 and comes
+    back into the new room."""
+    from domovoi import room_devices
+    from domovoi.db.repositories import VoiceProfilesRepository
+
+    if (body.room_id is None) == (body.new_room_name is None):
+        raise HTTPException(status_code=422, detail="send room_id or new_room_name")
+    if body.room_id is not None and not room_ids.is_room_id(body.room_id):
+        raise HTTPException(status_code=422, detail="not a room id")
+    async with session_scope() as s:
+        sats = SatellitesRepository(s)
+        before = await sats.room_of(satellite_id)
+        if before is None:
+            raise HTTPException(status_code=404, detail=f"no satellite {satellite_id!r}")
+        try:
+            target, _created = await _room_choice(s, body.room_id, body.new_room_name)
+        except _RoomChoiceRefused as e:
+            raise HTTPException(status_code=e.status, detail=e.detail) from None
+        if target is None or target == before:
+            return {"satellite_id": satellite_id, "room_id": before,
+                    "from_room_id": before, "moved": False,
+                    "learned_samples_dropped": 0, "connected": False}
+        why = await room_devices.tokenless_refusal(s, target, [satellite_id])
+        if why is not None:
+            raise HTTPException(status_code=409, detail=why)
+        await sats.move(satellite_id, target)
+        dropped = await VoiceProfilesRepository(s).drop_learned_by(satellite_id)
+    live = await _after_moves([(satellite_id, target)])
+    log.info("rooms: moved %s from %s to %s (%d learned samples dropped)",
+             satellite_id, before, target, dropped)
+    return {"satellite_id": satellite_id, "room_id": target, "from_room_id": before,
+            "moved": True, "learned_samples_dropped": dropped, "connected": bool(live)}
+
+
+@app.patch(
+    "/v1/admin/satellites/{satellite_id}/name",
+    dependencies=_ROOM_ADMIN,
+)
+async def admin_name_satellite(satellite_id: str, body: _SatelliteNameBody) -> dict[str, Any]:
+    """Give a satellite a display name ("Kitchen phone"); null clears it."""
+    name = (body.name or "").strip() or None
+    async with session_scope() as s:
+        if not await SatellitesRepository(s).set_name(satellite_id, name):
+            raise HTTPException(status_code=404, detail=f"no satellite {satellite_id!r}")
+    return {"satellite_id": satellite_id, "name": name}
+
+
 async def _run_sounds_regenerate() -> None:
     """Render all registered voices' clips, refresh greeting phrases, and tell
     connected satellites to re-sync. Serialized by a lock so overlapping
@@ -4926,7 +7536,7 @@ async def _run_sounds_regenerate() -> None:
         # to strip a bled-in greeting from transcripts.
         app.state.greeting_phrases, app.state.greeting_clips = await load_greeting_bank()
         notified: list[str] = []
-        for sess in list(app.state.active_sessions.values()):
+        for sess in _live_devices():
             try:
                 await sess.notify_sounds_changed()
                 notified.append(sess.room_id)
@@ -5098,13 +7708,22 @@ async def admin_voice_sample(body: _VoiceSampleBody) -> FastAPIResponse:
     )
 
 
-async def _admin_route_intent(transcript: str, room_id: str) -> Response:
+async def _admin_route_intent(
+    transcript: str, room_id: str, *, request: Request | None = None,
+) -> Response:
     """Re-enter the regular routing pipeline with a synthetic transcript.
 
     Goes through the same `intents_log` / `conversation_log` / handler
     dispatch as a voice turn — so a "play creep" admin call shows up
     in the audit trail just like the spoken version, and smart-skip
     / pending-confirmation / online gating all behave identically.
+
+    ``Context.proven_admin`` (N1, owner D2): the dashboard's play box
+    counts as a proven admin only when THIS request carries a live admin
+    sign-in (``admin_auth.request_is_proven_admin``: a live Bearer). The
+    routes here are device tier, and a transport control is open to a
+    guest in a playing room, so the route reaching this is no proof by
+    itself. Words only: the turn runs exactly as it would for a member.
     """
     probe: ConnectivityProbe = app.state.probe
     intent = Intent(transcript=transcript, room_id=room_id)
@@ -5114,6 +7733,7 @@ async def _admin_route_intent(transcript: str, room_id: str) -> Response:
         bot_name=settings.bot_name,
         app=app,
         answerable=False,
+        proven_admin=await admin_auth_mod.request_is_proven_admin(request),
     )
     async with session_scope() as s:
         return await route(intent, ctx, s)
@@ -5145,8 +7765,8 @@ async def _admin_dispatch_music(
     # Device tier: ordinary playback.
     dependencies=[Depends(require_device)],
 )
-async def admin_music_play(body: _AdminPlayBody) -> dict[str, Any]:
-    response = await _admin_route_intent(f"play {body.query}", body.room_id)
+async def admin_music_play(body: _AdminPlayBody, request: Request) -> dict[str, Any]:
+    response = await _admin_route_intent(f"play {body.query}", body.room_id, request=request)
     await _admin_dispatch_music(response, body.room_id)
     return _admin_response_dict(response)
 
@@ -5154,6 +7774,17 @@ async def admin_music_play(body: _AdminPlayBody) -> dict[str, Any]:
 class _AdminPlayTrackBody(BaseModel):
     room_id: str
     track_id: int = Field(..., ge=1)
+    # Up next (phase P4): the song starts the room's session — ``list``
+    # mode when it was clicked in a list (``context``, the same shape as
+    # /api/music/up-next), else ``library``. ``person_id`` is whose taste
+    # the mix follows (the web hop works it out from the phone or browser
+    # that asked; null = the household). ``up_next: false`` plays the song
+    # alone, as before 2026-11-12.
+    context: dict[str, Any] | None = None
+    person_id: int | None = Field(default=None, ge=1)
+    # None: the household's Music mix default (Settings → Music mix).
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 @app.post(
@@ -5176,9 +7807,11 @@ async def admin_music_play_track(body: _AdminPlayTrackBody) -> dict[str, Any]:
 
     This endpoint:
       * looks up file metadata directly from ``library_tracks``,
-      * hands the file to MPD using the same three-stage lookup
-        ``MusicHandler._play_random`` uses (tag search → filename
-        substring → basename fallback), with NO external fallback,
+      * hands the file to MPD the way ``MusicHandler._play_random`` does
+        (``prepare_library_track``: the exact file first, then tag search
+        → filename substring → basename), with NO external fallback,
+      * answers a failure with one plain sentence in ``detail`` (no path,
+        no ids) that the apps and the dashboard show as it is,
       * writes one ``intents_log`` row (``transcript='[ui] play
         library track #N'``, ``matched_handler='music'``,
         ``matched_path=NULL``) for audit, and
@@ -5190,13 +7823,21 @@ async def admin_music_play_track(body: _AdminPlayTrackBody) -> dict[str, Any]:
     its mpg123 just like every other admin music path.
     """
     import time
-    from pathlib import PurePath
 
-    from domovoi.clients.mpd import get_mpd_client_for, mpd_stream_url_for
+    from domovoi.clients.mpd import get_mpd_client_for, mpd_stream_url_for, prepare_library_track
     from domovoi.db.repositories import IntentLogRepository
     from domovoi.handlers.shared.play_history import record_media_play
+    from domovoi.up_next import rooms as up_next_rooms
+    from domovoi.up_next import service as up_next_service
 
     started = time.monotonic()
+
+    context = None
+    if body.up_next and body.context is not None:
+        try:
+            context = up_next_service.ContextIn(**body.context)
+        except Exception as e:  # pydantic's ValidationError: a malformed list
+            raise HTTPException(status_code=422, detail=f"context: {e}") from e
 
     async with session_scope() as s:
         row = await s.execute(
@@ -5210,54 +7851,60 @@ async def admin_music_play_track(body: _AdminPlayTrackBody) -> dict[str, Any]:
             {"id": body.track_id},
         )
         track = row.first()
+        if track is not None and context is not None:
+            # A list the house doesn't have is refused before the room is
+            # touched (the play would otherwise start without its Up next).
+            try:
+                await up_next_service.build_seed(s, body.track_id, context)
+            except up_next_service.SeedError as e:
+                raise HTTPException(status_code=e.status, detail=e.detail) from e
     if track is None:
         raise HTTPException(
             status_code=404,
-            detail=f"track {body.track_id} not found in library_tracks",
+            detail="That song isn't in the library any more.",
         )
     title = track[2]
     artist = track[3]
     file_path = track[1]
 
     await _ensure_room_mpd(body.room_id)
+    # (After the room check: an unknown room is refused as such.)
+    # Its file deleted and the library not swept yet (S2-18): say so, rather
+    # than let the player's database, which may still list it, try it.
+    if file_path and not await asyncio.to_thread(_library_file_present, file_path):
+        raise HTTPException(
+            status_code=404,
+            detail="That song's file isn't on this server any more.",
+        )
     mpd = get_mpd_client_for(body.room_id)
-    # Three-stage lookup mirroring MusicHandler._play_random's
-    # bulletproof pattern (music.py:329-352): tag → filename
-    # substrings → basename. The basename fallback is what hits in
-    # practice for libraries with empty/messy ID3 tags — MPD inside
-    # docker sees the same file at /music/<basename>.
+    # The row's exact file first; the tag / filename / basename searches
+    # only when the player refuses that path (prepare_library_track). The
+    # DB's names may not be the file's own: metadata enrichment rewrites
+    # titles and credits the file's tags never carried.
     song: dict[str, Any] | None = None
     try:
-        if title and artist:
-            song = await mpd.prepare_search({"title": title, "artist": artist})
-        elif title:
-            song = await mpd.prepare_search({"title": title})
-        if song is None:
-            substrings = [s_ for s_ in (title, artist) if s_]
-            if substrings:
-                song = await mpd.prepare_filename(*substrings)
-        if song is None and file_path:
-            basename = PurePath(file_path).name
-            if basename:
-                log.info(
-                    "admin play-track id=%s fell through to basename %r",
-                    body.track_id, basename,
-                )
-                song = await mpd.prepare_filename(basename)
+        song = await prepare_library_track(
+            mpd, title=title, artist=artist, file_path=file_path,
+        )
     except Exception as e:
         log.warning("admin play-track id=%s MPD raised: %s", body.track_id, e)
+        where = await _room_spoken_name(body.room_id)
         raise HTTPException(
             status_code=502,
-            detail=f"MPD error playing track {body.track_id}: {e}",
+            detail=(
+                f"The music player in {where} didn't answer. "
+                "Try again in a minute."
+            ),
         ) from e
 
     if not song:
+        log.info(
+            "admin play-track id=%s: the room's player has no file %r",
+            body.track_id, file_path,
+        )
         raise HTTPException(
             status_code=404,
-            detail=(
-                f"MPD couldn't find track {body.track_id} (file_path "
-                f"{file_path!r}) — try 'rescan my library'"
-            ),
+            detail=await _track_not_found_detail(body.room_id, title, file_path),
         )
 
     latency_ms = int((time.monotonic() - started) * 1000)
@@ -5285,6 +7932,20 @@ async def admin_music_play_track(body: _AdminPlayTrackBody) -> dict[str, Any]:
             library_track_id=body.track_id,
         )
 
+    # Up next: the room's session, with its first batch queued after the
+    # song, before the room is told to play. Never fails the play.
+    session_id = None
+    if body.up_next:
+        try:
+            session_id = await up_next_rooms.start_from_request(
+                body.room_id, track_id=body.track_id, context=context,
+                person_id=body.person_id, autoplay=body.autoplay, client=mpd,
+            )
+        except Exception as e:  # noqa: BLE001 — the song plays without its Up next
+            log.warning("up next: %s's session didn't start: %s", body.room_id, e)
+    else:
+        await up_next_rooms.end(body.room_id, "a song on its own")
+
     # Build a synthetic Response so _admin_dispatch_music can send
     # the music_start frame to the Pi. Reuses the same one-liner
     # every other admin music path uses.
@@ -5302,7 +7963,65 @@ async def admin_music_play_track(body: _AdminPlayTrackBody) -> dict[str, Any]:
         "title": title,
         "artist": artist,
         "latency_ms": latency_ms,
+        "up_next": {"session_id": session_id} if session_id else None,
     }
+
+
+async def _room_spoken_name(room_id: str) -> str:
+    """How a message names a room: "the garage", or its label from
+    Settings → Rooms. Never fails: the id itself when the rooms can't be
+    read."""
+    from domovoi.handlers.shared.rooms import household_rooms, spoken_room
+
+    try:
+        async with session_scope() as s:
+            for r in await household_rooms(s, app):
+                if r.room_id == room_id:
+                    return r.spoken
+    except Exception as e:  # noqa: BLE001 — the message still goes out
+        log.debug("room name for %s not read: %s", room_id, e)
+    return spoken_room(room_id)
+
+
+def _track_display_title(title: str | None, file_path: str | None) -> str:
+    """The song's name for a message: its title, else its file's name
+    without the extension or a bracketed video id. Never the path."""
+    import re
+    from pathlib import PurePath
+
+    if title and title.strip():
+        return " ".join(title.split())
+    stem = PurePath(file_path or "").stem
+    stem = " ".join(re.sub(r"\[[A-Za-z0-9_-]{11}\]", " ", stem).split())
+    return stem or "that song"
+
+
+async def _track_not_found_detail(room_id: str, title: str | None, file_path: str | None) -> str:
+    """The 404 a play-in-a-room answers when the room's player has no file
+    for the row: one plain sentence (the apps and the dashboard show it as
+    it is), no path, no ids."""
+    where = await _room_spoken_name(room_id)
+    name = _track_display_title(title, file_path)
+    return (
+        f'The music player in {where} can\'t find "{name}" yet. '
+        'Say "rescan my library", or try again in a minute.'
+    )
+
+
+def _library_file_present(file_path: str) -> bool:
+    """Whether a library row's file is still there. True when the answer
+    is unclear (the folder can't be read): only a file known to be gone
+    stops a play."""
+    import os
+    from pathlib import Path
+
+    try:
+        p = Path(file_path)
+        if p.exists():
+            return True
+        return not p.parent.exists() or not os.access(p.parent, os.R_OK)
+    except OSError:
+        return True
 
 
 async def _ensure_room_mpd(room_id: str) -> None:
@@ -5379,6 +8098,18 @@ class _AdminPlayTracksBody(BaseModel):
     # phone or browser started the room playing. Absent (an older client):
     # the room plays, as it always has.
     start_paused: bool = False
+    # Up next (phase P4). ``up_next_session_id``: the phone's or browser's
+    # session carries on in the room (its picks are in ``track_ids``; the
+    # web hop checked the session is the caller's). Without one the room
+    # arms a ``continue`` session for what was cast — the list named by
+    # ``context``, else these songs ("this queue") — that adds similar
+    # songs once the cast is nearly over. ``up_next: false``: neither.
+    up_next_session_id: str | None = Field(default=None, max_length=64)
+    context: dict[str, Any] | None = None
+    person_id: int | None = Field(default=None, ge=1)
+    # None: the household's Music mix default (Settings → Music mix).
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 @app.post(
@@ -5397,7 +8128,7 @@ async def admin_music_play_tracks(body: _AdminPlayTracksBody) -> dict[str, Any]:
     music paths it writes ONE ``intents_log`` row (no ``conversation_log``
     — a cast isn't conversation) and records the first track as a play in
     the Recently-played tab. Subsequent in-queue advancement is MPD's own
-    queue, so no ``current_playlist`` stamping is needed.
+    queue.
 
     The room starts on the first id, ``start_sec`` into it: a client hands
     over from where its listener is, so it sends its current track first
@@ -5497,6 +8228,8 @@ async def admin_music_play_tracks(body: _AdminPlayTracksBody) -> dict[str, Any]:
             library_track_id=int(first[0]),
         )
 
+    session_id = await _cast_up_next(body, mpd, int(first[0]))
+
     response = Response(
         text="ok",
         matched_handler="music",
@@ -5511,7 +8244,34 @@ async def admin_music_play_tracks(body: _AdminPlayTracksBody) -> dict[str, Any]:
         "requested": len(body.track_ids),
         "latency_ms": latency_ms,
         "paused": body.start_paused,
+        "up_next": {"session_id": session_id} if session_id else None,
     }
+
+
+async def _cast_up_next(body: _AdminPlayTracksBody, mpd: Any, first_track_id: int) -> str | None:
+    """A cast's Up next (play-tracks): the caster's own session moved to the
+    room, else a ``continue`` session armed for what was cast. Never fails
+    the cast."""
+    from domovoi.up_next import rooms as up_next_rooms
+
+    if not body.up_next:
+        await up_next_rooms.end(body.room_id, "a cast without up next")
+        return None
+    if body.up_next_session_id:
+        if await up_next_rooms.move_here(body.room_id, body.up_next_session_id, mpd):
+            return body.up_next_session_id
+    context = body.context or {
+        "kind": "ids", "track_ids": list(body.track_ids), "name": "this queue",
+    }
+    try:
+        return await up_next_rooms.start_from_request(
+            body.room_id, track_id=first_track_id, context=context, person_id=body.person_id,
+            autoplay=body.autoplay, client=mpd, whole_list=True,
+        )
+    except Exception as e:  # noqa: BLE001 — a list the house doesn't have: no Up next
+        log.info("up next: the cast to %s armed nothing: %s", body.room_id, e)
+        await up_next_rooms.end(body.room_id, "a cast")
+        return None
 
 
 # ─── Room queue editing (design: the dashboard/app queue surface) ─────────
@@ -5549,6 +8309,15 @@ class _AdminQueueAddBody(BaseModel):
     # Same cap as play-tracks: a runaway client must not ask MPD to resolve
     # an unbounded list in one request.
     track_ids: list[int] = Field(..., min_length=1, max_length=500)
+    # Where they go (Up next, phase P4): ``next`` right after the song
+    # playing now; ``end`` (the default) after the last song somebody
+    # asked for and before Up next's own picks — the end of the queue when
+    # the room has no picks waiting.
+    where: Literal["next", "end"] = "end"
+
+
+class _AdminQueuePlayBody(BaseModel):
+    song_id: int = Field(..., ge=0)
 
 
 class _AdminQueueRemoveBody(BaseModel):
@@ -5571,7 +8340,9 @@ def _queue_entry_dict(entry: dict[str, Any]) -> dict[str, Any]:
     return {
         "song_id": int(entry["id"]),
         "pos": int(entry.get("pos") or 0),
-        "file": str(entry.get("file", "")),
+        # A relay entry's token never leaves the core (L23): the queue is
+        # read by guests too.
+        "file": redact_relay(str(entry.get("file", ""))),
         "title": entry.get("Title") or entry.get("title"),
         "artist": entry.get("Artist") or entry.get("artist"),
         "album": entry.get("Album") or entry.get("album"),
@@ -5618,7 +8389,7 @@ async def _log_queue_edit(room_id: str, what: str) -> None:
     # it starts a room's player first. The web hop forwards the caller's
     # token and cookie. A guest reads it only while the room is playing,
     # and then nothing is started (domovoi/guest_queue.py).
-    dependencies=[Depends(require_device_read_or_active_room_guest)],
+    dependencies=[Depends(require_device_read_or_active_room_guest), Depends(room_ids.require_room_id_path)],
 )
 async def admin_music_queue(room_id: str, request: Request) -> dict[str, Any]:
     """The room's live MPD queue, in order, plus which entry is playing.
@@ -5628,6 +8399,7 @@ async def admin_music_queue(room_id: str, request: Request) -> dict[str, Any]:
     room has already been refused (403) by the gate, which never says
     which of the two it was."""
     from domovoi.clients.mpd import get_mpd_client_for
+    from domovoi.music_groups import describe as music_groups_describe
 
     await _ensure_room_mpd_unless_guest(request, room_id)
     mpd = get_mpd_client_for(room_id)
@@ -5636,15 +8408,50 @@ async def admin_music_queue(room_id: str, request: Request) -> dict[str, Any]:
     except Exception as e:
         log.warning("admin queue list MPD raised: %s", e)
         raise HTTPException(status_code=502, detail=f"MPD error: {e}") from e
+    from domovoi.up_next import rooms as up_next_rooms
+
+    items = [_queue_entry_dict(e) for e in entries]
+    # Up next (P4): each entry's origin (``auto`` for a pick) and reason,
+    # its library song, and the room's session. Never a person's name.
+    guest = guest_activity(request) is not None
+    view = await up_next_rooms.queue_view(room_id, items, with_why=not guest)
     return {
         "room_id": room_id,
-        "items": [_queue_entry_dict(e) for e in entries],
+        "items": items,
         "current_song_id": await _current_song_id(mpd),
         # Who this answer was given to: the web hop shows a guest's view
         # whenever the core says so (review finding 2) — it cannot tell
         # from what it forwarded alone.
-        "guest": guest_activity(request) is not None,
+        "guest": guest,
+        # The shared queue this room hears (a group, domovoi/music_groups.py):
+        # {id, name, host_room, rooms, group_id, everywhere}, or null. A
+        # member's queue IS its host's.
+        "group": music_groups_describe(room_id),
+        **view,
     }
+
+
+async def _insert_position(room_id: str, mpd: Any, where: str) -> int | None:
+    """Where an add goes in the room's queue: ``next`` — right after the
+    song playing now; ``end`` — before the first Up next pick waiting after
+    it (so what somebody asked for always plays before the picks). None:
+    append (nothing current, or no pick waiting)."""
+    from domovoi.up_next import rooms as up_next_rooms
+
+    entries = await mpd.queue_list()
+    current = await _current_song_id(mpd)
+    ids = [int(e["id"]) for e in entries if e.get("id") is not None]
+    if current is None or current not in ids:
+        return None
+    cur = ids.index(current)
+    if where == "next":
+        return cur + 1
+    items = [_queue_entry_dict(e) for e in entries if e.get("id") is not None]
+    await up_next_rooms.queue_view(room_id, items)
+    for n, it in enumerate(items):
+        if n > cur and it.get("origin") == "auto":
+            return n
+    return None
 
 
 @app.post(
@@ -5654,7 +8461,7 @@ async def admin_music_queue(room_id: str, request: Request) -> dict[str, Any]:
     # its own or a blocked device just calls :6370 instead. A guest
     # (no credential) adds only while the room is playing, throttled
     # per address (domovoi/guest_queue.py).
-    dependencies=[Depends(require_device_or_active_room_guest)],
+    dependencies=[Depends(require_device_or_active_room_guest), Depends(room_ids.require_room_id_path)],
 )
 async def admin_music_queue_add(
     room_id: str, body: _AdminQueueAddBody, request: Request
@@ -5715,8 +8522,17 @@ async def admin_music_queue_add(
                 "songs) — pair this phone to add more"
             ),
         )
+    position: int | None = None
+    if not was_empty:
+        try:
+            position = await _insert_position(room_id, mpd, body.where)
+        except Exception as e:  # noqa: BLE001 — appended, as before P4
+            log.debug("admin queue add: no insert position (%s); appending", e)
     try:
-        queued = await mpd.queue_add_tracks(specs)
+        if position is None:
+            queued = await mpd.queue_add_tracks(specs)
+        else:
+            queued = await mpd.queue_add_tracks(specs, position=position)
     except Exception as e:
         log.warning("admin queue add MPD raised: %s", e)
         raise HTTPException(status_code=502, detail=f"MPD error: {e}") from e
@@ -5770,13 +8586,79 @@ async def admin_music_queue_add(
         ],
         "requested": len(body.track_ids),
         "started": started,
+        "position": position,
     }
+
+
+@app.post(
+    "/v1/admin/music/queue/{room_id}/play",
+    # The queue's "play this one" (Up next P4): a jump, on the tier of the
+    # skip it is a kind of — the device tier, and a guest while the room is
+    # playing, unless an admin banned it (domovoi/guest_queue.py).
+    dependencies=[Depends(require_device_or_active_room_guest), Depends(room_ids.require_room_id_path)],
+)
+async def admin_music_queue_play(
+    room_id: str, body: _AdminQueuePlayBody, request: Request
+) -> dict[str, Any]:
+    """Play queue entry ``song_id`` now (MPD ``playid``): a real jump
+    within the queue the room has, where a client used to re-cast the rest
+    of its own copy (the browser) or move the entry up and skip (the app).
+    The song that was playing ends as a skip (the listening history).
+
+    A room that was stopped is left paused on the entry and told to play
+    (the stream handshake resumes it) — a household caller's; a guest only
+    reaches a playing room. 404 when the entry is gone (played off the
+    queue, removed by someone else)."""
+    from domovoi import music_listens
+    from domovoi.clients.mpd import get_mpd_client_for, mpd_stream_url_for
+    from domovoi.music_pause import note_paused_by_person
+
+    guest = guest_activity(request) is not None
+    await _ensure_room_mpd_unless_guest(request, room_id)
+    mpd = get_mpd_client_for(room_id)
+    try:
+        state_before = await mpd.state()
+    except Exception as e:
+        log.warning("admin queue play MPD raised: %s", e)
+        raise _music_player_down(room_id) from e
+    if guest and state_before == "stop":
+        # The gate saw the room playing; it stopped since. A guest never
+        # starts a stopped room, and MPD's playid would.
+        raise HTTPException(status_code=403, detail=admin_auth_mod.GUEST_ROOM_IDLE_DETAIL)
+    try:
+        current = await _current_song_id(mpd)
+        start = state_before == "stop" and not guest
+        if current is not None and current != body.song_id and state_before != "stop":
+            music_listens.note_skip(room_id)
+        played = await mpd.play_id(body.song_id, paused=start)
+    except Exception as e:
+        log.warning("admin queue play MPD raised: %s", e)
+        raise _music_player_down(room_id) from e
+    if not played:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"song {body.song_id} isn't in {room_id}'s queue "
+                "(already played, or someone else removed it)"
+            ),
+        )
+    # MPD plays the entry it moved to, paused or not: a person's pause no
+    # longer describes the room.
+    note_paused_by_person(app, room_id, False)
+    await _log_queue_edit(room_id, f"queue play {body.song_id}")
+    if start:
+        await _admin_dispatch_music(
+            Response(text="ok", matched_handler="music", music_action="start",
+                     music_stream_url=mpd_stream_url_for(room_id)),
+            room_id,
+        )
+    return {"played": True, "song_id": body.song_id, "started": start}
 
 
 @app.post(
     "/v1/admin/music/queue/{room_id}/remove",
     # Device tier (ADD-3), like queue add — and a guest the same way.
-    dependencies=[Depends(require_device_or_active_room_guest)],
+    dependencies=[Depends(require_device_or_active_room_guest), Depends(room_ids.require_room_id_path)],
 )
 async def admin_music_queue_remove(
     room_id: str, body: _AdminQueueRemoveBody, request: Request
@@ -5821,7 +8703,7 @@ async def admin_music_queue_remove(
 @app.post(
     "/v1/admin/music/queue/{room_id}/move",
     # Device tier (ADD-3), like queue add — and a guest the same way.
-    dependencies=[Depends(require_device_or_active_room_guest)],
+    dependencies=[Depends(require_device_or_active_room_guest), Depends(room_ids.require_room_id_path)],
 )
 async def admin_music_queue_move(
     room_id: str, body: _AdminQueueMoveBody, request: Request
@@ -5854,7 +8736,7 @@ async def admin_music_queue_move(
     "/v1/admin/music/queue/{room_id}/clear",
     # Device tier (ADD-3), like queue add. NOT a guest's: clearing stops
     # the room (domovoi/guest_queue.py).
-    dependencies=[Depends(require_device)],
+    dependencies=[Depends(require_device), Depends(room_ids.require_room_id_path)],
 )
 async def admin_music_queue_clear(room_id: str) -> dict[str, Any]:
     """Empty the queue and stop the room. The satellite gets its music_stop
@@ -5869,10 +8751,35 @@ async def admin_music_queue_clear(room_id: str) -> dict[str, Any]:
         log.warning("admin queue clear MPD raised: %s", e)
         raise HTTPException(status_code=502, detail=f"MPD error: {e}") from e
     await _log_queue_edit(room_id, "queue clear")
+    from domovoi.up_next import rooms as up_next_rooms
+
+    await up_next_rooms.end(room_id, "the queue was cleared")
     await _admin_dispatch_music(
         Response(text="ok", matched_handler="music", music_action="stop"), room_id
     )
     return {"cleared": True, "room_id": room_id}
+
+
+@app.get(
+    "/v1/admin/music/up-next/room/{room_id}",
+    # Read like the room's queue: the device tier's read half, and a guest
+    # while the room is playing (domovoi/guest_queue.py).
+    dependencies=[Depends(require_device_read_or_active_room_guest), Depends(room_ids.require_room_id_path)],
+)
+async def admin_up_next_room(room_id: str, request: Request) -> dict[str, Any]:
+    """``{session}``: the room's active Up next session (the ``Session``
+    shape of /api/music/up-next), or null. A guest's answer leaves out whose
+    taste it follows (``person``)."""
+    from domovoi.up_next import rooms as up_next_rooms
+    from domovoi.up_next import service as up_next_service
+    from domovoi.up_next import store as up_next_store
+
+    guest = guest_activity(request) is not None
+    async with session_scope() as s:
+        st = await up_next_store.active_for(s, up_next_rooms.target_for(room_id))
+        if st is None:
+            return {"session": None}
+        return {"session": await up_next_service.session_json(s, st, with_person=not guest)}
 
 
 class _AdminAddByQueryBody(BaseModel):
@@ -5931,8 +8838,8 @@ async def admin_music_add_by_query(body: _AdminAddByQueryBody) -> dict[str, Any]
 class _AdminAddByUrlBody(BaseModel):
     room_id: str
     url: str = Field(..., min_length=1, max_length=2000)
-    title: str | None = None
-    dedup_key: str | None = None
+    title: str | None = Field(None, max_length=300)
+    dedup_key: str | None = Field(None, max_length=200)
     attach_to_playlist_id: int | None = Field(None, ge=1)
 
 
@@ -5986,14 +8893,48 @@ async def admin_music_add_by_url(
             status_code=400, detail=f"refusing this URL — {reason}"
         )
 
+    requested_by = "web"
+    dedup_key = body.dedup_key
+    if not decision.admin:
+        # A caller with no household credential is counted on its own, so
+        # it cannot fill the household's share of waiting link adds, and
+        # its dedup key is the link itself (a chosen key could claim
+        # another add's place in the queue).
+        if await admin_auth_mod.check_device_request(request) not in ("ok", "pre-setup"):
+            requested_by = "web:guest"
+            dedup_key = "url:" + hashlib.sha256(body.url.encode("utf-8")).hexdigest()
+
     async with session_scope() as s:
+        if not decision.admin:
+            # Without an admin session this adds one song at a time, never
+            # a backlog: past the cap of link adds waiting, it is refused
+            # until some finish (each one also runs under the acquisition
+            # budget, domovoi/acquisitions.py).
+            waiting = (
+                await s.execute(
+                    text(
+                        "SELECT COUNT(*) FROM media_acquisitions "
+                        "WHERE kind = 'url' AND requested_by = :by "
+                        "AND status IN ('pending', 'claimed')"
+                    ),
+                    {"by": requested_by},
+                )
+            ).scalar_one()
+            if int(waiting) >= settings.acquisition_open_url_pending_cap:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "Too many links are waiting to download. Try again "
+                        "when some have finished."
+                    ),
+                )
         result = await ACQUISITIONS.enqueue(
             s,
             kind="url",
             text=body.url,
             metadata={"title": body.title} if body.title else {},
-            requested_by="web",
-            dedup_key=body.dedup_key,
+            requested_by=requested_by,
+            dedup_key=dedup_key,
             attach_to_playlist_id=body.attach_to_playlist_id,
             skip_library_dedup=True,
         )
@@ -6020,11 +8961,13 @@ async def admin_music_add_by_url(
 
 @app.get("/v1/acquisitions")
 async def list_acquisitions(
-    status: str | None = None, limit: int = 50
+    request: Request, status: str | None = None, limit: int = 50
 ) -> dict[str, Any]:
     """Generic read view of the acquisition queue (design §4.8) — the
     web "Downloads"-style page renders this; provider plugins layer
-    richer state on top from their own routers."""
+    richer state on top from their own routers. Open; a caller who is
+    not admin reads each row through
+    :func:`domovoi.acquisitions.redact_for_household`."""
     limit = max(1, min(int(limit), 200))
     where = "WHERE status = :status" if status else ""
     async with session_scope() as s:
@@ -6044,9 +8987,11 @@ async def list_acquisitions(
             )
         ).all()
     availability = ACQUISITIONS.availability()
+    admin = await admin_auth_mod.check_admin_request(request) in ("ok", "pre-setup", "cookie-only")
+    shown = (lambda row: row) if admin else redact_for_household
     return {
         "acquisitions": [
-            {
+            shown({
                 "id": int(r.id), "kind": r.kind, "text": r.text,
                 "metadata": dict(r.metadata or {}),
                 "requested_by": r.requested_by, "origin_ref": r.origin_ref,
@@ -6059,7 +9004,7 @@ async def list_acquisitions(
                 "completed_at": (
                     r.completed_at.isoformat() if r.completed_at else None
                 ),
-            }
+            })
             for r in rows
         ],
         "fulfillers": availability.fulfillers,
@@ -6442,7 +9387,7 @@ class _AdminConfigUpdateBody(BaseModel):
     plugin: str | None = None
     # Settings whose default follows the internet answer and that someone
     # pinned by hand: "follow the answer again" comments their .env line
-    # out (never deletes it) and re-derives them (Settings → Internet).
+    # out (never deletes it) and re-derives them (Settings → Privacy → Internet).
     follow_internet: list[str] = Field(default_factory=list, max_length=16)
 
 
@@ -6736,7 +9681,26 @@ async def admin_voice_history_delete_all() -> dict[str, Any]:
     return {"job": job}
 
 
-# ─── Settings → Internet ──────────────────────────────────────────────────
+@app.post(
+    "/v1/admin/voice-history/announce-forgets",
+    # The People delete's own tier, forwarded by the web hop. It takes no
+    # input and only tells plugins about deletions already committed.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def admin_voice_history_announce_forgets() -> dict[str, Any]:
+    """Tell plugins now about voice history deleted outside this process
+    (SDK 1.18): the web's People -> delete person records the forget in
+    its own transaction (``voice_history_forgets``, V079) and calls this
+    after the commit. Emits ``core.voice_history_deleted`` once per
+    recorded forget and drops it. Unreachable, the forget waits for the
+    core's next start or its hourly voice-history tick. ``{announced}``:
+    how many were emitted."""
+    from domovoi import voice_history
+
+    return {"announced": len(await voice_history.announce_forgets())}
+
+
+# ─── Settings → Privacy → Internet ──────────────────────────────────────────────────
 
 
 @app.get(
@@ -6748,7 +9712,7 @@ async def admin_voice_history_delete_all() -> dict[str, Any]:
 )
 async def admin_internet() -> dict[str, Any]:
     """The household's internet answer and what follows from it — the
-    document behind Settings → Internet: the answer and where it is set
+    document behind Settings → Privacy → Internet: the answer and where it is set
     (locked when the process environment pins it), the three choices in
     the installer's words, the privacy note, connectivity (reason
     ``turned_off`` under ``never``), and every setting whose default
@@ -6766,7 +9730,7 @@ async def admin_internet() -> dict[str, Any]:
     dependencies=[Depends(require_admin_mutation)],
 )
 async def admin_internet_search_helper() -> dict[str, Any]:
-    """Settings → Internet's "start it again": run the search helper's
+    """Settings → Privacy → Internet's "start it again": run the search helper's
     start/stop for the CURRENT answer in the background — the same thing
     saving the answer does (``domovoi/searxng_service.py``). For a first
     start that failed or timed out, or a helper somebody stopped by hand.
@@ -6782,6 +9746,34 @@ async def admin_internet_search_helper() -> dict[str, Any]:
         # Let the task take the lock, so the state reads "starting".
         await asyncio.sleep(0)
     return {"scheduled": scheduled, "search_helper": searxng_service.status()}
+
+
+class _SttEngineBody(BaseModel):
+    use_host: bool
+
+
+@app.post("/v1/admin/stt-engine", dependencies=[Depends(require_admin_mutation)])
+async def admin_stt_engine(body: _SttEngineBody) -> dict[str, Any]:
+    """The household's switch for the speech service on the host (Settings >
+    Models, shown only on a Mac that has it; mac-installer PHASE8A-STT.md):
+    ``use_host`` false makes this machine's own Whisper hear every turn.
+    Saved to .env (``whisper_remote_enabled``) and applied at once. 409 when
+    no service is configured: then there is nothing to switch, and the
+    dashboard shows no switch."""
+    from domovoi.clients.whisper import engine_status
+    from domovoi.config_env_writer import write_env_values
+
+    eng = engine_status()
+    if eng is None or eng.get("host_state") == "refused":
+        raise HTTPException(status_code=409, detail="this server has no speech service to switch")
+    try:
+        write_env_values({"whisper_remote_enabled": bool(body.use_host)})
+    except Exception as e:  # noqa: BLE001 - said, not raised
+        raise HTTPException(status_code=500, detail=f".env write failed: {e}") from e
+    settings.whisper_remote_enabled = bool(body.use_host)
+    log.info("speech recognition: the household %s the host's speech service",
+             "turned on" if body.use_host else "turned off")
+    return {"use_host": settings.whisper_remote_enabled, "engine": engine_status()}
 
 
 @app.get(
@@ -6859,7 +9851,9 @@ async def get_lan_name() -> dict[str, Any]:
     updates): ``{requested, claimed, fqdn, state, taken, error, enabled,
     host_kind, addresses, hint, help}``. ``state``: ``announced``,
     ``checking``, ``taken``, ``off``, ``no_lan``, ``failed`` or
-    ``no_host`` (nothing on this machine announces one)."""
+    ``no_host`` (nothing on this machine announces one). ``fixed: true``
+    on a Mac, whose helper announces ``domovoi.local`` itself: no change
+    or on/off from here."""
     from domovoi.lan_name import service as lan_name
 
     return await asyncio.to_thread(lan_name.status)
@@ -6870,7 +9864,8 @@ async def put_lan_name(body: LanNameBody) -> dict[str, Any]:
     """Change the name or turn it on or off: saved to ``.env``
     (``LAN_NAME``, ``LAN_NAME_ENABLED``), then checked on the network by
     whoever announces it. 202 with the state (``checking`` until the
-    probe is done); 400 for a name that can't be one. A name the
+    probe is done); 400 for a name that can't be one; 409 on a Mac, which
+    announces ``domovoi.local`` itself (``fixed`` in the GET). A name the
     household typed that another device holds is never changed: the
     state says ``taken`` and the name held before stays."""
     from domovoi.lan_name import names as lan_names
@@ -6881,6 +9876,9 @@ async def put_lan_name(body: LanNameBody) -> dict[str, Any]:
             return await asyncio.to_thread(lan_name.save, body.name, body.enabled)
         except lan_names.BadName as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
+        except lan_name.FixedName as e:
+            # A Mac announces domovoi.local itself (Settings shows no change).
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -7037,6 +10035,10 @@ async def admin_hardware() -> dict[str, Any]:
     ``stt`` is what speech recognition actually loaded at boot next to what
     was configured (``clients.whisper.stt_status``): the Models page shows
     a banner when it is running on the cpu fallback or not at all.
+
+    ``vm_guard`` is null unless the box was provisioned with
+    ``--vm-guard``; then ``{loaded, unit}``, and Health flags a fence that
+    isn't loaded (``domovoi/vm_guard.py``).
     """
     from domovoi.handlers.homelab import _query_gpus
 
@@ -7088,13 +10090,28 @@ async def admin_hardware() -> dict[str, Any]:
     except Exception as e:  # psutil missing or a probe raised — degrade.
         log.warning("hardware probe (psutil) failed: %s", e)
 
-    return {"gpus": gpus, "cpu": cpu, "ram": ram, "disk": disk, "stt": stt_status()}
+    from domovoi import vm_guard
+
+    # ``vm_guard``: null on every box that was not provisioned with
+    # --vm-guard (Health shows nothing then); else whether its fence loaded.
+    from domovoi.host_kind import host_kind
+
+    # ``host_kind`` (domovoi/host_kind.py): on "mac" the page says the
+    # readout is the Mac installer's VM, not the Mac (Train 1 finding 13).
+    return {"gpus": gpus, "cpu": cpu, "ram": ram, "disk": disk, "stt": stt_status(),
+            "vm_guard": await asyncio.to_thread(vm_guard.status), "host_kind": host_kind()}
 
 
 class _AdminPlayPlaylistBody(BaseModel):
     room_id: str
     playlist_id: int = Field(..., ge=0)  # 0 == virtual Favorites
     shuffle: bool = False
+    # Up next (2026-11-12), as for play-tracks: whose taste the picks follow,
+    # Autoplay, or ``up_next: false`` for the playlist alone.
+    person_id: int | None = Field(default=None, ge=1)
+    # None: the household's Music mix default (Settings → Music mix).
+    autoplay: bool | None = None
+    up_next: bool = True
 
 
 @app.post(
@@ -7103,125 +10120,61 @@ class _AdminPlayPlaylistBody(BaseModel):
     dependencies=[Depends(require_device)],
 )
 async def admin_music_play_playlist(body: _AdminPlayPlaylistBody) -> dict[str, Any]:
-    """Start a playlist (or the Favorites virtual playlist) in
-    ``room_id``. Ordered mode (default) plays the first track and
-    stamps ``current_playlist[room_id]`` so subsequent voice/web
-    "next" advances by position; shuffle mode picks a random row
-    and stamps ``mode=shuffle`` so "next" continues randomly.
-
-    Reuses :func:`domovoi.handlers.shared.playlist_pick.
-    pick_next_track` to keep the SELECT logic identical to the one
-    ``MusicHandler._smart_skip`` uses for in-playlist advancement —
-    same join, same ordering, same favorites-bridging behavior.
+    """Play a playlist (or the Favorites virtual playlist) in ``room_id``:
+    the WHOLE playlist becomes the room's queue, in order or shuffled, and
+    a ``continue`` Up next session is armed with the playlist as its source
+    (domovoi/handlers/shared/room_playlist.py). The room's queue tools then
+    work on it like on any queue; the queue is a copy, so editing it never
+    changes the playlist. A long playlist starts after its first songs are
+    in and the rest follow in the background (``loading``). Songs whose
+    file the music player doesn't have are left out (``skipped``, counted
+    so far).
 
     Writes one ``intents_log`` row (no ``conversation_log``) so UI
     clicks stay out of the satellites' conversation feed.
     """
     import time
-    from pathlib import PurePath
 
     from domovoi.clients.mpd import get_mpd_client_for, mpd_stream_url_for
     from domovoi.db.repositories import IntentLogRepository
+    from domovoi.handlers.shared import room_playlist
     from domovoi.handlers.shared.play_history import record_media_play
-    from domovoi.handlers.shared.playlist_pick import (
-        persist_resume_position,
-        pick_next_track,
-        read_resume_position,
-    )
 
     started = time.monotonic()
     mode = "shuffle" if body.shuffle else "ordered"
 
     async with session_scope() as s:
-        # 404-guard the playlist row first so the dashboard gets a
-        # clean error rather than a "this playlist is empty" message.
-        if body.playlist_id != 0:
-            exists = (
-                await s.execute(
-                    text("SELECT name FROM playlists WHERE id = :id"),
-                    {"id": body.playlist_id},
-                )
-            ).first()
-            if exists is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"playlist {body.playlist_id} not found",
-                )
-            playlist_name = exists[0]
-        else:
-            playlist_name = "Favorites"
-
-        # Durable resume — ordered mode continues from the saved position.
-        resume = await read_resume_position(s, body.playlist_id, mode)
-        picked = await pick_next_track(
-            session=s,
-            playlist_id=body.playlist_id,
-            mode=mode,
-            last_track_id=None,
-            last_position=resume,
-        )
-        if picked is not None:
-            await persist_resume_position(s, body.playlist_id, mode, picked.position)
-
-    if picked is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"playlist {playlist_name!r} has no tracks",
-        )
+        # 404 / 400 before the room is touched.
+        try:
+            name, rows = await room_playlist.playlist_rows(s, body.playlist_id)
+        except room_playlist.PlaylistMissing:
+            raise HTTPException(status_code=404, detail=f"playlist {body.playlist_id} not found") from None
+    if not rows:
+        raise HTTPException(status_code=400, detail=f"playlist {name!r} has no tracks")
 
     await _ensure_room_mpd(body.room_id)
     mpd = get_mpd_client_for(body.room_id)
-    song: dict[str, Any] | None = None
     try:
-        if picked.title and picked.artist:
-            song = await mpd.prepare_search({"title": picked.title, "artist": picked.artist})
-        elif picked.title:
-            song = await mpd.prepare_search({"title": picked.title})
-        if song is None:
-            substrings = [s_ for s_ in (picked.title, picked.artist) if s_]
-            if substrings:
-                song = await mpd.prepare_filename(*substrings)
-        if song is None and picked.file_path:
-            basename = PurePath(picked.file_path).name
-            if basename:
-                log.info(
-                    "admin play-playlist id=%s fell through to basename %r",
-                    body.playlist_id, basename,
-                )
-                song = await mpd.prepare_filename(basename)
-    except Exception as e:
-        log.warning(
-            "admin play-playlist id=%s MPD raised: %s",
-            body.playlist_id, e,
+        played = await room_playlist.play_in_room(
+            body.room_id, mpd, playlist_id=body.playlist_id, shuffle=body.shuffle,
+            person_id=body.person_id, autoplay=body.autoplay, up_next=body.up_next,
         )
-        raise HTTPException(
-            status_code=502,
-            detail=f"MPD error: {e}",
-        ) from e
-
-    if not song:
+    except room_playlist.PlaylistMissing:
+        raise HTTPException(status_code=404, detail=f"playlist {body.playlist_id} not found") from None
+    except room_playlist.PlaylistEmpty as e:
+        raise HTTPException(status_code=400, detail=f"playlist {e.name!r} has no tracks") from None
+    except room_playlist.NothingPlayable as e:
         raise HTTPException(
             status_code=404,
-            detail=(
-                f"MPD couldn't find {picked.title or 'track'} "
-                f"({picked.file_path!r}) — try 'rescan my library'"
-            ),
-        )
-
-    # Stamp playlist state for subsequent "next" calls. last_file_path
-    # is what MPD just reported — use that for the freshness check
-    # rather than the library_tracks.file_path (those are absolute
-    # host paths; MPD's file is the relative URI it returns).
-    app.state.current_playlist[body.room_id] = {
-        "playlist_id": body.playlist_id,
-        "name": playlist_name,
-        "mode": mode,
-        "last_track_id": picked.track_id,
-        "last_position": picked.position,
-        "last_file_path": str(song.get("file", "")),
-    }
+            detail=(f"MPD couldn't find any of the {e.total} songs in {e.name} "
+                    "— try 'rescan my library'"),
+        ) from None
+    except Exception as e:
+        log.warning("admin play-playlist id=%s MPD raised: %s", body.playlist_id, e)
+        raise HTTPException(status_code=502, detail=f"MPD error: {e}") from e
 
     latency_ms = int((time.monotonic() - started) * 1000)
+    first = played.first
     async with session_scope() as s:
         await IntentLogRepository(s).log(
             room_id=body.room_id,
@@ -7239,9 +10192,9 @@ async def admin_music_play_playlist(body: _AdminPlayPlaylistBody) -> dict[str, A
             s,
             room_id=body.room_id,
             source="playlist",
-            title=picked.title,
-            artist=picked.artist,
-            library_track_id=picked.track_id,
+            title=first.get("title"),
+            artist=first.get("artist"),
+            library_track_id=first["id"],
         )
 
     response = Response(
@@ -7255,12 +10208,18 @@ async def admin_music_play_playlist(body: _AdminPlayPlaylistBody) -> dict[str, A
     return {
         "played": True,
         "playlist_id": body.playlist_id,
-        "playlist_name": playlist_name,
+        "playlist_name": played.name,
         "mode": mode,
-        "track_id": picked.track_id,
-        "title": picked.title,
-        "artist": picked.artist,
+        "track_id": first["id"],
+        "title": first.get("title"),
+        "artist": first.get("artist"),
         "latency_ms": latency_ms,
+        # The whole playlist as the room's queue (2026-11-12).
+        "total": played.total,
+        "queued": played.queued,
+        "skipped": played.skipped,
+        "loading": played.loading,
+        "up_next": {"session_id": played.session_id} if played.session_id else None,
     }
 
 
@@ -7272,6 +10231,9 @@ _MUSIC_ACTIONS = {
     "next": "next",
     "previous": "previous",
 }
+#: ``scope=room`` on a stop: the room alone — in a group it leaves and the
+#: others play on — as the spoken "stop here" (2026-11-15).
+_STOP_HERE_TRANSCRIPT = "stop the music here"
 
 
 # What a control that did not happen answers, by ``Response.failure``.
@@ -7343,9 +10305,22 @@ def _music_failure_detail(failure: str, room_id: str, response: Response) -> str
     # credential) may pause, resume, skip and go back while the room is
     # playing — never stop — unless an admin banned it, throttled per
     # address (domovoi/guest_queue.py).
-    dependencies=[Depends(require_device_or_active_room_guest)],
+    dependencies=[Depends(require_device_or_active_room_guest), Depends(room_ids.require_room_id_path)],
 )
-async def admin_music_action(action: str, room_id: str) -> dict[str, Any]:
+async def admin_music_action(
+    action: str,
+    room_id: str,
+    request: Request,
+    scope: Literal["group", "room"] | None = Query(
+        None,
+        description=(
+            "stop only: `group` (the default) stops every room of the room's "
+            "group, as pause pauses it; `room` stops this room alone (it "
+            "leaves the group, the others play on). Ignored for the other "
+            "actions and for a room in no group."
+        ),
+    ),
+) -> dict[str, Any]:
     """A room's transport control (the dashboard's, the app's and the
     kiosk's buttons), routed as its spoken equivalent.
 
@@ -7357,14 +10332,21 @@ async def admin_music_action(action: str, room_id: str) -> dict[str, Any]:
     took the room for paused (ft, office's MPD frozen). A 200 carries
     ``ok: true``. A 502 or 503 also names the part that failed
     (``failed``: ``music_player`` or ``satellite``, ``_MusicFailure``). A
-    voice turn says what it always said."""
+    voice turn says what it always said.
+
+    A stop in a room of a group stops the whole group (``scope=group``, the
+    default), as a pause pauses it; ``scope=room`` stops this room alone —
+    it leaves the group (owner, 2026-11-15). Before 1.3.0's change a stop
+    was always the room alone."""
     transcript = _MUSIC_ACTIONS.get(action)
+    if action == "stop" and scope == "room":
+        transcript = _STOP_HERE_TRANSCRIPT
     if transcript is None:
         raise HTTPException(
             status_code=400,
             detail=f"invalid action {action!r}; valid: {sorted(_MUSIC_ACTIONS)}",
         )
-    response = await _admin_route_intent(transcript, room_id)
+    response = await _admin_route_intent(transcript, room_id, request=request)
     await _admin_dispatch_music(response, room_id)
     failure = response.failure
     if failure is not None:
@@ -7412,6 +10394,28 @@ async def admin_music_mpd_rescan() -> dict[str, Any]:
     return {"rooms": len(rooms), "updated": updated}
 
 
+class _TracksRemovedBody(BaseModel):
+    file_paths: list[str] = Field(default_factory=list, max_length=200)
+
+
+@app.post(
+    "/v1/admin/music/tracks-removed",
+    # Admin tier: only an admin takes a song out of the library (the web's
+    # DELETE /api/music/library/{id} and the duplicates clean-up), and this
+    # is that delete's second half.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def admin_music_tracks_removed(body: _TracksRemovedBody) -> dict[str, Any]:
+    """Library songs just taken out of the library leave every room's
+    player (S2-18): a room playing one goes on to the next song in its
+    queue, or stops when nothing comes after it; every copy leaves the
+    queues. See ``domovoi/music_track_removed.py``."""
+    from domovoi.music_track_removed import drop_removed_tracks
+
+    rooms = await drop_removed_tracks(app, body.file_paths)
+    return {"rooms": rooms}
+
+
 @app.post(
     "/v1/admin/library/reindex",
     # Admin tier: a full library sweep plus an MPD rescan per room.
@@ -7443,6 +10447,18 @@ async def admin_library_reindex() -> dict[str, Any]:
             await index_music_dir()
         except Exception as e:
             log.warning("admin reindex: library indexer failed: %s", e)
+        # "Rescan library" asks the Cover Art Archive again about tracks it
+        # had no art for, or that were skipped (V058).
+        try:
+            from domovoi.db.session import session_scope as _scope
+
+            async with _scope() as s:
+                await s.execute(text(
+                    "DELETE FROM library_cover_art WHERE state IN ('no_art', 'skipped')"
+                ))
+                await s.commit()
+        except Exception as e:  # noqa: BLE001 — a lane without V058
+            log.debug("admin reindex: couldn't clear cover-art misses: %s", e)
         # Each per-room MPD has its own database file, so every daemon
         # has to rescan — `update` on one doesn't index the new file in
         # the others.
@@ -7496,6 +10512,237 @@ async def admin_library_enrich() -> dict[str, Any]:
     return {"queued": True, "worker": "library_enricher"}
 
 
+class EnrichRequeueWindow(BaseModel):
+    """When the tracks to put back were marked ``disagreed``:
+    ``since <= enriched_at < until``, ISO 8601 with a timezone."""
+
+    model_config = ConfigDict(extra="forbid")
+    since: AwareDatetime
+    until: AwareDatetime
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "EnrichRequeueWindow":
+        if self.until <= self.since:
+            raise ValueError("until must be after since")
+        return self
+
+
+class EnrichRepairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requeue_disagreed: EnrichRequeueWindow | None = None
+
+
+@app.post(
+    "/v1/admin/library/enrich/repair",
+    # Admin tier, like the sweep it repairs after: it rewrites names
+    # library-wide and reads every matched file's tags.
+    dependencies=[Depends(require_admin_mutation)],
+)
+async def admin_library_enrich_repair(
+    body: EnrichRepairRequest | None = None,
+) -> dict[str, Any]:
+    """RETIRED without a body (2026-11-28): ``410`` pointing at the
+    re-match (``/v1/admin/library/enrich/rematch``), which puts the file's
+    own names back behind a dry run the owner approves by its
+    ``batch_id``; the immediate repair would now rewrite that whole list
+    unasked. ``{"queued": false, "reason": "running"}`` while a sweep is in
+    progress.
+
+    With ``{"requeue_disagreed": {"since": ..., "until": ...}}`` it runs
+    no repair: instead every track marked ``disagreed`` with
+    ``since <= enriched_at < until`` goes back in the enrichment queue
+    (``library_enricher.requeue_disagreed``; the undo for a repair that
+    marked tracks wrongly), and a sweep is started when one can run.
+    ``{"requeued": n, "sweep": "queued" | <reason it isn't>}``."""
+    from domovoi.workers import library_enricher
+
+    if library_enricher.enrich_running():
+        return {"queued": False, "reason": "running"}
+    if body is not None and body.requeue_disagreed is not None:
+        window = body.requeue_disagreed
+        out = await library_enricher.requeue_disagreed(window.since, window.until)
+        if out["skipped"]:
+            return {"queued": False, "reason": out["skipped"]}
+        # The tracks are queued either way; a sweep that can't start now
+        # (internet off, offline, no provider) picks them up later.
+        try:
+            sweep = await admin_library_enrich()
+        except HTTPException:
+            sweep = {"queued": False, "reason": "internet_off"}
+        return {
+            "requeued": out["requeued"],
+            "sweep": "queued" if sweep.get("queued") else sweep.get("reason", "not_queued"),
+        }
+    # Retired 2026-11-28: under the strict name check the repair would
+    # rewrite every track the re-match's dry run lists, at once and with
+    # nobody approving the list. The re-match does the same work behind a
+    # dry run and its batch_id.
+    raise HTTPException(status_code=410, detail={
+        "reason": "retired",
+        "message": "the repair is retired; use the re-match: POST "
+                   "/v1/admin/library/enrich/rematch (a dry run that changes nothing), "
+                   "then the same with {\"apply\": true, \"batch_id\": ...}",
+        "use": "/v1/admin/library/enrich/rematch",
+    })
+
+
+class EnrichRematchRequest(BaseModel):
+    """``apply`` false (the default): the dry run. ``apply`` true: apply
+    the dry run whose ``batch_id`` is given, or only ``track_ids`` of it."""
+
+    model_config = ConfigDict(extra="forbid")
+    apply: bool = False
+    batch_id: UUID | None = None
+    track_ids: list[int] | None = Field(default=None, min_length=1, max_length=20000)
+
+
+_REMATCH_STATUS = "/v1/admin/library/enrich/rematch/status"
+_JOB_ERROR_STATUS = {"changed": 409, "running": 409, "not_in_dry_run": 422, "error": 500}
+
+
+def _rematch_job_answer(job: Any) -> Any:
+    """A re-match job as a route's answer: its result once done (200), the
+    refusal it ended in (409 / 422 / 500), or 202 while it still runs."""
+    if job.state == "done":
+        return {**(job.result or {}), "job_id": job.id}
+    if job.state == "failed":
+        error = job.error or {"reason": "error"}
+        return JSONResponse(status_code=_JOB_ERROR_STATUS.get(error.get("reason"), 500),
+                            content={"detail": error, "job_id": job.id})
+    return JSONResponse(status_code=202, content={
+        "running": True, "job": job.as_dict(with_result=False), "status": _REMATCH_STATUS})
+
+
+def _start_rematch_job(kind: str, params: dict[str, Any], factory: Any) -> Any:
+    from domovoi.workers import library_rematch
+
+    try:
+        return library_rematch.start_job(kind, params, factory)
+    except library_rematch.Busy as e:
+        raise HTTPException(status_code=409, detail={
+            "reason": "busy", "message": f"a re-match {e.job.kind} is running",
+            "job": e.job.as_dict(with_result=False), "status": _REMATCH_STATUS,
+        }) from e
+
+
+@app.post(
+    "/v1/admin/library/enrich/rematch",
+    # Security tier (no pre-setup grace): applied, it rewrites names
+    # library-wide; the dry run reads every matched file's tags.
+    dependencies=[Depends(require_admin_security)],
+)
+async def admin_library_enrich_rematch(body: EnrichRematchRequest | None = None) -> Any:
+    """Hold every track song recognition matched to the strict name check
+    (``domovoi/workers/library_rematch.py``). No body, or ``{"apply":
+    false}``: the DRY RUN, which changes nothing and lists every track
+    that fails, with its proposed action (``restore_rematch``,
+    ``restore_review`` or ``bad_encoding``) and a ``batch_id`` naming
+    exactly that list. ``{"apply": true, "batch_id": ..., "track_ids":
+    [...]?}`` applies it (or only those tracks of it), logged in
+    ``library_tag_changes`` (cause ``rematch``), and starts a sweep for the
+    tracks put back in the queue when one can run; the same apply again
+    answers ``already_applied``.
+
+    Each runs as a background job: the answer comes inline when the job
+    ends within :data:`library_rematch.INLINE_WAIT_SEC`, else ``202``
+    ``{"running": true, "job", "status"}`` and ``GET .../rematch/status``
+    has it. The same request while its job runs joins it; another is
+    ``409`` ``busy``. ``409`` ``changed`` (``detail.batch_id`` is the
+    current one: run the dry run again) or ``running`` (a sweep); ``422``
+    ``not_in_dry_run``. No network: reads the files' tags only."""
+    from domovoi.workers import library_rematch
+
+    body = body or EnrichRematchRequest()
+    if not body.apply:
+        if body.batch_id is not None or body.track_ids is not None:
+            raise HTTPException(status_code=422, detail="batch_id and track_ids are for apply=true")
+        job = _start_rematch_job("dry_run", {}, library_rematch.dry_run)
+    else:
+        if body.batch_id is None:
+            raise HTTPException(status_code=422, detail="apply=true needs the dry run's batch_id")
+        batch_id = str(body.batch_id)
+        track_ids = sorted(set(body.track_ids or ()))
+
+        async def run_apply() -> dict[str, Any]:
+            out = await library_rematch.apply(batch_id, track_ids)
+            out["sweep"] = "not_needed"
+            if out["rematch"] and not out["already_applied"]:
+                # Started from the job, so the requeued tracks are looked
+                # up even if the caller went away.
+                try:
+                    sweep = await admin_library_enrich()
+                except HTTPException:
+                    sweep = {"queued": False, "reason": "internet_off"}
+                out["sweep"] = "queued" if sweep.get("queued") else sweep.get("reason", "not_queued")
+            return out
+
+        job = _start_rematch_job("apply", {"batch_id": batch_id, "track_ids": track_ids}, run_apply)
+    return _rematch_job_answer(await library_rematch.wait_for(job))
+
+
+@app.get(_REMATCH_STATUS, dependencies=[Depends(require_admin_security_read)])
+async def admin_library_enrich_rematch_status() -> dict[str, Any]:
+    """The running or last re-match job (dry run, apply or undo): ``{"job":
+    {"id", "kind", "params", "state", "started_at", "finished_at",
+    "error", "result"}}``, or ``{"job": null}`` before the first one. A
+    security read, like the routes it reports on."""
+    from domovoi.workers import library_rematch
+
+    job = library_rematch.current_job()
+    return {"job": job.as_dict() if job is not None else None}
+
+
+class TagChangesUndoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    batch_id: UUID
+
+
+@app.post(
+    "/v1/admin/library/tag-changes/undo",
+    # Security tier: it rewrites names library-wide, like the runs it undoes.
+    dependencies=[Depends(require_admin_security)],
+)
+async def admin_library_tag_changes_undo(body: TagChangesUndoRequest) -> Any:
+    """Undo one batch of ``library_tag_changes`` (an enricher sweep, a
+    repair, a re-match or an undo): each track gets its ``old`` values back
+    where its title, artist and recording id still equal the batch's
+    ``new``; one ``old`` would leave waiting for song recognition is stamped
+    ``disagreed`` instead, its undone answer kept for "Needs review"; a
+    track a person edited by hand (outcome ``manual`` or ``reviewed``) is
+    never touched (``library_tag_changes.undo_batch``). Runs as a re-match
+    job (see the rematch route): inline, ``202`` while it runs, ``409``
+    while a sweep, repair or other job runs. Undoing a batch again changes
+    nothing."""
+    from domovoi import library_tag_changes
+    from domovoi.workers import library_enricher, library_rematch
+
+    batch_id = str(body.batch_id)
+
+    async def run_undo() -> dict[str, Any]:
+        if library_enricher.enrich_running():
+            return {"skipped": "running"}
+        library_enricher._sweep_running = True
+        try:
+            return await library_tag_changes.undo_batch(batch_id)
+        finally:
+            library_enricher._sweep_running = False
+
+    if library_enricher.enrich_running() and not library_rematch.job_running():
+        raise HTTPException(status_code=409, detail={"reason": "running"})
+    job = _start_rematch_job("undo", {"batch_id": batch_id}, run_undo)
+    return _rematch_job_answer(await library_rematch.wait_for(job))
+
+
+@app.get("/v1/admin/library/tag-changes", dependencies=[Depends(require_admin_security_read)])
+async def admin_library_tag_changes(limit: int = 50) -> dict[str, Any]:
+    """The most recent ``library_tag_changes`` batches, newest first:
+    ``batch_id``, ``cause``, ``changes``, ``undone``, ``first_at``,
+    ``last_at``. A security read, like the undo it serves."""
+    from domovoi import library_tag_changes
+
+    return {"batches": await library_tag_changes.list_batches(limit)}
+
+
 # ─── Streaming ────────────────────────────────────────────────────────────
 
 
@@ -7518,7 +10765,8 @@ async def _refuse_ws(ws: WebSocket, code: str, detail: str) -> None:
         await ws.close(code=1008)
     except Exception:  # noqa: BLE001
         pass
-    log.warning("ws upgrade refused (%s): %s", code, detail)
+    # %r: the detail carries the decoded path, which the caller chose.
+    log.warning("ws upgrade refused (%s): %r", code, detail)
 
 
 @app.websocket("/v1/stream/{room_id}")
@@ -7534,14 +10782,45 @@ async def stream(ws: WebSocket, room_id: str) -> None:
     credential that actually authenticates a satellite is still the
     pairing token in its ``hello`` frame.
     """
+    # Whatever opens a room socket talks to this server, even one refused
+    # below: it is not a device set up for a different one (S3-4,
+    # join_problems.identity_checked).
+    source = _room_device_source(ws)
+    if source is not None:
+        join_problems.stream_opened(source)
+    try:
+        if not room_ids.is_room_id(room_id):
+            await _refuse_ws(ws, "bad_room_id", f"/v1/stream/{room_id!r} is not a room id")
+            return
+        if not origin_allowed(ws.headers.get("origin")):
+            await _refuse_ws(
+                ws, "cross_origin",
+                f"/v1/stream/{room_id} from Origin {ws.headers.get('origin')!r}",
+            )
+            return
+        session = StreamSession(ws, room_id)
+        await session.run()
+    finally:
+        if source is not None:
+            join_problems.stream_closed(source)
+
+
+@app.websocket("/v1/room-audio/{satellite_id}")
+async def room_audio(ws: WebSocket, satellite_id: str) -> None:
+    """Timed room audio for one speaker (1.5.0): the room's sound, stamped
+    with when each sample plays, plus the clock service. Wire protocol:
+    docs/ROOM_AUDIO_PROTOCOL.md. Auth: the device's pairing token in its
+    hello, checked as on ``/v1/stream`` (never pairs or parks here)."""
     if not origin_allowed(ws.headers.get("origin")):
         await _refuse_ws(
             ws, "cross_origin",
-            f"/v1/stream/{room_id} from Origin {ws.headers.get('origin')!r}",
+            f"/v1/room-audio/{satellite_id} from Origin {ws.headers.get('origin')!r}",
         )
         return
-    session = StreamSession(ws, room_id)
-    await session.run()
+    from domovoi.room_playout.service import get_playout
+    from domovoi.room_playout.session import RoomAudioSession
+
+    await RoomAudioSession(ws, satellite_id, get_playout(app)).run()
 
 
 @app.websocket("/v1/dropin/{room_id}")
@@ -7565,17 +10844,21 @@ async def phone_dropin(ws: WebSocket, room_id: str) -> None:
 
     No pre-setup grace (CORE-14): before an admin exists the upgrade is
     closed 1008 with ``code: setup_required`` whatever it presents — the
-    WebSocket form of the security tier's 501.
+    WebSocket form of the security tier's 501. While the call is open the
+    credential is read again every 30 s, as a plugin socket's is (CORE-44).
     """
     from domovoi.phone_dropin import PhoneDropinSession
 
+    if not room_ids.is_room_id(room_id):
+        await _refuse_ws(ws, "bad_room_id", f"/v1/dropin/{room_id!r} is not a room id")
+        return
     if not origin_allowed(ws.headers.get("origin")):
         await _refuse_ws(
             ws, "cross_origin",
             f"/v1/dropin/{room_id} from Origin {ws.headers.get('origin')!r}",
         )
         return
-    verdict = await admin_auth_mod.check_live_mic_websocket(ws)
+    verdict = await admin_auth_mod.live_mic_websocket_admission(ws)
     if verdict == "setup_required":
         await _refuse_ws(
             ws, "setup_required",
@@ -7583,7 +10866,7 @@ async def phone_dropin(ws: WebSocket, room_id: str) -> None:
             "live microphone is not part of the pre-setup grace",
         )
         return
-    if verdict != "ok":
+    if verdict not in ("ok", "admin"):
         await _refuse_ws(
             ws, "unauthorized",
             f"/v1/dropin/{room_id} needs {admin_auth_mod.DEVICE_TOKEN_HEADER} "
@@ -7591,13 +10874,35 @@ async def phone_dropin(ws: WebSocket, room_id: str) -> None:
         )
         return
 
-    phone_id = ws.query_params.get("phone_id") or "phone"
+    from domovoi.phone_voice import PHONE_ID_RE
+
+    raw_phone_id = ws.query_params.get("phone_id")
+    # The same device-id shape the phone's voice turns take: the id is a
+    # registry key and is spoken in ring mode.
+    if raw_phone_id is not None and raw_phone_id != "" and not PHONE_ID_RE.match(raw_phone_id):
+        await _refuse_ws(ws, "bad_phone_id", f"/v1/dropin/{room_id}: phone_id is not a device id")
+        return
+    phone_id = raw_phone_id or "phone"
     # Namespace the id so a phone can never collide with (or masquerade
     # as) a real room in the active_dropins registry.
     if not phone_id.startswith("phone-"):
         phone_id = f"phone-{phone_id}"
+    if phone_id in ws.app.state.active_sessions:
+        await _refuse_ws(ws, "bad_phone_id", f"/v1/dropin/{room_id}: phone_id names a room")
+        return
     session = PhoneDropinSession(ws, phone_id=phone_id, target_room=room_id)
-    await session.run()
+    # CORE-44: the credential that opened the call is read again every 30 s;
+    # a rotated token, a sign-out or an idled-out session ends it (1008).
+    await admin_auth_mod.run_while_admitted(
+        ws, verdict, session.run(), what=f"drop-in {phone_id}->{room_id}")
+
+
+def ws_max_message_bytes() -> int:
+    """What ``ws_max_size`` is set to: a little over the body limit a
+    plugin socket enforces itself, and never under 4 MiB."""
+    from domovoi.transport_guard import default_body_limit
+
+    return max(4 * 1024 * 1024, default_body_limit() + 64 * 1024)
 
 
 def _reset_admin_cli() -> None:
@@ -7615,6 +10920,7 @@ def _reset_admin_cli() -> None:
         print(f"new setup code: {code}")
         print(f"(also written to {admin_auth_mod.setup_code_path()})")
         print("open the dashboard to choose a new admin password.")
+        admin_auth_mod._print_setup_qr(code)
     else:
         print("a new setup code was written (not shown: stdout is not a terminal).")
         print(admin_auth_mod.setup_code_whereabouts() + ".")
@@ -7664,8 +10970,24 @@ def main() -> None:
             # buffer for as long as it is open, so "accept everything" is a
             # promise this box cannot keep.
             limit_concurrency=settings.max_concurrent_connections,
+            # The largest WebSocket message uvicorn buffers (its default is
+            # 16 MiB): a satellite's frames are audio, small JSON and 128 KiB
+            # log chunks, and a plugin socket is closed over the body limit.
+            ws_max_size=ws_max_message_bytes(),
         )
 
 
 if __name__ == "__main__":
     main()
+
+
+def _house_facts_settings() -> dict:
+    from domovoi.house_facts import settings_snapshot
+
+    return settings_snapshot()
+
+
+def _listenbrainz_status() -> dict:
+    from domovoi.workers.listenbrainz_fetch import listenbrainz_status
+
+    return listenbrainz_status()

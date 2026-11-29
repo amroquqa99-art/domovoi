@@ -9,7 +9,8 @@ file juggling.
 What may be handed out is pinned in the repo: ``android/release.json``,
 written by the owner's release script (android/scripts/release.ps1 or
 release.sh) when he signs and publishes a release on GitHub. It names the
-release (version, versionCode, tag), the **SHA-256 of the release key's
+release (version, versionCode, and the tag of the GitHub release that holds
+its APKs), the **SHA-256 of the release key's
 signing certificate**, and per ABI (arm64-v8a, armeabi-v7a) the APK's
 file name, GitHub release URL, size and SHA-256. ``release`` is null until
 the first release exists, and then every page says so plainly.
@@ -17,12 +18,13 @@ the first release exists, and then every page says so plainly.
 This module is the core's half, shaped like the Windows satellite's
 runtime (domovoi/satellite_windows.py):
 
-* :func:`fetch` — the first time only when an admin presses the dashboard's
-  button (never by itself: owner decision 2026-10-15), each APK the manifest names is
+* :func:`fetch` — at install (see **At install** below), or when an admin
+  presses the dashboard's button, each APK the manifest names is
   downloaded from that GitHub release only (the URL is fixed by the tag
   and file name; through the outbound gate, domovoi/net_safety.py) into
   ``~/.domovoi/satellite_media/cache/android_app/<versionCode>/`` and kept
-  only if :func:`check_apk` passes. Refused under ``INTERNET_ACCESS=never``.
+  only if :func:`check_apk` passes. Refused under ``INTERNET_ACCESS=never``
+  (the install's fetch aside).
 * :func:`accept_upload` — the same files dropped in by an admin (a house
   with no internet, or a slow line): kept only if one of the manifest's
   entries matches it exactly and :func:`check_apk` passes.
@@ -37,6 +39,15 @@ runtime (domovoi/satellite_windows.py):
   it, like the satellite code bundle.
 * :func:`status` / :func:`public_status` — what the dashboard card and the
   join page show.
+
+**Per-ABI versionCodes** (2026-11-14, reproducible builds for F-Droid). From
+the first release built that way, each APK has its own versionCode,
+``base*10 + digit`` (:data:`ABI_DIGIT`; android/app/build.gradle.kts), and
+the manifest names it per entry (``apks[].version_code``). The release's
+own ``version_code`` is then ``base*10``, the Play bundle's: below every APK
+of that release and above every earlier one, so a phone on an older app,
+which compares that top-level number only, still sees the update.
+Manifests from before (no per-entry codes) load as they always did.
 
 **After an update** (2026-10-23, the owner's Moto: "the app isn't on this
 server yet" from a QR code the dashboard had just offered). The cache is
@@ -56,11 +67,25 @@ every phone was told to ask. Now:
 * older folders are dropped only once the new release is complete
   (:func:`_tidy`), never by a fetch that failed half-way;
 * :func:`auto_refresh` fetches the new release by itself, once per start
-  with backoff, ONLY where an admin had already put an app on this server
-  (an older release in the cache) and internet access is "always"
-  (:func:`auto_fetch_decision`; docs/INTERNET.md). The first download stays
-  an admin's (owner decision 2026-10-15), and "sometimes" keeps big
-  automatic downloads off, as it does for podcasts.
+  with backoff, ONLY where the app was already on this server (an older
+  release in the cache) and internet access is "always"
+  (:func:`auto_fetch_decision`; docs/INTERNET.md). The core never makes the
+  first download by itself, and "sometimes" keeps big automatic downloads
+  off, as it does for podcasts.
+
+**At install** (owner decision 2026-11-15, which replaces the 2026-10-15
+rule that the first download is always an admin's button press). The
+installer puts the app on the server with the other install-time downloads
+(the voices, Whisper, the speaker model, the Ollama models): the
+``phone-app`` step of scripts/linux/provision.sh, which the Windows
+installer runs inside its WSL distro too, calls :func:`fetch` with the
+egress gate held open, whatever the internet answer, as provisioning does
+for every download it makes ahead. It is never fatal: an install with no
+internet finishes and says the phone app couldn't be downloaded. Until the
+app is here (that install, or a server set up by hand) the dashboard says
+so: the server needs the internet once, at some point, to download it
+(an admin's "Download the app to this server"), or an admin uploads its
+files (:func:`accept_upload`).
 """
 
 from __future__ import annotations
@@ -88,14 +113,17 @@ RELEASE_DOWNLOAD = "https://github.com/coders-farm-official/domovoi/releases/dow
 #: The ABIs a release carries, in the order pages offer them: "most
 #: phones" first, "older or cheaper phones" second.
 ABIS = ("arm64-v8a", "armeabi-v7a")
+#: The last digit of each per-ABI APK's versionCode (base*10 + digit), as
+#: android/app/build.gradle.kts gives it; 0 is the App Bundle's.
+ABI_DIGIT = {"armeabi-v7a": 1, "arm64-v8a": 2}
 MAX_APK_BYTES = 200 * 1024 * 1024
 FILES_PATH = "/v1/android-app/files/"
 CACHE_BUCKET = "android_app"
 
-_VERSION_RE = re.compile(r"^[0-9]{1,4}(\.[0-9]{1,4}){1,3}(-[0-9A-Za-z.]{1,20})?$")
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_VERSION_RE = re.compile(r"^[0-9]{1,4}(\.[0-9]{1,4}){1,3}(-[0-9A-Za-z.]{1,20})?\Z")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}\Z")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
 class ManifestError(ValueError):
@@ -118,10 +146,43 @@ def file_name(version_name: str, abi: str) -> str:
     return f"domovoi-{version_name}-{abi}.apk"
 
 
-def tag_for(version_name: str) -> str:
-    """The GitHub release the APKs are attached to: the project-wide tag
-    ``v<versionName>`` (``v1.0.0-rc1``), owner decision 2026-10-15."""
-    return f"v{version_name}"
+def tag_for(version: str) -> str:
+    """A Domovoi release's tag: ``v`` + its version in SemVer spelling
+    (``v1.2.1``, ``v1.0.0-rc1``)."""
+    return f"v{version}"
+
+
+#: A Domovoi release tag, whole: what a manifest's ``tag`` may be.
+TAG_RE = re.compile(r"^v[0-9]{1,4}(\.[0-9]{1,4}){1,3}(-[0-9A-Za-z.]{1,20})?\Z")
+
+
+def semver(pep440: str) -> str | None:
+    """pyproject.toml's version (PEP 440) in the tags' SemVer spelling:
+    ``1.2.1`` stays, ``1.0.0rc2`` is ``1.0.0-rc2`` (``a``/``b`` become
+    ``-alpha``/``-beta``); None for anything else."""
+    m = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:(a|b|rc)([0-9]+))?", pep440 or "", re.ASCII)
+    if not m:
+        return None
+    base, pre, n = m.groups()
+    return base if not pre else f"{base}-{ {'a': 'alpha', 'b': 'beta', 'rc': 'rc'}[pre] }{n}"
+
+
+def release_tag(pyproject: Path | None = None) -> str | None:
+    """The tag of the Domovoi release a checkout is: ``v`` + its
+    pyproject.toml version in SemVer spelling, or None (no file, no
+    version). Since 2026-11-14 the release number is Domovoi's own version;
+    the Android app keeps its own versionName and is released only when it
+    changes, so a manifest's ``tag`` names the (possibly older) release
+    that holds the app's APKs, not necessarily this one."""
+    import tomllib
+
+    try:
+        with open(pyproject or REPO / "pyproject.toml", "rb") as f:
+            version = tomllib.load(f).get("project", {}).get("version")
+    except (OSError, ValueError):
+        return None
+    sv = semver(version) if isinstance(version, str) else None
+    return tag_for(sv) if sv else None
 
 
 def load_manifest(path: Path | None = None) -> dict[str, Any]:
@@ -147,8 +208,13 @@ def load_manifest(path: Path | None = None) -> dict[str, Any]:
     code = rel.get("version_code")
     if not isinstance(code, int) or isinstance(code, bool) or not 1 <= code <= 2_100_000_000:
         raise ManifestError(f"bad version_code {code!r}")
-    if rel.get("tag") != tag_for(version):
-        raise ManifestError(f"the tag must be {tag_for(version)}")
+    # The GitHub release that holds the APKs: a Domovoi release tag, not
+    # necessarily v<version_name> (the app is released only when it
+    # changes, under the Domovoi release being cut then; a later
+    # server-only release keeps pointing here).
+    tag = rel.get("tag")
+    if not isinstance(tag, str) or not TAG_RE.match(tag):
+        raise ManifestError(f"bad tag {tag!r} (v<X.Y.Z> or v<X.Y.Z>-<suffix>)")
     cert = rel.get("cert_sha256")
     if not isinstance(cert, str) or not _SHA_RE.match(cert):
         raise ManifestError("cert_sha256 must be 64 lower-case hex digits")
@@ -165,6 +231,9 @@ def load_manifest(path: Path | None = None) -> dict[str, Any]:
     apks = rel.get("apks")
     if not isinstance(apks, list) or not apks:
         raise ManifestError("the release names no APKs")
+    with_codes = [isinstance(e, dict) and "version_code" in e for e in apks]
+    if any(with_codes) and not all(with_codes):
+        raise ManifestError("either every APK names its version_code or none does")
     seen: set[str] = set()
     out_apks = []
     for entry in apks:
@@ -179,7 +248,7 @@ def load_manifest(path: Path | None = None) -> dict[str, Any]:
         name = file_name(version, abi)
         if entry.get("file") != name:
             raise ManifestError(f"{abi}: the file must be {name}")
-        if entry.get("url") != RELEASE_DOWNLOAD + tag_for(version) + "/" + name:
+        if entry.get("url") != RELEASE_DOWNLOAD + tag + "/" + name:
             raise ManifestError(f"{abi}: the URL is not this release's GitHub download")
         sha = entry.get("sha256")
         if not isinstance(sha, str) or not _SHA_RE.match(sha):
@@ -187,13 +256,21 @@ def load_manifest(path: Path | None = None) -> dict[str, Any]:
         size = entry.get("size")
         if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_APK_BYTES:
             raise ManifestError(f"{abi}: bad size")
-        out_apks.append({"abi": abi, "file": name, "url": entry["url"], "sha256": sha, "size": size})
+        out_entry = {"abi": abi, "file": name, "url": entry["url"], "sha256": sha, "size": size}
+        # The APK's own versionCode (releases since per-ABI codes): the
+        # release's (base*10) plus this ABI's digit, never anything else.
+        if "version_code" in entry:
+            own = entry["version_code"]
+            if not isinstance(own, int) or isinstance(own, bool) or own != code + ABI_DIGIT[abi]:
+                raise ManifestError(f"{abi}: version_code must be the release's plus {ABI_DIGIT[abi]}")
+            out_entry["version_code"] = own
+        out_apks.append(out_entry)
     out_apks.sort(key=lambda e: ABIS.index(e["abi"]))
     return {
         "manifest_version": 1,
         "release": {
             "package": PACKAGE, "version_name": version, "version_code": code,
-            "tag": rel["tag"], "cert_sha256": cert, "commit": commit, "published": published,
+            "tag": tag, "cert_sha256": cert, "commit": commit, "published": published,
             "min_served_version_code": min_served, "apks": out_apks,
         },
     }
@@ -339,7 +416,9 @@ def _current(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {"abi": e["abi"], "file": e["file"], "size": e["size"],
          "ready": _passes(bucket / e["file"], e, rel["cert_sha256"]),
-         "path": FILES_PATH + e["file"]}
+         "path": FILES_PATH + e["file"],
+         # Per-ABI codes (since reproducible builds): what the phone compares.
+         **({"version_code": e["version_code"]} if "version_code" in e else {})}
         for e in rel["apks"]
     ]
 
@@ -349,7 +428,7 @@ def _complete(manifest: dict[str, Any]) -> bool:
     return bool(cur) and all(a["ready"] for a in cur)
 
 
-_OLD_FILE_RE = re.compile(r"^domovoi-(?P<version>.+)-(?P<abi>arm64-v8a|armeabi-v7a)\.apk$")
+_OLD_FILE_RE = re.compile(r"^domovoi-(?P<version>.+)-(?P<abi>arm64-v8a|armeabi-v7a)\.apk\Z")
 
 
 def _fallback(manifest: dict[str, Any]) -> dict[str, Any] | None:
@@ -597,9 +676,9 @@ def start_fetch(manifest: dict[str, Any]) -> bool:
 # ─── keeping it current after an update ───────────────────────────────────
 # An update that brings a new release.json leaves the old release serving
 # (_fallback) and, where the household allows it, fetches the new one by
-# itself: the admin chose to have the app on this server, and this keeps
-# that choice current. Never the first download (owner decision
-# 2026-10-15), never under "sometimes" (big automatic downloads stay off,
+# itself: the app was put on this server (at install, or by an admin), and
+# this keeps it current. Never the first download (that is the install's,
+# scripts/linux/provision.sh phone-app, or an admin's), never under "sometimes" (big automatic downloads stay off,
 # docs/INTERNET.md) or "never", never before the question is answered
 # (every default stays as it was), and never while the container guard's
 # freeze is on. Once per start: a first try after AUTO_DELAYS[0], then a
@@ -623,17 +702,17 @@ def auto_fetch_decision(manifest: dict[str, Any], policy: str | None = None) -> 
         return False, f"Domovoi {rel['version_name']} is already on this server"
     pol = egress.policy() if policy is None else policy
     if pol == "never":
-        return False, "internet access is turned off for this box (Settings → Internet): upload the APKs instead"
+        return False, "internet access is turned off for this box (Settings → Privacy → Internet): upload the APKs instead"
     if pol == "sometimes":
         return False, ("internet access is “sometimes”, so big downloads wait for an admin: press "
                        "“Download the app to this server”")
     if pol != "always":
-        return False, ("internet access hasn't been answered yet (Settings → Internet), so downloads wait "
+        return False, ("internet access hasn't been answered yet (Settings → Privacy → Internet), so downloads wait "
                        "for an admin: press “Download the app to this server”")
     fb = _fallback(manifest)
     if fb is None:
-        return False, ("no admin has put the app on this server yet: the first download is an admin's "
-                       "(“Download the app to this server”)")
+        return False, ("the app isn't on this server yet: it needs the internet once to download it "
+                       "(“Download the app to this server”), or an admin uploads its files")
     return True, f"updating the app on this server from Domovoi {fb['version_name']} to {rel['version_name']}"
 
 
@@ -726,23 +805,31 @@ MANIFEST_ABOUT = [
 
 
 def build_manifest(folder: Path, *, version_name: str, version_code: int, cert_sha256: str,
-                   commit: str | None, published: str | None) -> dict[str, Any]:
+                   commit: str | None, published: str | None, tag: str,
+                   apk_version_codes: dict[str, int] | None = None) -> dict[str, Any]:
     """The release.json document for the signed APKs in ``folder``
-    (``domovoi-<version>-<abi>.apk`` for every ABI in :data:`ABIS`)."""
+    (``domovoi-<version>-<abi>.apk`` for every ABI in :data:`ABIS`),
+    attached to the GitHub release ``tag`` (the Domovoi release being cut,
+    :func:`release_tag`). ``apk_version_codes`` ({abi: code}) gives each
+    APK's own versionCode, for a release with per-ABI codes (then
+    ``version_code`` is the base*10 the codes are built on)."""
     apks = []
     for abi in ABIS:
         name = file_name(version_name, abi)
         path = Path(folder) / name
-        apks.append({
-            "abi": abi, "file": name, "url": RELEASE_DOWNLOAD + tag_for(version_name) + "/" + name,
+        entry = {
+            "abi": abi, "file": name, "url": RELEASE_DOWNLOAD + tag + "/" + name,
             "sha256": _sha256(path), "size": path.stat().st_size,
-        })
+        }
+        if apk_version_codes is not None:
+            entry["version_code"] = apk_version_codes[abi]
+        apks.append(entry)
     return {
         "manifest_version": 1,
         "about": MANIFEST_ABOUT,
         "release": {
             "package": PACKAGE, "version_name": version_name, "version_code": version_code,
-            "tag": tag_for(version_name), "commit": commit, "published": published,
+            "tag": tag, "commit": commit, "published": published,
             "cert_sha256": cert_sha256, "apks": apks,
         },
     }
@@ -755,10 +842,16 @@ def _main(argv: list[str]) -> int:
     * ``check MANIFEST DIR`` — hold every APK the manifest names, found by
       name in DIR, to :func:`check_apk`: exactly what a Domovoi server does
       before it serves them.
-    * ``write OUT DIR --version-name V --version-code N --cert HEX
-      [--commit SHA] [--published YYYY-MM-DD]`` — write the release.json
-      for the signed APKs in DIR (and ``SHA256SUMS`` beside them), checked
-      by :func:`load_manifest` before it is written.
+    * ``write OUT DIR --version-name V --version-code N --cert HEX --tag vX.Y.Z
+      [--commit SHA] [--published YYYY-MM-DD] [--apk-version-code ABI=CODE ...]``
+      — write the release.json for the signed APKs in DIR (and
+      ``SHA256SUMS`` beside them), checked by :func:`load_manifest` before
+      it is written. ``--tag`` is the Domovoi release the APKs are
+      published under (``tag`` below); ``--apk-version-code``, once per ABI,
+      each APK's own versionCode (per-ABI codes; ``--version-code`` is then
+      their base*10).
+    * ``tag [PYPROJECT]`` — print the Domovoi release tag of the checkout
+      (:func:`release_tag`): what the release scripts tag.
     """
     import argparse
     import sys
@@ -776,12 +869,38 @@ def _main(argv: list[str]) -> int:
     w.add_argument("--cert", required=True)
     w.add_argument("--commit")
     w.add_argument("--published")
+    w.add_argument("--tag", required=True)
+    w.add_argument("--apk-version-code", action="append", default=[], metavar="ABI=CODE")
+    tg = sub.add_parser("tag")
+    tg.add_argument("pyproject", nargs="?")
     args = ap.parse_args(argv)
 
+    if args.cmd == "tag":
+        found = release_tag(Path(args.pyproject) if args.pyproject else None)
+        if not found:
+            print("pyproject.toml names no X.Y.Z or X.Y.Z(a|b|rc)N version", file=sys.stderr)
+            return 2
+        print(found)
+        return 0
+
     if args.cmd == "write":
+        codes: dict[str, int] | None = None
+        if args.apk_version_code:
+            codes = {}
+            for item in args.apk_version_code:
+                abi, _, value = item.partition("=")
+                if abi not in ABIS or not value.isdigit() or abi in codes:
+                    print(f"--apk-version-code {item!r}: ABI=CODE, once for each of {', '.join(ABIS)}",
+                          file=sys.stderr)
+                    return 2
+                codes[abi] = int(value)
+            if set(codes) != set(ABIS):
+                print(f"--apk-version-code: one for each of {', '.join(ABIS)}", file=sys.stderr)
+                return 2
         try:
             doc = build_manifest(Path(args.dir), version_name=args.version_name, version_code=args.version_code,
-                                 cert_sha256=args.cert.lower(), commit=args.commit, published=args.published)
+                                 cert_sha256=args.cert.lower(), commit=args.commit, published=args.published,
+                                 tag=args.tag, apk_version_codes=codes)
         except OSError as e:
             print(f"an APK is missing: {e}", file=sys.stderr)
             return 2

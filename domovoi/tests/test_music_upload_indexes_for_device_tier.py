@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import io
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -383,7 +382,7 @@ def test_the_upload_route_itself_is_still_device_tier() -> None:
 @requires_db
 @pytest.mark.asyncio
 async def test_a_phone_uploads_and_the_track_is_in_the_library(
-    _db, music_dir, monkeypatch
+    db_session, _db, music_dir, monkeypatch
 ) -> None:
     """The card, end to end: a caller holding ONLY the household token
     uploads a file and then sees it in ``GET /api/music/library``.
@@ -399,6 +398,12 @@ async def test_a_phone_uploads_and_the_track_is_in_the_library(
     file and still indexed nothing in a real ft run, since the guard
     refuses a ``domovoi.*`` import the web process has not preloaded
     (§5.1). Pytest does not install it; the web process does.
+
+    ``db_session`` truncates the library first (RESTART IDENTITY): the
+    listing below must hold this upload alone, and an earlier test on the
+    same worker that inserted tracks with explicit ids would otherwise
+    leave the id sequence behind its rows (the indexer's insert then hits
+    ``library_tracks_pkey``).
     """
     import sys
 
@@ -417,6 +422,16 @@ async def test_a_phone_uploads_and_the_track_is_in_the_library(
     # put back afterwards: the preload binds a SECOND module object, and
     # leaving either name pointing at it makes a later test's
     # ``monkeypatch.setattr`` land on the copy the handler doesn't use.
+    # ``_db`` resets only the auth tables. A test before this one on the same
+    # worker may have restarted library_tracks' id sequence (db_session's
+    # TRUNCATE ... RESTART IDENTITY) and then left rows with explicit ids:
+    # the indexer's insert then hit a duplicate key, logged it and indexed
+    # nothing (CI, 2026-11-25). Move the sequence past whatever is there.
+    async with engine.begin() as conn:
+        await conn.execute(text(
+            "SELECT setval(pg_get_serial_sequence('library_tracks', 'id'), "
+            "COALESCE((SELECT max(id) FROM library_tracks), 0) + 1, false)"
+        ))
     modname = "domovoi.workers.library_indexer"
     original = sys.modules.get(modname)
     sys.modules.pop(modname, None)

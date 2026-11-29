@@ -71,7 +71,10 @@ final class ShellStringsTests: XCTestCase {
         "ui/screens/settings/PairingScreen.kt",
         "ui/screens/settings/PhoneBarPanel.kt",
         "ui/screens/settings/LocalSettingsScreen.kt",
+        "ui/screens/settings/DeveloperOptionsSection.kt",
         "ui/screens/settings/ConnectionPanel.kt",
+        // Settings → Privacy → Keep voice history (1.5.0).
+        "ui/screens/settings/KeepVoiceHistoryPanel.kt",
         "alerts/ContainerIncidents.kt",
         // Home's header (I1-D part 1). The rest of `ui/screens/home/` comes
         // with part 2's sections.
@@ -89,6 +92,26 @@ final class ShellStringsTests: XCTestCase {
         "ui/components/Format.kt",
         // Part 3a: the toasts of the four writes, which live with the calls.
         "ui/screens/home/HomeIo.kt",
+        // Update notices (1.5.0): the Home row's words.
+        "ui/screens/home/HomeUpdateNotice.kt",
+        // I1-H part 1: Chat. All six files, because Chat's words are spread
+        // across all six — the list's in `ChatHome.kt`, the constants in
+        // `ChatPlace.kt`, the conversation's in `ChatScreen.kt`, the server
+        // place's own in `ServerChatPlace.kt`, and the two refusals in
+        // `ChatErrors.kt` and `AiOffRefusal.kt`.
+        "ui/screens/chat/ChatPlace.kt",
+        "ui/screens/chat/ChatHome.kt",
+        "ui/screens/chat/ChatScreen.kt",
+        "ui/screens/chat/ChatErrors.kt",
+        "ui/screens/chat/AiOffRefusal.kt",
+        "ui/screens/chat/ServerChatPlace.kt",
+        // Private chats (1.5.0): the delete wording moved here from
+        // ServerChatPlace.kt, with the §2.5 strings.
+        "ui/screens/chat/ChatPrivacy.kt",
+        // "This is me" (CLAIM unit, 2026-11-14): the claim's toasts live
+        // with `claimHere`, which `ConnectionPanel.kt` calls.
+        "ui/screens/people/ThisPhone.kt",
+        "listens/ListeningHistory.kt",
     ]
 
     /// Every literal in every file above, decoded, concatenated per file.
@@ -246,6 +269,34 @@ final class ShellStringsTests: XCTestCase {
         }
         return out
     }
+
+    // MARK: - the nav regroup, before this tree's Kotlin has it
+
+    /// Whether this checkout's `SettingsScreen.kt` is still the one from
+    /// **before** Android's nav regroup (commit adb2ad06): it still declares
+    /// `RoomsAndDevices("rooms-and-devices", …)`.
+    ///
+    /// **The iOS branch is cut before the regroup.** The port lands on
+    /// wf/ios-b-all, whose `android/` is main from before it, and the Android
+    /// files are deliberately not copied onto an iOS branch. So until main is
+    /// merged in, the Kotlin this file reads cannot say "Household" or
+    /// People's sentence, and ``testEverySettingsSectionMatchesTheKotlin()``
+    /// pins exactly those fields — the Household group's label, key and
+    /// aliases, and the People section's label, key, sub and words — one by
+    /// one against adb2ad06's literals instead.
+    ///
+    /// It keys on the **old** marker being present, not the new one being
+    /// absent: the day the merge brings the regroup, the old declaration is
+    /// gone, this is false, and every field is read from the Kotlin again —
+    /// so a reformatted Kotlin fails loudly rather than leaving the pins on
+    /// for ever (NewsStringsTests' shape).
+    private static let kotlinPredatesTheNavRegroup: Bool = {
+        let url = repositoryRoot.appendingPathComponent(
+            "android/app/src/main/java/com/domovoi/app/ui/screens/settings/SettingsScreen.kt"
+        )
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        return text.contains("RoomsAndDevices(\"rooms-and-devices\"")
+    }()
 
     // MARK: - the helpers every assertion goes through
 
@@ -449,7 +500,11 @@ final class ShellStringsTests: XCTestCase {
 
     func testTheChromeSaysWhatAndroidSays() {
         for s in [
-            ShellStrings.localTopbar,
+            ShellStrings.awayTitle,
+            ShellStrings.lookingTitle,
+            ShellStrings.onThisPhoneTitle,
+            ShellStrings.localTitleSpacing,
+            ShellStrings.lookingCoverLine,
             ShellStrings.connectPill,
             ShellStrings.switchServer,
             ShellStrings.statusAvailable,
@@ -474,7 +529,7 @@ final class ShellStringsTests: XCTestCase {
     /// easiest thing in this file to lose to a tidy-up.
     func testTheStringsWithTwoLeadingSpacesKeepThem() {
         for s in [
-            ShellStrings.localTopbar,
+            ShellStrings.localTitleSpacing,
             ShellStrings.statusAvailable,
             ShellStrings.statusOffline,
             ShellStrings.statusLive,
@@ -488,7 +543,7 @@ final class ShellStringsTests: XCTestCase {
     /// **The one deliberate difference in the whole file.** Android's drawer
     /// says `/ android`; ours says `/ iphone`. Asserted both ways so neither
     /// can drift into the other by accident — and flagged in `I1C1-REPORT.md`
-    /// as a choice for Kamron rather than a transcription.
+    /// as a choice for the owner rather than a transcription.
     func testThePlatformIsTheOneWordThatDiffers() {
         assertKotlinSaysWhole("/ android", "the Kotlin's word, which ours replaces")
         XCTAssertEqual("/ iphone", ShellStrings.platformCrumb)
@@ -554,6 +609,7 @@ final class ShellStringsTests: XCTestCase {
     func testEveryServerChoiceReasonAndTitleIsTheKotlins() {
         for choice: ServerChoice in [
             .noServer,
+            .looking(label: "x"),
             .unreachable(label: "x"),
             .notOurs(label: "x"),
             .coreDown(label: "x"),
@@ -573,8 +629,16 @@ final class ShellStringsTests: XCTestCase {
     // MARK: - §7.4 the local shell's banners
 
     func testTheBannersSayWhatAndroidSays() {
+        assertKotlinSaysAround(localBanner(for: .looking(label: sentinel), canTrustAgain: false)!)
         assertKotlinSaysAround(localBanner(for: .unreachable(label: sentinel), canTrustAgain: false)!)
         assertKotlinSaysAround(localBanner(for: .coreDown(label: sentinel), canTrustAgain: false)!)
+    }
+
+    /// The Connecting screen and the cover over the workspace (2026-11-19).
+    func testTheStartUpLinesSayWhatAndroidSays() {
+        assertKotlinSaysAround(connectingLine(sentinel))
+        assertKotlinSaysAround(lookingCoverTitle(sentinel))
+        assertKotlinSaysWhole(ShellStrings.lookingCoverLine)
     }
 
     // MARK: - §7.5 identity changed
@@ -776,10 +840,20 @@ final class ShellStringsTests: XCTestCase {
             ShellStrings.noServerForDashboard,
             ShellStrings.noBrowserForDashboard,
             ShellStrings.localSettingsSub,
+            ShellStrings.localSettingsButton,
+            ShellStrings.aboutThisApp,
             ShellStrings.back,
         ] {
             assertKotlinSaysWhole(s)
         }
+        // The iPhone's own first sentence, then Android's second word for word.
+        let androidSecond = "Server settings appear once a Domovoi is connected."
+        XCTAssertTrue(ShellStrings.localSettingsSub.hasSuffix(" " + androidSecond))
+        XCTAssertTrue(ShellStrings.localSettingsSubPhone.hasSuffix(" " + androidSecond))
+        XCTAssertFalse(
+            ShellStrings.localSettingsSubPhone.contains("voice"),
+            "no phone voice on an iPhone, so the screen must not promise one"
+        )
         assertKotlinSaysAround(ShellStrings.backTo(sentinel))
         assertKotlinSaysAround(ShellStrings.changedOnTheDashboard(section: sentinel))
         XCTAssertTrue(ShellStrings.settingsSearchPlaceholder.contains("·"), "middle dot")
@@ -841,10 +915,21 @@ final class ShellStringsTests: XCTestCase {
         // (`RouteNotes.kt:11`); the detail beside it is a whole string.
         assertKotlinSays(" is turned off")
         assertKotlinSaysWhole(off.detail)
-        let missing = ShellStrings.unavailableNote(label: "Stations", isChat: false, aiEnabled: true)
-        XCTAssertEqual("stations isn't available", missing.title)
+        // A screen that needs a capability (Stations, Images) names neither
+        // the screen nor the plugin: both lines are whole Kotlin strings.
+        let gated = ShellStrings.unavailableNote(
+            label: "Stations", isChat: false, aiEnabled: true, needsCapability: true
+        )
+        XCTAssertEqual("this screen isn't available", gated.title)
+        XCTAssertEqual("this server doesn't offer it", gated.detail)
+        assertKotlinSaysWhole(gated.title)
+        assertKotlinSaysWhole(gated.detail)
+        // Any other route says its own name.
+        let missing = ShellStrings.unavailableNote(label: "News", isChat: false, aiEnabled: true)
+        XCTAssertEqual("news isn't available", missing.title)
+        XCTAssertEqual("this server doesn't offer it", missing.detail)
         // The tail of `"${label.lowercase()} isn't available"`
-        // (`RouteNotes.kt:13`).
+        // (`RouteNotes.kt`, the `else` arm).
         assertKotlinSays(" isn't available")
         assertKotlinSaysWhole(missing.detail)
         // Chat with the AI on is "isn't available", not "is turned off".
@@ -856,14 +941,41 @@ final class ShellStringsTests: XCTestCase {
 
     /// Every section's label and `sub`, and the five group labels, read from
     /// the table they were ported from.
-    func testEverySettingsSectionMatchesTheKotlin() {
-        XCTAssertEqual(14, SettingsSection.all.count)
+    func testEverySettingsSectionMatchesTheKotlin() throws {
+        // 19 since next/1.5.0's "Keep voice history" met this branch's
+        // "Admin on this phone" (each list was 18 on its own).
+        XCTAssertEqual(19, SettingsSection.all.count)
         XCTAssertEqual(5, SettingsGroup.allCases.count)
-        for group in SettingsGroup.allCases {
+        // Before the merge brings the regroup's Kotlin, the fields it added
+        // are pinned one by one against adb2ad06's own literals
+        // (`git show adb2ad06:android/app/src/main/java/com/domovoi/app/ui/screens/settings/SettingsScreen.kt`,
+        // `SettingsGroup.Household` and `SettingsSection.People`), and only
+        // those fields skip the Kotlin below.
+        let pinned = Self.kotlinPredatesTheNavRegroup
+        if pinned {
+            XCTAssertEqual("Household", SettingsGroup.household.label)
+            XCTAssertEqual("household", SettingsGroup.household.key)
+            XCTAssertEqual(["rooms-and-devices"], SettingsGroup.household.aliases)
+            let people = try XCTUnwrap(SettingsSection.named("people"))
+            XCTAssertEqual("People", people.label)
+            XCTAssertEqual("people", people.key)
+            XCTAssertEqual(
+                "Who lives here: each person's profile, what Domovoi remembers, and their conversations.",
+                people.sub
+            )
+            XCTAssertEqual(
+                "people person family member members household voice profile enrolled memory conversations denylist",
+                people.words
+            )
+            XCTAssertTrue(people.aliases.isEmpty)
+            XCTAssertNil(people.dashboard)
+        }
+        for group in SettingsGroup.allCases where !(pinned && group == .household) {
             assertKotlinSaysWhole(group.label)
             assertKotlinSaysWhole(group.key)
+            for alias in group.aliases { assertKotlinSaysWhole(alias) }
         }
-        for section in SettingsSection.all {
+        for section in SettingsSection.all where !(pinned && section.key == "people") {
             assertKotlinSaysWhole(section.label)
             assertKotlinSaysWhole(section.sub)
             assertKotlinSaysWhole(section.key)
@@ -872,15 +984,27 @@ final class ShellStringsTests: XCTestCase {
             if let dashboard = section.dashboard { assertKotlinSaysWhole(dashboard) }
         }
         // The keys are unique, and every alias resolves.
-        XCTAssertEqual(14, Set(SettingsSection.all.map(\.key)).count)
+        XCTAssertEqual(19, Set(SettingsSection.all.map(\.key)).count)
         XCTAssertEqual("rooms", SettingsSection.named("satellites")?.key)
         XCTAssertEqual("phones-and-browsers", SettingsSection.named("connection")?.key)
         XCTAssertEqual("advanced", SettingsSection.named("configuration")?.key)
+        // "Voice history" until 1.5.0, and "recordings" before that.
+        XCTAssertEqual("command-recordings", SettingsSection.named("voice-history")?.key)
+        XCTAssertEqual("command-recordings", SettingsSection.named("recordings")?.key)
         XCTAssertNil(SettingsSection.named("nope"))
         XCTAssertNil(SettingsSection.named(nil))
         // Two of the subs carry a character worth protecting.
-        XCTAssertTrue(SettingsSection.named("voice-history")!.sub.contains("—"), "em dash")
+        XCTAssertTrue(SettingsSection.named("command-recordings")!.sub.contains("—"), "em dash")
         XCTAssertTrue(SettingsSection.named("advanced")!.sub.contains("—"), "em dash")
+    }
+
+    /// Keep voice history (1.5.0), against `KeepVoiceHistoryPanel.kt`.
+    func testKeepVoiceHistorySaysWhatTheKotlinSays() {
+        assertKotlinSaysWhole(KeepVoiceHistory.valueLabel)
+        assertKotlinSaysWhole(KeepVoiceHistory.adminChangesIt)
+        assertKotlinSaysWhole(KeepVoiceHistory.unpaired)
+        assertKotlinSaysWhole(KeepVoiceHistory.olderServer, "a curly apostrophe")
+        assertKotlinSaysWhole(KeepVoiceHistory.dashboard)
     }
 
     // MARK: - §7.10 toasts
@@ -897,8 +1021,14 @@ final class ShellStringsTests: XCTestCase {
             ShellStrings.serverSaved,
             ShellStrings.couldNotSwitch,
             ShellStrings.nameCannotBeBlank,
-            ShellStrings.belongsToNobody,
-            ShellStrings.listeningAsThisDevice,
+            ShellStrings.thisPhoneIsNobodysNow,
+            ShellStrings.listeningAsHousehold,
+            ShellStrings.listenerHousehold,
+            ShellStrings.nobodyInParticular,
+            ShellStrings.phoneBelongsToCard,
+            ShellStrings.phoneBelongsToCardSub,
+            ShellStrings.listeningAsCardSub,
+            ShellStrings.sharedScreenIsNobodys,
             ShellStrings.pairedToast,
         ] {
             assertKotlinSaysWhole(s)
@@ -908,7 +1038,10 @@ final class ShellStringsTests: XCTestCase {
         assertKotlinSays("pinned ")
         assertKotlinSaysAround(ShellStrings.deviceRenamed(to: sentinel))
         assertKotlinSaysAround(ShellStrings.renameFailed(sentinel))
-        assertKotlinSaysAround(ShellStrings.belongsTo(sentinel))
+        // The answer to a claim, not the pick (`ThisPhone.kt` `claimHere`):
+        // "this phone belongs to X" is retired with the local-only owner.
+        assertKotlinSaysAround(ShellStrings.thisPhoneIsNow(sentinel))
+        assertKotlinSaysAround(ShellStrings.listenerThisPhone(sentinel))
         assertKotlinSaysAround(ShellStrings.listeningAs(sentinel))
         XCTAssertTrue(ShellStrings.forgotActive(address: "x").contains("—"), "em dash")
         XCTAssertTrue(ShellStrings.serverSaved.contains("—"), "em dash")
@@ -1190,6 +1323,17 @@ final class ShellStringsTests: XCTestCase {
         )
     }
 
+    /// The update notice's row (1.5.0), against `HomeUpdateNotice.kt` —
+    /// whose words are the dashboard's `HomeUpdateRow`'s. The title has the
+    /// version interpolated, so it is checked around it.
+    func testTheUpdateNoticeSaysWhatTheKotlinSays() {
+        assertKotlinSaysWhole(HomeUpdateNoticeStrings.restarting, "U+2026 ellipsis, not three dots")
+        assertKotlinSaysWhole(HomeUpdateNoticeStrings.adminCanInstall)
+        assertKotlinSaysWhole(HomeUpdateNoticeStrings.update)
+        assertKotlinSaysAround(HomeUpdateNoticeStrings.available("\u{1}"))
+        XCTAssertEqual("Domovoi 1.5.0 is available", HomeUpdateNoticeStrings.available("1.5.0"))
+    }
+
     /// `+N more`, which is built rather than stored.
     ///
     /// `HomeSections.kt:300` is `"+$extra more"`, with
@@ -1296,8 +1440,11 @@ final class ShellStringsTests: XCTestCase {
         assertKotlinSaysWhole(HomeTodayStrings.busy)
         assertKotlinSaysWhole(HomeTodayStrings.now)
         assertKotlinSaysWhole(HomeTodayStrings.calendarUnavailable)
-        assertKotlinSaysWhole(HomeTodayStrings.nothingOnToday)
-        assertKotlinSaysWhole(HomeTodayStrings.nothingMoreToday)
+        // 1.3.0's today / next card (`HomeSections.kt`, `HomeModels.kt`).
+        assertKotlinSaysWhole(HomeTodayStrings.title)
+        assertKotlinSaysWhole(HomeTodayStrings.calendarEmpty)
+        assertKotlinSaysWhole(HomeTodayStrings.allDay)
+        assertKotlinSaysWhole(HomeTodayStrings.noTitle)
         assertKotlinSaysWhole(HomeFirstRunStrings.trySaying)
         assertKotlinSaysWhole(HomeFirstRunStrings.startHere)
         assertKotlinSaysWhole(homeHintFallback)
@@ -1317,7 +1464,6 @@ final class ShellStringsTests: XCTestCase {
         assertKotlinSays(HomeStatusStrings.offlineSuffix)
         assertKotlinSays(HomeStatusStrings.waitingSuffix)
         assertKotlinSays(HomeStatusStrings.playingSuffix)
-        assertKotlinSays(HomeTodayStrings.middot + HomeTodayStrings.nextPrefix, "U+00B7, then `next: `")
         for tail in [
             HomeStatusStrings.onlineSuffix, HomeStatusStrings.offlineSuffix,
             HomeStatusStrings.waitingSuffix, HomeStatusStrings.playingSuffix,
@@ -1367,5 +1513,147 @@ final class ShellStringsTests: XCTestCase {
         )
         XCTAssertFalse(Self.haystack.contains("broadcast partial - "), "a hyphen is not an em dash")
         XCTAssertFalse(Self.haystack.contains("broadcast to "), "the Kotlin says broadcasted")
+    }
+
+    // MARK: - I1-H part 1: Chat
+
+    /// The page, the list, and what the list says when it has no rows.
+    func testTheChatListSaysWhatTheKotlinSays() {
+        assertKotlinSaysWhole(ChatStrings.title)
+        assertKotlinSaysWhole(ChatStrings.subtitle, "U+2014 em dash, one space each side")
+        assertKotlinSaysWhole(ChatStrings.newChat)
+        assertKotlinSaysWhole(ChatStrings.searchHint)
+        assertKotlinSaysWhole(ChatStrings.composerHint, "U+2026 ellipsis, not three dots")
+        assertKotlinSaysWhole(ChatStrings.send)
+        assertKotlinSaysWhole(ChatStrings.openRow)
+        assertKotlinSaysWhole(ChatStrings.rowActions)
+        assertKotlinSaysWhole(ChatStrings.pinnedMark)
+        assertKotlinSaysWhole(ChatStrings.usedInternetMark)
+        assertKotlinSaysWhole(ChatStrings.noChatsYet)
+        assertKotlinSaysWhole(ChatStrings.noChatsMatch)
+        assertKotlinSaysWhole(ChatStrings.noArchivedChats)
+        assertKotlinSaysWhole(ChatStrings.searchFailed, "couldn't, ASCII apostrophe")
+        assertKotlinSaysWhole(ChatStrings.noMessagesYet)
+        assertKotlinSaysWhole(ChatStrings.archived)
+        assertKotlinSaysWhole(ChatStrings.backToChats)
+        // `"$SEARCH_FAILED everywhere: …"` (`ChatHome.kt:416`): the first
+        // clause is `searchFailed` interpolated, so only the tail is a
+        // literal — and `searchFailed` itself is asserted whole above, which
+        // is what makes the pair complete.
+        assertKotlinSaysAround(sentinel + " everywhere: some chats may be missing")
+        // The Kotlin's tail is still asserted present, so the divergence
+        // cannot go stale — but `ChatStrings.searchFailedPartly` is gone.
+        // There is one place to search here, so a search that failed cannot
+        // also have hits, and the sentence had no reader: it was ported, given
+        // this assertion, and never drawn.
+        // `"archived · $count"` (`ChatHome.kt:523`).
+        assertKotlinSaysAround("archived \u{b7} " + sentinel)
+        XCTAssertEqual("archived · 4", ChatStrings.archivedLabel(4))
+    }
+
+    /// The row menu, the swipe, and the two dialogs.
+    func testTheChatActionsAndDialogsSayWhatTheKotlinSays() {
+        assertKotlinSaysWhole(ChatStrings.actionRename)
+        assertKotlinSaysWhole(ChatStrings.actionPin)
+        assertKotlinSaysWhole(ChatStrings.actionUnpin)
+        assertKotlinSaysWhole(ChatStrings.actionArchive)
+        assertKotlinSaysWhole(ChatStrings.actionUnarchive)
+        assertKotlinSaysWhole(ChatStrings.actionShare)
+        assertKotlinSaysWhole(ChatStrings.actionDelete)
+        assertKotlinSaysWhole(ChatStrings.actionTryAgain)
+        assertKotlinSaysWhole(ChatStrings.swipeMoveBack)
+        assertKotlinSaysWhole(ChatStrings.deleteTitle)
+        assertKotlinSaysWhole(ChatStrings.deleteConfirm)
+        assertKotlinSaysWhole(ChatStrings.serverDeleteNote, "a sentence, with its full stop")
+        assertKotlinSaysWhole(ChatStrings.renameTitle)
+        assertKotlinSaysWhole(ChatStrings.renameField)
+        assertKotlinSaysWhole(ChatStrings.renameSave)
+        assertKotlinSaysWhole(ChatStrings.renameCancel)
+        assertKotlinSaysWhole(ChatStrings.archivedToast)
+        assertKotlinSaysWhole(ChatStrings.movedBackToast)
+        // `"Delete \"${row.title}\"? $SERVER_DELETE_NOTE This can't be
+        // undone."` (`ServerChatPlace.kt:102`) — two values in one literal, so
+        // the only piece long enough to check is the tail. The note itself is
+        // asserted whole above, and the rendering is pinned here, which
+        // together cover the sentence the fragment check cannot.
+        assertKotlinSaysAround("Delete \"" + sentinel + "\"? " + sentinel + " This can't be undone.")
+        XCTAssertEqual(
+            "Delete \"soup\"? Deletes it for everyone in the house. This can't be undone.",
+            ChatStrings.deleteText("soup")
+        )
+        XCTAssertEqual(200, ChatStrings.renameMaxChars, "`take(200)`, ChatHome.kt:562")
+        // The swipe's word is SHORTER than the menu's, and deliberately: a row
+        // has less width than a menu. Equal would mean one of the two was
+        // transcribed from the wrong line.
+        XCTAssertNotEqual(ChatStrings.swipeMoveBack, ChatStrings.actionUnarchive)
+    }
+
+    /// The conversation, the share text, and the words a failed write says.
+    func testTheChatConversationSaysWhatTheKotlinSays() {
+        assertKotlinSaysWhole(ChatStrings.windowNote)
+        assertKotlinSaysWhole(ChatStrings.thisPhone)
+        assertKotlinSaysWhole(ChatStrings.shareYou)
+        assertKotlinSaysWhole(ChatStrings.shareDomovoi)
+        // The share header carries its own newline in the Kotlin
+        // (`ServerChatPlace.kt:41`), and `shareText` adds it back, so the
+        // whole-string lookup is of the header **with** the newline.
+        assertKotlinSaysWhole(ChatStrings.shareHeader + "\n", "the literal includes its \\n")
+        for verb in [
+            ChatStrings.verbDelete, ChatStrings.verbRename, ChatStrings.verbArchive,
+            ChatStrings.verbMoveBack, ChatStrings.verbSend, ChatStrings.verbNewChat,
+            ChatStrings.verbTryAgain,
+        ] {
+            assertKotlinSaysWhole(verb, "the verb `failureText` is given")
+        }
+        // `"couldn't try again: $why"` (`ChatScreen.kt:879`).
+        assertKotlinSaysAround("couldn't try again: " + sentinel)
+        XCTAssertEqual("couldn't try again: offline", ChatStrings.couldNotTryAgain("offline"))
+        // The two refusals.
+        assertKotlinSaysWhole(aiChatOffText)
+        assertKotlinSaysWhole(aiOffDetail, "the server's own sentence, matched on a 409")
+        assertKotlinSaysWhole(aiOffRefusal, "the header value")
+        assertKotlinSaysWhole(visionMissingText(nil), "U+2192 arrow in Settings → Models")
+        assertKotlinSaysAround("Pictures need the vision model " + sentinel
+            + ", which isn't installed on this Domovoi. "
+            + "An admin can install it in Settings \u{2192} Models, or pick another vision model there.")
+        for code in ChatErrors.modelCodes.sorted() {
+            assertKotlinSaysWhole(code, "a code the server sends, matched by value")
+        }
+    }
+
+    /// **The two strings this port had to write itself** — asserted to be
+    /// absent from the Kotlin, which is the only way a test can show that a
+    /// divergence was deliberate rather than mistyped.
+    ///
+    /// Both are in `design-notes/ios/IOS-ONLY-STRINGS.md` with the reason.
+    func testChatsThreeOwnStringsAreNotInTheKotlinAtAll() {
+        // `verbOpenChat`: Android's `loadMessages` has no failure branch at
+        // all (`ChatScreen.kt:508`), so there is no verb over there for a
+        // thread whose messages could not be read — and the one this port
+        // used, `verbSend`, said a send had failed when nothing was sent.
+        XCTAssertFalse(
+            Self.haystack.contains(ChatStrings.verbOpenChat),
+            "the read's verb is this port's own: Android words no read failure"
+        )
+        XCTAssertFalse(
+            Self.haystack.contains(ChatStrings.emptyHint),
+            "the empty hint is this port's own: Android's offers an image attachment"
+        )
+        XCTAssertFalse(
+            Self.haystack.contains("the server wouldn't answer this"),
+            "the refusal fallback is this port's own: Android says a status and a reason phrase"
+        )
+        // And the Android sentence it replaces must NOT have been ported: a
+        // hint that sends somebody looking for a paperclip this app does not
+        // have is [[no-misleading-controls]].
+        XCTAssertTrue(
+            Self.haystack.contains("attach an image"),
+            "the Kotlin really does say it, so the divergence is real and not a stale note"
+        )
+        XCTAssertFalse(
+            ChatStrings.emptyHint.contains("image"),
+            "nothing in this app's words offers an image"
+        )
+        XCTAssertFalse(ChatStrings.composerHint.contains("..."), "U+2026, not three dots")
     }
 }

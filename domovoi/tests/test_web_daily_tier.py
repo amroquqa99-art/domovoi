@@ -68,6 +68,11 @@ DEVICE_TIER = [
     # The queue's add / remove / move take a guest on a playing room too
     # (GUEST_TIER below); clear stops the room and stays here.
     ("POST", "/api/music/queue/{room_id}/clear"),
+    # listen along (1.5.0): a paired phone plays a room's music itself;
+    # never a guest's
+    ("POST", "/api/music/listen/join"),
+    ("POST", "/api/music/listen/leave"),
+    ("POST", "/api/music/listen/heartbeat"),
     # devices: a client introducing itself, and renaming itself
     ("POST", "/api/devices/register"),
     ("PATCH", "/api/devices/{device_id}"),
@@ -108,6 +113,8 @@ DEVICE_TIER = [
     ("DELETE", "/api/playlists/{playlist_id}"),
     ("POST", "/api/playlists/{playlist_id}/tracks"),
     ("DELETE", "/api/playlists/{playlist_id}/tracks/{track_id}"),
+    # a household copy of a playlist (how one made from files is changed, V058)
+    ("POST", "/api/playlists/{playlist_id}/copy"),
     # podcasts + audiobooks
     ("DELETE", "/api/podcasts/subscriptions/{sub_id}"),
     ("POST", "/api/podcasts/positions/{episode_id}"),
@@ -150,10 +157,20 @@ ADMIN_TIER = [
     # the core routes behind each of these are admin-gated too.
     ("POST", "/api/music/library/reindex"),
     ("POST", "/api/music/library/enrich"),
+    ("POST", "/api/music/library/enrich/repair"),
+    # library tools (V058): they move files into the trash, rename songs
+    # and change the pictures in files.
+    ("POST", "/api/music/library-tools/duplicates/resolve"),
+    ("POST", "/api/music/library-tools/duplicates/keep-both"),
+    ("POST", "/api/music/library-tools/trash/{item_id}/restore"),
+    ("POST", "/api/music/library-tools/review/{track_id}/apply"),
+    ("POST", "/api/music/library-tools/review/{track_id}/skip"),
+    ("POST", "/api/music/library-tools/cover-art/{track_id}/undo"),
     ("POST", "/api/satellites/{room_id}/restart"),
     ("POST", "/api/satellites/{room_id}/display"),
-    ("PATCH", "/api/satellites/{room_id}/config"),
     ("POST", "/api/satellites/{room_id}/voice"),
+    ("POST", "/api/satellites/{room_id}/diagnostics"),
+    ("POST", "/api/satellites/{room_id}/diagnostics/{probe}"),
     # the verbs that destroy something, or hand back a whole library in
     # one response. Widening SAVE to the household did not widen these.
     ("POST", "/api/documents/delete"),
@@ -238,6 +255,18 @@ def test_the_code_adjacent_mutations_are_on_the_admin_tier(method, path) -> None
 SECURITY_TIER = [
     ("POST", "/api/config/version/pull"),
     ("POST", "/api/containers/incidents/{incident_id}/clear"),
+    # A room's settings decide when and how long its microphone listens.
+    ("PATCH", "/api/satellites/{room_id}/config"),
+    # The re-match and the undo of song recognition's name changes
+    # (2026-11-28): library-wide rewrites the owner approves.
+    ("POST", "/api/music/library/enrich/rematch"),
+    ("POST", "/api/music/library/tag-changes/undo"),
+]
+
+# Their reads: the batches of name changes, and the re-match job.
+SECURITY_READS = [
+    ("GET", "/api/music/library/tag-changes"),
+    ("GET", "/api/music/library/enrich/rematch/status"),
 ]
 
 
@@ -249,6 +278,23 @@ def test_pulling_code_and_lifting_the_freeze_are_on_the_security_tier(method, pa
     assert admin_auth.require_admin_security in calls
     assert admin_auth.require_admin_mutation not in calls
     assert admin_auth.require_device not in calls
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), SECURITY_READS, ids=[f"{m} {p}" for m, p in SECURITY_READS]
+)
+def test_the_name_change_reads_are_security_reads(method, path) -> None:
+    # ROUTES holds the mutations only: walk the web app's GETs here.
+    from domovoi.tests.route_walk import iter_route_contexts
+    from web.backend.main import app as web_app
+
+    found = [rc for rc in iter_route_contexts(web_app.routes)
+             if getattr(rc, "path", None) == path and method in (getattr(rc, "methods", None) or ())]
+    assert found, f"{method} {path} is missing from the web app"
+    calls = list(_dependency_calls(found[0].dependant))
+    assert admin_auth.require_admin_security_read in calls
+    assert admin_auth.require_admin_read not in calls
+    assert admin_auth.require_device_read not in calls
 
 
 @pytest.mark.parametrize(
@@ -313,12 +359,12 @@ ADMIN_FAMILIES = {
                       "music", "post_admin"),
     "music-enrich": ("POST", "/api/music/library/enrich", None,
                      "music", "post_admin"),
+    "music-enrich-repair": ("POST", "/api/music/library/enrich/repair", None,
+                            "music", "post_admin"),
     "satellite-restart": ("POST", "/api/satellites/kitchen/restart", None,
                           "satellites", "post_admin"),
     "satellite-display": ("POST", "/api/satellites/kitchen/display",
                           {"action": "off"}, "satellites", "post_admin"),
-    "satellite-config": ("PATCH", "/api/satellites/kitchen/config",
-                         {"changes": {"volume": 3}}, "satellites", "post_admin"),
     "people-rename": ("PATCH", "/api/people/1", {"name": "Sam"},
                       "people", "session_scope"),
 }
@@ -491,6 +537,8 @@ SECURITY_FAMILIES = {
     "version-pull": ("POST", "/api/config/version/pull", None, "config", "post_admin"),
     "incident-clear": ("POST", "/api/containers/incidents/1/clear", {"note": "ours"},
                        "containers", "post_admin"),
+    "satellite-config": ("PATCH", "/api/satellites/kitchen/config",
+                         {"changes": {"volume": 3}}, "satellites", "post_admin"),
 }
 
 

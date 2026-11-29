@@ -13,13 +13,6 @@ Related reading: [Architecture](ARCHITECTURE.md) ·
 Domovoi is MIT-licensed ([LICENSE](../LICENSE)); contributions are accepted
 under the same license.
 
-A new **Android dependency** needs its licence decided by hand: check it at
-the project's source, then add (or confirm) its rule in
-`android/app/src/main/java/com/domovoi/app/ui/screens/settings/OpenSourceLicences.kt`.
-The unit tests read the build's own list of libraries and fail until every
-one has a permissive rule its POM agrees with; the app's licences screen is
-made from the same list.
-
 ---
 
 ## Development setup
@@ -57,8 +50,8 @@ helper-container secrets that `docker-compose.yml` refuses to run without);
 an existing `.env` is never touched:
 
 ```powershell
-pip install -e ".[dev,real-clients,voice-profile]"
-pip install --no-deps -r requirements-no-deps.in   # faster-whisper, resemblyzer (see below)
+pip install -e ".[dev,real-clients]"
+pip install --no-deps -r requirements-no-deps.in   # faster-whisper (see below)
 python -m domovoi.env_bootstrap           # creates domovoi/.env on a fresh checkout
 python -m domovoi.env_bootstrap --repair  # adds the two secrets to an older .env
 cd domovoi
@@ -84,7 +77,8 @@ pip install --no-deps -e .
 ```
 
 `requirements-linux-py314.lock` is what a Linux server installs: core,
-`real-clients`, `voice-profile`, `resemblyzer` and CPU torch, for CPython
+`real-clients` and `voice-profile` (an empty extra since 1.3.0, kept for older
+install commands and the lock; no torch), for CPython
 3.14 on x86_64 ([LINUX_HOST.md, Install](LINUX_HOST.md#install); the
 update unit's re-sync uses it on a box that opts in with
 `DOMOVOI_USE_LOCK=1`). Regenerate it with
@@ -101,9 +95,12 @@ together. The floors on `starlette`,
 `python-multipart`, `requests` and `pillow` are one-way — raise freely,
 never lower; `domovoi/tests/test_ops_dependency_floors.py` holds the line.
 
-**The resemblyzer quirk**: Resemblyzer pins `webrtcvad`, which has no Windows
-binary wheels. Our code path never calls the part that needs it, so install
-the voice-profile extras first and Resemblyzer with `--no-deps`. Details in
+**Voice ID's model**: voice identification runs 3D-Speaker's ERes2Net on
+ONNX Runtime (`domovoi/clients/speaker_encoder.py`); its model file isn't
+a package but a 25 MB download the server fetches once, pinned by size and
+SHA-256, into the voice-models directory. The suite runs on the stub
+embedder; the encoder's own tests want the file, named by
+`DOMOVOI_TEST_SPEAKER_MODEL` (CI fetches it). Details in
 [`domovoi/README.md`](../domovoi/README.md).
 
 Databases: `domovoi` (prod) and `domovoi_test` (tests), both owned by
@@ -197,6 +194,34 @@ Facts about the suite you should know before touching it:
   from the command line via `scripts/eval_routing.py --core URL` or
   `--ollama URL --model NAME`; run it before and after any change to the
   routing prompt, a `tool_schema` description, or an `offers_tool` gate.
+* The capability corpus (`scripts/capability_corpus.json`) is its sibling
+  for questions about Domovoi's OWN abilities ("can you X?", "what can you
+  do?", "are you recording me?"), asked of a house described by a small
+  fixture in `scripts/capability_houses/` (each extends `base.json` and
+  lists only what differs: internet answer, AI switch, plugins, rooms,
+  asker, …). `domovoi/tests/test_capability_corpus.py` checks its shape,
+  the global reply checks (no can't-do hedge on a question, no plugin or
+  provider names, no secrets, every `Settings → …` path real per
+  `web/static/settings.jsx`) and runs every `stub: true` case, with no
+  model, network or database; a case with `needs_change` is an expected
+  failure (xfail). From the command line:
+
+  ```powershell
+  python scripts/eval_capabilities.py                    # stub: fast paths and fixed lines only
+  python scripts/eval_capabilities.py --case 4.28 -v     # one case, with its reply
+  python scripts/eval_capabilities.py --only-group 16 --json out.json
+  python scripts/eval_capabilities.py --ollama http://192.168.1.20:11434 --model llama3.2:3b `
+      --judge-model qwen3:8b                             # real model; judge cases scored 0-3
+  ```
+
+  Each voice case runs the real `router.route()` (each chat case the
+  chat's own house-facts step first), with the database reads a fixture
+  holds (Home location, printers, plugins, friends, timers, ...) answered
+  from it. Stub mode reports a turn it can't answer honestly as "needs
+  model", "needs db" or "needs live" (more of the running core's rooms
+  than the fixture gives) instead of guessing. Known gaps print as "known gap (Nx)" and don't fail the run;
+  one that starts passing prints as "fixed?". It exits 1 only on an
+  unexpected failure.
 
 ### In parallel: `pytest -n`
 
@@ -216,7 +241,15 @@ pytest -n 4                              # 4 worker processes (pytest-xdist, in 
 * **One run per lane at a time** still holds, serial or parallel: copying
   needs the lane to have no other connections, and two runs on one set of
   copies truncate each other's tables. Different lanes
-  (`TEST_DATABASE_URL=…/domovoi8_test`) run side by side.
+  (`TEST_DATABASE_URL=…/domovoi8_test`) run side by side. A new lane is an
+  empty database whose name ends in `_test`, migrated like the test
+  database (from `domovoi/`; the password as in the URL above):
+
+  ```bash
+  docker compose exec postgres createdb -U domovoi domovoi8_test
+  docker compose run --rm flyway-test -url=jdbc:postgresql://postgres:5432/domovoi8_test \
+    -user=domovoi -password=<password> -connectRetries=20 migrate
+  ```
 * **Mind Postgres' connections.** A test that starts the core app opens
   about 18 connections at once while the lifespan brings its workers up,
   so each worker can burst to ~20, and N workers can line their bursts up.
@@ -313,7 +346,207 @@ known  domovoi/tests/test_whisper_local_files.py::test_… (error in setup)  [si
 Only the `NEW` ones are yours to explain. The list only labels: a known
 failure still fails, prints its traceback and makes the exit status
 non-zero. When a fix lands, take its entry off; the summary prints
-`passed …` for an entry whose test passed.
+`passed …` for an entry whose test passed. CI is the one exception: it
+sets `DOMOVOI_FAIL_ON_NEW_ONLY=1`, under which a run whose failures are
+all known exits 0 (and says so under the summary).
+
+### Fuzz and property tests
+
+The parsers that read someone else's bytes are fuzzed: audio tags
+(`domovoi/media_tags`), ICS calendar feeds (`domovoi/calendar_ics.py`), the
+APK signature check (`domovoi/apk_signature.py`), chat documents
+(`domovoi/doc_extract`, every kind but PDF) and their zip/XML gate, the chat
+video intake's readers (`domovoi/chat_video/media.py`), upload paths
+(`files_security.safe_join`), chat drafts (`domovoi/drafts`) and the
+regexes user text meets (every handler's fast paths, the router's own, the
+draft phrases). Each is one function of raw bytes in
+`domovoi/tests/fuzz_targets.py` that runs the parser and checks what it
+promises: it answers or refuses with its own error type (anything else is a
+finding), keeps to its caps, finishes within 10 s
+(`DOMOVOI_FUZZ_SLOW_SEC`), and round-trips where that means something.
+
+They run two ways:
+
+* **In the suite, under Hypothesis** (`domovoi/tests/test_fuzz_parsers.py`):
+  random bytes, damaged real files from the fixtures, and built inputs
+  (calendars, tags, chat-sized command text). 40 examples a test,
+  derandomized, so it is quick and a red run repeats. Dig further with
+  `DOMOVOI_FUZZ_EXAMPLES=2000 DOMOVOI_FUZZ_RANDOM=1 pytest
+  domovoi/tests/test_fuzz_parsers.py`. Needs no database.
+* **Coverage-guided, under Atheris** (`scripts/dev/fuzz.py`; Linux x86_64,
+  `pip install --require-hashes -r .github/ci-fuzz-requirements.txt`):
+  `python scripts/dev/fuzz.py --list`, then
+  `python scripts/dev/fuzz.py --seeds ics corpus/ics` and
+  `python scripts/dev/fuzz.py ics -max_total_time=300 corpus/ics`. A
+  finding stops the run and saves the input as `crash-…`; replay it with
+  `python scripts/dev/fuzz.py ics crash-…`.
+
+A finding is fixed with a plain regression test beside it (the end of
+`test_fuzz_parsers.py` has the ones found so far), or, when the fix is not
+small, kept as a strict `xfail` whose reason says what is wrong. Hypothesis
+(MPL-2.0) and Atheris (Apache-2.0) are test tools, never installed with
+Domovoi.
+
+### Coverage
+
+`pytest --cov` measures line coverage of the shipped code (`domovoi`, `web`,
+`satellite`, `plugins`; tests left out), as `[tool.coverage.run]` in
+`pyproject.toml` sets it: Python's `sys.monitoring`, which costs a few per
+cent. `pytest --cov --cov-report=term` prints it; `coverage html` makes the
+browsable report. In CI every pytest shard measures, and the *coverage*
+job combines them and writes the total and a per-package table to its job
+summary (`scripts/dev/coverage_summary.py`). It is a report: no threshold
+fails a run yet.
+
+### CI
+
+`.github/workflows/ci.yml` runs on every pull request into `main`, every push to `main`, and from the
+Actions tab ("ci" → "Run workflow"), which runs every job. GitHub's hosted
+runners are free for this public repository. A first job, *what changed*,
+compares the push's files and starts only what they touch; a push of
+Markdown (and pictures under `docs/`) alone runs the docs gates only.
+
+| Job | Runner | What it runs |
+|---|---|---|
+| docs gates | ubuntu | `build_manual.py --check` and the file-only gate tests (privacy, licences, version copies, mermaid, the manual, the workflow pins); every push |
+| ruff (lint) | ubuntu | `ruff check` ([Linting](#linting)) |
+| gradle wrapper | ubuntu | `gradle/actions/wrapper-validation`: `android/gradle/wrapper/gradle-wrapper.jar` against Gradle's published checksums; every push |
+| pytest 1/6 … 6/6 | ubuntu | the whole suite (all three test trees), split by `scripts/dev/ci_shard.py` into six shards of whole files, each `pytest -n 4 --cov` on its own migrated Postgres |
+| coverage (report) | ubuntu | the shards' coverage combined: the total and a per-package table in the job summary ([Coverage](#coverage)); not required by `ci passed` |
+| fuzz (atheris) | ubuntu | every fuzz target under Atheris for 20 s from its seed files; a failing input is the `fuzz-findings` artifact ([Fuzz and property tests](#fuzz-and-property-tests)). Not required by `ci passed`: a random search can reach an old bug on any pull request, and the same targets' deterministic property tests already run in the shards |
+| web | ubuntu | `node scripts/dev/jsxcheck.js` (every `.jsx` compiles with the vendored Babel; no two dashboard scripts share a top-level name), then `web/openapi.json` and `web/static/manual-content.json` regenerated and diffed against the commit |
+| bash harnesses | ubuntu | `scripts/dev/run-linux-harness.sh all`, when `scripts/linux/` changed (a real install on each Linux system is its own workflow: [The fresh-install test](#the-fresh-install-test)) |
+| android | ubuntu | `./gradlew testDebugUnitTest assembleDebug`; uploads the debug APK (`domovoi-debug-apk`, 14 days) |
+| android repro build a/b, android repro compare | ubuntu | the release APKs built twice in deliberately different environments, unsigned, and compared byte for byte (reproducible builds) |
+| android release rehearsal | windows | the release's signing steps on leg a's APKs with a throwaway key: no environment, no secrets, nothing published |
+| windows | windows | `windows/build.ps1 -SkipInstaller` (the exes and the C# tests), then the installers when the image has Inno Setup 6 |
+| ios | macOS | the `DomovoiKit` package tests, and the app with its UI-test target compiled for the Simulator, unsigned (the UI test runs stay on a Mac with the stub house: [ios/README.md](../ios/README.md)) |
+| mac | macOS | `swift build && swift test` in `mac/` (the Mac server's package) with Xcode 16.4, picked by its path, when `mac/` or a workflow changed; started by hand ("Run workflow"), also the whole installer the way the release builds it (`mac/build.sh`, a development build, thrown away), failing if a program holds a build path |
+| sbom | ubuntu | the server's, the web's and the app's SBOMs, made as the release makes them |
+
+Reading a red run: open it from the README's CI badge or the Actions tab
+and pick the red job. For a pytest shard, the end of its log has the
+`known failures: N new, M known` block: only `NEW` lines fail the job,
+and the `pytest-junit-<n>` artifact has the whole report. To run that
+shard's files locally: `python scripts/dev/ci_shard.py <n> 6` lists them.
+A web job failure names the file that is out of date and the command that
+rebuilds it. **Re-running:** "Re-run failed jobs" on the run's page
+re-runs the red jobs on the same commit (worth it once for something that
+looks flaky; a second red is a real failure, so fix it or add it to
+`known_failures.toml` with its reason). Main stays green: a red run on
+`main` is fixed before anything else is pushed.
+
+No workflow but the release's signing job uses a secret, and none may:
+the signing secrets live only in the `release` environment, behind the
+owner's approval ("Releasing", below). Actions are pinned by commit SHA
+(`domovoi/tests/test_ops_ci_workflow.py` holds the line).
+
+### The fresh-install test
+
+`.github/workflows/linux-install.yml` installs the server for real on each
+supported Linux system that has a cloud image, Ubuntu 26.04 and Debian 13,
+in a throwaway KVM virtual machine on GitHub's runner (one job each, side
+by side, about 8 minutes each; the job stops at 50). It runs weekly
+(Monday 04:17 UTC), from the Actions tab ("linux-install" → "Run
+workflow", on any branch: do that on a branch before a change to the
+Linux scripts goes to `main`), and on a push to `main` that changes
+`scripts/linux/`, a Linux lock, the test's script or the workflow. Linux Mint 22 and Pop!_OS 24.04 install as
+Ubuntu 24.04 and have no cloud image there: the provision harness covers
+how they are mapped.
+
+`scripts/dev/linux-install-vm.sh` does the work (its header lists every
+check): it boots the pinned cloud image, runs `provision.sh` in its
+smallest form (`--skip-models --no-ai-models --no-vision-model --tier
+floor`: Ollama, the voices and the images are still installed, the AI
+models are not), checks the final line, the services and both health
+endpoints, which Python the venv runs, and that a second run skips every
+step; then it updates the box through `domovoi-update.service` to a
+commit that changes the dependencies and the pinned CPython build, and to
+one that breaks the core on purpose, which must roll back. Each phase's
+time is in the job's summary.
+
+Reading a red run: the job summary names the check that failed; the
+`linux-install-<system>` artifact has the provision log, both result
+files, the units' journal and the VM's console. To run it by hand, on a
+Linux x86_64 box with KVM (never one that runs Domovoi) with
+`qemu-system-x86`, `qemu-utils` and `genisoimage` installed:
+
+```bash
+scripts/dev/linux-install-vm.sh debian-13            # or ubuntu-26.04
+scripts/dev/linux-install-vm.sh debian-13 --keep-vm  # and leave the VM up to look around
+```
+
+The images are pinned by release and checksum in the script; a new image
+(or the next Ubuntu or Debian) is a new pair of lines there.
+
+**OpenSSF Scorecard** (`.github/workflows/scorecard.yml`) rates the
+repository's supply-chain practices on every push to `main`, weekly and
+when branch protection changes, publishes the score (the README's badge,
+[scorecard.dev](https://scorecard.dev/viewer/?uri=github.com/coders-farm-official/domovoi);
+public from 1.3.0, and `publish_results` and the badge only ever change
+together) and lists its findings under Security → Code scanning. scorecard.dev only
+takes a result from a workflow that keeps its rules (only its approved
+actions in that job, no `run` steps, no write permission at the top);
+`domovoi/tests/test_scorecard_workflow.py` holds them.
+
+**CodeQL** (`.github/workflows/codeql.yml`) scans the Python, JavaScript and workflow code on pushes to `main`,
+pull requests into it and weekly (Security → Code scanning, admins only), skipping the vendored code listed in
+`.github/codeql/codeql-config.yml`. What CI installs beyond `requirements.lock` is hash-pinned in
+`.github/ci-extra-requirements.txt`, `.github/ci-test-tools-requirements.txt` (hypothesis, coverage, pytest-cov) and
+`.github/ci-fuzz-requirements.txt` (Atheris) (`pip install --require-hashes`); bump them by hand with the new version's PyPI hashes.
+
+**sherpa-onnx rebuild** (`.github/workflows/sherpa-onnx-rebuild.yml`)
+rebuilds the app's committed speech-recognition libraries
+(`android/native/sherpa-onnx/jniLibs/`) from source with `build-native.sh`,
+the no-Docker build F-Droid runs, one job per ABI, and checks every file it
+writes against that folder's `SHA256SUMS` byte for byte. It runs weekly, by
+hand, and on pushes to `main` and pull requests into it that change that
+folder or the workflow; never otherwise. A red run's `compare` job summary
+lists each file that no longer reproduces (the folder's README says how
+the build is pinned).
+
+**Dependabot** (`.github/dependabot.yml`) offers weekly update pull requests
+for the workflows' actions and the Android app's Gradle dependencies,
+grouped one per kind, each release at least 14 days old, never a new major
+version (those are migrations, done on a branch). Python packages get
+security alerts only: their hash-pinned lock files are regenerated by our
+own tooling. They
+are the one exception to "no pull requests": review one like any change and
+merge it if CI is green.
+
+**OSV-Scanner** (`.github/workflows/osv.yml`) is what watches those lock
+files, which Dependabot can't read: it checks `requirements.lock`, the two
+Linux py314 locks, the satellite's `satellite/locks/pc-*.txt`, the three
+build-tool requirement files (installer art, g2p training, wake-word
+trainer) and the wake trainer image's `requirements.lock` and
+`torch-cpu.lock` against the OSV database on every push to `main`, on pull
+requests that touch them, by hand, and **daily**, so a new advisory turns
+the job red the same day. It fails on any known vulnerability. The fix is a
+bump of the lock (a regenerated lock, a new hash-pinned requirement; for
+the trainer, scripts/wake_word/DOCKER_TRAINER.md says how its locks were
+made). The Android Gradle metadata is listed in the job summary but
+doesn't fail it (it includes build-tool jars). The scanner is a release binary
+pinned by version and SHA-256 in the workflow; bump both together, to a
+release at least 14 days old, with the checksum from the release's own
+`SHA256SUMS`.
+
+An advisory that does not apply to us, or has no fix we can take (a
+package held back on purpose), is accepted in `osv-scanner.toml`: one
+`[[IgnoredVulns]]` entry with the advisory `id`, an `ignoreUntil` date at
+most about two months out, and a `reason` that says what the advisory needs
+and why we don't meet it. When the date passes the job fails again, so every
+acceptance gets looked at again. Never accept something a bump would fix.
+OpenSSF Scorecard's Vulnerabilities check runs OSV-Scanner over the whole
+repo without `--config`, and then the scanner reads only the
+`osv-scanner.toml` in each lock file's own folder: an acceptance for a lock
+outside the root (the editor bundles' `scripts/vendor/editors/package-lock.json`)
+goes in an `osv-scanner.toml` beside it, under the same rules. The Android
+build tools' own libraries are lifted past their advisories by the security
+floors in `android/settings.gradle.kts`.
+To run it yourself, download the same release binary and run
+`osv-scanner scan source --config osv-scanner.toml --no-resolve -L
+requirements.txt:requirements.lock` (one `-L` per file, as the workflow
+does).
 
 New code needs tests in the same PR. The house pattern is tiered: pure
 functions get plain unit tests, handler fast-paths get regex + behavior
@@ -366,6 +599,13 @@ Replaced so far:
 `domovoi/tests/test_dependency_licences.py` fails if a replaced package
 comes back as an import in shipped code, a requirement or a lock pin.
 
+A new **Android dependency** needs its licence decided by hand: check it at
+the project's source, then add (or confirm) its rule in
+`android/app/src/main/java/com/domovoi/app/ui/screens/settings/OpenSourceLicences.kt`.
+The unit tests read the build's own list of libraries and fail until every
+one has a permissive rule its POM agrees with; the app's licences screen is
+made from the same list.
+
 Printing and scanning (`domovoi/printing/`, 2026-10-21) is Domovoi's own
 IPP, PWG Raster/URF, mDNS and eSCL code, plus two permissive libraries,
 each checked from its licence files: **pypdfium2** (Apache-2.0 or
@@ -382,11 +622,11 @@ Apache-2.0) runs only in the printing test harness, never shipped.
 
 Installed without their declared dependencies (`requirements-no-deps.in`,
 since 2026-10-15): faster-whisper, which declares PyAV (`av`, FFmpeg's
-LGPL libraries inside) though Domovoi hands it arrays and never a file,
-and resemblyzer, which declares librosa (with soxr and soundfile:
-libsoxr and libsndfile, LGPL) though Domovoi computes the one mel
-spectrogram it needs with numpy (`domovoi/clients/speaker_encoder.py`).
-So none of PyAV, librosa, soxr or soundfile is installed. The wake-word trainer
+LGPL libraries inside) though Domovoi hands it arrays and never a file.
+Until 1.3.0 resemblyzer was installed this way too, for its weights alone
+(it declares librosa, with soxr and soundfile: LGPL); voice ID now runs an
+ONNX model with a numpy front end and needs neither it nor torch. So none
+of PyAV, librosa, soxr or soundfile is installed. The wake-word trainer
 image (`scripts/wake_word/docker`) is a separate tool built on the server
 when training is turned on, not part of an install; its upstream training
 code uses mutagen and espeak-ng.
@@ -395,8 +635,9 @@ code uses mutagen and espeak-ng.
 
 ## Code style
 
-There is no formatter config in the repo; match the code around you. What
-the codebase actually does, consistently:
+There is no formatter config in the repo (never run `ruff format` or any
+other formatter over existing code); match the code around you. What the
+codebase actually does, consistently:
 
 * **Modern typed Python.** `from __future__ import annotations` at the top
   of every module; full type hints on public signatures; `X | None` over
@@ -417,8 +658,10 @@ the codebase actually does, consistently:
   f-string interpolation of values (schema/column names composed from
   validated constants are the only exception).
 * **Async everywhere** in core and web; blocking work goes to subprocesses
-  or thread executors.
-* **Windows first**: ASCII-only console output (a stray arrow glyph crashes
+  or to a named, bounded pool through `domovoi/executors.py`
+  (`executors.run("tags", fn)`), not the default `asyncio.to_thread` pool
+  that database connects need ([Architecture §4](ARCHITECTURE.md#4-workers-and-startup-hooks)).
+* **Keep Windows first-class** (Linux is the primary server): ASCII-only console output (a stray arrow glyph crashes
   cp1252 consoles), path handling through `pathlib`, no reliance on
   inotify, and never reorder the DLL bootstrap imports in
   `domovoi/main.py` / `domovoi/bootstrap.py`. Keep `NullPool` in
@@ -429,6 +672,30 @@ the codebase actually does, consistently:
 * Frontend: the dashboard is no-build Babel React; plugin pages register
   only through `window.DomovoiPlugins.<slug>` — never bare globals. For UI
   styling, use the design tokens and component kit under `web/static/`.
+
+### Linting
+
+CI lints the Python with [ruff](https://docs.astral.sh/ruff/) (MIT) in the
+`ruff` job, and any finding fails it. The rules are only the ones that catch
+real mistakes, set in `pyproject.toml` under `[tool.ruff]`: pyflakes (`F`:
+undefined names, unused imports and variables, redefinitions), syntax errors
+(`E9`), and two bugbear checks (`B023`, a closure capturing a loop variable;
+`B018`, a useless expression). No style rules, and no formatter.
+
+```bash
+pip install --require-hashes -r .github/ci-ruff-requirements.txt   # the version CI runs
+ruff check .          # what CI runs
+ruff check --fix .    # also removes unused imports (read the diff)
+```
+
+Vendored code (`web/static/vendor`), `android/` and `ios/` are excluded. Fix
+a finding rather than silencing it. Where the code is right and the check is
+wrong (an import kept for its side effect or as a re-export, a closure called
+inside its own loop pass), add a targeted `# noqa: <code> - <reason>` on that
+line. A pytest fixture imported from a helper module and taken as a test
+parameter is fine (`F811` is off in `tests/`), but the import itself needs
+`# noqa: F401 - fixture`. To bump ruff, change the version and hashes in
+`.github/ci-ruff-requirements.txt` and fix what the new release reports.
 
 ---
 
@@ -456,14 +723,39 @@ The database is migration-only — no runtime DDL, no ORM auto-create.
   `REFERENCES` (use soft refs + events + a reconciliation sweep — see
   [Plugin Development §6.3](PLUGIN_DEVELOPMENT.md#63-per-schema-db-only)).
 * The runner applies to prod first, then the `_test` sibling; fresh installs
-  are both-or-neither.
+  are both-or-neither. It runs at install/upgrade confirm, at enable and on
+  every core boot (catch-up), so a new file in a bundled plugin applies on
+  the next restart.
+* Plugin code reads and writes its own tables through `sdk.db.session_scope()`,
+  which sets the plugin schema's `search_path`; the core's `session_scope()`
+  can't see unqualified plugin table names.
 
 Rule of thumb for reviews: if a PR edits an existing migration file, it's
 wrong unless that migration has never shipped anywhere.
 
 ---
 
-## Pull request expectations
+## Pull requests
+
+`main` takes changes only through pull requests (2026-11-17). A branch rule
+refuses direct pushes, with no bypass at all; for a release, the owner
+switches it off while the release run pushes ("Releasing", step 0).
+
+1. Work on a branch: `git switch -c wf/<name> origin/main`, or a worktree.
+2. Open one pull request per batch of related work, not one per small
+   change: `gh pr create --base main --fill`. Small urgent fixes may go on
+   their own.
+3. Turn on auto-merge: `gh pr merge --auto --merge`. CI runs on the pull
+   request, and when the `ci passed` check is green GitHub merges it with a
+   merge commit and deletes the branch. No approval is needed.
+4. Red? Read the failed job (see "CI" above), push a fix to the same
+   branch, and the run starts again.
+5. An emergency that can't wait for CI: the owner switches the rule off in
+   **Settings → Rules**, pushes, and switches it back on. A release does the
+   same for its own pushes ("Releasing", step 0).
+
+### What a pull request should be
+
 
 * **Keep the suite green.** All tests pass locally before you push; new
   behavior comes with tests that fail without your change.
@@ -477,8 +769,9 @@ wrong unless that migration has never shipped anywhere.
   the two Ollama models (`OLLAMA_MODEL` for Q&A, `OLLAMA_TOOL_MODEL` for
   tool dispatch — change one at a time).
 * New dependencies need a stated reason in `pyproject.toml` (look at the
-  existing comments — every dep says why it's there) and must have Windows
-  wheels.
+  existing comments — every dep says why it's there), a permissive licence
+  (above), and wheels for Windows and for the Linux server (cp314 manylinux
+  x86_64).
 * Update the docs you invalidate (`docs/`, plugin READMEs, endpoint changes
   → regenerate `web/openapi.json` via `python -m web.scripts.dump_openapi`).
 * Public API changes (SDK surface, event payloads, manifest schema, band
@@ -492,52 +785,245 @@ wrong unless that migration has never shipped anywhere.
 
 ## Releasing
 
-A Domovoi release is one version for the whole project, and one tag:
-`v1.0.0-rc3`, `v1.0.0`, `v1.0.1`. The server, the dashboard, the
-satellites (they run the code their server hands them), the Android app
-and the Windows Setup all carry it; plugins keep their own. SemVer: the tag
-is `v` plus the version, `pyproject.toml` has its PEP 440 spelling
-(`1.0.0rc3`), Android's `versionName` the version itself and `versionCode`
-its own `YYMMDDNN` counter, which only goes up.
+A Domovoi release is Domovoi's own version, and one tag: `v1.0.0-rc3`,
+`v1.0.0`, `v1.2.1`. The server, the dashboard, the satellites (they run the
+code their server hands them) and the Windows Setup all carry it; plugins
+keep their own. SemVer: the tag is `v` plus the version, `pyproject.toml`
+has its PEP 440 spelling (`1.0.0rc3`).
 `domovoi/tests/test_version_copies.py` holds every copy to `pyproject.toml`.
 Keep to fewer than ten release candidates (`rc10` sorts before `rc2`).
 
+**The Android app has its own version**:
+`versionName` and `versionCode` (its `YYMMDDNN` counter, which only goes
+up) in `android/app/build.gradle.kts`, raised only when the app changes,
+and never ahead of the release it ships with. That `versionCode` is the
+base: each APK's own code is base\*10 + its ABI's digit and the Play
+bundle's base\*10, and `android/release.json` names base\*10 for the
+release and each APK's own code
+([android/README.md, "ABIs and APKs"](../android/README.md#abis-and-apks)).
+The release APKs are built in the pinned Linux image so they are
+reproducible, and F-Droid can publish them as they are
+([android/README.md, "Reproducible builds"](../android/README.md#reproducible-builds)). The app is published only
+with a release that changes it, under that release's tag; a release that
+doesn't change it ships no APKs and leaves `android/release.json` as it
+is, still naming the earlier release that holds them, so servers keep
+fetching the app from there. The iPhone app has its own version again and
+ships on the App Store ([ios/README.md](../ios/README.md)).
+
+The README's version badges read `pyproject.toml` and `android/release.json`
+on `stable`, so they follow each release by themselves. Its **tests** badge
+is a fixed number: in the release commit, set it to the sum of
+`pytest --collect-only -q` (server, satellites and the bundled plugin),
+`./gradlew testDebugUnitTest` (Android) and `windows/build.ps1 -SkipInstaller`
+(Windows), rounded down to the hundred.
+
 Two branches: `main` carries every change; **`stable`** points at the
 latest release and only ever fast-forwards to one. Release candidates
-(`rcN`) are full GitHub releases (the suffix says what they are; owner
-decision 2026-10-15), tagged on `main`, and never move `stable`; only a
+(`rcN`) are full GitHub releases (the suffix says what they are), tagged
+on `main`, and never move `stable`; only a
 version without a suffix does. A published tag never moves
 and is never deleted, and `stable` is never rewound or force-pushed: a bad
 release gets a warning in its notes and a patch release.
 
-Everything is built on the owner's PC; GitHub only hosts, and pushing a tag
-starts no workflow. Every pushed commit carries `[skip ci]`. In order:
+There are two paths, by whether the Android app changed: **app changed**
+(the APKs are built and signed, then the rest), and **server and Windows
+only** (no APKs). Either is made by the release workflow, behind the
+owner's approval, or, as the fallback, by the same scripts on the owner's
+PC. Release from a `main` whose CI run is green ("CI", above); pushing a
+tag starts no workflow. The `android/release.json` commit the app path
+makes changes only that file, on top of the release commit whose CI
+passed. Pushed by the release scripts on the owner's PC, it starts CI
+like any other commit (a quick run). Pushed by the release workflow, it
+starts none: GitHub runs no workflow for a push made with a workflow's
+own token, so `main`'s tip after an Actions release shows no CI run, and
+that is expected (as for 1.4.0 and 1.4.1).
 
-1. **The release commit** on `main`: the version in every copy (the test
-   above), the release notes, and `docs/release/v<version>.md` when the
-   release has a hand-written summary (the GitHub body; kept under 20 KB).
-2. **`android/scripts/release.ps1`** (or `.sh`) from a clean, pushed
-   checkout of `main`: builds and signs the APKs with the release key,
-   commits `android/release.json` on the commit they were built from (it
-   refuses if anything else was committed meanwhile), pushes that commit
-   and its tag `v<versionName>` together, and publishes the release on
-   that tag, as a full release marked Latest (release candidates too;
-   `-Prerelease` makes it a pre-release). `-NoPublish` is its dry run.
+### With GitHub Actions (the usual way)
+
+`.github/workflows/release.yml` runs only when started by hand, on `main`,
+and only from `main`'s tip. Its signing secrets live in the repository's
+`release` environment, which waits for the owner's approval; the one-time
+setup is [docs/release/ACTIONS-SETUP.md](release/ACTIONS-SETUP.md).
+
+0. **Switch the branch rule off.** The release run pushes the Android
+   release record straight to `main` and moves `stable`, and a repository
+   owned by a personal account can't exempt GitHub Actions from the rule.
+   **Settings → Rules → Main through pull requests → Enforcement: Disabled.**
+   Switch it back to **Active** as soon as the run has finished, whether or
+   not it worked. (Once the repository belongs to the Coders Farm
+   organization, GitHub Actions goes on the rule's bypass list instead and
+   this step goes away.)
+1. **The release commit** on `main`, through its own pull request, exactly as
+   in step 1 below. It must be `main`'s tip when the run starts: the workflow checks that the
+   commit raises `pyproject.toml`'s version and leaves
+   `android/release.json` alone, and that GitHub has no tag
+   `v<version>` yet.
+   Write the three **Highlights** (one line each, plain words, at most 80
+   characters, no Markdown) in `docs/release/v<version>.md` (`## Highlights`,
+   right above `## At a glance`) and under `### Highlights` in the release's
+   dated section of `docs/RELEASE_NOTES.md`, right after its first
+   paragraph. The owner approves them before the release workflow runs.
+   Houses show them in About & updates before they update (they read them
+   from git at the release's commit, with the parser the release script
+   uses, `domovoi/release_highlights.py`). From 1.5.0 the plan job and
+   finish-release refuse a release without them, or whose two copies
+   differ. **1.5.0 checklist:** 1.5.0 is the first release that ships
+   them: its three Highlights bullets, owner approves at release.
+   Refresh the public status pages in the same commit: the README's
+   "Status and roadmap" (**This release**, **Coming in**)
+   and `docs/ROADMAP.md` (move what shipped out of **Now**, **Next** and
+   **Later**, and name the next work). The docs gates fail on a stale
+   version in either (`domovoi/tests/test_version_copies.py`); whether the
+   wording is still true is for the person releasing to read.
+2. Wait for CI to go green on that commit. Also check the first-party
+   plugins' locks against the release's (the plugin repos aren't in this
+   one, so CI can't): `python scripts/release/check_plugin_locks.py
+   <each plugin's zip or requirements.lock>`. It fails with a table if a
+   plugin pins a package at a different version than the core's locks; a
+   household that installs that plugin would be refused
+   (`requirements_conflict`). Ask the plugin's publisher for a rebuilt
+   lock before releasing.
+3. **Actions → release → Run workflow**, branch `main` (leave *tag* empty:
+   it is `v` + `pyproject.toml`'s version).
+4. The **plan** job (no secrets) checks the commit and says which path it
+   is: the app changed when its `versionName`/`versionCode` differ from the
+   ones `android/release.json` names (for a release with per-ABI codes, its
+   `version_code` divided by ten). Its summary shows the plan.
+5. GitHub then asks for the `release` environment's approval: **Review
+   deployments → release → Approve and deploy**. Nothing is signed or
+   published before that.
+6. When the app changed, the **build-app** job (Linux, no secrets) has
+   built the unsigned APKs from that commit in the pinned image
+   (`android/build-env`; the same bytes CI's reproducibility check and
+   F-Droid build). The **release** job (Windows) takes them, and
+   `android/scripts/release.ps1 -SkipBuild` signs them with the
+   keystore from the environment's secrets (`--alignment-preserved`, then
+   `apksigcopier compare`), commits `android/release.json`
+   on `main`, pushes it with its tag and publishes the release with the
+   APKs (step 2 below). Then, always, `finish_release.py --signing-agent` (what
+   `finish-release.sh` runs) builds the Windows Setup from the tag, signs it with the release key
+   (loaded into an `ssh-agent` for that one step: no key file, no prompt),
+   publishes the files, checks them and moves `stable` (step 3 below). The
+   job's summary links the release.
+   When the release carries the app, finish-release also publishes the
+   GitHub release of the app tag `app-<versionName>` for F-Droid (step 3).
+7. **build-mac** (macOS, read-only, no secrets, while the run waits for
+   approval) builds `DomovoiSetup-mac.pkg` with `mac/build.sh --tag`: the
+   same Xcode as CI's `mac` job, CMake, Lima and whisper.cpp at their
+   pinned versions, each checked, and a stop if any program holds a path
+   of the runner. It builds the dispatched commit, since the tag doesn't
+   exist yet: for a release that changes the app, the tag will be that
+   commit plus `android/release.json`, which the package doesn't hold. The
+   package installs the tag itself (`--ref <tag>`), and its build record
+   (`DomovoiSetup-mac.build.json`) says which commit it was built from.
+   The **release** job waits for it, and finish-release (`--mac-pkg`)
+   takes the package only when that record names the tag and describes
+   that very file, and the commit is the tag's, or the one under an app
+   release's tag; then it signs it for the Mac side's updates and attaches
+   it. One approval covers it all. The package is signed ad hoc only (no
+   Apple Developer ID), so the release page says how to open it.
+8. Two jobs without secrets frame it. **sbom** (Linux, read-only, while
+   the run waits for approval) makes the software bills of materials with
+   `scripts/release/sbom.py`: the server's Python packages, the
+   dashboard's vendored libraries and, when the app changed, the app's
+   libraries; finish-release attaches them (`--sbom-dir`) and lists them in
+   `SHA256SUMS`. **attest** (Linux, after the release) records GitHub's
+   build provenance for every file in that `SHA256SUMS`, once the release
+   on GitHub holds exactly those files; the signing job hands it
+   `SHA256SUMS` as an artifact (`release-sums`), since GitHub drops a job
+   output that holds a secret's value. If attest fails, the release is
+   already out: **Re-run failed jobs** runs it again, and nothing is
+   published twice. There is no provenance-only run: the
+   `attest_published` box that backfilled 1.3.0's ran attest with no
+   approval and attested whatever `SHA256SUMS` the release held, so it was
+   removed (OPS-21, round 6). A release whose attest never ran gets its
+   provenance by **Re-run failed jobs** on that release's own run, while
+   GitHub keeps it. How a user checks a file:
+   [SECURITY.md, "Verifying a release"](../SECURITY.md#verifying-a-release).
+
+Every check the scripts make still runs; the workflow adds the plan, and a
+check that the release key's secrets load and are the key the commit pins
+(before anything is pushed). It publishes full releases only (no pre-release switch: a
+pre-release goes the local way, `-Prerelease`).
+
+**When a run fails.** Read the failed step; the scripts say what they
+refused. Nothing was published before the failure unless the log shows a
+push. Then:
+
+- **Before anything was pushed** (the plan, the build, signing, a check):
+  fix the cause on `main` (a new release commit if the commit itself was
+  wrong) and run the workflow again.
+- **After a push** (the tag, or the app's `android/release.json` commit
+  and its tag, are on GitHub): **Re-run failed jobs**, or run the workflow
+  again on `main`. The plan sees the tag and finishes the release from it:
+  finish-release replaces its files (`--clobber`) and moves `stable` only
+  forward; nothing is signed with the app key again.
+- **The app path, pushed but its APKs not published** (`release.ps1`
+  stopped between its push and the GitHub release holding the APKs): the
+  job already carried on twice from the release commit with the signed
+  APKs it had; those APKs existed on that runner only. finish-release then
+  refuses ("no GitHub release …" or "… has no …apk"), and no later run can
+  publish them. Leave the tag as it is, raise `versionCode` (and
+  `versionName`) and the version in a new release commit, and release
+  that.
+- Never delete or move a tag, or the release, to "start over".
+
+### On the owner's PC (the fallback)
+
+Everything below also runs locally, with the keys on the owner's PC; the
+workflow runs the same scripts. In order:
+
+1. **The release commit** on `main`, pushed: the version in every copy
+   (the test above), the release notes, and `docs/release/v<version>.md`
+   when the release has hand-written notes (the full notes, whose
+   `## At a glance` section is the GitHub body's: "The release page",
+   below; the page is kept under 20 KB). When the app changed, its `versionName` and `versionCode`
+   too; when it didn't, `android/` stays as it is (`android/release.json`
+   above all).
+   Include the README and roadmap refresh from step 1 of the workflow path.
+2. **Only when the app changed: `android/scripts/release.ps1`** (or `.sh`)
+   from a clean, pushed checkout of `main`, **with Docker Desktop running**:
+   builds the APKs in the pinned Linux image (`android/build-env`; it
+   stops when Docker isn't running, and only `-NoContainer` builds with
+   `gradlew.bat`, warning that the APKs aren't reproducible), signs them
+   with the release key (`--alignment-preserved`) and checks the signature
+   copies onto the unsigned build (`apksigcopier compare`, required unless
+   `-NoCopyCheck`), commits `android/release.json`
+   on the commit they were built from (it refuses if anything else was
+   committed meanwhile), pushes that commit, its tag `v<pyproject version>`
+   and the app tag `app-<versionName>` on the build commit together, and
+   publishes the release on that tag with the APKs, as a full release
+   marked Latest (release candidates too; `-Prerelease` makes it a
+   pre-release). `-NoPublish` is its dry run.
    [android/README.md, "Publishing a release"](../android/README.md#publishing-a-release-the-app-every-domovoi-server-hands-out)
-   has the details.
+   has the details. Skip this step for a server and Windows release.
 3. **`scripts/release/finish-release.ps1`** from a clean checkout at the
-   tag or after it, `origin` being the GitHub repository:
+   tag or after it (a server and Windows release: at the release commit,
+   which it tags), `origin` being the GitHub repository:
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release\finish-release.ps1 -NoPublish   # dry run
    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release\finish-release.ps1
    ```
 
-   It checks the tag (an annotated one is fine), its `pyproject.toml`
-   version, that its commit is only `android/release.json` on the commit
-   the APKs were built from, the published APKs, and, for a version
-   without a suffix, that `stable` can fast-forward; nothing on GitHub
-   changes until all of that passes. Then it builds `DomovoiSetup.exe`
+   The tag is `v` + `pyproject.toml`'s version unless `-Tag` names it.
+   With the app changed, it checks the tag (an annotated one is fine), its
+   `pyproject.toml` version, that its commit is only `android/release.json`
+   on the commit the APKs were built from, and the published APKs. With
+   the app unchanged and no tag yet, it tags HEAD here (it must be on
+   `origin/main`) and checks that `android/release.json` is byte for byte
+   the one of the release it names, that the app's `versionName` and
+   `versionCode` are the ones it names (an app change without step 2 is
+   refused), and that that release on GitHub holds its APKs. Either way,
+   for a version without a suffix, that `stable` can fast-forward; nothing
+   on GitHub changes until all of that passes. A tag it made and didn't
+   push (a dry run, or a run that stopped first) is deleted again. With the
+   app changed it also publishes, after the release's own files, the GitHub
+   release of the app tag `app-<versionName>` (release.ps1's; never made or
+   moved here) for F-Droid: "Domovoi for Android <versionName>", the same
+   two APKs under the same names, notes from
+   `android/play/WHATS-NEW-v<versionName>.txt`, never Latest; a second run
+   uploads only what it lacks and stops on a file that differs. Then it builds `DomovoiSetup.exe`
    from the tag's own files: a clean worktree of the tag, where
    `windows\build.ps1 -Pin <tag>` moves the Setup's pins to the tag's
    commit and builds, and anything but `pins.iss` changed, or a bundled
@@ -547,8 +1033,10 @@ starts no workflow. Every pushed commit carries `[skip ci]`. In order:
    summary of the `docs/RELEASE_NOTES.md` entries since the previous tag
    with links into the full file at the tag), uploads the Setup, the tray
    icon (`DomovoiTray.exe`), the spare-PC satellite Setup
-   (`DomovoiSatelliteSetup.exe`) and `SHA256SUMS`, checks every file on
-   GitHub against `SHA256SUMS`, and
+   (`DomovoiSatelliteSetup.exe`) and `SHA256SUMS` (with the app unchanged:
+   pushes the tag, never forced, then creates the release with them;
+   `-Prerelease` marks it a pre-release), checks every file on GitHub
+   against `SHA256SUMS`, and
    **last**, for a version without a suffix that GitHub doesn't mark a
    pre-release, checks the tag on GitHub once more and pushes the commit
    it checked, `git push origin <that SHA>:refs/heads/stable` (never
@@ -572,13 +1060,124 @@ starts no workflow. Every pushed commit carries `[skip ci]`. In order:
    key](WINDOWS_HOST.md#the-release-key)); keep its private file and a
    backup off the repository, like the Android keystore. `finish-release.sh` is the same for bash; it needs `--setup FILE`
    (a Setup built that way) off Windows. `-NoPublish` leaves the files in
-   `windows\build\release\<tag>\`.
+   `windows\build\release\<tag>\`; without a key it leaves the signatures
+   out and says so. `-MacPkg FILE` (`--mac-pkg`) also
+   attaches `DomovoiSetup-mac.pkg`, the macOS installer, built on a Mac
+   from the tag (`mac/build.sh --tag <tag> --ref <tag>`; the release
+   workflow's `build-mac` job does it): its build record
+   (`DomovoiSetup-mac.build.json`, beside it) must name the tag and its
+   commit (or, for a release that changes the app, the commit under it,
+   with the tag as the ref it installs) and describe that file. With the
+   release key it is signed the same way under its own namespaces
+   (`domovoi-mac-setup`, `domovoi-mac-setup-manifest`). Without the option
+   the release is as before.
 
-The finished release holds the two APKs, `DomovoiSetup.exe` (not
-code-signed), `DomovoiTray.exe`, `DomovoiSatelliteSetup.exe`, `SHA256SUMS`,
-and notes naming the tag's commit, how the Setup was built and the app's
-signing certificate. Neither script
-touches a keystore or a password outside `release.ps1`'s own prompts.
+The finished release holds the two APKs (only when the app changed),
+`DomovoiSetup.exe` (not code-signed), `DomovoiTray.exe`, `DomovoiSatelliteSetup.exe`,
+`DomovoiSetup-mac.pkg` (signed ad hoc, when given; the workflow always gives it), `SHA256SUMS`,
+and notes (in the order of "The release page", below) naming the tag's
+commit, how the Setup was built and the app's signing certificate. Neither script
+touches a keystore or a password outside `release.ps1`'s own prompts (or,
+in the workflow, its `-KeystoreCredential`); finish-release never reads the
+release key (ssh-keygen does, or asks the agent for it).
+
+### The release page
+
+People open a release page to get Domovoi, so the files come first and
+the story after. finish-release writes the page in this order:
+
+1. **Download** (finish-release writes it): a direct link to each file on
+   the release, with one plain line on what it is for. `DomovoiSetup.exe`
+   for a Windows 11 PC as the server; the Linux one-line install, copied
+   from `docs/LINUX_HOST.md` at the tag (never retyped); Google Play and
+   both APKs, with which one to pick (a release that doesn't change the
+   app links the APKs on the release that holds them);
+   `DomovoiSatelliteSetup.exe` for a Windows PC as a room, and the
+   manual's page for a Raspberry Pi room; and for a house that has
+   Domovoi already, Settings → System → About & updates → **Update
+   Domovoi**.
+2. **Highlights** (from 1.5.0): the release's three, as `## Highlights`
+   with the three bullets of `docs/release/v<version>.md`.
+3. **What's new since <the previous release>** (finish-release writes the
+   heading), then a **More detail** line linking the release's full notes
+   (`docs/release/v<version>.md` at the tag) and its dated section of
+   `docs/RELEASE_NOTES.md` at the tag (`## 2026-11-16 — 1.3.0`, anchor
+   `#2026-11-16--130`). Under it, the `## At a glance` section of
+   `docs/release/v<version>.md` (yours), its `###` headings shown as `##`;
+   or, without that file, a summary of the `docs/RELEASE_NOTES.md` entries
+   since the previous tag.
+4. **Files and checksums** (finish-release writes it): how to check a
+   download (and its build provenance, from the release workflow), then,
+   collapsed, every file with its SHA-256 and where the files come from.
+
+`docs/release/v<version>.md` is the release's **full notes**: title, intro
+and every subsection, as long as it needs, read on GitHub through the More
+detail link. Only its one `## At a glance` section goes on the page, so
+whatever else is in the file, Download stays first. That section starts
+with the highlights (a list), and its own headings are `###` and none of
+finish-release's (`Download`, `What's new…`, `Files`, `Files and
+checksums`, `Install or update`). From 1.5.0 it also has exactly one
+`## Highlights` right above `## At a glance`: exactly three `- ` items,
+8 to 80 characters each (Unicode code points: an emoji counts once), plain words (no `` ` * _ [ ] < > | # \ ``), the
+same three as the `### Highlights` of its dated section of
+`docs/RELEASE_NOTES.md`. The plan job and finish-release both
+refuse a file that isn't so (`release_doc_problems` in
+`scripts/release/finish_release.py`). The template:
+
+```markdown
+# Domovoi 1.4.0
+
+The intro: what this release is, in a paragraph.
+
+## Highlights
+
+- Three lines a household reads before it updates, one each.
+- Plain words, at most 80 characters, no Markdown or links.
+- The owner approves them before the release runs.
+
+## At a glance
+
+- **One highlight, in a line:** what a household gets. ([Manual page](https://github.com/coders-farm-official/domovoi/blob/v1.4.0/scripts/manual/manual.md#anchor))
+- 5 to 8 of these, each linking to its manual or doc section at the tag.
+
+**The one thing everyone must do after updating**, if there is one.
+
+### Security fixes
+
+- **package x.y.z:** what it fixes, in one line.
+
+### Upgrading
+
+- Only what needs someone to act, one line each.
+
+### Known limits
+
+- **The limit:** one line.
+
+### Verifying a release
+
+Only for something this release needs said (finish-release writes the
+commands under Files and checksums).
+
+## What is new since 1.3.0
+
+The full story: a ### subsection per area, every detail.
+
+## Security fixes
+
+Each fix in full, with the advisories.
+
+## Upgrading
+
+Every step, in full.
+```
+
+Leave out an empty section. Links point at the tag (`/blob/v<version>/`),
+not `main`, so the page keeps describing the release it is on. Inside At
+a glance, a longer how can go in a `<details>` block, which GitHub
+renders collapsed: leave a blank line after `</summary>`, or the Markdown
+inside shows raw. Releases up to 1.3.0 have no At a glance section: their
+pages were written before it.
 
 ---
 

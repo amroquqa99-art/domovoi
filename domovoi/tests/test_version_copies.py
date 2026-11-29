@@ -1,9 +1,11 @@
 """Every copy of the project's version says the same thing.
 
 The server's version is written in pyproject.toml (PEP 440: ``1.0.0rc1``)
-and copied by hand into the places that show or send it; the Android app's
-versionName is the same version in SemVer spelling (``1.0.0-rc1``), and the
-GitHub release is tagged ``v<versionName>`` (domovoi.android_app.tag_for).
+and copied by hand into the places that show or send it, and the GitHub
+release is tagged ``v`` + that version in SemVer spelling (``v1.0.0-rc1``,
+domovoi.android_app.release_tag). The Android app keeps its own
+versionName and versionCode (owner decision 2026-11-14), released only when
+it changes.
 Until they all read one source (design-notes V1-RELEASE-PLAN 1.1), this
 test fails the moment one is bumped without the others. Pure file reads:
 no DB, no network, never skips. The Windows Setup says the same SemVer
@@ -57,19 +59,29 @@ def test_the_server_copies_match_pyproject() -> None:
     assert {k: v for k, v in copies.items() if v != version} == {}, f"pyproject says {version}"
 
 
-def test_the_android_version_name_is_the_same_version() -> None:
+def test_the_android_app_keeps_its_own_version() -> None:
+    """The app's versionName is its own (owner decision 2026-11-14): never
+    newer than the release it ships with, in the same SemVer shape."""
     name = _one("android/app/build.gradle.kts", r'^\s*versionName = "([^"]+)"\s*$')
-    assert name == _semver(_pyproject_version())
+    assert re.fullmatch(r"\d+\.\d+\.\d+(-(alpha|beta|rc)\d+)?", name), name
+
+    def key(v: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in re.match(r"(\d+)\.(\d+)\.(\d+)", v).groups())
+
+    assert key(name) <= key(_semver(_pyproject_version())), "the app is never ahead of the release"
 
 
-def test_the_release_tag_is_v_and_the_version_name() -> None:
+def test_the_release_tag_is_v_and_domovoi_s_version() -> None:
     from domovoi import android_app
 
-    name = _one("android/app/build.gradle.kts", r'^\s*versionName = "([^"]+)"\s*$')
-    assert android_app.tag_for(name) == f"v{name}"
+    assert android_app.release_tag() == f"v{_semver(_pyproject_version())}"
     for script in ("android/scripts/release.ps1", "android/scripts/release.sh"):
         text = (REPO / script).read_text(encoding="utf-8")
-        assert re.search(r'^\$?tag ?= ?"v\$(versionName|version_name)"\s*$', text, flags=re.MULTILINE), script
+        # The app is released under Domovoi's tag, from pyproject, never v<versionName>.
+        assert ("-m domovoi.android_app tag pyproject.toml" in text
+                or "@('-m', 'domovoi.android_app', 'tag', 'pyproject.toml')" in text), script
+        assert re.search(r"--tag['\"]?,? ['\"]?\$\{?tag", text), f"{script} writes the manifest with that tag"
+        assert not re.search(r'^\s*\$?tag ?= ?"v\$(versionName|version_name)"\s*$', text, flags=re.MULTILINE), script
         assert "android-v" not in text, script
 
 
@@ -88,3 +100,50 @@ def test_the_windows_setup_says_the_same_version() -> None:
     assert _one(asm, r'^\[assembly: AssemblyInformationalVersion\("([^"]+)"\)\]$') == semver
     assert _one(asm, r'^\[assembly: AssemblyVersion\("([^"]+)"\)\]$') == numeric
     assert _one(asm, r'^\[assembly: AssemblyFileVersion\("([^"]+)"\)\]$') == numeric
+
+
+# --- The public status pages say the same thing as the release -------------
+# README "Status and roadmap" and docs/ROADMAP.md are prose, so they drift
+# unless a release forces a look. The release commit raises pyproject.toml's
+# version and dates the release notes' "(unreleased)" heading; these checks
+# fail on exactly those two events, and only on version numbers, never on
+# wording, so ordinary edits to either page are never blocked.
+
+_RELEASED_HEADING = re.compile(
+    r"^## \d{4}-\d\d-\d\d — (\d+\.\d+\.\d+(?:-rc\d+)?)(?::|$)", re.MULTILINE)
+_VERSION_IN_PROSE = re.compile(r"\b\d+\.\d+\.\d+(?:-rc\d+)?\b")
+
+
+def _released_versions() -> set[str]:
+    notes = (REPO / "docs/RELEASE_NOTES.md").read_text(encoding="utf-8")
+    return set(_RELEASED_HEADING.findall(notes))
+
+
+def _section(text: str, start: str, end_pattern: str) -> str:
+    assert start in text, f"missing {start!r}"
+    rest = text.split(start, 1)[1]
+    return re.split(end_pattern, rest, maxsplit=1)[0]
+
+
+def test_the_readme_this_release_names_the_version_in_pyproject() -> None:
+    """At a release, raise the README's "This release" with the version."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    named = re.findall(r"^\*\*This release: Domovoi v(\S+)\*\*$", readme, flags=re.MULTILINE)
+    assert named == [_semver(_pyproject_version())], (
+        "README's 'This release' must name pyproject's version: rewrite it "
+        "(and 'Coming in ...') in the release commit, docs/CONTRIBUTING.md 'Releasing'")
+
+
+def test_the_status_pages_do_not_call_a_released_version_upcoming() -> None:
+    """README's 'Coming in' and ROADMAP's 'Now' name no version already
+    released (a dated heading in the release notes); once 1.4.0 is released,
+    both must move on to the next work."""
+    released = _released_versions()
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    coming = _section(readme, "**Coming in", r"\n\*\*")
+    now = _section((REPO / "docs/ROADMAP.md").read_text(encoding="utf-8"), "## Now", r"\n## ")
+    for name, text in (("README 'Coming in'", coming), ("ROADMAP 'Now'", now)):
+        stale = sorted(set(_VERSION_IN_PROSE.findall(text)) & released)
+        assert not stale, (
+            f"{name} names {stale}, already released: move what shipped out "
+            "of it and name the next release (docs/CONTRIBUTING.md 'Releasing')")

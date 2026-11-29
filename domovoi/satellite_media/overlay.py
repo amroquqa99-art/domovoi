@@ -25,7 +25,6 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from string import Template
 
 _MARKER = "# --- domovoi satellite (media-prep) ---"
 _END_MARKER = "# --- end domovoi satellite ---"
@@ -82,7 +81,7 @@ SETUP_TRANSPORTS = ("usb", "portal")
 # compliance problem rather than a misconfiguration. Format-validated only —
 # maintaining a country list here would rot, and the kernel rejects codes it
 # doesn't know.
-_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_COUNTRY_RE = re.compile(r"^[A-Z]{2}\Z")
 
 
 def validate_wifi_country(code: str) -> str:

@@ -99,39 +99,33 @@ can't do CUDA logs a message naming the fix and starts on
 `whisper_cpu_fallback_model` (`small.en`, cpu, int8) instead; the Models
 page shows a banner until the settings are fixed.
 
-### Voice-profile install (Windows quirk)
+### Voice ID's speaker model
 
-Resemblyzer pins `webrtcvad>=2.0.10`, which has no Windows binary
-wheels — pip would try to compile it from source and fail without MSVC
-build tools installed. Our code path doesn't use webrtcvad (we pass a
-numpy array directly to `embed_utterance`, which skips Resemblyzer's
-preprocess pipeline), so the workaround is to install the rest of the
-voice-profile deps via the extra and Resemblyzer with `--no-deps`:
+Voice identification embeds each utterance with 3D-Speaker's ERes2Net
+(VoxCeleb, 192 numbers; Apache-2.0 code and weights) on ONNX Runtime, with
+a numpy Kaldi filter bank in front (`domovoi/clients/speaker_encoder.py`).
+No torch and no extra package since 1.3.0 (Resemblyzer before): the
+`voice-profile` extra is empty, kept so older install commands still work.
 
-```bash
-pip install -e ".[real-clients,voice-profile]"
-pip install --no-deps -r requirements-no-deps.in
-```
+The model is a 25 MB file, not in the repo. The core fetches it once, on
+its first start, from a pinned URL (the sherpa-onnx project's release),
+checked against a pinned size and SHA-256, into the voice-models directory
+(`VOICE_MODELS_DIR`, `~/.domovoi/piper_voices`, beside the Piper voices).
+`provision.sh` fetches it ahead with the voices. Under
+`INTERNET_ACCESS=never` nothing is fetched: copy the file there by hand,
+or voice ID names nobody, and the People page says why.
 
-Since 2026-10-15 that is how every host installs it, Linux included, and
-for more than webrtcvad: Domovoi uses only Resemblyzer's pretrained
-weights and runs the network itself (`domovoi/clients/speaker_encoder.py`,
-on `torch` from the extra), so librosa (which brings soxr and soundfile,
-LGPL libraries) isn't installed either. The same file installs
-`faster-whisper` without PyAV. A Linux server installs both from the
-hash-pinned lock instead ([docs/LINUX_HOST.md](../docs/LINUX_HOST.md)).
-
-Verify it's all there:
+Fetch it and check it loads:
 
 ```bash
-python -c "from domovoi.clients.speaker_encoder import SpeakerEncoder; SpeakerEncoder()"
-# Prints nothing when the weights and torch are there.
+python -c "from domovoi.clients.speaker_encoder import download_model, SpeakerEncoder; SpeakerEncoder(download_model())"
+# Prints nothing when the model is there and loads.
 ```
 
 ### Voice-profile command vocabulary
 
 Local speaker identification + enrollment. The pre-router hook in
-`streaming.py` runs a Resemblyzer embedding (256-dim float32) on every
+`streaming.py` runs a speaker embedding (ERes2Net, 192-dim float32) on every
 utterance, matches it against `voice_profiles` rows, and stamps
 `person_id` + `presence_tier` onto the Context (and into `intents_log`
 for the audit trail). The handler covers the user-facing parts.
@@ -148,7 +142,10 @@ Enrollment requires:
   context can't park `pending_confirmation`, so they get a friendly
   "couldn't quite save your voice" response and skip enrollment);
 * an embedding (clips below `VOICE_PROFILE_MIN_UTTERANCE_SEC` produce
-  no vector — Resemblyzer needs ~1 s of voiced audio).
+  no vector — a second of speech is the least a stable voice embedding
+  needs) and the speaker model on the server (without it, "my name is …"
+  says that voices can't be recognized right now, and why to look on the
+  People page).
 
 The handler intentionally does *not* fast-path on `i'm hungry` /
 `i'm tired` and similar "I'm <adjective>" false positives — the
@@ -178,11 +175,28 @@ Music in target rooms is auto-resumed after the announcement plays
 | "broadcast: ..." | Alias for "announce" |
 | "tell everyone the package is here" | Broadcast — bare-form alias |
 | "tell the house pizza arrived" | Broadcast |
+| "let everyone know dinner's ready" / "let the house know that …" | Broadcast |
+| "make an announcement" / "can I make an announcement" | Asks "What should I announce?"; the next words are the announcement |
+| "can you make an announcement please? need to tell everyone at home that I am on my way" | Broadcasts "I'm on my way" |
+| "let them know dinner's ready" / "tell them that …" | Broadcast, as "let everyone know" ("let them know" alone asks what) |
+| "tell the kitchen dinner's ready" / "let the garage know …" | One room, when the house has a room by that name ("Announcing in the kitchen."); its satellite offline: "The kitchen isn't connected right now. Want me to announce it to every room instead?" (yes broadcasts) |
+| "let Sam know dinner's ready" / "tell Sam that …" | A person of the household: announced ("Sam, dinner's ready") in the room Sam was last heard in, within 15 minutes, and answered "Announcing to Sam." (typed: "Announce "…" to Sam?"): no reply ever says which room someone is in. Not known: "I don't know which room Sam is in. I can announce it to every room. Should I?" |
+| "let the Bassetts know …" / "tell the Bassetts …" | A friend house: Friend Houses reads the message back and sends it on "yes" |
+| "tell everyone a joke" / "tell the house a story about …" / "… a fun fact" | Asks first: "Tell everyone a joke? I'll say it in every room."; on "yes" the Q&A model makes one (a story cut at about 600 characters, wake phrases taken out) and it is broadcast; "no": "Okay.". AI off: the house's AI-off line, nothing announced |
+| "tell grandma that …" / "let grandma know …" | No one the house can reach: "I can't send messages to grandma. I can announce it at home, or message a friend house." |
 
-The TELL pattern is intentionally restricted to clear broadcast phrases
-("the house" / "everyone" / "all rooms") — single-room "tell the kitchen
-X" goes through "announce in the kitchen: X" instead, so we don't
-accidentally hijack QA phrasings like "tell me a joke" or "tell the time."
+Typed in a chat (at home or away), the "tell …", "let … know" and "make an
+announcement" forms are read back first ("Announce "…" to every room?", or
+"in the kitchen?") and go out on "yes"; "announce …" goes out at once, as by
+voice.
+
+"Tell X …" takes a room, a person or a friend house only by a name the
+house knows (`domovoi/handlers/shared/house_names.py`), so QA phrasings
+like "tell me a joke", "tell Sam a joke" or "tell the time" are never
+hijacked; "let X know …" and "tell X that …" are a message for X whoever X
+is. "Let me know when the pizza is ready" is no announcement: the house
+can't sense the pizza, so it offers a timer ("I can't tell when it's
+ready, but I can set a timer. How long?"), and the reply sets one.
 
 LLM tool routing handles the natural-language variants the regex doesn't
 catch via `{room: <id|"all">, message: <body>}`.
@@ -329,7 +343,9 @@ only). Holidays come from `clients/holidays.py` (Christmas, New Year's,
 July 4th, Halloween, Valentine's Day; Thanksgiving is computed as the
 4th Thursday of November rather than hard-coded). `next_occurrence`
 always returns the next future date — December 26th asks for next
-year's Christmas.
+year's Christmas. Dates follow the Home location's country; a holiday that country
+doesn't keep says so first ("Thanksgiving isn't a UK holiday. In the US
+it's …").
 
 | Ask | Behavior |
 |---|---|
@@ -470,6 +486,16 @@ identifies each track acoustically and writes back canonical metadata:
    UPDATE library_tracks SET title = COALESCE(:new, title), ...
                               enriched_at = NOW()
 ```
+
+**An answer must agree with the file's names** (since 2026-11-13,
+`names_agree`). A fingerprint answer is used only when its title or artist
+matches the row's; when the row has a real artist, the answer's artist must
+match it, and an answer that adds "instrumental", "remix", "cover" and the
+like to the title is refused. AcoustID's candidates are tried best first
+and the first that agrees wins. With none, the row keeps its names and is
+stamped `disagreed`. Rows an older enricher renamed wrongly are put back by
+`POST /v1/admin/library/enrich/repair` (admin; the dashboard proxies it),
+which never touches hand-edited (`manual`) rows.
 
 `COALESCE` on UPDATE means the indexer's existing data is preserved
 when the API returns NULL for a field. A match and a genuine "no match"
@@ -900,7 +926,7 @@ chat that goes quiet for `chat_silence_timeout_sec` (30 s) with a
 ### LLM fallthrough (general Q&A)
 
 This path exists only while the household's AI switch is on (`AI_FEATURES`,
-Settings → Models; `domovoi/ai_features.py`). With it off nothing in
+Settings → Chat & AI → Models; `domovoi/ai_features.py`). With it off nothing in
 Domovoi asks a language model: voice commands still run on their fixed
 phrases, and a question gets "I can't answer that one — I'm set up for home
 commands. Say 'what can you do' to hear them."
@@ -926,10 +952,13 @@ never touches real data. The test conftest TRUNCATEs `library_tracks`,
 `voice_profiles`, `voice_notes`, `download_jobs`, etc. before each
 test — running pytest against the prod DB would wipe everything.
 
-The conftest auto-derives the test URL from `DATABASE_URL` by appending
+The conftest derives the test URL from `DATABASE_URL` by appending
 `_test` to the dbname and refuses to run if the resolved URL doesn't
-end in `_test`. You don't have to set `TEST_DATABASE_URL` unless your
-test DB lives somewhere unusual.
+end in `_test`. Set `TEST_DATABASE_URL` (or `DATABASE_URL`) every time:
+with neither the run stops, and a database on port 6432 (the port an
+installed Domovoi's live Postgres uses) also needs
+`DOMOVOI_TEST_DB_ON_6432=1` (`tests/db_guard.py`; see
+[docs/CONTRIBUTING.md, "Running the tests"](../docs/CONTRIBUTING.md#running-the-tests)).
 
 **Fresh installs** get the test DB created automatically by the
 `db/init/01-create-test-db.sql` script that fires on Postgres' first
@@ -979,21 +1008,11 @@ database 'domovoi'`, your `TEST_DATABASE_URL` is misconfigured
 recognized; either unset `TEST_DATABASE_URL` and use the standard
 `domovoi_test` convention, or set it explicitly to a test database.
 
-Test breakdown:
-
-- `tests/test_registry.py` — pure-Python contract: every handler with `requires_network != "no"` must override `fallback_offline`. No DB.
-- `tests/test_timer_handler.py` — regex parsing (no DB) + DB-backed CRUD.
-- `tests/test_clock_handler.py` — pure-Python: ordinal/format helpers, regex coverage for every supported phrasing, frozen-clock behavior tests for each `kind`. No DB.
-- `tests/test_intercom_handler.py` — regex coverage for announce/broadcast/tell, room-phrase resolution against `_room_ports`, fan-out target population. Behavior tests use module rebinds for `_room_ports`. No DB needed.
-- `tests/test_reminder_handler.py` — regex coverage + DB-backed insert/list/cancel via TimerRepository (reminders are timers with non-null `message`).
-- `tests/test_voice_notes_handler.py` — regex + DB-backed CRUD against the `voice_notes` table.
-- `tests/test_homelab_handler.py` — pure-Python: format helpers + behavior with mocked nvidia-smi / Ollama-API responses. No DB.
-- `tests/test_voice_embedder.py` — stub-embedder determinism + unit-norm output + empty-input handling. No DB.
-- `tests/test_voice_identifier.py` — pure-Python helpers (cosine, presence tier) + DB-backed match / no-match / closest-of-N / last_seen-touch behavior under the stub embedder.
-- `tests/test_voice_profile_handler.py` — regex coverage (incl. adjective false-positive defense), DB-backed self-intro / confirmation / forget flows, edge case for embedding-less acknowledgment.
-- `tests/test_router.py` — fast-path dispatch, offline gate, `intents_log` writes.
-- `tests/test_connectivity.py` — state transitions logged once per change.
-- `tests/test_integration.py` — end-to-end `POST /v1/intent` against real Postgres, timer watcher firing.
+The suite has over six hundred test modules, one or more per
+module under test (`tests/test_<module>.py`; a handler's are
+`tests/test_<name>_handler.py`). The contract every handler must keep is
+`tests/test_registry.py` (no DB); the end-to-end `POST /v1/intent` path
+against real Postgres is `tests/test_integration.py`.
 
 ## Auditing conversation history
 
@@ -1016,7 +1035,7 @@ exactly one row regardless of whether the path was fast / fast_offline
 Capped only by retention policy (none currently — add a vacuum worker
 when the table gets unwieldy). A person's own turns are deleted when they
 say "forget me" (see "Voice-profile command vocabulary"), and the voice
-history settings (Settings → Voice history) can prune older ones.
+history settings (Settings → Privacy → Keep voice history) can prune older ones.
 
 ## Environment variables
 
@@ -1028,15 +1047,15 @@ All config is env-driven via `.env` (see `.env.example`):
 | `POSTGRES_PASSWORD` | *(random, written on first bootstrap)* | Read by `docker-compose.yml` (not by the core) when Postgres initialises its volume and on every Flyway run; must match the password inside `DATABASE_URL`. Written by `python -m domovoi.env_bootstrap`, which `dev.sh`/`dev.ps1` run first and which never touches an existing `.env`. Absent → compose falls back to `domovoi`. Rotation: docs/LINUX_HOST.md |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama server |
 | `SEARXNG_URL` | `http://localhost:6888` | SearxNG (DoubleCheckHandler) |
-| `INTERNET_ACCESS` | *(unset)* | `always` \| `sometimes` \| `never`: whether this box uses the internet, which sets the defaults of the online extras (docs/INTERNET.md). Unset = the behaviour before the setting existed. Settings → Internet in the dashboard |
-| `AI_FEATURES` | `true` | Whether Domovoi may use its chat models at all (AI chat and questions). `false`: voice commands still run on their fixed phrases, speech recognition and the voices stay, a question gets a fixed "set up for home commands" answer and Chat is hidden. Settings → Models |
+| `INTERNET_ACCESS` | *(unset)* | `always` \| `sometimes` \| `never`: whether this box uses the internet, which sets the defaults of the online extras (docs/INTERNET.md). Unset = the behaviour before the setting existed. Settings → Privacy → Internet in the dashboard |
+| `AI_FEATURES` | `true` | Whether Domovoi may use its chat models at all (AI chat and questions). `false`: voice commands still run on their fixed phrases, speech recognition and the voices stay, a question gets a fixed "set up for home commands" answer and Chat is hidden. Settings → Chat & AI → Models |
 | `CONNECTIVITY_PROBE_TARGET` | `1.1.1.1:443` | `host:port` probed every 30 s (not dialed at all under `INTERNET_ACCESS=never`). Keep it on an internet address |
 | `CONNECTIVITY_PROBE_INTERVAL_SEC` | `30` | Poll interval |
 | `CONNECTIVITY_PROBE_TIMEOUT_SEC` | `2` | Per-probe timeout |
 | `BOT_NAME` | `Domovoi` | Bot identity (used in responses) |
 | `LOG_LEVEL` | `INFO` | Standard library logging level |
 | `GUEST_QUEUE_EDITING` | `true` | Guests (a phone or browser with no household token) may change the queue of a room that is playing and pause / resume / skip / go back there — never clear, stop or start a room — until an admin bans them (Settings → Phones & browsers → Guests). `false` = the household token or an admin only, as before. Editable live in Settings |
-| `ADMIN_RELOAD_WINDOW_MIN` | `60` | Minutes after the admin password is entered that a reload of the dashboard (or a new tab in that browser) stays signed in with no password prompt — counted from the sign-in, never slid by use; only that browser's session cookie can resume it, and signing out, revoking the session or a password change ends it. Afterwards a reload is view only until you sign in again. `0` = every reload is view only. `0`–`1440`. Editable live in Settings |
+| `ADMIN_RELOAD_WINDOW_MIN` | `60` | Minutes after the last admin change in a browser (signing in counts) that a reload of the dashboard (or a new tab in that browser) stays signed in with no password prompt; only that browser's session cookie can resume it, and signing out, revoking the session or a password change ends it. Afterwards a reload is view only until you sign in again. `0` = every reload is view only. `0`–`60`: the admin sign-in itself signs out after 1 hour idle (`ADMIN_IDLE_TIMEOUT_MIN`, a constant in `domovoi/config.py`). Editable live in Settings |
 | `HOME_PROBLEMS_VISIBILITY` | `everyone` | Who sees the dashboard Home page's "needs attention" rows: `everyone` (household members see the ones that explain what they notice, an admin sees all), `summary` (one neutral line) or `admins` (only an admin). Editable live in Settings |
 | `CHAT_MODE_ENABLED` | `false` | Master gate for conversational chat mode. Off → `LettaStubClient`, Letta never contacted |
 | `CHAT_SILENCE_TIMEOUT_SEC` | `30.0` | Auto-exit an open-mic conversation after this much silence |

@@ -402,9 +402,14 @@ def test_hash_password_degrades_when_openssl_is_missing(monkeypatch):
 def test_hash_password_rejects_a_wrong_format(monkeypatch):
     import subprocess as sp
     monkeypatch.setattr(overlay.shutil, "which", lambda n: "/usr/bin/openssl")
-    monkeypatch.setattr(overlay.subprocess, "run", lambda *a, **k:
-                        sp.CompletedProcess(a, 0, stdout="$1$md5hash\n", stderr=""))
-    assert overlay.hash_password("x") is None
+    # Through the `run` seam: its default is bound when the module loads,
+    # so patching overlay.subprocess.run reached nothing. The real openssl
+    # ran and gave a good $6$ hash wherever one is installed (CI's Linux);
+    # on Windows the made-up /usr/bin/openssl failed to start instead.
+    def run(*a, **k):
+        return sp.CompletedProcess(a, 0, stdout="$1$md5hash\n", stderr="")
+
+    assert overlay.hash_password("x", run=run) is None
 
 
 @needs_openssl
@@ -839,7 +844,6 @@ def test_the_sync_step_can_import_the_satellite_package():
 
 
 def test_the_install_never_sees_the_unbuildable_packages():
-    from domovoi.satellite_media import overlay
 
     for body in _render_both().values():
         assert "strip_sdist_only" in body
@@ -854,7 +858,6 @@ def test_the_unbuildable_list_comes_from_the_fetcher():
     """One definition. A package that cannot ship as a wheel must not be
     allowed to fail the install either, and both facts follow from the same
     list rather than two that drift."""
-    from domovoi.satellite_media import overlay
     from domovoi.satellite_media.fetchers import SDIST_ONLY_PACKAGES
 
     for body in _render_both().values():
@@ -1022,11 +1025,14 @@ def test_the_whole_folder_is_installed_not_just_the_binary():
 
 def test_the_client_is_allowed_to_drive_the_ring():
     """USB control needs root; the client tries a plain call then falls back
-    to `sudo -n`, so the allowlist entry is what makes the ring work at all."""
+    to `sudo -n`, so the allowlist entry is what makes the ring work at all.
+    Since 1.5.0 the entry is the root-owned wrapper that takes only the
+    satellite's own operations (satellite/xvf_guard.py), never the tool."""
     from domovoi.satellite_media import overlay
 
     sudoers = overlay.render_template("sudoers.tmpl", {"USER": "domovoi"})
-    assert "domovoi ALL=(root) NOPASSWD: /opt/xvf3800/xvf_host" in sudoers
+    assert "domovoi ALL=(root) NOPASSWD: /usr/local/sbin/domovoi-xvf\n" in sudoers
+    assert "NOPASSWD: /opt/xvf3800/xvf_host" not in sudoers
 
 
 def test_the_profile_points_where_stage_one_installs_it():
@@ -1228,11 +1234,21 @@ def test_a_payload_without_clips_says_so():
 def test_the_core_renders_them_synchronously():
     """Prepare has to COPY the result, so this one cannot be the existing
     fire-and-forget background regenerate."""
-    import inspect
+    # Read the function from main.py itself, not through inspect.getsource:
+    # that goes through linecache and co_firstlineno, and in CI it once
+    # returned the function above this one (run 43773285395) when the
+    # cached lines and the loaded code disagreed.
+    import ast
+    from pathlib import Path
 
     from domovoi import main
 
-    src = inspect.getsource(main.admin_render_setup_clips)
+    path = Path(main.__file__)
+    text = path.read_text(encoding="utf-8")
+    node = next(n for n in ast.walk(ast.parse(text))
+                if isinstance(n, ast.AsyncFunctionDef) and n.name == "admin_render_setup_clips")
+    src = ast.get_source_segment(text, node)
+    assert src and src.startswith("async def admin_render_setup_clips")
     assert "await render_setup_clips()" in src
     assert "create_task" not in src
 

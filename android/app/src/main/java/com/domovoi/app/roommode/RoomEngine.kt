@@ -64,7 +64,7 @@ import kotlin.math.sqrt
  *   speech to the speaker, `end_capture`, volume, music, drop-ins, wake
  *   model pushes, the sound cache.
  */
-class RoomEngine(private val context: Context, private val store: RoomStore) {
+class RoomEngine(private val context: Context, private val store: RoomStore) : RoomDisplaySource {
     // ── what the room screen shows ──────────────────────────────────────
 
     sealed class Link {
@@ -96,6 +96,10 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         /** The app release this core hands out (update/AppUpdate.kt), read
          *  after connecting, at most every few hours; the screen decides. */
         val appOffer: AppOffer? = null,
+        /** The room this phone is in, as the server said it (`ready.room`,
+         *  the `room` frame; 1.5.0); null before that, or from an older
+         *  core. The screen says its name, never its id. */
+        val place: RoomProtocol.RoomPlace? = null,
     )
 
     private val _status = MutableStateFlow(Status(muted = store.muted))
@@ -103,6 +107,35 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
 
     private fun update(f: (Status) -> Status) {
         synchronized(_status) { _status.value = f(_status.value) }
+    }
+
+    // ── what the room display shows beyond the status (RoomDisplayFeed) ─
+
+    private val _feed = MutableStateFlow<RoomFeed?>(null)
+    override val feed: StateFlow<RoomFeed?> = _feed
+
+    override fun control(action: RoomControl): Boolean {
+        if (!ready || RoomDisplayFeed.ABILITY !in features) return false
+        return send(RoomDisplayFeed.control(action))
+    }
+
+    override fun volume(): Int = volume.level()
+
+    override fun setVolume(level: Int): Boolean {
+        if (!ready) return false
+        volume.set(level)
+        return send(RoomProtocol.volumeStatus(volume.level()))
+    }
+
+    override suspend fun art(path: String): ByteArray? {
+        // A cover or a photo result's thumbnail, on this room's own server,
+        // with no credential (the room key goes on no HTTP request).
+        if (!RoomDisplayFeed.isImagePath(path)) return null
+        val client = http ?: return null
+        val core = store.enrolment?.coreUrl?.trimEnd('/') ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching { RoomModels.get(client, core + path, limit = MAX_ART_BYTES) }.getOrNull()
+        }
     }
 
     // ── parts ───────────────────────────────────────────────────────────
@@ -164,8 +197,43 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
     @Volatile private var callTrack = false
     @Volatile private var callPeer: String? = null
     @Volatile private var wantModels: RoomModels.Files? = null
+    /** The wake word whose model the listening thread has loaded, for the
+     *  health frame's `wake_word` (null until one loads, or after a load
+     *  failed). */
+    @Volatile private var loadedWake: String? = null
     @Volatile private var wakeWord = store.wakeWord
     @Volatile private var wakeThreshold = store.wakeThreshold
+    /** How many wake words this phone runs at once (the hello's
+     *  `wake_words_max`, by device class: [RoomDevice.wakeWordsMax]). */
+    private val wakeWordsMax: Int = RoomDevice.wakeWordsMax(context)
+    /** Every word the room was told to listen for, main word first, cut to
+     *  [wakeWordsMax] ([WakeWords]). */
+    @Volatile private var wakeWords: List<WakeWords.Word> = store.wakeWords.take(wakeWordsMax)
+    /** The words the listening thread has loaded (main word first) and the
+     *  files they came from; null until a load. */
+    @Volatile private var loadedWords: List<String>? = null
+    @Volatile private var loadedFiles: RoomModels.Files? = null
+    /** What this session's hello said the room listens for: when a load
+     *  ends up with other words, the room reconnects to say so. */
+    @Volatile private var helloWords: List<String>? = null
+    /** The room closed its own session to send a new hello (a changed word
+     *  list): the screen says "connecting", not "dropped". */
+    @Volatile private var rehello = false
+    /** The last turn went wrong (ignored as background talk, cut off at the
+     *  length cap, an error, no reply, no server): the next wake waits out
+     *  the cooldown ([WakeGate]). Set from either thread, taken once by the
+     *  listening thread when it is back to listening. */
+    @Volatile private var quietNextWake = false
+    /** A `dropin_start` marked `await_ready` waits here for the reply that
+     *  announced it; its lock guards the call state ([inCall]). */
+    private val dropin = DropinAfterReply(
+        // A reply arriving or playing; a call's own track is not one.
+        stillPlaying = { replyPlaying() },
+        sendReady = { send(RoomProtocol.DROPIN_READY) },
+        now = { SystemClock.elapsedRealtime() },
+        launch = { work -> scope.launch { work() } },
+        pause = { ms -> delay(ms) },
+    )
 
     // health facts
     @Volatile private var lastFrameAt = 0L
@@ -203,7 +271,7 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         connectJob = scope.launch {
             // What is already here listens at once, before the server answers
             // (re-hashed off the main thread).
-            models.local(wakeWord)?.let { if (wantModels == null) wantModels = it }
+            models.local(wakeSlugs())?.let { if (wantModels == null) wantModels = it }
             connectLoop(enrol)
         }
         healthJob = scope.launch { healthLoop() }
@@ -218,12 +286,15 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
     fun stop() {
         if (!running) return
         running = false
+        // A call still waiting for its announcement never opens now.
+        dropin.cancel()
         connectJob?.cancel()
         healthJob?.cancel()
         batteryReceiver?.let { runCatching { context.unregisterReceiver(it) } }
         batteryReceiver = null
         runCatching { ws?.close(1000, "room mode stopped") }
         ws = null
+        _feed.value = null
         listenThread?.interrupt()
         listenThread?.join(2_000)
         listenThread = null
@@ -261,13 +332,20 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             // While parked or refused, the screen keeps saying so (and the
             // code) through each retry.
             update { if (it.link is Link.AwaitingApproval || it.link is Link.Rejected || it.link is Link.Conflict) it else it.copy(link = Link.Connecting) }
-            val identity = withContext(Dispatchers.IO) {
+            // This round dials one address, and the proof is asked for that
+            // address (RoomIdentity.dialBase).
+            val dialed = withContext(Dispatchers.IO) {
                 runCatching {
-                    RoomIdentity.verifyServer(enrol.coreUrl, enrol.fingerprint) { url ->
+                    val e = enrol.copy(coreUrl = RoomIdentity.dialBase(enrol.coreUrl) { host ->
+                        net.getAllByName(host).mapNotNull { it.hostAddress }
+                    })
+                    RoomIdentity.verifyServer(e.coreUrl, e.fingerprint) { url ->
                         RoomModels.get(client, url, limit = 64 * 1024).toString(Charsets.UTF_8)
                     }
+                    e
                 }
             }
+            val identity = dialed
             if (identity.isFailure) {
                 val why = (identity.exceptionOrNull() as? RoomIdentity.IdentityException)?.message ?: "the server did not answer"
                 Log.w(TAG, "identity: $why")
@@ -275,16 +353,23 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
                 backoff = waitBackoff(backoff, 60_000L)
                 continue
             }
-            syncModels(client, enrol)
-            checkAppOffer(client, enrol)
-            when (val result = session(client, enrol)) {
+            val round = dialed.getOrThrow()
+            syncModels(client, round)
+            checkAppOffer(client, round)
+            when (val result = session(client, round)) {
                 "ready" -> {
                     backoff = 1_000L
                     closed?.await()
-                    update { it.copy(link = Link.Offline("the connection to the server dropped")) }
-                    delay(backoff)
+                    if (rehello) {
+                        // Our own close, to say the new word list: at once.
+                        rehello = false
+                        update { it.copy(link = Link.Connecting) }
+                    } else {
+                        update { it.copy(link = Link.Offline("the connection to the server dropped")) }
+                        delay(backoff)
+                    }
                 }
-                "awaiting_approval", "pairing_rejected", "approval_conflict", "approval_throttled" -> {
+                "awaiting_approval", "pairing_rejected", "approval_conflict", "approval_throttled", "satellite_id_mismatch" -> {
                     // Parked or refused: ask again later (RoomSessionRules),
                     // or at once on "check now".
                     lastNudge = waitOrNudge(RoomSessionRules.retryAfterMs(result, backoff), lastNudge)
@@ -328,7 +413,13 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         val end = CompletableDeferred<Unit>()
         outcome = result
         closed = end
-        val hello = RoomProtocol.hello(enrol.roomId, wakeWord, token, store.approvalCode, echoCanceller)
+        val words = reportedWords()
+        helloWords = words
+        // The room the room code asked to join (`in=`), until approved.
+        val hello = RoomProtocol.hello(
+            enrol.roomId, wakeWord, token, store.approvalCode, echoCanceller,
+            wakeWords = words, wakeWordsMax = wakeWordsMax, requestedRoom = store.requestedRoom,
+        )
         val request = RoomNetwork.streamRequest(RoomProtocol.streamUrl(enrol.coreUrl, enrol.roomId))
         val socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -368,6 +459,7 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         when (val f = RoomProtocol.parse(text)) {
             is RoomProtocol.ServerFrame.Ready -> onReady(f)
             is RoomProtocol.ServerFrame.Error -> onError(f)
+            is RoomProtocol.ServerFrame.Room -> onRoom(f)
             is RoomProtocol.ServerFrame.Transcript -> Log.i(TAG, "heard: ${SpokenLog.said(f.text)}")
             is RoomProtocol.ServerFrame.ResponseStart -> onResponseStart(f)
             is RoomProtocol.ServerFrame.ResponseEnd -> onResponseEnd(f)
@@ -386,10 +478,17 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
                 if (f.saysVoice) roomVoice = f.roomVoice
                 background { syncSounds() }
             }
-            is RoomProtocol.ServerFrame.SetWakeWord -> background { switchWakeWord(f.slug, f.threshold) }
+            is RoomProtocol.ServerFrame.SetWakeWord -> background { switchWakeWord(f.slug, f.threshold, f.words) }
             is RoomProtocol.ServerFrame.WakeModelsChanged -> background { refreshModels() }
             is RoomProtocol.ServerFrame.DropinStart -> onDropinStart(f)
             is RoomProtocol.ServerFrame.DropinEnd -> onDropinEnd()
+            // Only from a core that said it sends it: anything else is not
+            // this room's to show.
+            is RoomProtocol.ServerFrame.Display -> when {
+                RoomDisplayFeed.ABILITY !in features -> _feed.value = null
+                // One sent before the frame on screen: dropped.
+                RoomDisplayFeed.newer(_feed.value, f.feed) -> _feed.value = f.feed.copy(receivedAt = SystemClock.elapsedRealtime())
+            }
             is RoomProtocol.ServerFrame.Pong -> Unit
             is RoomProtocol.ServerFrame.Other -> Log.d(TAG, "ignored frame ${f.type}")
         }
@@ -397,6 +496,17 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
 
     private fun onReady(f: RoomProtocol.ServerFrame.Ready) {
         store.setApprovedOnce()
+        // Accepted: the server decides the room from now on, so the room
+        // code's `in=` is asked for no more.
+        store.clearRequestedRoom()
+        val own = store.enrolment?.roomId
+        if (f.satelliteId != null && own != null && f.satelliteId != own) {
+            Log.w(TAG, "ready names this phone ${f.satelliteId}, not $own")
+        }
+        f.room?.let { here ->
+            store.noteRoom(here)
+            update { it.copy(place = here) }
+        }
         features = f.features
         roomVoice = f.roomVoice
         ready = true
@@ -405,10 +515,26 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         update { it.copy(link = Link.Ready) }
         outcome?.complete("ready")
         send(RoomProtocol.volumeStatus(volume.level()))
+        sendConfigStatus()
         background { syncSounds() }
         // The core hears the battery now, not at the end of the first minute.
         batteryReporter.reset()
         scope.launch { onBattery(RoomDevice.battery(context)) }
+    }
+
+    /**
+     * The `room` frame (1.5.0): an admin moved this phone to another room,
+     * or the room's wake claims changed. The phone stays connected and
+     * carries on in [f]'s room: its name on the screen, the rest (wake
+     * words, voice, music, the room display) the server sends as for any
+     * room. Only a hello that named `satellite_id` gets this frame.
+     */
+    private fun onRoom(f: RoomProtocol.ServerFrame.Room) {
+        val here = f.room ?: return
+        val before = _status.value.place
+        if (before?.roomId != here.roomId) Log.i(TAG, "moved to another room (${here.roomId})")
+        store.noteRoom(here)
+        update { it.copy(place = here) }
     }
 
     /** Work off the socket's thread; dropped once the room has stopped. */
@@ -420,6 +546,7 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         val v = RoomSessionRules.verdict(f.reason, f.code, store.approvalCode, store.approvedOnce)
         v.code?.let { store.setApprovalCode(it) }
         v.link?.let { link -> update { it.copy(link = link) } }
+        if (f.reason == "satellite_id_mismatch") Log.w(TAG, "server refused this phone's id: ${f.message}")
         if (v.outcome != null) {
             outcome?.complete(v.outcome)
             return
@@ -427,6 +554,8 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         // Any other error during a turn ends it, as a Pi treats it, so the
         // listening thread never waits for a reply that is not coming.
         Log.w(TAG, "server error: ${f.reason} ${f.message}")
+        // A turn that went wrong: the next wake waits out the cooldown.
+        quietNextWake = true
         acceptingAudio = false
         speaker.stop()
         responseEndSeen = true
@@ -455,6 +584,8 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             return
         }
         acceptingAudio = false
+        // Taken for background talk: the next wake waits out the cooldown.
+        if (f.ignored) quietNextWake = true
         expectFollowup = f.expectFollowup && !f.interrupted
         responseEndSeen = true
         speaker.end()
@@ -499,9 +630,21 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         // Never open the mic-while-playing on a phone without an echo
         // canceller, whatever the core says (the Pi's defence in depth).
         if (!acceptsDropin(echoCanceller, f.fullDuplex)) {
+            dropin.cancel()
             send(RoomProtocol.DROPIN_END)
             return
         }
+        // With `await_ready` the reply announcing the call plays out first
+        // (at most 8 s), then the call opens and `dropin_ready` goes out;
+        // without it the call opens now, as it always did.
+        if (f.awaitReady && replyPlaying()) Log.i(TAG, "drop-in: finishing the reply before opening the call")
+        dropin.start(f.awaitReady) { enterCall(f) }
+    }
+
+    private fun replyPlaying(): Boolean = acceptingAudio || (speaker.active && !callTrack)
+
+    /** Opens the call (under [dropin]'s lock). */
+    private fun enterCall(f: RoomProtocol.ServerFrame.DropinStart) {
         pendingMusic = null
         music.stop()
         callPeer = f.peerLabel ?: f.peerRoom
@@ -521,8 +664,12 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
     }
 
     private fun onDropinEnd() {
-        if (!inCall) return
-        leaveCall()
+        synchronized(dropin) {
+            // A call still waiting for its announcement is dropped too.
+            dropin.cancel()
+            if (!inCall) return
+            leaveCall()
+        }
         // The core's "disconnected" chime came just before this frame.
         speaker.end()
         update { it.copy(peerRoom = null) }
@@ -543,13 +690,24 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         ws = null
         ready = false
         features = emptySet()
+        // What the server said about this room is not known any more.
+        _feed.value = null
         downSince = SystemClock.elapsedRealtime()
         acceptingAudio = false
         speaker.stop()
         responseEndSeen = true
         expectFollowup = false
-        if (inCall) leaveCall()
+        synchronized(dropin) {
+            // A call still waiting for its announcement is gone with the session.
+            dropin.cancel()
+            if (inCall) leaveCall()
+        }
         closed?.complete(Unit)
+    }
+
+    /** The room's wake settings, so what the core holds for it is what it does. */
+    private fun sendConfigStatus() {
+        send(RoomProtocol.configStatus(wakeThreshold, WakeGate.PATIENCE_DEFAULT, WakeGate.COOLDOWN_SEC_DEFAULT))
     }
 
     /** Sends [frame] if a session is up and the core understands it. */
@@ -573,9 +731,10 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
     // ── models and sounds ───────────────────────────────────────────────
 
     private fun syncModels(client: OkHttpClient, enrol: Enrolment) {
-        when (val r = models.sync(client, enrol.coreUrl, enrol.fingerprint, wakeWord)) {
+        when (val r = models.sync(client, enrol.coreUrl, enrol.fingerprint, wakeSlugs())) {
             is RoomModels.Outcome.Ready -> {
-                if (wantModels?.wake != r.files.wake || !_status.value.wakeReady) wantModels = r.files
+                if (r.skipped.isNotEmpty()) Log.w(TAG, "wake words not on the server (not listening for them): ${r.skipped}")
+                if (wantModels?.words != r.files.words || !_status.value.wakeReady) wantModels = r.files
                 update { it.copy(wakeProblem = null) }
             }
             is RoomModels.Outcome.Missing -> {
@@ -622,15 +781,49 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         syncModels(client, enrol)
     }
 
-    private fun switchWakeWord(slug: String?, threshold: Double?) {
+    /**
+     * A `set_wake_word`: [slug] is the main word, [threshold] the room's
+     * threshold, [words] (1.4.0) the whole list, cut to what this phone
+     * runs ([WakeWords.plan]; without it, [slug] alone and any extras are
+     * dropped). The models are fetched; once the listening thread has
+     * loaded them the room reconnects with a hello naming what loaded
+     * ([maybeRehello]).
+     */
+    private fun switchWakeWord(slug: String?, threshold: Double?, words: List<WakeWords.Word>?) {
         if (!RoomModels.isSlug(slug)) {
             Log.w(TAG, "set_wake_word: refused slug $slug")
             return
         }
-        store.setWakeWord(slug!!, threshold)
+        val plan = WakeWords.plan(slug!!, words, wakeWordsMax)
+        if (words != null && words.size > plan.size) {
+            Log.i(TAG, "set_wake_word: this phone runs $wakeWordsMax word(s); not loading ${words.drop(plan.size).map { it.slug }}")
+        }
+        store.setWakeWord(slug, threshold, plan)
         wakeWord = slug
         wakeThreshold = store.wakeThreshold
+        wakeWords = plan
+        // The pushed threshold is the room's one threshold now: say so.
+        sendConfigStatus()
         refreshModels()
+    }
+
+    /** The slugs the room was told to listen for, main word first. */
+    private fun wakeSlugs(): List<String> = wakeWords.map { it.slug }.ifEmpty { listOf(wakeWord) }
+
+    /**
+     * The hello's `wake_words`: what the listening thread has loaded; when
+     * newer models are waiting to load, those (it takes them on its next
+     * frame, and reconnects if a word then fails to load); before any
+     * model, the main word alone.
+     */
+    private fun reportedWords(): List<String> {
+        val want = wantModels
+        val loaded = loadedWords
+        return when {
+            want != null && want !== loadedFiles -> want.slugs
+            loaded != null -> loaded
+            else -> listOf(wakeWord)
+        }
     }
 
     private fun syncSounds() {
@@ -643,11 +836,68 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
 
     // ── the listening thread ────────────────────────────────────────────
 
-    private class Ears(val files: RoomModels.Files, val wake: WakeDetector, val vad: SileroVad) {
+    /** What the listening thread runs: one wake detector (one front end,
+     *  a classifier per word in [slugs], main word first) and the voice
+     *  detector. */
+    private class Ears(val files: RoomModels.Files, val slugs: List<String>, val wake: WakeDetector, val vad: SileroVad) {
         fun close() {
             runCatching { wake.close() }
             runCatching { vad.close() }
         }
+    }
+
+    /**
+     * Loads [want]: the front end once, then each word's classifier. The
+     * main word failing fails the load (as it always did); an extra word
+     * whose model will not load is left out (logged), and the hello then
+     * says so ([maybeRehello]).
+     */
+    private fun loadEars(want: RoomModels.Files): Ears {
+        val front = OrtWakeFrontEnd(want.melspectrogram, want.embedding)
+        val slugs = ArrayList<String>()
+        val classifiers = ArrayList<WakeClassifier>()
+        try {
+            for ((i, w) in want.words.withIndex()) {
+                val c = try {
+                    OrtWakeClassifier(w.file)
+                } catch (e: Exception) {
+                    if (i == 0) throw e
+                    Log.w(TAG, "could not load the wake word ${w.slug}: ${e.message}")
+                    continue
+                }
+                slugs += w.slug
+                classifiers += c
+            }
+            val vad = SileroVad(want.vad)
+            val detector = try {
+                WakeDetector(front, classifiers)
+            } catch (e: Exception) {
+                vad.close()
+                throw e
+            }
+            return Ears(want, slugs, detector, vad)
+        } catch (e: Exception) {
+            classifiers.forEach { runCatching { it.close() } }
+            runCatching { front.close() }
+            throw e
+        }
+    }
+
+    /**
+     * After a load whose words are not what this session's hello said (a
+     * pushed list, a word that would not load): close the session, so the
+     * next hello names what is running. Only while the room is idle — never
+     * in a turn or a call.
+     */
+    private fun maybeRehello() {
+        if (!ready || inCall || speaker.active || phase != Phase.LISTENING) return
+        val loaded = loadedWords ?: return
+        val said = helloWords ?: return
+        if (loaded == said) return
+        Log.i(TAG, "wake words now $loaded (the hello said $said): reconnecting to say so")
+        helloWords = null
+        rehello = true
+        runCatching { ws?.close(1000, "wake words changed") }
     }
 
     @Volatile private var captureMark = 0
@@ -663,12 +913,16 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
                 val want = wantModels
                 if (want != null && want !== ears?.files) {
                     ears?.close()
-                    ears = runCatching {
-                        val nets = OrtWakeNets(want.melspectrogram, want.embedding, want.wake)
-                        Ears(want, WakeDetector(nets), SileroVad(want.vad))
-                    }.onFailure { Log.w(TAG, "could not load the wake word: ${it.message}") }.getOrNull()
+                    ears = runCatching { loadEars(want) }
+                        .onFailure { Log.w(TAG, "could not load the wake word: ${it.message}") }.getOrNull()
+                    loadedWake = ears?.files?.wakeKey
+                    loadedFiles = want
+                    loadedWords = ears?.slugs
+                    gates = null
+                    ears?.let { if (it.slugs.size > 1) Log.i(TAG, "listening for wake words ${it.slugs}") }
                     update { it.copy(wakeReady = ears != null) }
                 }
+                maybeRehello()
                 if (muted) {
                     if (mic.openAs != null) mic.close()
                     update { it.copy(micLive = false, micBlocked = false) }
@@ -698,7 +952,10 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
                 val e = ears
                 try {
                     when {
-                        inCall -> if (callFrame(frame, n, e) && e != null) callCommand(mic, frame, e)
+                        inCall -> {
+                            val heard = callFrame(frame, n, e)
+                            if (heard != null && e != null) callCommand(mic, frame, e, heard)
+                        }
                         e == null -> idleFrame()
                         else -> if (listenFrame(frame, n, e)) turn(mic, frame, e, "wake_word")
                     }
@@ -730,6 +987,20 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         maybeStartMusic()
     }
 
+    // The listening thread's own: the wake gates, one per loaded word
+    // (rebuilt when the words or a threshold change), and the peak score and
+    // word of the wake that opened the next turn.
+    private var gates: WakeGates? = null
+    private var wakePeak: Float? = null
+    private var wakeFired: String? = null
+
+    private fun wakeGates(e: Ears): WakeGates {
+        val thresholds = WakeWords.thresholds(e.slugs, wakeWords, wakeThreshold)
+        val g = gates
+        if (g != null && g.slugs == e.slugs && g.thresholds == thresholds) return g
+        return WakeGates(e.slugs, thresholds).also { gates = it }
+    }
+
     /** One frame while listening for the wake word: true on a wake. */
     private fun listenFrame(frame: ShortArray, n: Int, e: Ears): Boolean {
         if (phase != Phase.LISTENING && phase != Phase.SPEAKING) setPhase(Phase.LISTENING)
@@ -738,22 +1009,53 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             if (phase != Phase.SPEAKING) setPhase(Phase.SPEAKING)
             return false
         }
+        val g = wakeGates(e)
         if (phase == Phase.SPEAKING) {
             setPhase(Phase.LISTENING)
             e.wake.reset()
+            g.reset()
+        }
+        // Back to listening after a turn that went wrong: no wake for the
+        // cooldown, counted from here (the reply, if any, is over).
+        if (quietNextWake) {
+            quietNextWake = false
+            g.quietFor(SystemClock.elapsedRealtime())
         }
         maybeStartMusic()
-        val score = e.wake.accept(frame, n) ?: return false
-        if (score > wakeThreshold) {
-            Log.i(TAG, "wake word (score %.2f)".format(score))
-            return true
-        }
-        return false
+        val scores = e.wake.accept(frame, n) ?: return false
+        val fired = g.feed(scores, SystemClock.elapsedRealtime()) ?: return false
+        wakePeak = g.lastPeak
+        wakeFired = g.slugs[fired]
+        Log.i(TAG, "wake word %s (peak score %.3f over %d chunk(s); threshold %.2f, %d in a row needed)"
+            .format(g.slugs[fired], g.lastPeak ?: scores[fired], g.lastRun, g.thresholds[fired], g.patience))
+        return true
     }
 
     /** A whole turn from the wake: acknowledge, capture, reply, follow-ups. */
     private fun turn(mic: RoomMic, frame: ShortArray, e: Ears, firstTrigger: String) {
         val wokeAt = SystemClock.elapsedRealtime()
+        // Taken once: a wake's score is about the capture right after it.
+        val wakeScore = wakePeak
+        val woken = wakeFired
+        wakePeak = null
+        wakeFired = null
+        try {
+            turnAfterWake(mic, frame, e, firstTrigger, wokeAt, wakeScore, woken)
+        } finally {
+            // Whatever run the gates were in is over with the turn.
+            gates?.reset()
+        }
+    }
+
+    private fun turnAfterWake(
+        mic: RoomMic,
+        frame: ShortArray,
+        e: Ears,
+        firstTrigger: String,
+        wokeAt: Long,
+        wakeScore: Float?,
+        woken: String?,
+    ) {
         pendingMusic = null
         val musicWas = music.playing
         music.stop()
@@ -762,6 +1064,8 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             // No server: say so instead of streaming into the void.
             setPhase(Phase.ACK)
             playAndDrop(mic, frame) { sounds.clip("network_issues.mp3")?.let { RoomClips.play(it, 6_000) } ?: RoomClips.chime() }
+            // No server: a turn that went wrong.
+            quietNextWake = true
             e.wake.reset()
             setPhase(Phase.LISTENING)
             return
@@ -788,7 +1092,12 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         var wakeMs: Int? = (SystemClock.elapsedRealtime() - wokeAt).toInt()
         var first = true
         while (running && !muted) {
-            val outcome = capture(mic, frame, e, trigger, if (first) ack else emptyMap(), wakeMs, preSpeech)
+            // The wake's score and word go with the capture right after it
+            // only, never a follow-up.
+            val outcome = capture(
+                mic, frame, e, trigger, if (first) ack else emptyMap(), wakeMs, preSpeech,
+                if (first) wakeScore else null, if (first) woken else null,
+            )
             first = false
             wakeMs = null
             if (outcome != CaptureOutcome.SENT) break
@@ -833,6 +1142,8 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
         ack: Map<String, JsonElement>,
         wakeMs: Int?,
         preSpeech: Int?,
+        wakeScore: Float? = null,
+        wakeWord: String? = null,
     ): CaptureOutcome {
         val utt = ++uttSeq
         val hints = "speech_pause" in features
@@ -849,7 +1160,7 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             captureUtt = null
             return CaptureOutcome.CANCELLED
         }
-        if (!send(RoomProtocol.utteranceStart(trigger, utt, 0, wakeMs))) {
+        if (!send(RoomProtocol.utteranceStart(trigger, utt, 0, wakeMs, wakeScore, wakeWord))) {
             captureUtt = null
             return CaptureOutcome.DROPPED
         }
@@ -890,6 +1201,9 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
                 }
                 if (step.end != null) break
             }
+            // Speech that never paused (media, most likely): the next wake
+            // waits out the cooldown.
+            if (m.ended == ExitReason.MAX_LENGTH) quietNextWake = true
             val afterEnd = if (m.ended == ExitReason.SERVER && m.speaking) listenAfterEnd(mic, frame, e, m) else emptyMap()
             captureUtt = null
             setPhase(Phase.THINKING)
@@ -926,24 +1240,33 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             if (speaker.active && phase != Phase.SPEAKING) setPhase(Phase.SPEAKING)
             if (mic.read(frame) <= 0) Thread.sleep(30)
         }
+        // No reply: the next wake waits out the cooldown.
+        if (running) quietNextWake = true
         return false
     }
 
-    /** One frame of a drop-in: relayed as it is. True when the wake word
-     *  was heard ("hey jarvis, hang up"). */
-    private fun callFrame(frame: ShortArray, n: Int, e: Ears?): Boolean {
+    /** A wake word heard during a drop-in: which word, and its score. */
+    private data class Heard(val slug: String, val score: Float)
+
+    /** One frame of a drop-in: relayed as it is. The wake word heard
+     *  ("hey jarvis, hang up"; any of the room's words), else null. One
+     *  chunk over the word's threshold is enough here, as on a Pi: the wake
+     *  gate's patience and cooldown are the main wake loop's only. */
+    private fun callFrame(frame: ShortArray, n: Int, e: Ears?): Heard? {
         if (phase != Phase.CALL) setPhase(Phase.CALL)
         update { if (!it.micLive) it.copy(micLive = true) else it }
         sendAudio(frame, n)
-        if (e == null) return false
-        val score = e.wake.accept(frame, n) ?: return false
-        return score > wakeThreshold
+        if (e == null) return null
+        val scores = e.wake.accept(frame, n) ?: return null
+        val g = wakeGates(e)
+        val i = g.hit(scores) ?: return null
+        return Heard(g.slugs[i], scores[i])
     }
 
     /** A command in the middle of a call: framed as a turn, so the core
      *  transcribes it instead of relaying it; the call goes on after. */
-    private fun callCommand(mic: RoomMic, frame: ShortArray, e: Ears) {
-        val outcome = capture(mic, frame, e, "wake_word", CaptureMachine.ackFields(null, false), 0, null)
+    private fun callCommand(mic: RoomMic, frame: ShortArray, e: Ears, heard: Heard) {
+        val outcome = capture(mic, frame, e, "wake_word", CaptureMachine.ackFields(null, false), 0, null, heard.score, heard.slug)
         if (outcome == CaptureOutcome.SENT) awaitReply(mic, frame)
         e.wake.reset()
         if (inCall) setPhase(Phase.CALL) else setPhase(Phase.LISTENING)
@@ -1075,11 +1398,14 @@ class RoomEngine(private val context: Context, private val store: RoomStore) {
             micBlocked = _status.value.micBlocked,
             wakeLoopAgeS = if (lastFrameAt > 0) (now - lastFrameAt) / 1000.0 else null,
             threads = RoomDevice.threads(),
+            wakeWord = loadedWake,
         )
     }
 
     companion object {
         private const val TAG = "RoomEngine"
+        /** A cover is a thumbnail: anything bigger is not drawn. */
+        const val MAX_ART_BYTES = 2L * 1024 * 1024
         const val NUDGE_FLOOR_MS = 10_000L
         const val REPLY_TIMEOUT_MS = 60_000L
         const val HEALTH_INTERVAL_MS = 60_000L

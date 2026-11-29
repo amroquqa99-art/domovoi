@@ -130,6 +130,27 @@
       "note": "date math with no digits: the calculator gate must not drop this"
     },
     {
+      "utterance": "how many days until new year's day",
+      "handler": "calculator",
+      "path": "fast",
+      "tags": ["calculator"],
+      "note": "2026-11-22 live: answered 'I don't know the date of New Year's Day.'"
+    },
+    {
+      "utterance": "when is thanksgiving",
+      "handler": "calculator",
+      "path": "fast",
+      "tags": ["calculator"],
+      "note": "holiday date question: the built-in holiday table, offline"
+    },
+    {
+      "utterance": "what day is easter next year",
+      "handler": "calculator",
+      "path": "fast",
+      "tags": ["calculator"],
+      "note": "holiday date question with a year"
+    },
+    {
       "utterance": "convert 5 miles to kilometers",
       "handler": "calculator",
       "tags": ["calculator"],
@@ -658,7 +679,63 @@
       "handler": "music",
       "path": "fast",
       "tags": ["action", "rooms"],
-      "note": "2026-10-14 music in another room: everywhere (answered one room at a time)"
+      "note": "2026-10-14 music in another room: everywhere; since 1.3.0 a shared queue every connected room hears (groups)"
+    },
+    {
+      "utterance": "play the jazz station",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups", "radio"],
+      "note": "1.3.0 groups radio bait: a group's name never takes it (no group may be called '... station'); it stays the play it was (the radio's tool on a live core with the radio plugin)"
+    },
+    {
+      "utterance": "play jazz upstairs",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: a named group said with no 'in' (the group path matches only when the house has a group of that name)"
+    },
+    {
+      "utterance": "play this in the office too",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: the office hears what plays here (before the place path would read 'the office too')"
+    },
+    {
+      "utterance": "share this with the garage",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: share what plays here"
+    },
+    {
+      "utterance": "join the kitchen",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: this room hears the kitchen's music"
+    },
+    {
+      "utterance": "play the kitchen's music in here",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: join, said as a play"
+    },
+    {
+      "utterance": "leave the group",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: this room stops, the others play on"
+    },
+    {
+      "utterance": "which rooms are playing this",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "rooms", "groups"],
+      "note": "1.3.0 groups: names the rooms sharing this queue"
     },
     {
       "utterance": "play in the garage",
@@ -1411,10 +1488,9 @@
     },
     {
       "utterance": "write me a song about letters",
-      "handler": "voice_notes",
-      "path": "fast",
+      "handler": null,
       "tags": ["review-d7", "documents"],
-      "note": "2026-10-21 D7 review r1: voice_notes' 'write …' capture, as before D7 (wanted None)"
+      "note": "2026-10-21 D7 review r1 wanted None; 2026-11-25 voice_notes leaves 'write me a <poem/song/story…>' alone"
     },
     {
       "utterance": "write a poem about my letter carrier",
@@ -1568,6 +1644,242 @@
       "path": "fast",
       "tags": ["action", "lists"],
       "note": "2026-11-11 lists: a playlist is never a list"
-    }
+    },
+    {
+      "utterance": "what's next",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the room's next two songs"
+    },
+    {
+      "utterance": "what's up next",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the room's next two songs"
+    },
+    {
+      "utterance": "what's on after this",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the room's next two songs. Not 'what's playing after this' here: 'what's playing' is a short-hold command of its own (test_early_commit)"
+    },
+    {
+      "utterance": "what's next in the kitchen",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the queue read takes a room"
+    },
+    {
+      "utterance": "play bohemian rhapsody next",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): insert right after the song playing now, not a search for 'bohemian rhapsody next'"
+    },
+    {
+      "utterance": "queue bohemian rhapsody next",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): play X next"
+    },
+    {
+      "utterance": "add bohemian rhapsody to the queue",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): after what was asked for, before the Up next picks"
+    },
+    {
+      "utterance": "queue up bohemian rhapsody",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): adds while something plays; plays it when the room is idle (owner 2026-11-12)"
+    },
+    {
+      "utterance": "queue bohemian rhapsody",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): add to the queue"
+    },
+    {
+      "utterance": "clear the queue",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): everything after the song playing now"
+    },
+    {
+      "utterance": "clear the queue in the office",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): clear takes a room"
+    },
+    {
+      "utterance": "skip this artist",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): skip, and the artist is out of this mix"
+    },
+    {
+      "utterance": "turn autoplay off",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the room's Autoplay switch"
+    },
+    {
+      "utterance": "turn on autoplay",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the room's Autoplay switch"
+    },
+    {
+      "utterance": "stop after this list",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): Autoplay off: the music stops when the queue ends"
+    },
+    {
+      "utterance": "why is this playing",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the pick's reason, in words"
+    },
+    {
+      "utterance": "why this song",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): the pick's reason, in words"
+    },
+    {
+      "utterance": "play something like this",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): Up next starts again from the song playing now, not a search for 'something like this'"
+    },
+    {
+      "utterance": "more like this",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): Up next from the song playing now"
+    },
+    {
+      "utterance": "play more like this",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): Up next from the song playing now"
+    },
+    {
+      "utterance": "play next",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): bait: a skip, never 'play X next' nor a search for a song called next"
+    },
+    {
+      "utterance": "play the next song",
+      "handler": "music",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): bait: a skip"
+    },
+    {
+      "utterance": "add milk to the shopping list",
+      "handler": "lists",
+      "path": "fast",
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): bait: the lists handler keeps it (band 178), never the queue"
+    },
+    {
+      "utterance": "queue it up",
+      "handler": null,
+      "tags": ["action", "upnext"],
+      "note": "2026-11-14 Up next P6 (plan section 7): bait: 'it' names no song, so no queue fast path takes it; the model answered it as Q&A (qwen3:8b, 2026-11-14), never a play of 'it up'"
+    },
+    {
+      "utterance": "who am i right now",
+      "handler": "voice_profile",
+      "path": "fast",
+      "tags": ["action", "voice_profile"],
+      "note": "2026-11-16 live 1.3.0 check: went to Q&A (an internet offer); a trailing qualifier keeps it voice_profile"
+    },
+    {
+      "utterance": "who am i, domo boy",
+      "handler": "voice_profile",
+      "path": "fast",
+      "tags": ["action", "voice_profile"],
+      "note": "2026-11-16 live 1.3.0 check: Whisper's 'Domovoi' as a trailing address; the too-short reply suggests 'who am I, Domovoi?'"
+    },
+    {
+      "utterance": "what is my name",
+      "handler": "voice_profile",
+      "path": "fast",
+      "tags": ["action", "voice_profile"],
+      "note": "2026-11-16 live 1.3.0 check: Q&A said 'I don't know that'"
+    },
+    {
+      "utterance": "where am i right now",
+      "handler": "voice_profile",
+      "path": "fast",
+      "tags": ["action", "voice_profile"],
+      "note": "2026-11-16 live 1.3.0 check: names the room the turn came from, never Q&A"
+    },
+    {"utterance": "show me photos of the beach from last summer", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: words and a time"},
+    {"utterance": "find the video where we sang happy birthday", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: a where-clause"},
+    {"utterance": "do we have any pictures from christmas", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: a 'do we have' question"},
+    {"utterance": "do i have any videos from christmas", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: library's 'do i have X' is music-only; a video word makes it ours"},
+    {"utterance": "search my photos for snow", "handler": "media_search", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6"},
+    {"utterance": "find photos in my library", "handler": "library", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: '... in my library' stays library's"},
+    {"utterance": "play the video of the beach", "handler": "music", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: 'play' is never media_search's"},
+    {"utterance": "print the photos of the beach", "handler": "printing", "path": "fast", "tags": ["action", "media_search"], "note": "1.5.0 media slice 6: 'print' stays printing's"},
+    {"utterance": "can you make an announcement please? need to tell everyone at home that I am on my way", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 owner's away chat: the announcement is 'I'm on my way'"},
+    {"utterance": "can you make an announcement please", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks 'What should I announce?'"},
+    {"utterance": "I need to make an announcement", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks"},
+    {"utterance": "can I make an announcement", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a bare request asks"},
+    {"utterance": "let everyone know dinner's ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "let the house know that we're leaving", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "tell the house Sam is home", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28"},
+    {"utterance": "tell everyone a joke", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 owner: asked first ('Tell everyone a joke? I'll say it in every room.'), made on yes; never the words 'a joke' in every room, never the tool model"},
+    {"utterance": "tell everyone a story", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: as 'tell everyone a joke'"},
+    {"utterance": "tell the house a fun fact about space", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: as 'tell everyone a joke', 'about X' kept"},
+    {"utterance": "let me know when the pizza is ready", "handler": "timer", "path": "fast", "tags": ["action", "intercom", "timer"], "note": "2026-11-28: never intercom's; the house can't sense the pizza, so it offers a timer ('How long?')"},
+    {"utterance": "tell me when the pizza is ready", "handler": "timer", "path": "fast", "tags": ["action", "timer"], "note": "2026-11-28: as 'let me know when the pizza is ready'"},
+    {"utterance": "let me know when the laundry is done", "handler": "timer", "path": "fast", "tags": ["action", "timer"], "note": "2026-11-28: a timer offer, 'I can't tell when that happens'"},
+    {"utterance": "tell me when it's time to leave", "handler": "timer", "path": "fast", "tags": ["action", "timer"], "note": "2026-11-28: a timer offer"},
+    {"utterance": "let me know when it's 5", "handler": "reminder", "tags": ["reminder"], "note": "2026-11-28: a time already said is the reminder's, never the timer offer"},
+    {"utterance": "let me know when you're ready", "handler": null, "tags": ["timer"], "note": "2026-11-28: talk to the assistant, no timer offer"},
+    {"utterance": "let me know if you need anything", "handler": null, "tags": ["intercom", "timer"], "note": "2026-11-28: chit-chat, no fast path"},
+    {"utterance": "tell me when the store opens", "handler": null, "tags": ["timer"], "note": "2026-11-28: a question, no timer offer"},
+    {"utterance": "let sam know dinner is ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: a message for someone: friend house, room, person, or 'I can't send messages to Sam'; never the model"},
+    {"utterance": "let sam know", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: as 'let sam know dinner is ready', with nothing to say yet"},
+    {"utterance": "tell grandma that we're here", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28: 'tell X that ...' is a message for X whoever X is"},
+    {"utterance": "let the bassetts know that we're on our way", "handler": "intercom", "path": "fast", "tags": ["action", "intercom", "friend_houses"], "note": "2026-11-28: Friend Houses' own pattern when it knows the name; else intercom, which hands a friend house over"},
+    {"utterance": "let them know dinner's ready", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: every room, as 'let everyone know'"},
+    {"utterance": "tell them that we're leaving", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: every room"},
+    {"utterance": "tell them to come down", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction for every room, as given ('Come down.' / 'Alex says: come down.'); the tool model invented 'Please come down to the living room.'"},
+    {"utterance": "tell everyone to wash their hands", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction, never the words 'to wash their hands'"},
+    {"utterance": "tell the house to keep it down please", "handler": "intercom", "path": "fast", "tags": ["action", "intercom"], "note": "2026-11-28 Core: an instruction ('Keep it down, please.')"},
+    {"utterance": "tell them about the party", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: left to the model, never an instruction"},
+    {"utterance": "tell them what time it is", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: a question, left to the model"},
+    {"utterance": "let him know dinner's ready", "handler": null, "tags": ["intercom"], "note": "2026-11-28 Core: 'him' points at no one the router keeps; left to the model"},
+    {"utterance": "tell them a joke", "handler": null, "tags": ["intercom"], "note": "2026-11-28: a joke, never a message"},
+    {"utterance": "tell sam a joke", "handler": null, "tags": ["intercom"], "note": "2026-11-28: a joke for Sam, never a message"},
+    {"utterance": "tell the truth", "handler": null, "tags": ["intercom"], "note": "2026-11-28: an everyday 'tell' object, never a name"}
   ]
 }

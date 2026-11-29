@@ -61,6 +61,19 @@ identification heard (``speaker_person_id`` / ``speaker_confidence``).
 Every row read out says its ``source``; a voice row adds the speaker's
 name and whether the match was clear (``speaker_confident``).
 
+House commands typed into a chat (1.5.0): before any model is asked, a
+typed message that is a house command ("announce dinner is ready", "set a
+timer", a reply to a question the house just asked) goes to the core's
+``POST /v1/phone/text`` (domovoi/phone_voice.py ``run_phone_text_turn``),
+the chat mic's turn without speech, with the caller's credentials. The
+core routes it through the router's fast tiers only (never a model) as
+this device's phone turn in this thread and writes the reply row
+(``stats.model_role = 'action'``, never retryable); a core that is down,
+busy or refusing gets a fixed line, never the model. The chat's
+own steps that must win come first (memory, house facts, the owner joke,
+drafts and print, the photo search); see "House commands typed into the
+chat" above :func:`send_voice` for the rules.
+
 History and titles (V034, assistant plan part 7): a thread is titled
 with the first five words of its first message, then, once a reply has
 finished, by the chat model in the background (:func:`_write_title`); a
@@ -75,9 +88,15 @@ Message details (V017): an assistant row keeps ``stats`` — Ollama's token
 counts and durations for the reply, the server's own first-token and wall
 times, how much of the thread was sent as context and which model setting
 answered (:func:`_reply_stats`). A user row keeps the ``device_id`` of the
-install that sent it — self-asserted, like queue provenance, and kept only
-when it is a well-formed id (``devices.valid_device_id``) — and reads join
-``devices`` for its current name.
+device that sent it — since 1.5.0 the one its device KEY resolved to
+(domovoi/chat_access.py), never an id the caller names — and reads join
+``devices`` for its current name. Reads never return the stored id (1.5.0,
+L39 of the 2026-11 review): a row says ``mine`` instead — true when it was
+sent from the caller's own device.
+
+Private chats (1.5.0, V086): every route here goes through
+:mod:`domovoi.chat_access` (who may see, read, write, share and delete a
+thread); docs/SECURITY_PRIVACY.md "Private chats".
 """
 
 from __future__ import annotations
@@ -85,6 +104,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import io
 import json
 import logging
@@ -93,7 +113,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal, Optional
+from typing import Any, AsyncIterator, Literal, NoReturn, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Path as PathParam, Query, Request, UploadFile
@@ -101,13 +121,23 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from domovoi import ai_features, chat_titles, egress, executors, image_safety, live_env, lookup_answer
-from domovoi.admin_auth import require_device, require_device_read
+from domovoi import (ai_features, chat_access, chat_titles, egress, executors, house_facts, image_safety, live_env,
+                     lookup_answer, uncertainty)
+from domovoi.admin_auth import request_is_guest, require_device, require_device_read
+from domovoi.chat_access import VIEWER, Action, Viewer
 from domovoi.clients import ollama as ollama_client
+from domovoi.help_desk import admin_tasks as help_admin_tasks
 from domovoi.help_desk import answer as help_answer
 from domovoi.help_desk import delivery as help_delivery
 from domovoi.config import settings as core_settings
 from domovoi.profile_context import build_profile_prefix
+# The router's pure planning (plan_route, goes_to_the_tool_model) for the
+# typed send's house-command hop. Imported here, at load: the web process's
+# import guard (plugin_host) refuses a domovoi.* import made later.
+from domovoi import router as core_router
+from domovoi import typed_chat
+from domovoi.handlers.shared import house_names
+from domovoi.away import keys as away_keys
 from domovoi.voice_identifier import speaker_is_confident
 from domovoi.doc_qa import headsup as _headsup
 from web.backend.api import chat_doc_jobs as _jobs
@@ -115,9 +145,13 @@ from web.backend.api import chat_documents as _docs
 from web.backend.api import chat_letters as _letters
 from domovoi.doc_qa import letter as _letter
 from web.backend.api import chat_drafts as _drafts
+from web.backend.api import chat_videos as _videos
+from web.backend.api import chat_media as _media
+from domovoi.media_understanding import ask as _ask
+from web.backend.api import chat_memory
 from web.backend.api.devices import valid_device_id
 from web.backend.db import session_scope
-from web.backend.domovoi_client import auth_forward_headers, domovoi_url
+from web.backend.domovoi_client import auth_forward_headers, domovoi_url, get_cached_snapshot
 
 log = logging.getLogger(__name__)
 
@@ -126,17 +160,59 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 DEVICE = [Depends(require_device)]
 READ = [Depends(require_device_read)]
 
+#: "Stop this reply" for a reply the house itself is reading to its end
+#: (away chat, web/backend/away_bridge.py): the task driving the reply sets
+#: an Event here; once it is set, the model's stream ends at its next piece
+#: and the reply is stored with what it had, as one cut short. Unset (the
+#: home routes), nothing changes.
+REPLY_STOP: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "chat_reply_stop", default=None)
+
 
 def _require_ai() -> None:
     """A message to the model, or a picture for one, while the household's
-    AI features are off (Settings → Models, domovoi/ai_features.py): the 409
+    AI features are off (Settings → Chat & AI → Models, domovoi/ai_features.py): the 409
     ai-off refusal, before anything is stored or Ollama is asked. Reading
     the threads already there stays open."""
     if ai_features.turned_off():
         raise ai_features.http_exception("chat")
 
 
-# Sending to the model: device tier, and AI features on.
+#: The typed chat's answer, while AI is off, to a message only the chat
+#: model could answer (the 409 ai-off refusal's ``detail``). A house
+#: command (a router fast path, or the answer to the house's own question)
+#: is still done: :func:`send_message`. The same sentence is the notice
+#: every chat view shows while AI is off (web/static/chat.jsx), and the
+#: first line of a new chat's first reply (:func:`_ai_off_first_reply`).
+CHAT_AI_OFF_TEXT = ("AI is off on this house, so I can only do house commands, "
+                    "like timers, music and announcements.")
+
+
+def refuse_ai_off() -> NoReturn:
+    """The typed chat's AI-off refusal: 409, ``X-Domovoi-Refusal: ai-off``
+    (what the apps and the away bridge's ``ai_off`` read), detail
+    :data:`CHAT_AI_OFF_TEXT`."""
+    raise ai_features.http_exception("chat", detail=CHAT_AI_OFF_TEXT)
+
+
+def ai_off_fields() -> dict[str, Any]:
+    """What the thread list and a thread's messages say about the AI
+    switch, for the apps' notice: ``ai_off`` (bool) and ``ai_off_notice``
+    (:data:`CHAT_AI_OFF_TEXT` while AI is off, else null)."""
+    off = ai_features.turned_off()
+    return {"ai_off": off, "ai_off_notice": CHAT_AI_OFF_TEXT if off else None}
+
+
+def is_ai_off_refusal(exc: BaseException) -> bool:
+    """Whether ``exc`` is an AI-off refusal (:func:`refuse_ai_off`, or any
+    ``ai_features.http_exception``)."""
+    return (isinstance(exc, HTTPException) and exc.status_code == 409
+            and (exc.headers or {}).get(ai_features.REFUSAL_HEADER) == ai_features.REFUSAL_VALUE)
+
+
+# Sending to the model: device tier, and AI features on. A typed message
+# (send_message) is DEVICE: it checks the switch itself, after the house's
+# own steps and its router hop.
 SEND = [Depends(require_device), Depends(_require_ai)]
 
 UPLOADS_DIR = Path.home() / ".domovoi" / "chat_uploads"
@@ -166,7 +242,7 @@ _REPLY_RESERVE_TOKENS = 1024
 CUT_OFF_NOTE = "\n\n*Stopped here: this reply reached the chat's length limit.*"
 _EXIF_ORIENTATION = 0x0112
 
-_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_TOKEN_RE = re.compile(r"^[0-9a-f]{32}\Z")
 
 
 async def _notify_chat(s: Any, what: str) -> None:
@@ -176,6 +252,10 @@ async def _notify_chat(s: Any, what: str) -> None:
 # ─── Threads ────────────────────────────────────────────────────────────────
 class ThreadCreate(BaseModel):
     title: Optional[str] = Field(None, max_length=200)
+    # Private to this device (the default for a caller with a device key)
+    # or shared with the household (the default without one, and always on
+    # a shared screen). chat_access.new_thread has the rule.
+    shared: Optional[bool] = None
 
 
 class ThreadPatch(BaseModel):
@@ -183,6 +263,63 @@ class ThreadPatch(BaseModel):
     archived: Optional[bool] = None
     # The header chip: "Allow in this chat" on or off (V037).
     internet_allowed: Optional[bool] = None
+    # "Share with household" on or off: the owning device or an admin.
+    shared: Optional[bool] = None
+
+
+_THREAD_COLUMNS = (
+    "t.id, t.title, t.archived, t.title_by_user, t.created_at, t.updated_at, "
+    "t.internet_allowed, t.used_internet"
+)
+
+
+async def _select_threads(
+    s: Any, viewer: Viewer, where: list[str], params: dict[str, Any], *,
+    match_col: str = "NULL::text AS match_content", limit: str = "",
+) -> list[dict[str, Any]]:
+    """Thread rows as the list gives them, each with its access fields
+    (chat_access.flags) and, for an admin, the owning device's name."""
+    flags = await chat_access.thread_flags_sql(s, "t")
+    rows = (
+        await s.execute(
+            text(
+                f"""
+                SELECT {_THREAD_COLUMNS},
+                       COUNT(m.id) AS message_count,
+                       (SELECT LEFT(content, 120) FROM chat_messages
+                         WHERE thread_id = t.id ORDER BY id DESC LIMIT 1) AS last_snippet,
+                       {flags},
+                       {match_col}
+                  FROM chat_threads t
+                  LEFT JOIN chat_messages m ON m.thread_id = t.id
+                 WHERE {' AND '.join(where) or 'TRUE'}
+                 GROUP BY t.id
+                 ORDER BY t.updated_at DESC
+                 {limit}
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+    return [_thread_json(r, viewer) for r in rows]
+
+
+def _thread_json(r: Any, viewer: Viewer) -> dict[str, Any]:
+    d = {k: v for k, v in dict(r).items() if not k.startswith("ca_")}
+    d |= chat_access.flags(viewer, chat_access.thread_from_row(r))
+    d["owner_name"] = r.get("ca_owner_name") if viewer.admin else None
+    for key in ("created_at", "updated_at"):
+        if d.get(key) is not None and not isinstance(d[key], str):
+            d[key] = d[key].isoformat()
+    return d
+
+
+async def _one_thread(s: Any, thread_id: int, viewer: Viewer) -> dict[str, Any]:
+    rows = await _select_threads(s, viewer, ["t.id = :tid"], {"tid": thread_id})
+    if not rows:
+        raise HTTPException(status_code=404, detail=chat_access.THREAD_NOT_FOUND)
+    rows[0].pop("match_content", None)
+    return rows[0]
 
 
 # The longest search a client may send, and the most threads it returns.
@@ -228,7 +365,21 @@ async def list_threads(
         description="Search: threads whose title or any message contains this (case ignored), newest first, "
                     "at most 100, each with `match_snippet` (the words around the first match in a message).",
     ),
+    scope: Literal["mine", "all"] = Query(
+        "mine",
+        description="mine (the default, for everyone): this device's chats and the shared ones. all: every "
+                    "chat in the house, for an admin only (403 `admin_required` otherwise).",
+    ),
+    viewer: Viewer = VIEWER,
 ) -> dict[str, Any]:
+    """The threads this caller may see (domovoi/chat_access.py), newest
+    first, each with ``shared``, ``mine``, ``can_write``, ``can_share``,
+    ``can_delete``, ``admin_view`` and ``owner_name`` (the owning device's
+    name, for an admin; else null). Also ``ai_off`` and ``ai_off_notice``
+    (:func:`ai_off_fields`): the line the apps show at the top of a chat
+    while AI is off."""
+    if scope == "all" and not viewer.admin:
+        raise chat_access.ADMIN_REQUIRED.http()
     query = (q or "").strip()
     where: list[str] = []
     params: dict[str, Any] = {}
@@ -249,53 +400,38 @@ async def list_threads(
         )
         limit = f"LIMIT {_SEARCH_LIMIT}"
     async with session_scope() as s:
-        rows = (
-            await s.execute(
-                text(
-                    f"""
-                    SELECT t.id, t.title, t.archived, t.title_by_user, t.created_at, t.updated_at,
-                           t.internet_allowed, t.used_internet,
-                           COUNT(m.id) AS message_count,
-                           (SELECT LEFT(content, 120) FROM chat_messages
-                             WHERE thread_id = t.id ORDER BY id DESC LIMIT 1) AS last_snippet,
-                           {match_col}
-                      FROM chat_threads t
-                      LEFT JOIN chat_messages m ON m.thread_id = t.id
-                     WHERE {' AND '.join(where)}
-                     GROUP BY t.id
-                     ORDER BY t.updated_at DESC
-                     {limit}
-                    """
-                ),
-                params,
-            )
-        ).mappings().all()
+        # Only the threads this caller may see, and so only their
+        # snippets and search matches (chat_access).
+        visible, vparams = await chat_access.visible_sql(s, "t", viewer, scope=scope)
+        where.append(visible)
+        params |= vparams
+        rows = await _select_threads(s, viewer, where, params, match_col=match_col, limit=limit)
     out = []
-    for r in rows:
-        d = dict(r)
+    for d in rows:
         match = d.pop("match_content", None)
-        d |= {"created_at": r["created_at"].isoformat(), "updated_at": r["updated_at"].isoformat()}
         if query:
             d["match_snippet"] = match_snippet(match, query)
         out.append(d)
-    return {"threads": out}
+    return {"threads": out, **ai_off_fields()}
 
 
 @router.post("/threads", dependencies=DEVICE)
-async def create_thread(body: ThreadCreate) -> dict[str, Any]:
+async def create_thread(body: ThreadCreate, viewer: Viewer = VIEWER) -> dict[str, Any]:
     title = chat_titles.plain_title(body.title) or None
+    owner, shared = chat_access.new_thread(viewer, body.shared)
     async with session_scope() as s:
+        cols, vals, extra = await chat_access.create_columns(s, owner, shared)
         row = (
             await s.execute(
                 text(
-                    """
-                    INSERT INTO chat_threads (title, title_by_user) VALUES (:t, :by)
+                    f"""
+                    INSERT INTO chat_threads (title, title_by_user{cols}) VALUES (:t, :by{vals})
                     RETURNING id, title, archived, title_by_user, created_at, updated_at,
                               internet_allowed, used_internet
                     """
                 ),
                 # A thread made with a name was named by whoever made it.
-                {"t": title, "by": title is not None},
+                {"t": title, "by": title is not None, **extra},
             )
         ).mappings().first()
         if (body.title or "").startswith(help_delivery.TITLE_PREFIX):
@@ -304,19 +440,22 @@ async def create_thread(body: ThreadCreate) -> dict[str, Any]:
             await help_delivery.mark_title_kept(s, row["id"])
         await _notify_chat(s, "thread-created")
         await s.commit()
-    return dict(row) | {
-        "created_at": row["created_at"].isoformat(),
-        "updated_at": row["updated_at"].isoformat(),
-        "message_count": 0,
-        "last_snippet": None,
-    }
+        return await _one_thread(s, row["id"], viewer)
 
 
 @router.patch("/threads/{thread_id}", dependencies=DEVICE)
-async def patch_thread(thread_id: int, body: ThreadPatch) -> dict[str, Any]:
-    """Rename and/or archive a thread. A title set here is the person's
+async def patch_thread(thread_id: int, body: ThreadPatch, viewer: Viewer = VIEWER) -> dict[str, Any]:
+    """Rename and/or archive a thread, its internet chip, or share it with
+    the household (``shared``). A title set here is the person's
     (``title_by_user``): the model's title job never writes over it. A
-    blank title is refused (400)."""
+    blank title is refused (400). Answers the thread as the list gives it.
+
+    Sharing is the owning device's or an admin's (403 ``not_yours``);
+    renaming, archiving and the chip are a write (an admin can't write in
+    another device's private chat: 403 ``admin_read_only``); 404 for a
+    chat the caller can't see, the body a missing one gets. A shared
+    screen's chats stay shared (409 ``shared_screen``). The switch waits
+    for a send that started before it (chat_access: the row lock)."""
     sets, params = [], {"id": thread_id}
     if body.title is not None:
         title = chat_titles.plain_title(body.title)
@@ -331,28 +470,42 @@ async def patch_thread(thread_id: int, body: ThreadPatch) -> dict[str, Any]:
     if body.internet_allowed is not None:
         sets.append("internet_allowed = :ia")
         params["ia"] = body.internet_allowed
-    if not sets:
+    if not sets and body.shared is None:
         raise HTTPException(status_code=400, detail="nothing to change")
+    what = "thread-patched"
     async with session_scope() as s:
-        r = await s.execute(
-            text(f"UPDATE chat_threads SET {', '.join(sets)} WHERE id = :id"),
-            params,
-        )
-        if r.rowcount == 0:
-            raise HTTPException(status_code=404, detail="thread not found")
-        await _notify_chat(s, "thread-patched")
+        if body.shared is not None:
+            thread = await chat_access.thread_for(s, thread_id, viewer, Action.SHARE, lock=True)
+            if sets:
+                await chat_access.thread_for(s, thread_id, viewer, Action.WRITE, lock=False)
+            if await chat_access.set_shared(s, thread, body.shared):
+                what = "thread-shared" if body.shared else "thread-unshared"
+        else:
+            await chat_access.thread_for(s, thread_id, viewer, Action.WRITE)
+        if sets:
+            r = await s.execute(
+                text(f"UPDATE chat_threads SET {', '.join(sets)} WHERE id = :id"),
+                params,
+            )
+            if r.rowcount == 0:
+                raise HTTPException(status_code=404, detail="thread not found")
+        await _notify_chat(s, what)
         await s.commit()
+        # Whoever may patch a thread may still read it afterwards (only its
+        # device or an admin can unshare it).
+        out = await _one_thread(s, thread_id, viewer)
     if body.title is not None:
         # A model title still being written would only be thrown away.
         cancel_title_job(thread_id)
-    return {"ok": True}
+    return {"ok": True} | out
 
 
 @router.delete("/threads/{thread_id}", dependencies=DEVICE)
-async def delete_thread(thread_id: int) -> dict[str, Any]:
+async def delete_thread(thread_id: int, viewer: Viewer = VIEWER) -> dict[str, Any]:
     """Delete a thread and its messages (CASCADE). Upload files referenced by
     the thread are removed too when no other message references them."""
     async with session_scope() as s:
+        await chat_access.thread_for(s, thread_id, viewer, Action.DELETE, lock=True)
         rows = (
             await s.execute(
                 text("SELECT images FROM chat_messages WHERE thread_id = :id AND images IS NOT NULL"),
@@ -360,6 +513,8 @@ async def delete_thread(thread_id: int) -> dict[str, Any]:
             )
         ).scalars().all()
         doc_tokens = {d.get("token") for d in await _docs.thread_documents(thread_id, s)}
+        # Its videos' files (a job still under way); their text goes by CASCADE.
+        video_files = await _videos.thread_tokens(s, thread_id)
         # Its long-document jobs stop first (their rows go with the thread).
         await _jobs.cancel_thread(thread_id)
         r = await s.execute(text("DELETE FROM chat_threads WHERE id = :id"), {"id": thread_id})
@@ -400,6 +555,8 @@ async def delete_thread(thread_id: int) -> dict[str, Any]:
                     p.unlink(missing_ok=True)
     # The thread's documents, and the text read from them (chat_documents).
     _docs.remove({t for t in doc_tokens if t and t not in docs_still_used})
+    # The thread's videos and any frames a job still had (chat_videos).
+    _videos.remove_files(video_files)
     return {"deleted": thread_id}
 
 
@@ -410,12 +567,22 @@ _MSG_COLUMNS = (
 )
 
 
-def _msg_dict(r: Any) -> dict[str, Any]:
+def _msg_dict(r: Any, me: str | None = None) -> dict[str, Any]:
+    """A message row as clients read it. The sender's device id stays in
+    the database: the row says ``mine`` (sent with ``me``, the caller's own
+    id) and ``device_name`` instead."""
     d = dict(r)
+    stored = d.pop("device_id", None)
+    d["mine"] = bool(me) and stored == me
     d["created_at"] = d["created_at"].isoformat()
     for key in ("stats", "documents", "doc", "draft"):
         if isinstance(d.get(key), str):
             d[key] = json.loads(d[key])
+    if isinstance(d.get("stats"), dict) and d["stats"].get("print_attachment"):
+        d["print_attachment"] = d["stats"]["print_attachment"]
+    # A photo and video search's results (chat_media.py): the cards.
+    if isinstance(d.get("stats"), dict) and isinstance(d["stats"].get("media"), dict):
+        d["media"] = d["stats"]["media"]
     if d.get("speaker_confidence") is not None:
         d["speaker_confidence"] = round(float(d["speaker_confidence"]), 4)
     # The same judgement the core made when the turn came in
@@ -452,7 +619,7 @@ ERR_TIMEOUT = "model_timeout"                      # Ollama took too long to tak
 ERR_MODEL = "model_error"                          # anything else Ollama reported
 ERR_EMPTY = "empty_reply"                          # the model answered with nothing
 
-_SETTINGS_MODELS = "Settings → Models"
+_SETTINGS_MODELS = "Settings → Chat & AI → Models"
 
 
 def vision_missing_text(model: str) -> str:
@@ -603,13 +770,18 @@ def _reply_stats(
 
 
 @router.get("/threads/{thread_id}/messages", dependencies=READ)
-async def list_messages(thread_id: int) -> dict[str, Any]:
+async def list_messages(
+    thread_id: int, request: Request = None, viewer: Viewer = VIEWER,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """The thread's messages, oldest first, and ``thread``: the thread as
+    the list gives it (its access fields: ``can_write``, ``admin_view``…).
+    No device ids: a user row says ``mine`` (sent from this caller's
+    device, by its device key) and ``device_name``. Also ``ai_off`` and
+    ``ai_off_notice`` (:func:`ai_off_fields`), as the thread list says."""
+    me = viewer.device_id
     async with session_scope() as s:
-        exists = (
-            await s.execute(text("SELECT 1 FROM chat_threads WHERE id = :id"), {"id": thread_id})
-        ).first()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="thread not found")
+        await chat_access.thread_for(s, thread_id, viewer, Action.READ)
+        thread_json = await _one_thread(s, thread_id, viewer)
         rows = (
             await s.execute(
                 text(
@@ -632,7 +804,14 @@ async def list_messages(thread_id: int) -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001 — the messages still show
         log.warning("chat: the jobs of thread %s are unreadable: %s", thread_id, type(e).__name__)
         jobs = []
-    return {"messages": [_msg_dict(r) for r in rows], "jobs": jobs}
+    # Videos attached here (chat_videos.py): each one's progress or result.
+    try:
+        videos = await _videos.thread_videos(thread_id)
+    except Exception as e:  # noqa: BLE001 — the messages still show
+        log.warning("chat: the videos of thread %s are unreadable: %s", thread_id, type(e).__name__)
+        videos = []
+    return {"messages": [_msg_dict(r, me) for r in rows], "jobs": jobs, "videos": videos, "thread": thread_json,
+            **ai_off_fields()}
 
 
 class SendBody(BaseModel):
@@ -642,6 +821,9 @@ class SendBody(BaseModel):
     images: list[dict[str, str]] = Field(default_factory=list, max_length=_MAX_IMAGES_PER_MESSAGE)
     # Documents staged with POST /api/chat/documents: [{token}].
     documents: list[dict[str, str]] = Field(default_factory=list, max_length=4)
+    # A video staged with POST /api/chat/videos: [{token}] (one per message,
+    # chat_videos.py). The message queues the core's job; the reply says so.
+    videos: list[dict[str, str]] = Field(default_factory=list, max_length=1)
     model: Optional[str] = Field(None, max_length=200)
     # The sending install (the device tier's usual id), for the details view.
     device_id: Optional[str] = Field(None, max_length=64)
@@ -917,20 +1099,114 @@ async def _help_turn(
 
     help_thread = (thread_title or "").startswith(help_delivery.TITLE_PREFIX)
     try:
-        if not help_thread and not help_answer.looks_like_help(content):
+        if (not help_thread and not help_answer.looks_like_help(content)
+                and help_admin_tasks.match(content) is None):
             return None
         extra = await _describe_screenshot(history, model) if vision_call else ""
-        # The household view, even for an admin: this chat is shared.
+        # Who is asking, checked by the server on THIS request, every turn,
+        # never cached (N1): a live admin sign-in (the Bearer) is a proven
+        # admin; the dashboard cookie alone, a box with no admin yet, or a
+        # check that can't run is a member. A session that ended mid-thread
+        # gets the member answer from its next turn. Words only.
+        proven_admin = await help_api.request_is_proven_admin(request)
+        # This chat is shared with every paired device (owner D1,
+        # 2026-11-25): (a) the steps of an admin's job (add a room, update,
+        # install a plugin, the admin password; the public manual's words)
+        # are shown to a proven admin here; (b) what Home shows only to an
+        # admin (an update's failure details, the internet question,
+        # approvals) never is, even to a proven admin: help_turn_for keeps
+        # the household view of the records.
         return await help_api.help_turn_for(
-            content, help_thread=help_thread, has_screenshot=vision_call, extra_query=extra,
+            content, help_thread=help_thread, admin=proven_admin, has_screenshot=vision_call,
+            extra_query=extra,
         )
     except Exception as e:  # noqa: BLE001
         log.warning("chat help: the help could not be read: %s: %s", type(e).__name__, str(e)[:200])
         return None
 
 
-@router.post("/threads/{thread_id}/messages", dependencies=SEND)
-async def send_message(thread_id: int, body: SendBody, request: Request) -> StreamingResponse:
+async def _house_fact_reply(thread_id: int, content: str, user_row_id: int,
+                            request: Request | None = None, chat_state: str | None = None) -> str | None:
+    """The house's own answer to ``content`` (domovoi/house_facts.py), or
+    None. Settings come from the core's snapshot (this process's copy goes
+    stale on a save); one it doesn't hold is "unknown", never a guess.
+    "Am I signed in as admin?" is answered from THIS request's own admin
+    check (help.request_is_proven_admin), never from the words; "who lives
+    here?" from its guest check (admin_auth.request_is_guest).
+    Never fails the send."""
+    from web.backend.api import help as help_api
+
+    async def previous_assistant() -> dict[str, Any] | None:
+        async with session_scope() as s:
+            row = (await s.execute(text(
+                "SELECT stats FROM chat_messages WHERE thread_id = :t AND role = 'assistant' "
+                "AND id < :u ORDER BY id DESC LIMIT 1"
+            ), {"t": thread_id, "u": user_row_id})).first()
+        return None if row is None else {"stats": row[0] or {}}
+
+    try:
+        return await house_facts.chat_reply(
+            content, get_setting=house_facts.snapshot_setting(get_cached_snapshot()),
+            scope=session_scope, previous_assistant=previous_assistant,
+            admin_check=lambda: help_api.request_is_proven_admin(request),
+            guest_check=lambda: request_is_guest(request),
+            # "Is this chat private?" by this chat's own state (1.5.0).
+            chat_state=chat_state,
+        )
+    except Exception as e:  # noqa: BLE001 — the chat answers as before
+        log.warning("chat: house facts failed: %s: %s", type(e).__name__, str(e)[:200])
+        return None
+
+
+async def _owner_egg_reply(thread_id: int, content: str, request: Request | None = None) -> str | None:
+    """The ownership easter egg for ``content``, or None; a guest's
+    (``admin_auth.request_is_guest``) names no one. Never fails the send."""
+    from domovoi import owner_easter_eggs
+
+    try:
+        return await owner_easter_eggs.chat_reply(
+            content, scope=session_scope, key=f"chat:{thread_id}",
+            guest_check=lambda: request_is_guest(request),
+        )
+    except Exception as e:  # noqa: BLE001 — the chat answers as before
+        log.warning("chat: owner easter egg failed: %s", type(e).__name__)
+        return None
+
+
+#: Said when a memory command couldn't be done (the database failed): the
+#: model never gets the turn, so nothing claims it was saved or forgotten.
+MEMORY_FAILED_TEXT = "I couldn't reach the saved memories just now, so nothing was saved or forgotten. Try again in a moment."
+
+
+async def _memory_reply(
+    thread_id: int, content: str, before_id: int, request: Request, body_device_id: str | None = None,
+) -> chat_memory.Reply | None:
+    """The memory step (web/backend/api/chat_memory.py) for ``content``,
+    whose row is ``before_id``: done and committed, or None (not a memory
+    command: the model answers). It acts for the person of the device that
+    PROVES itself on ``request`` (its device key, or an older app's claim
+    key: chat_memory.caller_asker), never a self-asserted id. A failure on
+    a memory command is said as one, never handed to the model."""
+    try:
+        async with session_scope() as s:
+            r = await chat_memory.reply(s, thread_id=thread_id, content=content,
+                                        before_id=before_id, request=request,
+                                        body_device_id=body_device_id)
+            if r is not None:
+                await s.commit()
+            return r
+    except Exception as e:  # noqa: BLE001
+        log.warning("chat: memory step failed: %s: %s", type(e).__name__, str(e)[:200])
+        if chat_memory.command(content) is None:
+            return None
+        return chat_memory.Reply(MEMORY_FAILED_TEXT, {"model_role": chat_memory.MODEL_ROLE,
+                                                      "memory": {"action": "failed"}})
+
+
+@router.post("/threads/{thread_id}/messages", dependencies=DEVICE)
+async def send_message(
+    thread_id: int, body: SendBody, request: Request, viewer: Viewer = VIEWER,
+) -> StreamingResponse:
     """Persist the user turn, stream the assistant reply as SSE, persist the
     assistant turn at stream end. Events:
 
@@ -959,8 +1235,32 @@ async def send_message(thread_id: int, body: SendBody, request: Request) -> Stre
     question the help doesn't cover is answered "The manual doesn't cover
     that." with no model asked. A screenshot in a help turn is read by the
     vision model first (which page, what error), and that reading is
-    searched too.
+    searched too. A question about an admin's job ("how do I add a room?",
+    "can you update yourself?": domovoi/help_desk/admin_tasks.py), in any
+    thread, gets a fixed answer with no model asked: the steps when THIS
+    request carries a live admin sign-in (``help.request_is_proven_admin``,
+    checked every turn), else who can do it and where. Words only.
+
+    House commands (1.5.0): a typed command ("announce dinner is ready",
+    "set a timer for 10 minutes") is done by the house's router through the
+    core's ``POST /v1/phone/text``, as the chat mic does it, and the reply
+    is the house's (``stats.model_role: "action"``, not retryable). When
+    the core can't be reached or refuses, the reply is a fixed line ("I
+    can't do that from chat yet. …"), never the model's.
+
+    AI off (domovoi/ai_features.py; owner decision 2026-11-28): the house
+    still does what needs no model, as by voice: the memory step, house
+    facts, the owner joke, "print it", the photo search and the router hop
+    (a fast path, or the answer to the house's own question). A message
+    only the chat model could answer (the hop left it, or none was made: a
+    question, a lookup, help, a thread's documents), and any message with
+    pictures, documents, a video or a draft revision, is refused with the
+    409 ai-off refusal (:func:`refuse_ai_off`), and nothing of it is kept:
+    an attachment is refused before anything is stored; a plain message's
+    row (and the title it gave a new thread) is taken back.
     """
+    if _ai_turned_off() and (body.images or body.documents or body.videos or body.revise_draft is not None):
+        refuse_ai_off()
     images = [
         {"token": i.get("token", ""), "name": str(i.get("name", ""))[:200]}
         for i in body.images
@@ -969,22 +1269,28 @@ async def send_message(thread_id: int, body: SendBody, request: Request) -> Stre
     # Documents staged for this message (chat_documents.py); a thread with
     # any is answered from them unless the message carries pictures.
     documents = _docs.resolve(body.documents)
-    if not body.content.strip() and not documents:
+    # A video staged for this message (chat_videos.py): watched by the core.
+    videos = _videos.resolve(body.videos)
+    if body.videos and not videos:
+        raise HTTPException(status_code=404, detail="the attached video is no longer on this Domovoi; attach it again")
+    if not body.content.strip() and not documents and not videos:
         raise HTTPException(status_code=422, detail="a message needs some words, or a document attached")
-    # Well-formed or nothing, as every other route that reads a device id.
-    device_id = valid_device_id(body.device_id)
-    if body.revise_draft is not None and not await _drafts.draft_in_thread(thread_id, body.revise_draft):
-        raise HTTPException(status_code=404, detail="draft not found in this chat")
+    # The device its KEY resolved to (chat_access), never the body's
+    # self-asserted device_id: a keyless caller's message has no device.
+    device_id = viewer.device_id
 
     async with session_scope() as s:
-        thread = (
-            await s.execute(text("SELECT person_id, title FROM chat_threads WHERE id = :id"), {"id": thread_id})
-        ).first()
-        if thread is None:
-            raise HTTPException(status_code=404, detail="thread not found")
+        # Checked, and the row locked until the user turn is in
+        # (chat_access): a share switch waits for it.
+        thread = await chat_access.thread_for(s, thread_id, viewer, Action.WRITE)
+        if body.revise_draft is not None and not await _drafts.draft_in_thread(thread_id, body.revise_draft, s):
+            raise HTTPException(status_code=404, detail="draft not found in this chat")
         # The model's attention is the reply's now: every title job stops
         # and waits for it (a refused request holds nothing up).
         stop_title_jobs()
+        # Whether this message names the thread (an AI-off refusal takes
+        # the name back with the row).
+        titles_it = getattr(thread, "title", None) is None
         user_row_id = (
             await s.execute(
                 text(
@@ -999,6 +1305,7 @@ async def send_message(thread_id: int, body: SendBody, request: Request) -> Stre
                  "docs": json.dumps(documents) if documents else None},
             )
         ).scalar_one()
+        video_jobs = await _videos.queue_jobs(s, thread_id, user_row_id, videos, body.content) if videos else []
         # The first user message titles the thread: its first five words;
         # an attachment with no words titles it after the document.
         await s.execute(
@@ -1011,10 +1318,79 @@ async def send_message(thread_id: int, body: SendBody, request: Request) -> Stre
                 """
             ),
             {"t": thread_id, "c": chat_titles.first_words_title(body.content)
-                                  or (f"About {documents[0]['name']}" if documents else None)},
+                                  or (f"About {documents[0]['name']}" if documents else None)
+                                  or (f"About {videos[0]['name']}" if videos else None)},
         )
         await _notify_chat(s, "message")
         await s.commit()
+    # Which row the user turn is, for a server caller that built the
+    # request itself (away chat, web/backend/away_bridge.py).
+    request.state.chat_user_message_id = int(user_row_id)
+    try:
+        return await _reply_to_send(thread_id, body, request, thread, user_row_id, images, documents,
+                                    video_jobs, device_id)
+    except HTTPException as e:
+        if is_ai_off_refusal(e):
+            # A model turn while AI is off: nothing of it is kept.
+            await _take_back(thread_id, user_row_id, titles_it)
+        raise
+
+
+async def _take_back(thread_id: int, user_row_id: int, titled: bool) -> None:
+    """Delete user row ``user_row_id`` (refused with AI off) while it has
+    no reply, and the title it gave its thread (``titled``)."""
+    async with session_scope() as s:
+        gone = (await s.execute(text(
+            "DELETE FROM chat_messages m WHERE m.id = :u AND m.thread_id = :t AND m.role = 'user' "
+            "AND NOT ({answered}) RETURNING m.id".format(answered=typed_chat.ANSWERED_SQL)
+        ), {"u": user_row_id, "t": thread_id})).first()
+        if gone is not None:
+            if titled:
+                await s.execute(text(
+                    "UPDATE chat_threads SET title = NULL WHERE id = :t AND NOT EXISTS "
+                    "(SELECT 1 FROM chat_messages WHERE thread_id = :t)"
+                ), {"t": thread_id})
+            await _notify_chat(s, "message")
+        await s.commit()
+
+
+async def _reply_to_send(
+    thread_id: int, body: SendBody, request: Request, thread: Any, user_row_id: int,
+    images: list[dict[str, Any]], documents: list[dict[str, Any]], video_jobs: list[Any],
+    device_id: str | None,
+) -> StreamingResponse:
+    """:func:`send_message`'s answer to the user turn it stored."""
+    if video_jobs:
+        # A video: the core watches it in the background; the reply says
+        # so at once, and the core writes what it found when it's done.
+        return await _immediate_reply(
+            thread_id, await _videos.attach_reply(video_jobs, body.content),
+            {"model_role": "video", "video_job": video_jobs[0]["job_id"]},
+        )
+
+    if not images and not documents and body.revise_draft is None:
+        # "remember that …", "forget that", "what do you remember about
+        # me?": done by the memory step for the person this device belongs
+        # to, and said by it; the model never claims a memory
+        # (web/backend/api/chat_memory.py). The device proves itself with
+        # its key (or an older app's claim key); the body's device_id only
+        # names the row that claim key is checked against.
+        mem = await _memory_reply(thread_id, body.content, user_row_id, request,
+                                  valid_device_id(body.device_id))
+        if mem is not None:
+            return await _immediate_reply(thread_id, mem.text, mem.stats)
+        # A privacy or "can you …?" question this house answers from its
+        # own state (domovoi/house_facts.py), the same as by voice: said by
+        # the app, no model asked.
+        fact = await _house_fact_reply(thread_id, body.content, user_row_id, request,
+                                       chat_state=getattr(thread, "state", None))
+        if fact is not None:
+            return await _immediate_reply(thread_id, fact, {"model_role": "house_facts"})
+        # "I'm the owner" / "who's in charge?": a fixed joke, as by voice
+        # (domovoi/owner_easter_eggs.py). Grants nothing.
+        egg = await _owner_egg_reply(thread_id, body.content, request)
+        if egg is not None:
+            return await _immediate_reply(thread_id, egg, {"model_role": "owner_easter_egg"})
 
     return await _answer(
         thread_id, thread.person_id, has_images=bool(images), override=body.model,
@@ -1027,7 +1403,8 @@ async def send_message(thread_id: int, body: SendBody, request: Request) -> Stre
 #: Who wrote a reply that "try again" may replace: the chat model, for a
 #: typed message (``stats.model_role``). A spoken turn's reply ("voice":
 #: the core answered it, maybe with an action such as a timer) and any
-#: other writer's (``"help"``: the help desk's delivered steps) are not
+#: other writer's (``"help"``: voice help's sent steps, before 1.5.0;
+#: ``"media"``: a voice photo search sent to a phone) are not
 #: the chat model's to write again. A row with no ``model_role`` (from
 #: before V017) counts as the chat model's when it was typed.
 RETRYABLE_ROLES = frozenset({"chat", "vision", "override"})
@@ -1066,7 +1443,7 @@ def _retry_refused(code: str, detail: str) -> JSONResponse:
                                     "writer's reply, not the chat model's), `already_retried` (another try again "
                                     "on this reply is running, or has replaced it)"}},
 )
-async def retry_reply(thread_id: int) -> StreamingResponse:
+async def retry_reply(thread_id: int, request: Request, viewer: Viewer = VIEWER) -> StreamingResponse:
     """"Try again": a new reply to the thread's last question, in place of
     the reply it got. Streams as ``POST .../messages`` does; the old row is
     deleted and the new one written in one transaction once the new reply
@@ -1080,18 +1457,19 @@ async def retry_reply(thread_id: int) -> StreamingResponse:
     reply (the core may have set a timer with it) or another writer's, 409
     ``nothing_to_retry`` when the thread doesn't end with a reply to a
     question, 409 ``already_retried`` when another try again is replacing
-    it. The model doesn't see the reply being replaced."""
+    it. The model doesn't see the reply being replaced.
+
+    A memory command ("remember that …") whose reply was the model's (a
+    thread from before the memory step) is done by the memory step now,
+    for the person the retrying device belongs to, and its words replace
+    the model's (web/backend/api/chat_memory.py)."""
     async with session_scope() as s:
-        thread = (
-            await s.execute(text("SELECT person_id, title FROM chat_threads WHERE id = :id"), {"id": thread_id})
-        ).first()
-        if thread is None:
-            raise HTTPException(status_code=404, detail="thread not found")
+        thread = await chat_access.thread_for(s, thread_id, viewer, Action.WRITE)
         last = (
             await s.execute(
                 text(
                     """
-                    SELECT id, role, content, images, source, stats FROM chat_messages
+                    SELECT id, role, content, images, source, stats, device_id FROM chat_messages
                      WHERE thread_id = :id ORDER BY id DESC LIMIT 2
                     """
                 ),
@@ -1107,13 +1485,67 @@ async def retry_reply(thread_id: int) -> StreamingResponse:
     asked_images = [
         i for i in (last[1].images or []) if _upload_path((i or {}).get("token", "")) is not None
     ]
+    if not asked_images and chat_memory.command(last[1].content or "") is not None:
+        return await _memory_retry(thread_id, last[0].id, last[1].id, last[1].content or "", request)
     stop_title_jobs()
     # The thread is marked as retrying by the stream itself (_answer), so a
     # client that drops before the first byte leaves no mark behind.
     return await _answer(
         thread_id, thread.person_id, has_images=bool(asked_images), replace_id=last[0].id,
         question=last[1].content or "", thread_title=thread.title,
+        # Who is asking is checked again for the new reply (N1).
+        request=request,
     )
+
+
+async def _memory_retry(
+    thread_id: int, old_id: int, question_id: int, question: str, request: Request,
+) -> StreamingResponse:
+    """"Try again" on the model's reply to a memory command: the memory
+    step does it, for the person of the device retrying (proven as for a
+    send: chat_memory.caller_asker), and its reply replaces the model's in
+    the same transaction (``done`` carries ``replaces``, as a retry's
+    does)."""
+    if thread_id in _retrying:
+        return _retry_refused("already_retried", "this reply is already being tried again")
+    _retrying.add(thread_id)
+    try:
+        async with session_scope() as s:
+            mem = await chat_memory.reply(s, thread_id=thread_id, content=question,
+                                          before_id=question_id, request=request)
+            if mem is None:  # pragma: no cover - the caller checked it is a command
+                mem = chat_memory.Reply(MEMORY_FAILED_TEXT, {"model_role": chat_memory.MODEL_ROLE,
+                                                             "memory": {"action": "failed"}})
+            gone = (await s.execute(
+                text("DELETE FROM chat_messages WHERE id = :id AND thread_id = :t AND role = 'assistant' "
+                     "RETURNING id"),
+                {"id": old_id, "t": thread_id},
+            )).first()
+            if gone is None:
+                await s.rollback()
+                return _retry_refused("already_retried", "this reply was already tried again")
+            row = (await s.execute(
+                text(
+                    """
+                    INSERT INTO chat_messages AS m (thread_id, role, content, model, error, stats)
+                    VALUES (:t, 'assistant', :c, NULL, NULL, CAST(:st AS JSONB))
+                    RETURNING {cols}, NULL::text AS device_name, NULL::text AS speaker_name
+                    """.format(cols=_MSG_COLUMNS)
+                ),
+                {"t": thread_id, "c": mem.text, "st": json.dumps(mem.stats)},
+            )).mappings().first()
+            await s.execute(text("UPDATE chat_threads SET updated_at = now() WHERE id = :t"), {"t": thread_id})
+            await _notify_chat(s, "message")
+            await s.commit()
+    finally:
+        _retrying.discard(thread_id)
+
+    async def sse() -> AsyncIterator[str]:
+        yield f"event: delta\ndata: {json.dumps({'text': mem.text})}\n\n"
+        yield f"event: done\ndata: {json.dumps(_msg_dict(row) | {'replaces': old_id}, default=str)}\n\n"
+
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 class HeadsUpAnswer(BaseModel):
@@ -1131,7 +1563,9 @@ class HeadsUpAnswer(BaseModel):
                                     "card), `already_answered` (an option was picked already), `stale` (a newer "
                                     "message followed the card), `bad_option` (not one of the card's options)"}},
 )
-async def answer_heads_up(thread_id: int, body: HeadsUpAnswer, request: Request) -> Any:
+async def answer_heads_up(
+    thread_id: int, body: HeadsUpAnswer, request: Request, viewer: Viewer = VIEWER,
+) -> Any:
     """The person's pick on a heads-up card: the card row keeps it
     (``doc.heads_up.chosen``) and the question before it is answered that
     way, streamed as ``POST .../messages`` streams ("try anyway": as it
@@ -1140,11 +1574,7 @@ async def answer_heads_up(thread_id: int, body: HeadsUpAnswer, request: Request)
     card is answered once, and only while it is the thread's last
     message."""
     async with session_scope() as s:
-        thread = (
-            await s.execute(text("SELECT person_id, title FROM chat_threads WHERE id = :id"), {"id": thread_id})
-        ).first()
-        if thread is None:
-            raise HTTPException(status_code=404, detail="thread not found")
+        thread = await chat_access.thread_for(s, thread_id, viewer, Action.WRITE)
         card = (await s.execute(text(
             "SELECT id, doc FROM chat_messages WHERE id = :m AND thread_id = :t AND role = 'assistant'"),
             {"m": body.message_id, "t": thread_id})).first()
@@ -1208,6 +1638,7 @@ async def _answer(
     skip_row_id: int | None = None,
     revise_draft: int | None = None,
     device_id: str | None = None,
+    no_router: bool = False,
 ) -> StreamingResponse:
     """The SSE reply to the thread's last question (:func:`send_message`,
     and :func:`retry_reply` with ``replace_id``: the reply it replaces,
@@ -1230,10 +1661,56 @@ async def _answer(
     # resume, cover letter or letter, a revision of the thread's draft
     # ("shorter"), or "print it". Ahead of the documents' find-then-answer.
     dturn: Any = None
-    if not has_images and replace_id is None and not documents:
+    if replace_id is None and revise_draft is None:
+        # "print this" with an attachment: the print card, no model asked.
+        dturn = await _drafts.attachment_print_turn(thread_id, question, current=bool(has_images or documents))
+        if dturn is not None:
+            model_role = "draft"
+    if dturn is None and not has_images and replace_id is None and not documents:
         dturn = await _drafts.plan_turn(thread_id, question, revise_draft=revise_draft, device_id=device_id)
         if dturn is not None:
             model_role = "draft"
+    if dturn is not None and dturn.immediate is None and _ai_turned_off():
+        # A draft the model would write ("print it" is the card alone).
+        refuse_ai_off()
+    if dturn is None and not has_images and replace_id is None and not documents and revise_draft is None:
+        # "show me photos of the dog" (chat_media.py, media slice 6): the
+        # household's photos and videos, answered by the app with result
+        # cards, no model asked. Ahead of a documents thread's find.
+        mreq = _media.fast_request(question)
+        if mreq is not None:
+            mturn = await _media.answer(mreq.q, request, mreq)
+            return await _immediate_reply(thread_id, mturn.text, {"model_role": "media", "media": mturn.media})
+    if (dturn is None and not has_images and replace_id is None and not documents and revise_draft is None
+            and user_row_id is not None and skip_row_id is None and not no_router):
+        # A house command ("announce dinner is ready", "set a timer"): done
+        # by the house's router, as the chat mic does it, and its reply is
+        # the house's (the router hop, above :func:`send_voice`). After the
+        # chat's own steps that win (memory, house facts, drafts and print,
+        # the photo search); ahead of documents, help, lookups and the model.
+        kind = await _router_hop_kind(thread_id, question, user_row_id, thread_title)
+        if kind is not None:
+            async def rest() -> StreamingResponse:
+                # The house left it to the chat: the rest of this answer.
+                return await _answer(
+                    thread_id, person_id, has_images=has_images, override=override, question=question,
+                    thread_title=thread_title, request=request, documents=documents, user_row_id=user_row_id,
+                    heads_up=heads_up, revise_draft=revise_draft, device_id=device_id, no_router=True,
+                )
+
+            if _ai_turned_off():
+                # AI off: the house's hop runs before the reply starts, so a
+                # turn the house leaves to the chat model is refused like any
+                # other model turn (nothing kept), not answered in a stream.
+                hop = await _router_hop(thread_id, question, user_row_id, request, device_id)
+                if not await _house_has_it(kind, hop, thread_id, user_row_id):
+                    refuse_ai_off()
+                return _router_stream(kind, thread_id, question, user_row_id, request, device_id, rest, hop=hop)
+            return _router_stream(kind, thread_id, question, user_row_id, request, device_id, rest)
+    if _ai_turned_off():
+        # Everything from here is the chat model's: documents, help,
+        # lookups, the model (a house command was the hop's, above).
+        refuse_ai_off()
     if not has_images and replace_id is None and dturn is None:
         previous = await _docs.previous_question(thread_id, before_id=user_row_id)
         plan = await _docs.plan_reply(thread_id, question, documents or [], previous, heads_up)
@@ -1348,8 +1825,49 @@ async def _answer(
             }
             if not help_turn.covered:
                 fixed_reply = help_answer.not_covered_answer(help_turn)
+            elif help_turn.task_answer is not None:
+                # An admin's job: its fixed answer, by who is asking (the
+                # steps for a proven admin, else who and where); no model.
+                fixed_reply = help_turn.task_answer
     if plan is not None and plan.immediate is None:
         system["content"] += "\n\n" + plan.rules
+    if (refusal is None and plan is None and dturn is None and fixed_reply is None
+            and house_facts.wants_facts(question)):
+        # A privacy-worded question the closed set didn't take: a fixed
+        # answer from the house's facts, no model (house_facts.privacy_summary;
+        # the model given the facts still made up privacy claims, 2026-11-25).
+        try:
+            facts = await house_facts.read(
+                chat=True, get_setting=house_facts.snapshot_setting(get_cached_snapshot()),
+                scope=session_scope,
+            )
+            fixed_reply = house_facts.privacy_summary(facts)
+        except Exception as e:  # noqa: BLE001 — still an honest answer
+            log.warning("chat: house facts read failed: %s: %s", type(e).__name__, str(e)[:200])
+            fixed_reply = f"{house_facts.CANT_CHECK} {house_facts.PRIVACY_POINTER}"
+    # A chat with videos (chat_videos.py): a plain text turn is told what
+    # was heard and what the frames might show, and answers from that.
+    video_rules: str | None = None
+    if refusal is None and plan is None and dturn is None and help_turn is None and not vision_call:
+        try:
+            video_rules = await _videos.chat_rules(thread_id)
+        except Exception as e:  # noqa: BLE001 — the question is still answered
+            log.warning("chat: the videos of thread %s are unreadable: %s", thread_id, type(e).__name__)
+            video_rules = None
+        if video_rules:
+            system["content"] += "\n\n" + video_rules
+    # A chat that searched its photos and videos (chat_media.py): a later
+    # plain text turn is given the latest results, fenced as untrusted
+    # data (captions, tags and text from the pictures).
+    media_rules: str | None = None
+    if refusal is None and plan is None and dturn is None and help_turn is None and not vision_call:
+        try:
+            media_rules = await _media.rules(thread_id)
+        except Exception as e:  # noqa: BLE001 — the question is still answered
+            log.warning("chat: the photo results of thread %s are unreadable: %s", thread_id, type(e).__name__)
+            media_rules = None
+        if media_rules:
+            system["content"] += "\n\n" + media_rules
     # Lookups (part 5, W1): a plain text turn (not help, documents,
     # pictures, a draft or a retry) is told about LOOK_UP / READ_PAGE, and a
     # "look up …" or "what does this page say: …" needs no model to say so.
@@ -1359,15 +1877,34 @@ async def _answer(
         refusal is None and help_turn is None and plan is None and dturn is None and not vision_call
         and replace_id is None
     )
+    # A turn that carries a video's block (security audit round 6, DOC-10)
+    # takes only the person's own typed "look up …": the model is not told
+    # about LOOK_UP / READ_PAGE and its reply is never read as a proposal,
+    # so words from a video (its speech, a sign in a frame, its name) can't
+    # send a search out, as on a document or picture turn.
+    # The same for a turn carrying photo results (words in a picture).
+    model_lookups = lookups_offered and not video_rules and not media_rules
     proposal: lookup_answer.Proposal | None = None
     thread_allowed = False
     if lookups_offered:
         proposal = lookup_answer.fast_path(question)
-        system["content"] += "\n\n" + lookup_answer.tool_prompt(internet=not egress.internet_turned_off())
+        if proposal is None and lookup_answer.is_bare_followup(question):
+            # "how about now?" after a lookup: the same words again (the
+            # chat's internet may have been turned on since).
+            earlier = await _previous_lookup_query(thread_id)
+            if earlier:
+                proposal = lookup_answer.Proposal("search", earlier)
+        if model_lookups:
+            system["content"] += "\n\n" + lookup_answer.tool_prompt(internet=not egress.internet_turned_off())
         async with session_scope() as s:
             thread_allowed = bool((await s.execute(
                 text("SELECT internet_allowed FROM chat_threads WHERE id = :id"), {"id": thread_id},
             )).scalar_one_or_none())
+    # The photo and video search (chat_media.py): offered to the model only
+    # when the message talks about photos or videos, as the voice tool gate.
+    media_tool = lookups_offered and proposal is None and _ask.mentions_media(question)
+    if media_tool:
+        system["content"] += "\n\n" + _ask.TOOL_PROMPT
     num_ctx = (core_settings.ollama_vision_num_ctx if vision_call else 0) or core_settings.ollama_num_ctx
     stream_knobs: dict[str, Any] = (
         {"think": False, "num_ctx": core_settings.ollama_vision_num_ctx} if vision_call else {}
@@ -1419,6 +1956,8 @@ async def _answer(
         first_token_ms: float | None = None
         doc: dict[str, Any] | None = None
         draft: dict[str, Any] | None = None
+        media_q: str | None = None
+        media_card: dict[str, Any] | None = None
         if dturn is not None and dturn.immediate is not None:
             # "print it": the print card, with no model asked.
             first_token_ms = 0.0
@@ -1428,6 +1967,8 @@ async def _answer(
         elif dturn is not None:
             # The draft streams as the model writes it; the done row is the
             # card (its one line, and the version it wrote).
+            async for ev in _voice_first_events():
+                yield ev
             yield f"event: status\ndata: {json.dumps({'state': 'drafting', 'action': dturn.action})}\n\n"
             try:
                 async for delta in dturn.stream(model=model, stats=ollama_stats):
@@ -1451,7 +1992,8 @@ async def _answer(
             code, error = refusal
             log.info("chat refused up front (thread %s, model %r): %s", thread_id, model, code)
         elif fixed_reply is not None:
-            # Help that found nothing: the honest line, no model asked.
+            # Help that found nothing, or an admin's job (admin_tasks): the
+            # fixed line, no model asked.
             chunks.append(fixed_reply)
             yield f"event: delta\ndata: {json.dumps({'text': fixed_reply})}\n\n"
         elif proposal is not None:
@@ -1467,6 +2009,8 @@ async def _answer(
             # A document turn shows nothing until the app has checked the
             # reply (review round 1): the client gets "checking" now and
             # the checked text, once, at the end.
+            async for ev in _voice_first_events():
+                yield ev
             checking = plan is not None
             if checking:
                 yield f"event: status\ndata: {json.dumps({'state': 'checking'})}\n\n"
@@ -1474,22 +2018,28 @@ async def _answer(
             # its first characters are held back, so a proposal never
             # reaches the screen as text.
             held = ""
-            holding = lookups_offered
+            holding = model_lookups or media_tool
             proposing = False
+            stop = REPLY_STOP.get()
             try:
                 async with contextlib.aclosing(ollama_client.chat_stream(
                     [system, *history], model=model, stats=ollama_stats,
                     num_predict=_reply_cap(), **stream_knobs,
                 )) as stream:
                     async for delta in stream:
+                        if stop is not None and stop.is_set():
+                            break   # away chat's stop: kept as far as it got
                         if first_token_ms is None:
                             first_token_ms = (time.monotonic() - started) * 1000
                         if holding:
                             held += delta
                             head = held.lstrip()
-                            if not proposing and len(head) < 12 and lookup_answer.may_be_proposal(head):
+                            maybe = ((model_lookups and lookup_answer.may_be_proposal(head))
+                                     or (media_tool and _ask.may_be_tool(head)))
+                            if not proposing and len(head) < 12 and maybe:
                                 continue
-                            if proposing or _PROPOSAL_START.match(head):
+                            if (proposing or (model_lookups and _PROPOSAL_START.match(head))
+                                    or (media_tool and _ask.TOOL_START.match(head))):
                                 proposing = True
                                 first_line = head.split("\n", 1)
                                 if (len(first_line) > 1 and first_line[0].strip()) or len(head) > 400:
@@ -1501,11 +2051,13 @@ async def _answer(
                         if not checking:
                             yield f"event: delta\ndata: {json.dumps({'text': delta})}\n\n"
                 if held:
-                    proposal = lookup_answer.parse_proposal(held) if proposing else None
-                    if proposal is None:
+                    media_q = _ask.parse_tool(held) if (proposing and media_tool) else None
+                    proposal = (lookup_answer.parse_proposal(held)
+                                if (proposing and model_lookups and media_q is None) else None)
+                    if proposal is None and media_q is None:
                         chunks.append(held)
                         yield f"event: delta\ndata: {json.dumps({'text': held})}\n\n"
-                if chunks and proposal is None and ollama_stats.get("done_reason") == "length":
+                if chunks and proposal is None and media_q is None and ollama_stats.get("done_reason") == "length":
                     # The cap stopped it (a loop, or an answer that long):
                     # end it visibly, the same in the stream and the row.
                     tail = "…" + CUT_OFF_NOTE
@@ -1520,6 +2072,13 @@ async def _answer(
                     "chat stream failed (thread %s, model %s, %s): %s: %s",
                     thread_id, model, code, type(e).__name__, str(e)[:500],
                 )
+
+        if media_q is not None and error is None:
+            # The model asked for the photo and video search: the app
+            # answers with the results (chat_media.py), never the model.
+            mturn = await _media.answer(media_q, request)
+            chunks, media_card = [mturn.text], mturn.media
+            yield f"event: delta\ndata: {json.dumps({'text': mturn.text})}\n\n"
 
         if proposal is not None and error is None:
             # A lookup: local sources answer at once; anything that would
@@ -1555,6 +2114,17 @@ async def _answer(
             # had written was never checked, so none of it is kept or sent
             # (review round 2); the error says what happened.
             content = ""
+        claimed: str | None = None
+        if (error is None and content and refusal is None and fixed_reply is None and plan is None
+                and dturn is None and media_card is None and help_turn is None
+                and typed_chat.claims_house_action(content, house_names.known_names())):
+            # The backstop (Core, 2026-11-28): the model's reply says a house
+            # action was done, or will be, and none ran this turn (a house
+            # command is the router hop's, above). The honest line instead,
+            # replacing what streamed; the original stays in the stats.
+            claimed, content = content, typed_chat.NO_CLAIM_TEXT
+            log.info("chat reply claimed a house action (thread %s); replaced", thread_id)
+            yield f"event: replace\ndata: {json.dumps({'text': content})}\n\n"
         if refusal is not None:
             # No reply was attempted, so there are no reply figures.
             stats: dict[str, Any] = {"model_role": model_role}
@@ -1574,16 +2144,32 @@ async def _answer(
                 stats["window_from_id"] = window["from_id"]
         if code is not None:
             stats["error_code"] = code
+        if claimed is not None:
+            stats["claim_replaced"] = True
+            stats["claimed_text"] = claimed
+        if media_card is not None:
+            stats["model_role"] = "media"
+            stats["media"] = media_card
         if help_turn is not None:
             stats["help"] = {
                 "covered": help_turn.covered,
                 "sources": [src.as_dict() for src in help_turn.sources],
                 "model_asked": fixed_reply is None,
             }
+            if help_turn.task is not None:
+                # For debugging only (N1): which admin job, and whether the
+                # steps (a proven admin) or the member line was given.
+                stats["help"]["admin_task"] = help_turn.task.key
+                stats["help"]["admin_steps"] = help_turn.admin
         if replace_id is not None:
             async for event in _finish_retry(replace_id, content, error, code, stats):
                 yield event
             return
+        if draft is not None and draft.get("print_attachment"):
+            # An attachment's print card is its own key, never a draft's
+            # (apps from before it would draw a broken draft card).
+            stats["print_attachment"] = draft.pop("print_attachment")
+            draft = None
         async with session_scope() as s:
             row = (
                 await s.execute(
@@ -1683,6 +2269,23 @@ async def _answer(
     )
 
 
+async def _immediate_reply(thread_id: int, content: str, stats: dict[str, Any]) -> StreamingResponse:
+    """A reply the app says itself (no model asked), as the send's SSE:
+    one ``delta`` with the whole text, then ``done`` with the row. With AI
+    off, a new chat's first reply carries the AI-off line
+    (:func:`_ai_off_first_reply`)."""
+    row = await _insert_assistant_row(thread_id, content=content, model=None, error=None, stats=stats)
+    row = await _ai_off_first_reply(thread_id, row)
+    said = row["content"] if row is not None and row["content"] is not None else content
+
+    async def sse() -> AsyncIterator[str]:
+        yield f"event: delta\ndata: {json.dumps({'text': said})}\n\n"
+        yield f"event: done\ndata: {json.dumps(_msg_dict(row), default=str)}\n\n"
+
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 async def _insert_assistant_row(
     thread_id: int, *, content: str, model: str | None, error: str | None, stats: dict[str, Any],
     used_internet: bool = False, doc: dict[str, Any] | None = None,
@@ -1744,12 +2347,15 @@ class _LookupFailed(Exception):
         self.code = code
 
 
-async def _core_lookup(request: Request | None, proposal: lookup_answer.Proposal, *, internet: bool) -> dict[str, Any]:
+async def _core_lookup(request: Request | None, proposal: lookup_answer.Proposal, *, internet: bool,
+                       web_only: bool = False) -> dict[str, Any]:
     """The core's lookup with the caller's own credentials: the payload of
     ``POST /v1/phone/lookup``. Raises :class:`_LookupFailed`."""
     body: dict[str, Any] = (
         {"url": proposal.query} if proposal.kind == "page" else {"query": proposal.query, "internet": internet}
     )
+    if web_only and proposal.kind == "search":
+        body["web_only"] = True
     url = f"{domovoi_url().rstrip('/')}/v1/phone/lookup"
     headers = auth_forward_headers(request) if request is not None else {}
     try:
@@ -1818,28 +2424,46 @@ async def _lookup_turn(
     """What a proposal becomes: an answer from this server's own sources
     (no question asked), the permission card, or, with the person's allow
     (``decided``, the chat's own, or the household's), an answer from what
-    the internet sources found. Under internet "never" nothing leaves."""
+    the internet sources found. Under internet "never" nothing leaves.
+
+    A question only the live web can answer (a business, "near me", news,
+    weather, prices: :func:`uncertainty.needs_internet`) never gets an
+    offline-library answer: it is looked up online (asking first, as any
+    lookup), or, under "never", answered plainly that it needs the
+    internet. Library results that don't cover the question don't stand
+    in for the internet: the card is shown, as when nothing was found."""
     internet_on = not egress.internet_turned_off()
     allowed = decided or thread_allowed or always_allow()
+    if proposal.kind == "search" and lookup_answer.is_bare_followup(proposal.query):
+        earlier = await _previous_lookup_query(thread_id)
+        if earlier:
+            proposal = lookup_answer.Proposal("search", earlier)
+    live_only = proposal.kind == "search" and (
+        uncertainty.needs_internet(question) or uncertainty.needs_internet(proposal.query))
+    if live_only and not internet_on:
+        async for ev in _fixed(thread_id, lookup_answer.NEEDS_INTERNET, proposal, {"internet_used": False},
+                               reason="needs_internet"):
+            yield ev
+        return
     if allowed and not decided and from_model and proposal.kind == "page":
         # A page the MODEL wants to read: a chat's (or the house's) allow
         # covers the sites already allowed in it and the ones the person
         # typed, not a new site a page or an answer suggested.
         if _site_of(proposal.query) not in await _allowed_sites(thread_id):
             allowed = False
-    if proposal.kind == "search" and not (allowed and internet_on):
+    if proposal.kind == "search" and not (allowed and internet_on) and not live_only:
         try:
             local = await _core_lookup(request, proposal, internet=False)
         except _LookupFailed as e:
             local = {}
             log.info("chat lookup (local): %s %s", e.status, e.code)
-        if local.get("results"):
+        if local.get("results") and (not internet_on or _covered(proposal, question, local)):
             async for ev in _answer_from(thread_id, question, proposal, local, model, history):
                 yield ev
             return
     if not internet_on:
         text_ = (lookup_answer.NEVER_REPLY if proposal.kind == "search" else
-                 "This Domovoi is set to stay off the internet (Settings → Internet), so I can't read that page.")
+                 "This Domovoi is set to stay off the internet (Settings → Privacy → Internet), so I can't read that page.")
         async for ev in _fixed(thread_id, text_, proposal, {"internet_used": False}, reason="internet_off"):
             yield ev
         return
@@ -1863,7 +2487,8 @@ async def _lookup_turn(
         yield f"event: done\ndata: {json.dumps(_msg_dict(row))}\n\n"
         return
     try:
-        found = await _core_lookup(request, proposal, internet=True)
+        # A question only the web can answer asks the web alone.
+        found = await _core_lookup(request, proposal, internet=True, web_only=live_only)
     except _LookupFailed as e:
         if e.code == "internet_off":
             async for ev in _fixed(thread_id, lookup_answer.NEVER_REPLY, proposal, {"internet_used": False},
@@ -1876,8 +2501,51 @@ async def _lookup_turn(
                                reason=e.code or "lookup_failed"):
             yield ev
         return
-    async for ev in _answer_from(thread_id, question, proposal, found, model, history):
+    async def web_round() -> dict[str, Any] | None:
+        try:
+            return await _core_lookup(request, proposal, internet=True, web_only=True)
+        except _LookupFailed as e:
+            log.info("chat lookup (web round): %s %s", e.status, e.code)
+            return None
+
+    second = web_round if proposal.kind == "search" and not live_only and not _all_web(found) else None
+    async for ev in _answer_from(thread_id, question, proposal, found, model, history, web_round=second):
         yield ev
+
+
+def _all_web(payload: dict[str, Any]) -> bool:
+    results = [d for d in (payload.get("results") or []) if isinstance(d, dict)]
+    return bool(results) and all(d.get("source_class") == "web" for d in results)
+
+
+def _covered(proposal: lookup_answer.Proposal, question: str, payload: dict[str, Any]) -> bool:
+    """Whether what was found holds enough of the question to answer it."""
+    results = [_Result(d) for d in (payload.get("results") or []) if isinstance(d, dict)][:3]
+    ask = proposal.query if proposal.kind == "search" else question
+    return bool(results) and lookup_answer.covers(ask, lookup_answer.rank_passages(ask, results))
+
+
+async def _previous_lookup_query(thread_id: int) -> str | None:
+    """The words of this chat's last lookup, when the last reply was one
+    (its answer or its card): what a bare follow-up looks up again."""
+    async with session_scope() as s:
+        stats = (await s.execute(
+            text("SELECT stats FROM chat_messages WHERE thread_id = :t AND role = 'assistant' "
+                 "ORDER BY id DESC LIMIT 1"),
+            {"t": thread_id},
+        )).scalar_one_or_none()
+    if isinstance(stats, str):
+        try:
+            stats = json.loads(stats)
+        except ValueError:
+            return None
+    if not isinstance(stats, dict):
+        return None
+    for key in ("lookup", "lookup_card"):
+        got = stats.get(key)
+        if isinstance(got, dict) and got.get("kind") == "search" and str(got.get("query") or "").strip():
+            return str(got["query"]).strip()[:200]
+    return None
 
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
@@ -1959,10 +2627,13 @@ async def _fixed(thread_id: int, text_: str, proposal: lookup_answer.Proposal, p
 
 async def _answer_from(
     thread_id: int, question: str, proposal: lookup_answer.Proposal, payload: dict[str, Any], model: str,
-    history: list[dict[str, Any]],
+    history: list[dict[str, Any]], web_round: Any = None,
 ) -> AsyncIterator[str]:
     """Answer ``question`` from what the lookup found: a few ranked
-    passages, fenced, no tools; the sources line written here."""
+    passages, fenced, no tools; the sources line written here. Results
+    that don't answer it are never cited. ``web_round`` (the chat allows
+    the internet): when they don't, one more lookup, the web sources only,
+    and the answer is from that."""
     results = [_Result(d) for d in (payload.get("results") or []) if isinstance(d, dict)][:3]
     lines = lookup_answer.source_lines(results)
     if not results:
@@ -1973,8 +2644,12 @@ async def _answer_from(
     ask = proposal.query if proposal.kind == "search" else question
     passages = lookup_answer.rank_passages(ask, results)
     if proposal.kind == "search" and not lookup_answer.covers(ask, passages):
-        async for ev in _fixed(thread_id, lookup_answer.COULDNT_FIND, proposal, payload, reason="not_covered",
-                               lines=lines):
+        again = await web_round() if web_round is not None else None
+        if again and again.get("results"):
+            async for ev in _answer_from(thread_id, question, proposal, again, model, history):
+                yield ev
+            return
+        async for ev in _fixed(thread_id, lookup_answer.COULDNT_FIND, proposal, payload, reason="not_covered"):
             yield ev
         return
     system = {"role": "system", "content": lookup_answer.system_prompt(question, passages, bot=core_settings.bot_name)}
@@ -1986,6 +2661,8 @@ async def _answer_from(
     started = time.monotonic()
     first_token_ms: float | None = None
     error = code = None
+    async for ev in _voice_first_events():
+        yield ev
     try:
         async with contextlib.aclosing(ollama_client.chat_stream(
             [system, *[{"role": t["role"], "content": t["content"]} for t in turns]], model=model,
@@ -2000,6 +2677,14 @@ async def _answer_from(
         code, error = _failure(e, model, "chat")
         log.warning("chat lookup answer failed (thread %s, %s): %s", thread_id, code, type(e).__name__)
     reply = "".join(chunks)
+    if web_round is not None and error is None and lookup_answer.couldnt_find(reply):
+        again = await web_round()
+        if again and again.get("results"):
+            # What was read didn't answer it: the web's answer replaces it.
+            yield f"event: replace\ndata: {json.dumps({'text': ''})}\n\n"
+            async for ev in _answer_from(thread_id, question, proposal, again, model, history):
+                yield ev
+            return
     content = lookup_answer.finish(reply, lines, notice=payload.get("notice")) if reply else ""
     if reply and content.startswith(reply) and len(content) > len(reply):
         yield f"event: delta\ndata: {json.dumps({'text': content[len(reply):]})}\n\n"
@@ -2089,6 +2774,7 @@ async def decide_lookup(
     body: LookupDecision,
     thread_id: int = PathParam(..., ge=1, le=2**63 - 1),
     message_id: int = PathParam(..., ge=1, le=2**63 - 1),
+    viewer: Viewer = VIEWER,
 ) -> StreamingResponse:
     """The person's answer to a permission card (``stats.lookup_card`` on
     assistant row ``message_id``): ``once`` / ``chat`` look it up and
@@ -2097,6 +2783,7 @@ async def decide_lookup(
     (``delta`` / ``replace`` / ``done`` / ``error``). A card is answered
     once: 409 for a card already answered, 404 for no such card."""
     async with session_scope() as s:
+        await chat_access.thread_for(s, thread_id, viewer, Action.WRITE, not_found="no such lookup card")
         row = (
             await s.execute(
                 text(
@@ -2174,6 +2861,8 @@ async def _declined_answer(thread_id: int, history: list[dict[str, Any]], model:
     ollama_stats: dict[str, Any] = {}
     started = time.monotonic()
     error = code = None
+    async for ev in _voice_first_events():
+        yield ev
     try:
         async with contextlib.aclosing(ollama_client.chat_stream(
             [system, *history], model=model, stats=ollama_stats, num_predict=_reply_cap(),
@@ -2277,8 +2966,9 @@ async def _title_loop() -> None:
         await asyncio.sleep(TITLE_DELAY_SEC)
         while _replies_busy > 0:
             await asyncio.sleep(0.2)
-        if not _title_queue:
-            return
+        await _jobs.wait_for_voice()
+        if not _title_queue or _replies_busy > 0:
+            continue
         thread_id = _title_queue.pop(0)
         _title_running = thread_id
         try:
@@ -2292,6 +2982,15 @@ def stop_title_jobs() -> None:
     """A message, try again or voice turn is coming: the title being
     written stops (and is written later); the queue waits for the reply."""
     _stop_worker()
+
+
+async def _voice_first_events() -> AsyncIterator[str]:
+    """Before a reply asks the model: while the core answers a voice turn,
+    a ``status`` of ``waiting_for_voice`` and a wait (at most 30 s), so the
+    spoken answer isn't held up behind this reply (S3-7)."""
+    if await _jobs.voice_busy():
+        yield f"event: status\ndata: {json.dumps({'state': 'waiting_for_voice'})}\n\n"
+        await _jobs.wait_for_voice()
 
 
 def _reply_started() -> None:
@@ -2411,6 +3110,377 @@ async def _write_title(thread_id: int) -> None:
         await s.commit()
 
 
+# ─── House commands typed into the chat (the router hop) ───────────────────
+# A typed message that is a house command ("announce dinner is ready", "set
+# a timer for ten minutes", "add milk to the shopping list") is done by the
+# house, as the chat mic does it: handed to the core's POST /v1/phone/text
+# (domovoi/phone_voice.py run_phone_text_turn) with the caller's
+# credentials, which routes it as this device's phone turn in this thread
+# and writes the reply row. Before this (1.5.0, owner bug) typed chat never
+# reached the router, and the chat model wrote "I'll let them know…" while
+# nothing was announced.
+#
+# Only the router's FAST tiers, never a model (``fast_paths_only``;
+# domovoi/typed_chat.py holds the shared rules). Decided here before any
+# model is asked (:func:`_router_hop_kind`), after the chat's own steps that
+# must win (send_message: memory, house facts, the owner joke; _answer:
+# drafts and print, the photo search), and never in a thread whose
+# attachments the chat answers from (documents, videos, photo results), a
+# help thread, or for a lookup:
+#
+# * "followup": the last reply in the thread was the house's and asked a
+#   question (stats.expect_followup): "yes", "the second one" answer it;
+# * "fast": a core fast path takes the message (router.plan_route, pure),
+#   unless it is one the chat answers itself, or a question to a handler
+#   whose fast paths also take prose ("tell everyone ... right?");
+# * "maybe": no core fast path, but a plugin's may take it, which only the
+#   core knows. Asked only while the core answers (the state poll's
+#   snapshot); the core takes only its fast tiers, so a turn none takes
+#   costs no model call, writes nothing, and the chat model answers it.
+#
+# The reply row is the core's (``source = 'typed'``, ``stats.model_role =
+# 'action'``, the handler in ``stats.matched_handler``; never retryable),
+# written only while the typed row has none (typed_chat.ANSWERED_SQL), and
+# streamed after a ``status`` event (``house_command``). When the core
+# can't be reached, isn't set up, is busy or refuses a "fast" or
+# "followup" turn, the reply is a fixed line written here, never the
+# model's; a "maybe" turn then goes to the model. When the core is too
+# slow, nothing is written here: the stream ends with ``core_timeout`` and
+# the core's reply shows when it lands (``chat_changed``).
+
+#: The typed chat's fixed replies when the house didn't do it.
+CHAT_CANT_TEXT = "I can't do that from chat yet."
+ROUTER_UNREACHABLE_TEXT = (
+    CHAT_CANT_TEXT + " Domovoi's house service isn't answering right now, so nothing was done. "
+    "Try again in a moment, or say it to a room."
+)
+ROUTER_SETUP_TEXT = (
+    CHAT_CANT_TEXT + " House commands from chat work once Domovoi's setup is finished, when an "
+    "admin has set the admin password."
+)
+ROUTER_BUSY_TEXT = "I'm still doing your last request, so nothing was done this time. Try again in a moment."
+#: Said (never stored) when the core is still answering at the timeout.
+ROUTER_STILL_WORKING_TEXT = "Still working on that. The answer will appear here."
+#: How long after a hop timeout the core's late reply is waited for.
+ROUTER_LATE_GRACE_SEC = 10.0
+_ROUTER_LATE_POLL_SEC = 0.5
+#: The roles of a reply written by the house's router (typed or spoken).
+ROUTER_ROLES = frozenset({"action", "voice"})
+
+
+async def _awaits_house_answer(thread_id: int, user_row_id: int) -> bool:
+    """Whether the last reply before ``user_row_id`` was the house's and
+    asked something back ("did you mean …?", "should I …?")."""
+    async with session_scope() as s:
+        stats = (await s.execute(text(
+            "SELECT stats FROM chat_messages WHERE thread_id = :t AND role = 'assistant' AND id < :u "
+            "ORDER BY id DESC LIMIT 1"
+        ), {"t": thread_id, "u": user_row_id})).scalar_one_or_none()
+    if isinstance(stats, str):
+        try:
+            stats = json.loads(stats)
+        except ValueError:
+            return False
+    return (isinstance(stats, dict) and stats.get("expect_followup") is True
+            and stats.get("model_role") in ROUTER_ROLES)
+
+
+async def _thread_reads_attachments(thread_id: int) -> bool:
+    """Whether the thread has documents, videos or photo results the chat
+    answers follow-up questions from: those stay the chat's ("read it to
+    me" in a thread with a document)."""
+    try:
+        if await _docs.thread_documents(thread_id):
+            return True
+        if await _videos.thread_videos(thread_id):
+            return True
+        return bool(await _media.rules(thread_id))
+    except Exception as e:  # noqa: BLE001 — can't tell: the chat answers
+        log.warning("chat: thread %s attachments unreadable: %s", thread_id, type(e).__name__)
+        return True
+
+
+async def _router_hop_kind(
+    thread_id: int, question: str, user_row_id: int, thread_title: str | None,
+) -> str | None:
+    """"followup", "fast" or "maybe" for a typed message the house's router
+    may have, or None (the chat answers). See the section above."""
+    q = (question or "").strip()
+    if not typed_chat.eligible(q):
+        return None
+    if await _awaits_house_answer(thread_id, user_row_id):
+        return "followup"
+    if lookup_answer.fast_path(q) is not None or lookup_answer.is_bare_followup(q):
+        return None
+    if (thread_title or "").startswith(help_delivery.TITLE_PREFIX):
+        return None
+    if await _thread_reads_attachments(thread_id):
+        return None
+    plan = core_router.plan_route(q)
+    if plan is not None:
+        return "fast" if typed_chat.hands_to_router(plan, q) else None
+    if get_cached_snapshot() is None:
+        return None
+    return "maybe"
+
+
+async def _assistant_row(thread_id: int, *, row_id: int | None = None, after_id: int | None = None) -> Any:
+    """An assistant row as the message reads: by id, or the reply to user
+    row ``after_id`` (after it, before the thread's next user row)."""
+    if row_id is not None:
+        where, params = "m.id = :id", {"t": thread_id, "id": row_id}
+    else:
+        where = ("m.id > :u AND NOT EXISTS (SELECT 1 FROM chat_messages n WHERE n.thread_id = :t "
+                 "AND n.role = 'user' AND n.id > :u AND n.id < m.id)")
+        params = {"t": thread_id, "u": after_id}
+    async with session_scope() as s:
+        return (await s.execute(text(
+            "SELECT {cols}, NULL::text AS device_name, NULL::text AS speaker_name FROM chat_messages m "
+            "WHERE m.thread_id = :t AND m.role = 'assistant' AND {where} ORDER BY m.id LIMIT 1".format(
+                cols=_MSG_COLUMNS, where=where)
+        ), params)).mappings().first()
+
+
+class _ThreadGone(Exception):
+    """The chat was deleted while its message was being answered."""
+
+
+async def _insert_reply_once(thread_id: int, user_row_id: int, content: str, stats: dict[str, Any]) -> Any:
+    """The web's own reply to user row ``user_row_id``: written only while
+    the row has none (the core may have written its reply after a hop that
+    failed here), with the row locked as the core's writer locks it.
+    Returns the row written, or the reply already there."""
+    async with session_scope() as s:
+        mine = (await s.execute(text(
+            "SELECT id FROM chat_messages WHERE id = :u AND thread_id = :t AND role = 'user' FOR UPDATE"
+        ), {"u": user_row_id, "t": thread_id})).first()
+        if mine is None:
+            raise _ThreadGone()
+        row = (await s.execute(text(
+            """
+            INSERT INTO chat_messages AS m (thread_id, role, content, stats)
+            SELECT :t, 'assistant', :c, CAST(:st AS JSONB)
+             WHERE NOT ({answered})
+            RETURNING {cols}, NULL::text AS device_name, NULL::text AS speaker_name
+            """.format(answered=typed_chat.ANSWERED_SQL, cols=_MSG_COLUMNS)
+        ), {"t": thread_id, "u": user_row_id, "c": content, "st": json.dumps(stats)})).mappings().first()
+        if row is not None:
+            await s.execute(text("UPDATE chat_threads SET updated_at = now() WHERE id = :t"), {"t": thread_id})
+            await _notify_chat(s, "message")
+        await s.commit()
+    return row if row is not None else await _assistant_row(thread_id, after_id=user_row_id)
+
+
+async def _ai_off_first_reply(thread_id: int, row: Any) -> Any:
+    """With AI off, a new chat's first reply (a house command's, or one the
+    app says itself) starts with :data:`CHAT_AI_OFF_TEXT` as its own first
+    line, stored in the row (``stats.ai_off_notice: true``) so the phone
+    apps and away chat read it too. Once a thread: only the thread's first
+    assistant row, and never twice. Returns the row as it reads now."""
+    if row is None or not _ai_turned_off():
+        return row
+    async with session_scope() as s:
+        marked = (await s.execute(text(
+            """
+            UPDATE chat_messages AS m
+               SET content = :prefix || COALESCE(m.content, ''),
+                   stats = COALESCE(m.stats, CAST('{{}}' AS JSONB)) || CAST(:flag AS JSONB)
+             WHERE m.id = :id AND m.thread_id = :t AND m.role = 'assistant'
+               AND COALESCE(m.stats->>'ai_off_notice', '') <> 'true'
+               AND NOT EXISTS (SELECT 1 FROM chat_messages o
+                                WHERE o.thread_id = :t AND o.role = 'assistant' AND o.id < m.id)
+            RETURNING {cols}, NULL::text AS device_name, NULL::text AS speaker_name
+            """.format(cols=_MSG_COLUMNS)
+        ), {"prefix": CHAT_AI_OFF_TEXT + "\n\n", "flag": json.dumps({"ai_off_notice": True}),
+            "id": row["id"], "t": thread_id})).mappings().first()
+        if marked is not None:
+            await _notify_chat(s, "message")
+        await s.commit()
+    return marked if marked is not None else row
+
+
+def _row_events(row: Any) -> list[str]:
+    """A reply already in the thread, as the send's SSE events."""
+    msg = _msg_dict(row)
+    return [f"event: delta\ndata: {json.dumps({'text': msg.get('content') or ''})}\n\n",
+            f"event: done\ndata: {json.dumps(msg, default=str)}\n\n"]
+
+
+def _router_hop_headers(request: Request | None) -> dict[str, str]:
+    """The caller's credentials, as the voice hop forwards them; for a
+    phone's away turn (a request the away bridge built), the device its
+    away key proved, with the core's bridge secret (chat_access.bridge_viewer)."""
+    if request is None:
+        return {}
+    forward = auth_forward_headers(request)
+    key = chat_access.presented_device_key(request)
+    if key and request.headers.get(chat_access.DEVICE_KEY_HEADER):
+        forward[chat_access.DEVICE_KEY_HEADER] = key
+    proven = chat_access.proven_device(request)
+    if proven is not None:
+        secret = away_keys.read_bridge_secret()
+        if secret is not None:
+            forward[chat_access.AWAY_BRIDGE_HEADER] = secret
+            forward[chat_access.AWAY_DEVICE_HEADER] = proven
+    return forward
+
+
+async def _router_hop(
+    thread_id: int, question: str, user_row_id: int, request: Request | None, device_id: str | None,
+) -> tuple[str, Any]:
+    """One hop to the core: ``("reply", row)``, ``("deferred", None)``,
+    ``("timeout", None)`` or ``("failed", (status, code))`` (status 0: no
+    answer at all)."""
+    payload = {
+        "text": question.strip(),
+        # Names the routing session, as the mic's phone_id: the device the
+        # caller's key resolved to (the mic's own session on the app), else
+        # one per thread for a keyless caller.
+        "phone_id": device_id or f"chat-{thread_id}",
+        "thread_id": thread_id,
+        "user_message_id": user_row_id,
+        # The dashboard has no player of its own, and the app's typed send
+        # doesn't play actions: a play for a phone's player is said plainly.
+        "plays_here": False,
+        "fast_paths_only": True,
+    }
+    url = f"{domovoi_url().rstrip('/')}/v1/phone/text"
+    _reply_started()
+    try:
+        async with _core_client() as client:
+            r = await client.post(url, json=payload, headers=_router_hop_headers(request))
+    except httpx.TimeoutException:
+        log.warning("chat: the house command hop timed out (thread %s)", thread_id)
+        return "timeout", None
+    except Exception as e:  # noqa: BLE001 — the core is down or restarting
+        log.warning("chat: the house command hop failed (thread %s): %s", thread_id, type(e).__name__)
+        return "failed", (0, "core_unreachable")
+    finally:
+        _reply_finished()
+    try:
+        parsed = r.json()
+        body = parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        body = {}
+    if r.status_code != 200:
+        return "failed", (r.status_code, str(body.get("code") or ""))
+    if not body.get("handled"):
+        return "deferred", None
+    messages = body.get("messages") or []
+    reply_id = messages[-1].get("id") if messages and isinstance(messages[-1], dict) else None
+    row = await _assistant_row(thread_id, row_id=reply_id) if isinstance(reply_id, int) else None
+    if row is None:
+        row = await _assistant_row(thread_id, after_id=user_row_id)
+    return ("reply", row) if row is not None else ("failed", (500, "reply_missing"))
+
+
+def _fixed_line(status: int, code: str) -> tuple[str, str]:
+    """The fixed reply (and its ``error_code``) for a hop that failed."""
+    if status == 409 and code == "busy":
+        return ROUTER_BUSY_TEXT, "core_busy"
+    if status == 501:
+        return ROUTER_SETUP_TEXT, "core_not_set_up"
+    if status == 0 or status >= 500:
+        return ROUTER_UNREACHABLE_TEXT, "core_unreachable"
+    return CHAT_CANT_TEXT, "core_refused"
+
+
+async def _house_has_it(kind: str, hop: tuple[str, Any], thread_id: int, user_row_id: int) -> bool:
+    """Whether a hop's outcome (:func:`_router_hop`) is the house's to say
+    (:func:`_router_stream` says it), rather than the chat model's: the
+    house replied, is still working on it, or refused a turn it knew was
+    a command ("fast", "followup"). A "maybe" the core couldn't answer is
+    the house's only when its reply landed anyway."""
+    outcome, detail = hop
+    if outcome in ("reply", "timeout"):
+        return True
+    if outcome == "deferred":
+        return False
+    status, code = detail
+    if kind != "maybe" or status == 404 or code == "message_not_found":
+        return True
+    return await _assistant_row(thread_id, after_id=user_row_id) is not None
+
+
+async def _rest_events(rest: Any) -> AsyncIterator[str]:
+    """The chat's own answer (``rest()``) as the stream's events; refused
+    with AI off (the switch turned while the hop ran), the refusal as the
+    stream's error event."""
+    try:
+        response = await rest()
+    except HTTPException as e:
+        if not is_ai_off_refusal(e):
+            raise
+        yield f"event: error\ndata: {json.dumps({'detail': e.detail, 'code': 'ai_off'})}\n\n"
+        return
+    async for chunk in response.body_iterator:
+        yield chunk
+
+
+def _router_stream(
+    kind: str, thread_id: int, question: str, user_row_id: int, request: Request | None,
+    device_id: str | None, rest: Any, *, hop: tuple[str, Any] | None = None,
+) -> StreamingResponse:
+    """The send's SSE for a message the house may take (see the section
+    above). ``rest()``: the chat's own answer, when the house leaves it.
+    ``hop``: the hop already made (AI off: :func:`_answer`)."""
+
+    async def sse() -> AsyncIterator[str]:
+        if kind != "maybe":
+            yield f"event: status\ndata: {json.dumps({'state': 'house_command'})}\n\n"
+        outcome, detail = hop if hop is not None else await _router_hop(
+            thread_id, question, user_row_id, request, device_id)
+        if outcome == "reply":
+            for event in _row_events(await _ai_off_first_reply(thread_id, detail)):
+                yield event
+            return
+        if outcome == "deferred":
+            async for chunk in _rest_events(rest):
+                yield chunk
+            return
+        # The core may have written its reply before the hop failed here:
+        # that reply stands, and nothing is written twice.
+        late = await _assistant_row(thread_id, after_id=user_row_id)
+        if outcome == "timeout":
+            end = time.monotonic() + ROUTER_LATE_GRACE_SEC
+            while late is None and time.monotonic() < end:
+                await asyncio.sleep(_ROUTER_LATE_POLL_SEC)
+                late = await _assistant_row(thread_id, after_id=user_row_id)
+            if late is None:
+                payload = {"detail": ROUTER_STILL_WORKING_TEXT, "code": "core_timeout"}
+                yield f"event: error\ndata: {json.dumps(payload)}\n\n"
+                return
+        if late is not None:
+            for event in _row_events(await _ai_off_first_reply(thread_id, late)):
+                yield event
+            return
+        status, code = detail
+        if status == 404 or code == "message_not_found":
+            payload = {"detail": "this chat isn't here any more", "code": "thread_not_found"}
+            yield f"event: error\ndata: {json.dumps(payload)}\n\n"
+            return
+        if kind == "maybe":
+            # Never known to be a command: the chat answers it.
+            async for chunk in _rest_events(rest):
+                yield chunk
+            return
+        text_, error_code = _fixed_line(status, code)
+        try:
+            row = await _insert_reply_once(thread_id, user_row_id, text_,
+                                           {"model_role": "action", "error_code": error_code})
+        except _ThreadGone:
+            row = None
+        if row is None:
+            payload = {"detail": "this chat isn't here any more", "code": "thread_not_found"}
+            yield f"event: error\ndata: {json.dumps(payload)}\n\n"
+            return
+        for event in _row_events(await _ai_off_first_reply(thread_id, row)):
+            yield event
+
+    return StreamingResponse(sse(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 # ─── Voice turns (the app's chat mic) ───────────────────────────────────────
 # How long the hop to the core may take: speech-to-text, the router (a cold
 # language model is ~54 s on an all-CPU host) and text-to-speech.
@@ -2436,6 +3506,7 @@ async def send_voice(
     player: Optional[str] = Form(None, max_length=2048),
     # False: the phone speaks the reply itself, so the core renders none.
     speak: bool = Form(True),
+    viewer: Viewer = VIEWER,
 ):
     """One push-to-talk turn from the app's chat mic, answered in this
     thread: forwarded with the caller's credentials to the core's
@@ -2450,10 +3521,22 @@ async def send_voice(
     guard (domovoi/transport_guard.py: 1 MiB for a route not listed there,
     on a declared Content-Length and on a streamed overrun alike), which
     leaves room for the longest recording (30 s, 960 kB) and its form."""
+    # Checked here too (the core checks again, from the key forwarded
+    # with the caller's credentials): a hidden thread is a 404 before
+    # anything is recorded or forwarded.
+    async with session_scope() as s:
+        await chat_access.thread_for(s, thread_id, viewer, Action.WRITE, lock=False)
     data = await audio.read(_VOICE_MAX_BYTES + 1)
     if len(data) > _VOICE_MAX_BYTES:
         raise HTTPException(status_code=413, detail="a voice turn is at most 30 seconds")
     form = {"phone_id": phone_id, "thread_id": str(thread_id)}
+    # The core checks the thread again, from this caller's device key: the
+    # one hop the key is forwarded on (an app's header; a browser's cookie
+    # rides in the forwarded Cookie).
+    forward = auth_forward_headers(request)
+    key = chat_access.presented_device_key(request)
+    if key and request.headers.get(chat_access.DEVICE_KEY_HEADER):
+        forward[chat_access.DEVICE_KEY_HEADER] = key
     if player:
         form["player"] = player
     if not speak:
@@ -2468,7 +3551,7 @@ async def send_voice(
     _reply_started()
     try:
         async with _core_client() as client:
-            r = await client.post(url, data=form, files=files, headers=auth_forward_headers(request))
+            r = await client.post(url, data=form, files=files, headers=forward)
     except httpx.TimeoutException:
         log.warning("chat voice: the core took longer than %.0f s (thread %s)", _VOICE_TIMEOUT_SEC, thread_id)
         return JSONResponse(
@@ -2675,10 +3758,17 @@ async def _sweep_unsent_forever() -> None:
             await sweep_unsent_pictures()
         except Exception as e:  # noqa: BLE001 — the next round tries again
             log.warning("chat uploads: the unsent sweep failed: %s", type(e).__name__)
+        # Videos picked and never sent (chat_videos.py): on this timer too,
+        # not only when the next upload comes (DOC-13).
+        try:
+            await _videos.sweep_unsent()
+        except Exception as e:  # noqa: BLE001 — the next round tries again
+            log.warning("chat videos: the unsent sweep failed: %s", type(e).__name__)
 
 
 def start_unsent_sweeper() -> None:
-    """The picture sweep every ten minutes while the web process runs."""
+    """The picture and video sweep every ten minutes while the web process
+    runs."""
     global _unsent_sweeper
     if _unsent_sweeper is None or _unsent_sweeper.done():
         _unsent_sweeper = asyncio.get_running_loop().create_task(
@@ -2708,7 +3798,7 @@ def _picture_blur(path: Path) -> float | None:
         grey = im.convert("L")
         grey.thumbnail((BLUR_EDGE, BLUR_EDGE), Image.Resampling.BILINEAR)
         w, h = grey.size
-        px = list(grey.getdata())
+        px = list(grey.get_flattened_data())
     rows = [px[y * w:(y + 1) * w] for y in range(h)]
     v = _headsup.blur_variance(rows)
     return None if v == float("inf") else v
@@ -2782,7 +3872,7 @@ async def _picture_heads_up(thread_id: int, user_row_id: int | None, question: s
 
 
 @router.get("/uploads/{token}", dependencies=READ)
-async def get_upload(token: str):
+async def get_upload(token: str, viewer: Viewer = VIEWER):
     """Serve a staged/persisted chat image inline (for rendering in the
     transcript). Token-addressed — the client never names paths. The token
     is unguessable, but the image is household content like the thread it
@@ -2791,6 +3881,11 @@ async def get_upload(token: str):
     p = _upload_path(token)
     if p is None:
         raise HTTPException(status_code=404, detail="upload not found")
+    # A capability (chat_access.token_readable): a caller with an identity
+    # must be able to read a thread the picture was sent in.
+    async with session_scope() as s:
+        if not await chat_access.token_readable(s, token, "images", viewer):
+            raise HTTPException(status_code=404, detail="upload not found")
     media = {
         ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
         ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
@@ -2818,6 +3913,8 @@ async def chat_models() -> dict[str, Any]:
         "default_model": core_settings.ollama_model,
         "vision_model": vision,
         "vision_installed": None if tags is None else ollama_client.model_installed(vision, tags),
+        # Videos in chat (chat_videos.py): offered only when they can work.
+        "video": _videos.availability(),
     }
 
 
@@ -2828,3 +3925,5 @@ router.include_router(_drafts.router)
 # Long documents' map/reduce jobs (chat_doc_jobs.py), and a phone's private ones.
 router.include_router(_jobs.router)
 router.include_router(_letters.router)
+# Videos in chats (chat_videos.py): the upload, each job's progress and results.
+router.include_router(_videos.router)

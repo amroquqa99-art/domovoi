@@ -202,6 +202,9 @@ _TEXT_MAX_BYTES = 2 * 1024 * 1024
 # not data warehouses. Reads truncate to this window; writes reject beyond.
 _SHEET_MAX_ROWS = 1000
 _SHEET_MAX_COLS = 60
+#: The most of a .csv the grid read looks at: the window above fits in far
+#: less, and a file past it shows its first rows, as a long one always did.
+_SHEET_READ_MAX_CSV_BYTES = 8 * 1024 * 1024
 
 
 def _doc_category(ext: str) -> str:
@@ -840,6 +843,20 @@ async def download_zip(req: ZipRequest) -> Response:
     path is containment-checked; missing ones are skipped."""
     buf = io.BytesIO()
     added = 0
+    used: set[str] = set()
+
+    def _arcname(name: str) -> str:
+        # two files can share a name from different folders: keep both
+        stem, dot, ext = name.rpartition(".")
+        if not dot:
+            stem, ext = name, ""
+        out, n = name, 1
+        while out.lower() in used:
+            n += 1
+            out = f"{stem} ({n}).{ext}" if ext else f"{stem} ({n})"
+        used.add(out.lower())
+        return out
+
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for rp in req.rel_paths:
             try:
@@ -847,7 +864,28 @@ async def download_zip(req: ZipRequest) -> Response:
             except HTTPException:
                 continue
             if target.exists() and target.is_file():
-                z.write(target, arcname=target.name)
+                word = None
+                if (
+                    target.suffix.lower() in _FORMATTED_EXTS
+                    and target.stat().st_size <= _DOC_MAX_BYTES
+                ):
+                    # A formatted document is a Word file to anyone who
+                    # opens the zip, as with the single Download. One that
+                    # can't be converted goes in as it is rather than
+                    # failing the whole zip.
+                    try:
+                        word = await _word_copy(
+                            richdoc.document_body(
+                                target.read_bytes().decode("utf-8", errors="replace")
+                            ),
+                            target.stem,
+                        )
+                    except HTTPException:
+                        word = None
+                if word is not None:
+                    z.writestr(_arcname(f"{target.stem}.docx"), word)
+                else:
+                    z.write(target, arcname=_arcname(target.name))
                 added += 1
     if not added:
         raise HTTPException(status_code=404, detail="none of the requested files exist")
@@ -985,13 +1023,18 @@ def _read_sheet_grid(target: Path) -> list[list[dict[str, Any]]]:
     ext = target.suffix.lower()
     grid: list[list[dict[str, Any]]] = []
     if ext == ".csv":
-        with target.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-            for r, row in enumerate(csv.reader(fh)):
-                if r >= _SHEET_MAX_ROWS:
-                    break
-                grid.append(
-                    [{"v": cell, "f": None} for cell in row[:_SHEET_MAX_COLS]]
-                )
+        with target.open("rb") as fh:
+            raw = fh.read(_SHEET_READ_MAX_CSV_BYTES + 1)
+        cut = len(raw) > _SHEET_READ_MAX_CSV_BYTES
+        if cut:  # the last line may be partial: it is left out
+            raw = raw[: raw.rfind(b"\n", 0, _SHEET_READ_MAX_CSV_BYTES) + 1]
+        text_ = raw.decode("utf-8-sig", errors="replace")
+        for r, row in enumerate(csv.reader(io.StringIO(text_, newline=""))):
+            if r >= _SHEET_MAX_ROWS:
+                break
+            grid.append(
+                [{"v": cell, "f": None} for cell in row[:_SHEET_MAX_COLS]]
+            )
         return grid
     if ext == ".xlsx":
         from openpyxl import load_workbook
@@ -1266,7 +1309,7 @@ async def read_sheet(rel_path: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"{rel_path} not found")
     return {
         "rel_path": _rel_of(target),
-        "rows": _read_sheet_grid(target),
+        "rows": await executors.run("sheets", _read_sheet_grid, target),
         "max_rows": _SHEET_MAX_ROWS,
         "max_cols": _SHEET_MAX_COLS,
     }
@@ -1632,70 +1675,20 @@ async def sheet_presence(request: Request, rel_path: str, req: PresenceRequest) 
 
 
 # ─── Exports (docx from markdown · csv/xlsx from sheets) ────────────
-_MD_INLINE = re.compile(r"(\*\*.+?\*\*|\*.+?\*|`.+?`)")
+#: The most lines a Markdown or text file may have to be made into Word:
+#: building the copy costs more per line the longer it gets.
+DOCX_MAX_LINES = 20_000
 
 
-def _md_runs(paragraph, text_: str) -> None:
-    """Split ``text_`` on **bold** / *italic* / `code` markers and add the
-    corresponding python-docx runs. Deliberately minimal — the doc editor
-    is markdown-first with a basic toolbar, and the export mirrors it."""
-    for part in _MD_INLINE.split(text_):
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
-            paragraph.add_run(part[2:-2]).bold = True
-        elif part.startswith("*") and part.endswith("*") and len(part) > 2:
-            paragraph.add_run(part[1:-1]).italic = True
-        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
-            run = paragraph.add_run(part[1:-1])
-            run.font.name = "Consolas"
-        else:
-            paragraph.add_run(part)
-
-
-def _markdown_to_docx(text_: str) -> bytes:
-    """Markdown → .docx with the structures the editor's toolbar can
-    produce: headings, bullet/numbered lists, fenced code blocks, plain
-    paragraphs with bold/italic/code inline."""
-    from docx import Document
-
-    doc = Document()
-    in_code = False
-    code_lines: list[str] = []
-    for line in text_.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if in_code:
-                p = doc.add_paragraph()
-                run = p.add_run("\n".join(code_lines))
-                run.font.name = "Consolas"
-                code_lines = []
-            in_code = not in_code
-            continue
-        if in_code:
-            code_lines.append(line)
-            continue
-        m = re.match(r"^(#{1,6})\s+(.*)$", stripped)
-        if m:
-            doc.add_heading(m.group(2), level=min(len(m.group(1)), 6))
-            continue
-        if re.match(r"^[-*]\s+", stripped):
-            p = doc.add_paragraph(style="List Bullet")
-            _md_runs(p, re.sub(r"^[-*]\s+", "", stripped))
-            continue
-        if re.match(r"^\d+\.\s+", stripped):
-            p = doc.add_paragraph(style="List Number")
-            _md_runs(p, re.sub(r"^\d+\.\s+", "", stripped))
-            continue
-        if not stripped:
-            continue
-        _md_runs(doc.add_paragraph(), stripped)
-    if in_code and code_lines:  # unterminated fence
-        p = doc.add_paragraph()
-        p.add_run("\n".join(code_lines)).font.name = "Consolas"
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+def assert_docx_lines(text_: str) -> None:
+    """Refuse (``413``) a text past :data:`DOCX_MAX_LINES` lines before any
+    Word copy of it is built. Lines as the builder splits them: ``\r``,
+    U+2028 and the other line breaks count, not only ``\n``."""
+    if len(text_.splitlines()) >= DOCX_MAX_LINES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"that is more than {DOCX_MAX_LINES:,} lines, too long to make into Word",
+        )
 
 
 @router.get("/export/doc/{rel_path:path}", dependencies=DAILY)
@@ -1715,17 +1708,33 @@ async def export_doc(rel_path: str, fmt: Literal["docx"] = Query("docx")) -> Res
     if ext in _FORMATTED_EXTS:
         data = await _word_copy(richdoc.document_body(text_), target.stem)
     else:
-        data = _markdown_to_docx(text_)
+        assert_docx_lines(text_)
+        data = await _word_copy(text_, target.stem, kind="markdown")
     return Response(
         content=data,
         media_type=(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
-        headers={
-            "Content-Disposition": f'attachment; filename="{target.stem}.docx"',
-            "Content-Length": str(len(data)),
-        },
+        headers={**_download_headers(target.stem, ".docx"), "Content-Length": str(len(data))},
     )
+
+
+def _download_headers(stem: str, ext: str) -> dict[str, str]:
+    """``Content-Disposition`` for a file named after a document: an ASCII
+    fallback with no quote or control character in it, and the real name
+    (any alphabet) in ``filename*`` (security audit round 6, DOC-14: a
+    Cyrillic name was a 500, a quote in a name added a parameter)."""
+    from urllib.parse import quote
+
+    from web.backend.api.audio_serve import safe_download_name
+
+    name = safe_download_name(stem, fallback="Document") + ext
+    fallback = _ASCII_NAME_UNSAFE.sub("_", name)
+    return {"Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"}
+
+
+#: What the ASCII fallback name may hold; anything else becomes "_".
+_ASCII_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9 ._()-]")
 
 
 @router.get("/export/sheet/{rel_path:path}", dependencies=DAILY)
@@ -1737,6 +1746,18 @@ async def export_sheet(
     target = _readable_target(rel_path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail=f"{rel_path} not found")
+    data, media, name = await executors.run("sheets", _sheet_export_bytes, target, fmt)
+    return Response(
+        content=data,
+        media_type=media,
+        headers={**_download_headers(target.stem, "." + name.rsplit(".", 1)[-1]),
+                 "Content-Length": str(len(data))},
+    )
+
+
+def _sheet_export_bytes(target: Path, fmt: str) -> tuple[bytes, str, str]:
+    """The export's file, read and built in the sheets pool, never on the
+    event loop."""
     grid = _read_sheet_grid(target)  # 415s for non-editable types
 
     if fmt == "csv":
@@ -1769,14 +1790,7 @@ async def export_sheet(
         data = buf.getvalue()
         media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         name = f"{target.stem}.xlsx"
-    return Response(
-        content=data,
-        media_type=media,
-        headers={
-            "Content-Disposition": f'attachment; filename="{name}"',
-            "Content-Length": str(len(data)),
-        },
-    )
+    return data, media, name
 
 
 # ─── The live document editor (.html / .md / .docx) ─────────────────
@@ -1828,7 +1842,25 @@ class DocWriteRequest(BaseModel):
 
 # Elements that are content even with no text in them.
 _CONTENT_TAGS = re.compile(r"<\s*(img|figure|table|hr|video|audio|svg|object|embed|iframe)\b", re.I)
-_TAGS = re.compile(r"<[^>]*>")
+
+
+def _strip_tags(html: str) -> str:
+    """``html`` with each tag replaced by a space: exactly
+    ``re.sub(r"<[^>]*>", " ", html)``, in one pass. The pattern is
+    quadratic: from every "<" it reads on to the next ">", so 32 MB of "<"
+    with no ">" (what a save may carry) held the web process for hours
+    (CodeQL py/polynomial-redos, 2026-11)."""
+    out: list[str] = []
+    done = 0
+    while (start := html.find("<", done)) >= 0:
+        end = html.find(">", start + 1)
+        if end < 0:
+            break  # no ">" after this "<", so none after any later one
+        out.append(html[done:start])
+        out.append(" ")
+        done = end + 1
+    out.append(html[done:])
+    return "".join(out)
 
 
 def _blank_html(html: str) -> bool:
@@ -1838,7 +1870,7 @@ def _blank_html(html: str) -> bool:
 
     if _CONTENT_TAGS.search(html or ""):
         return False
-    text = htmllib.unescape(_TAGS.sub(" ", html or ""))
+    text = htmllib.unescape(_strip_tags(html or ""))
     return not text.replace("\u00a0", " ").replace("\u200b", "").strip()
 
 
@@ -1887,14 +1919,15 @@ class DocConvertRequest(BaseModel):
     title: str = Field("", max_length=200)
 
 
-async def _word_copy(markup: str, title: str) -> bytes:
-    """``markup`` as Word, converted (and sanitised) in its own capped,
-    time-limited process (domovoi.richdoc.runner): a hostile document costs
-    that one conversion, never the web process or its documents pool."""
+async def _word_copy(markup: str, title: str, *, kind: str = "html") -> bytes:
+    """``markup`` (HTML, or Markdown/text with ``kind="markdown"``) as Word,
+    converted (HTML sanitised) in its own capped, time-limited process
+    (domovoi.richdoc.runner): a hostile document costs that one conversion,
+    never the web process or its documents pool."""
     from domovoi.richdoc import runner
 
     try:
-        return await runner.to_docx(markup, title)
+        return await runner.to_docx(markup, title, kind=kind)
     except runner.ConvertFailed as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
 

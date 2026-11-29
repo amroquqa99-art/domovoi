@@ -5,10 +5,9 @@ playing in Alex's office": a music command may end with a PLACE. This
 module answers two questions about it, without deciding anything about
 music:
 
-* :func:`household_rooms` — which rooms the house has: every room id a
-  satellite row (adopted, labelled, or seen by a hello), an MPD row (its
-  satellite connected and got a music player) or a pairing names, plus the
-  rooms connected right now. Room-mode phones and laptop satellites are
+* :func:`household_rooms` — which rooms the house has: its ``rooms`` rows
+  (V073: a room is the place, holding zero or more satellites), any room
+  with an MPD row (a music player), plus the rooms connected right now. Room-mode phones and laptop satellites are
   rooms like any other; the app's chat mic (``phone-…`` ids) is not.
 * :func:`read_place` — what the words after "in"/"on"/... name: this room
   ("in here"), every room ("everywhere", "the whole house"), one of the
@@ -152,16 +151,21 @@ class Room:
         return out
 
 
+# The house's rooms (V073 ``rooms``), plus any room a music player was
+# provisioned for that has no row yet. ``label``: the room's name when it
+# has one of its own (not just its id). ``sat_type``: its first device's.
+# ``seen``: it has a music player, or one of its devices has paired.
 _ROOMS_SQL = text(
-    "SELECT r.room_id, s.room_label, s.sat_type, "
-    "       (m.room_id IS NOT NULL OR p.room_id IS NOT NULL) AS seen "
-    "FROM (SELECT room_id FROM satellites "
-    "      UNION SELECT room_id FROM mpd_rooms "
-    "      UNION SELECT room_id FROM satellite_pairings) r "
-    "LEFT JOIN satellites s ON s.room_id = r.room_id "
-    "LEFT JOIN mpd_rooms m ON m.room_id = r.room_id "
-    "LEFT JOIN satellite_pairings p ON p.room_id = r.room_id "
-    "ORDER BY r.room_id"
+    "SELECT u.room_id, NULLIF(r.name, r.room_id) AS label, "
+    "       (SELECT s.sat_type FROM satellites s WHERE s.room_id = u.room_id "
+    "        ORDER BY s.satellite_id LIMIT 1) AS sat_type, "
+    "       (EXISTS (SELECT 1 FROM mpd_rooms m WHERE m.room_id = u.room_id) "
+    "        OR EXISTS (SELECT 1 FROM satellites s JOIN satellite_pairings p "
+    "                   ON p.satellite_id = s.satellite_id "
+    "                   WHERE s.room_id = u.room_id)) AS seen "
+    "FROM (SELECT room_id FROM rooms UNION SELECT room_id FROM mpd_rooms) u "
+    "LEFT JOIN rooms r ON r.room_id = u.room_id "
+    "ORDER BY u.room_id"
 )
 
 
@@ -217,11 +221,16 @@ class Place:
     (``rooms`` holds every room those words name: one, or several
     satellites sharing a label), "unknown" (words that sound like a room
     the house doesn't have). ``said``: the words as said, without the
-    preposition ("the garage")."""
+    preposition ("the garage"). "group": a named group of rooms the
+    household made ("upstairs", "the north wing"; domovoi/music_groups.py)
+    — a room's own name wins over a group's."""
 
-    kind: Literal["here", "everywhere", "rooms", "unknown"]
+    kind: Literal["here", "everywhere", "rooms", "group", "unknown"]
     said: str
     rooms: tuple[Room, ...] = ()
+    #: For kind "group": the named group (domovoi/music_groups.RoomGroup);
+    #: ``rooms`` then holds those of its rooms the house has.
+    group: Any = None
 
 
 def _strip_preposition(words: list[str]) -> list[str]:
@@ -252,6 +261,12 @@ def read_place(phrase: str, rooms: Iterable[Room]) -> Place | None:
         hits = tuple(r for r in rooms if order_free in r.order_free_keys())
     if hits:
         return Place("rooms", said, hits)
+    from domovoi import music_groups
+
+    g = music_groups.group_by_words(said)
+    if g is not None:
+        members = tuple(r for r in rooms if r.room_id in g.rooms)
+        return Place("group", said, members, group=g)
     if looks_like_a_room(said):
         return Place("unknown", said)
     return None
@@ -271,15 +286,19 @@ def looks_like_a_room(said: str) -> bool:
 def place_splits(words: list[str], start: int = 1) -> list[tuple[int, str]]:
     """Where a place may begin in ``words`` (from index ``start``): every
     place preposition, and the place phrases that need none ("everywhere",
-    "all over the house"). Earliest first — the longest place first. Each
+    "all over the house", a named group's name). Earliest first — the longest place first. Each
     item is (index, the place words joined)."""
+    from domovoi import music_groups
+
     out: list[tuple[int, str]] = []
     n = len(words)
+    # A named group needs no preposition either: "play jazz upstairs".
+    bare_places = _BARE_PLACES + tuple(music_groups.group_phrases())
     for i in range(max(start, 0), n):
         if words[i] in PLACE_PREPOSITIONS and i < n - 1:
             out.append((i, " ".join(words[i:])))
             continue
-        for bare in _BARE_PLACES:
+        for bare in bare_places:
             if tuple(words[i:]) == bare:
                 out.append((i, " ".join(words[i:])))
                 break
@@ -304,6 +323,11 @@ def say_rooms(rooms: Iterable[Room], *, limit: int = 6) -> str:
     return ", ".join(names[:-1]) + " and " + names[-1]
 
 
+def say_rooms_by_id(room_ids: Iterable[str], *, limit: int = 6) -> str:
+    """:func:`say_rooms` for bare room ids (no labels at hand)."""
+    return say_rooms([Room(room_id=r) for r in room_ids if r], limit=limit)
+
+
 __all__ = [
     "PLACE_PREPOSITIONS",
     "Place",
@@ -315,5 +339,6 @@ __all__ = [
     "read_place",
     "room_key",
     "say_rooms",
+    "say_rooms_by_id",
     "spoken_room",
 ]

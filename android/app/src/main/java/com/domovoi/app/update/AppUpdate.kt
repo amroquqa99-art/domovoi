@@ -18,11 +18,15 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
  *   (web/backend/api/devices.py: the core's public view plus `join_url`);
  *   a room-mode phone reads the core's public `GET /v1/android-app` on the
  *   core it proved, with `join_url` = that core + `/join`.
- * - Never for a Google Play install (Play updates it itself), never for a
+ * - Never for a Google Play or F-Droid install (the store updates it), never for a
  *   debug build, and never when the release is signed by a key this install
  *   isn't (it couldn't install over it anyway: a self-built or Play-signed
  *   copy).
- * - Newer is the release's `version_code` above this install's.
+ * - Newer is the offered APK's own `version_code` above this install's:
+ *   since per-ABI versionCodes (reproducible builds, 2026-11-14) each APK
+ *   of a release has its own, base*10 + its ABI's digit, and the release's
+ *   `version_code` is base*10. An answer without per-APK codes (a server
+ *   on an older release) is compared by the release's code, as before.
  * - The APK offered is the first of this phone's own ABIs, in Android's
  *   order of preference, that the release carries; never a lesser one (a
  *   64-bit phone isn't moved to the 32-bit app, which has no on-device
@@ -42,13 +46,16 @@ data class OfferedRelease(
     @SerialName("cert_sha256") val certSha256: String? = null,
 )
 
-/** One APK of it, and whether the server holds a checked copy. */
+/** One APK of it, and whether the server holds a checked copy.
+ *  [versionCode] is its own (0 when the server names none: a release from
+ *  before per-ABI codes). */
 @Serializable
 data class OfferedApk(
     val abi: String = "",
     val file: String = "",
     val size: Long = 0,
     val ready: Boolean = false,
+    @SerialName("version_code") val versionCode: Long = 0,
 )
 
 /** A server's answer: the dashboard's `/api/devices/android-app`, or the
@@ -79,8 +86,9 @@ data class ThisInstall(
 /** What the app has to say about updates. Only [Available] and
  *  [NotOnServer] ever show outside Settings → About & updates. */
 sealed interface UpdateState {
-    /** Installed by Google Play, which updates it itself. */
-    data object PlayStore : UpdateState
+    /** Installed by an app store that updates it itself: Google Play, or
+     *  an F-Droid client ([store] names which, for the About line). */
+    data class StoreManaged(val store: String) : UpdateState
 
     /** A debug build: never compared with release builds. */
     data object DebugBuild : UpdateState
@@ -124,9 +132,33 @@ object AppUpdate {
     /** The join page's path (domovoi/main.py GET /join). */
     const val JOIN_PATH = "/join"
 
-    fun isPlayInstall(installer: String?): Boolean = installer == PLAY_STORE
+    /** F-Droid clients. F-Droid publishes the same developer-signed APK
+     *  as GitHub and the server, and updates it itself, as Play does.
+     *  The privileged extension installs on the client's behalf. */
+    val FDROID_CLIENTS = setOf(
+        "org.fdroid.fdroid",
+        "org.fdroid.fdroid.privileged",
+        "org.fdroid.basic",
+        "com.looker.droidify",
+        "com.machiav3lli.fdroid",
+    )
+
+    /** The store that keeps this install up to date, by its installer
+     *  package; null for a sideloaded or server-installed APK. */
+    fun storeName(installer: String?): String? = when (installer) {
+        PLAY_STORE -> "Google Play"
+        in FDROID_CLIENTS -> "F-Droid"
+        else -> null
+    }
+
+    fun isStoreManaged(installer: String?): Boolean = storeName(installer) != null
 
     fun isNewer(offered: Long, installed: Long): Boolean = offered > installed
+
+    /** Two per-ABI codes (base*10 + digit, 9 digits) of one release: a phone
+     *  on that release's 32-bit APK isn't told the 64-bit one is an update. */
+    fun sameRelease(offered: Long, installed: Long): Boolean =
+        offered >= 100_000_000 && installed >= 100_000_000 && offered / 10 == installed / 10
 
     /** The APK for this phone: the first of [supportedAbis] (Android's
      *  order of preference) that [apks] carries; null when none. */
@@ -150,21 +182,25 @@ object AppUpdate {
     }
 
     fun decide(install: ThisInstall, offer: AppOffer?): UpdateState {
-        if (isPlayInstall(install.installer)) return UpdateState.PlayStore
+        storeName(install.installer)?.let { return UpdateState.StoreManaged(it) }
         if (install.debuggable) return UpdateState.DebugBuild
         if (offer == null) return UpdateState.Unknown
         val rel = offer.release ?: return UpdateState.NoRelease
         if (rel.versionName.isBlank() || rel.versionCode <= 0) return UpdateState.Unknown
-        if (!isNewer(rel.versionCode, install.versionCode)) {
+        val apk = pickApk(install.supportedAbis, offer.apks)
+        // The APK this phone would get, by its own code when the server
+        // names one (per-ABI codes), else by the release's.
+        val offered = apk?.versionCode?.takeIf { it > 0 } ?: rel.versionCode
+        if (!isNewer(offered, install.versionCode) || sameRelease(offered, install.versionCode)) {
             return UpdateState.UpToDate(rel.versionName, install.versionName)
         }
         val cert = rel.certSha256?.trim()?.lowercase()
         if (!cert.isNullOrEmpty() && install.signerSha256.isNotEmpty() && cert !in install.signerSha256) {
             return UpdateState.OtherKey(rel.versionName)
         }
-        val apk = pickApk(install.supportedAbis, offer.apks) ?: return UpdateState.NoApkForThisPhone(rel.versionName)
-        if (!apk.ready) return UpdateState.NotOnServer(rel.versionName, rel.versionCode)
-        return UpdateState.Available(rel.versionName, rel.versionCode, apk.abi, joinLink(offer.joinUrl, apk.abi))
+        if (apk == null) return UpdateState.NoApkForThisPhone(rel.versionName)
+        if (!apk.ready) return UpdateState.NotOnServer(rel.versionName, offered)
+        return UpdateState.Available(rel.versionName, offered, apk.abi, joinLink(offer.joinUrl, apk.abi))
     }
 
     /** Whether [state] is a notice to show, given what was dismissed. */
@@ -198,7 +234,7 @@ object AppUpdate {
 
     /** Settings → About & updates's line, for every state. */
     fun aboutText(state: UpdateState): String = noticeText(state) ?: when (state) {
-        UpdateState.PlayStore -> "Installed from Google Play, which keeps it up to date."
+        is UpdateState.StoreManaged -> "Installed from ${state.store}, which keeps it up to date."
         UpdateState.DebugBuild -> "Debug build: it isn't compared with the release builds your server hands out."
         UpdateState.Unknown -> "Your server didn't say which app release it offers."
         UpdateState.NoRelease -> "Your server has no app release to offer yet."

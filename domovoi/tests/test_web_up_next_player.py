@@ -132,6 +132,14 @@ SCENARIOS: dict = {
         "const before = bodies(/next$/).length;"
         "P().next(); await step(); await step();"
         "return { before, nexts: bodies(/next$/), queue: Q(), index: P().index, un: UN() };"),
+    # A small list played out: the refill's answer says the session went on
+    # in the library ('continue'), and the head follows it.
+    "list_goes_on": _provider(
+        f"ans('{S}', W().__sess('list', [W().__pk(1, 11, 'same artist')]));"
+        f"ans('{NEXT}', {{ batch_no: 1, picks: [W().__pk(2, 40, 'wildcard'), W().__pk(3, 41, '90s')], removed: [], ended: false, mode: 'continue' }});"
+        "h.render(); P().playFromList([10, 11].map((n) => W().__t(n)), 0, { kind: 'ids', name: 'results for x' });"
+        " await step(); await step();"
+        "return { un: UN(), queue: Q(), basis: W().upNextBasis(UN()) };"),
     # A refill that failed is asked again, with the same number, when the song changes.
     "refill_retry": _provider(
         f"ans('{S}', W().__sess('library', [1, 2].map((s) => W().__pk(s, 20 + s))));"
@@ -483,6 +491,14 @@ def test_the_queue_refills_when_five_songs_are_left(driven) -> None:
     assert r["un"]["haveThrough"] == 8 and r["index"] == 1
 
 
+def test_a_small_lists_session_going_on_in_the_library_moves_the_mode(driven) -> None:
+    g = driven["list_goes_on"]
+    assert g["un"]["mode"] == "continue" and g["un"]["haveThrough"] == 3
+    assert [q[:4] for q in g["queue"]] == [[10, "explicit", 0, ""], [11, "auto", 1, "same artist"],
+                                          [40, "auto", 2, "wildcard"], [41, "auto", 3, "90s"]]
+    assert g["basis"] == "more like Road Trip"   # the scripted session's list
+
+
 def test_a_failed_refill_is_asked_again_with_the_same_number(driven) -> None:
     r = driven["refill_retry"]
     assert [b[2] for b in r["nexts"]][:2] == [{"have_through_seq": 2}, {"have_through_seq": 2}]
@@ -606,7 +622,9 @@ def test_the_one_line_states(driven) -> None:
     assert driven["sec_loading"]["line"] == ["finding songs like this one…"]
     assert driven["sec_waiting"]["line"] == ["similar songs join here when the queue is nearly over"]
     assert driven["sec_waiting"]["forSel"] is None          # no session to follow yet
-    assert any("kitchen plays these as they were sent" in t for t in driven["sec_casting"]["line"])
+    # While casting, the section is the ROOM's own (P4, test_web_up_next_rooms.py):
+    # a room with no Up next shows none, never this browser's copy.
+    assert driven["sec_casting"]["section"] is False
 
 
 def test_no_section_where_it_would_mislead(driven) -> None:
@@ -656,8 +674,12 @@ def _src(name: str) -> str:
 
 def test_both_queue_panels_draw_the_up_next_section() -> None:
     src = _src("player.jsx")
-    assert src.count("<PlayerUpNext p={p}/>") == 2
-    assert src.count("queue · {playerQueueCount(p.queue, p.index)}") == 2
+    # PlayerQueueView (P5) draws both panels: the section inside the
+    # floating panel's list, after the list in the sheet.
+    assert src.count("{!sheet && <PlayerUpNext p={p}/>}") == 1
+    assert src.count("{sheet && <PlayerUpNext p={p}/>}") == 1
+    assert src.count("<PlayerQueueView p={p}") == 2
+    assert src.count("queue · {playerQueueCount(p.queue, p.index)}") == 1
 
 
 def test_the_section_styles_exist_and_phone_targets_are_44px() -> None:

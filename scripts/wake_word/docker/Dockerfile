@@ -10,14 +10,16 @@
 # A CUDA image still *runs* on a CPU-only x86 host (it just won't see a GPU).
 # But it will NOT run on arm64 (Apple Silicon) — there is no arm64 CUDA image.
 # For a Mac/arm host, override the base at build time with a CPU/arm wheel:
-#     docker build --build-arg BASE=python:3.11-slim \
+#     docker build --build-arg BASE=python:3.12-slim \
 #                  --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu \
 #                  -t domovoi-wake-trainer:cpu scripts/wake_word/docker
 # (The default below is the GPU-capable image, which is what the shared Domovoi
 #  box and most contributors want.)
 # Pinned by digest (read with `docker buildx imagetools inspect` on
-# 2026-10-13): a tag can be pushed again.
-ARG BASE=pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime@sha256:0a3b9fedefe1f61ac4d5a9de9015c0863db27ca0fde2d4e37e6268147980b726
+# 2026-11-20): a tag can be pushed again. torch 2.14.1 (2.13 is the first
+# release with no open advisory), torchaudio 2.11.0, CPython 3.12, CUDA 12.6
+# (the CUDA 13 images drop older GPUs and drivers).
+ARG BASE=pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime@sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56
 FROM ${BASE}
 
 # Pin third-party repos by commit so the build doesn't drift as upstream master
@@ -27,23 +29,26 @@ FROM ${BASE}
 # against that commit's train.py).
 ARG OWW_REF=368c03716d1e92591906a84949bc477f3a834455
 ARG PSG_REF=f1988a4d54eddb23d99e86f0adfef6226a85acc7
-# When BASE is a non-torch image (e.g. python:3.11-slim for CPU/arm), set this
+# When BASE is a non-torch image (e.g. python:3.12-slim for CPU/arm), set this
 # to a pip index so torch gets installed. Empty => assume torch is already in
 # the base (the pytorch/pytorch case) and DON'T reinstall it (reinstalling can
 # pull a CPU-only wheel that fights the image's bundled CUDA torch).
 ARG TORCH_INDEX=""
 
+# PIP_BREAK_SYSTEM_PACKAGES: the base's Python is Ubuntu's, marked
+# externally managed (PEP 668), so pip refuses to install without it. The
+# image is single-purpose and nothing else uses that Python.
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_CONSTRAINT=/opt/constraints.txt \
     OWW_CACHE=/data/cache
 
-# Every package the pip installs below bring in, at the version the
-# 2026-10-13 spike image resolved (its `pip freeze`, less what the base image
-# ships): PIP_CONSTRAINT holds every pip install in this file to it, so a
-# rebuild months from now installs the same set.
-COPY constraints.txt /opt/constraints.txt
+# Every package the pip installs below bring in, pinned by version AND
+# hash: requirements.lock (and torch-cpu.lock for a base without torch),
+# installed with --require-hashes, so a rebuild months from now installs the
+# same files, and a file that changed on the index stops the build.
+COPY requirements.lock torch-cpu.lock /opt/
 
 # System deps:
 #   espeak-ng + libespeak-ng1  -> espeak-phonemizer (piper-sample-generator)
@@ -60,9 +65,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 # Optionally install torch for non-torch bases (CPU/arm path). No-op for the
-# pytorch/pytorch base where torch is already present.
+# pytorch/pytorch base where torch is already present. torch-cpu.lock holds
+# the CPU index's 2.14.1 wheels for CPython 3.12 (x86_64 and aarch64). PyPI
+# is an extra index only for setuptools (torch's dependency on 3.12, whose
+# fixed version the CPU index lacks); the hashes pin every file either way.
 RUN if [ -n "$TORCH_INDEX" ]; then \
-        pip install --index-url "$TORCH_INDEX" torch torchaudio ; \
+        pip install --require-hashes --index-url "$TORCH_INDEX" \
+            --extra-index-url https://pypi.org/simple -r /opt/torch-cpu.lock ; \
     fi
 
 WORKDIR /opt
@@ -86,6 +95,13 @@ WORKDIR /opt
 # DIFFERENT state_dict that does NOT load in this fork's generator class.
 RUN git clone https://github.com/dscripka/piper-sample-generator.git /opt/piper-sample-generator && \
     cd /opt/piper-sample-generator && git checkout "$PSG_REF"
+
+# torch 2.6+ loads weights only by default, and the v1.0.0 checkpoint below
+# is a whole pickled model: load it as one. Safe here because the build
+# checks the file's SHA-256 before anything loads it.
+RUN sed -i 's/model = torch\.load(model_path)/model = torch.load(model_path, weights_only=False)/' \
+        /opt/piper-sample-generator/generate_samples.py && \
+    grep -q "torch.load(model_path, weights_only=False)" /opt/piper-sample-generator/generate_samples.py
 
 # Bake the ~255 MB v1.0.0 VITS generator checkpoint at BUILD time (offline-capable,
 # no GitHub-Releases rate-limit hit per run). This is the en-us-libritts-high.pt
@@ -116,19 +132,37 @@ RUN sed -i 's/if args\.convert_to_tflite:/if args.convert_to_tflite is True:/' \
         /opt/openWakeWord/openwakeword/train.py && \
     grep -q "if args.convert_to_tflite is True:" /opt/openWakeWord/openwakeword/train.py
 
-# piper-sample-generator deps (audiomentations, espeak-phonemizer, numpy,
-# webrtcvad). We DELIBERATELY do not let it reinstall torch on the CUDA base.
-# Unpinned names here; constraints.txt (PIP_CONSTRAINT) fixes their versions.
-RUN pip install --no-cache-dir \
-        audiomentations espeak-phonemizer numpy webrtcvad soundfile && \
-    pip install --no-cache-dir -e /opt/openWakeWord && \
-    pip install --no-cache-dir "huggingface_hub>=0.23" onnx onnxruntime pyyaml tqdm scipy scikit-learn
+# Two more for torch 2.14 / torchaudio 2.11 (the advisory-free line):
+# * torch.onnx.export defaults to the dynamo exporter since torch 2.9, which
+#   needs the onnxscript package; the trainer's small model exports fine
+#   through the TorchScript exporter it was written for, so ask for that.
+# * torchaudio 2.9+ dropped torchaudio.info, and torchaudio.load needs the
+#   torchcodec package. data.py (and torch-audiomentations' file loader,
+#   patched after the pip install below) read audio through speechbrain's
+#   soundfile-based audio_io instead, which returns the same shapes
+#   (float32, channels first) and the same num_frames/sample_rate fields.
+RUN cd /opt/openWakeWord/openwakeword && \
+    sed -i -e 's/output_names=\[class_mapping\])/output_names=[class_mapping], dynamo=False)/' \
+           -e 's/opset_version=13)/opset_version=13, dynamo=False)/' train.py && \
+    test "$(grep -c 'dynamo=False)' train.py)" = 3 && \
+    sed -i -e 's/^import torchaudio\r\?$/&\nfrom speechbrain.dataio import audio_io/' \
+           -e 's/torchaudio\.info(/audio_io.info(/g' -e 's/torchaudio\.load(/audio_io.load(/g' data.py && \
+    grep -q "^from speechbrain.dataio import audio_io" data.py && \
+    ! grep -n "torchaudio\.\(info\|load\)(" data.py
 
-# ── FULL openWakeWord *training* dependency set ──────────────────────────────
-# `pip install -e .` above only pulls openWakeWord's *inference* deps. The
-# trainer (openwakeword/train.py + openwakeword/data.py) imports a much larger
+# ── The Python packages: requirements.lock, then openWakeWord itself ────────
+# piper-sample-generator deps (audiomentations, espeak-phonemizer, numpy,
+# webrtcvad, soundfile); openWakeWord's inference deps (onnxruntime,
+# ai-edge-litert, speexdsp-ns, tqdm, scipy, scikit-learn, requests);
+# huggingface_hub, onnx, pyyaml; and the FULL training set below. The lock
+# holds every one of them with its dependencies, so openWakeWord installs
+# with --no-deps. torch is never listed: we DELIBERATELY do not reinstall it
+# on the CUDA base (the base's own satisfies what needs it).
+#
+# The FULL openWakeWord *training* dependency set: `pip install -e .` alone
+# would pull only openWakeWord's *inference* deps. The trainer (openwakeword/train.py + openwakeword/data.py) imports a much larger
 # stack that the upstream notebook pins at 2022-era versions which DO NOT
-# install on py3.11 / torch 2.4. The versions below are the modern ones that
+# install on py3.12 / torch 2.14. The versions below are the modern ones that
 # resolve cleanly on this base (verified import of openwakeword.{train,data,
 # utils} + AudioFeatures). Mapping to what imports them:
 #   torchinfo, torchmetrics         -> train.py
@@ -137,35 +171,35 @@ RUN pip install --no-cache-dir \
 #                                       keeps the .dataio / .processing paths the
 #                                       trainer imports)
 #   torch-audiomentations           -> data.py (GPU-side augmentation)
-#   datasets                        -> entrypoint RIR download (MIT IRs)
-# datasets is PINNED ==3.6.0: 4.x/5.x moved Audio decoding to `torchcodec`
-# (needs FFmpeg libs + a torch-matched build), so streaming the MIT RIR audio
-# raises "please install 'torchcodec'". 3.6.0 still decodes via soundfile AND
-# co-exists with the image's huggingface_hub 1.x — no torchcodec needed.
+# There is NO `datasets` here (it was ==3.6.0, which carries a path-traversal
+# advisory, GHSA-379c-qx7v-6h59, fixed only in 5.0.1+): 4.x/5.x decode audio
+# through `torchcodec` (FFmpeg libs + a torch-matched build) even to iterate
+# rows, so the entrypoint fetches the MIT RIR WAVs with huggingface_hub at the
+# pinned commit and reads them with soundfile instead.
 # scipy is PINNED <1.15: acoustics 0.2.6 (newest on PyPI) imports the removed
 # scipy.special.sph_harm at module load; scipy 1.14.x still ships it. 1.14 keeps
 # librosa/numba happy too. NO tensorflow / onnx_tf: train.py only needs them for
 # the OPTIONAL --convert_to_tflite path, which we never invoke (we want .onnx
 # only), so we skip that whole fragile 2022-pinned subtree entirely.
-RUN pip install --no-cache-dir \
-        "torchinfo==1.8.0" \
-        "torchmetrics==1.9.0" \
-        "pronouncing==0.3.0" \
-        "mutagen==1.48.1" \
-        "speechbrain==1.1.0" \
-        "torch-audiomentations==0.12.0" \
-        "acoustics==0.2.6" \
-        "datasets==3.6.0" \
-        "scipy<1.15"
+RUN pip install --no-cache-dir --require-hashes -r /opt/requirements.lock && \
+    pip install --no-cache-dir --no-deps -e /opt/openWakeWord
 
-# Brotli 1.2: the base image's conda Brotli is 1.1.0, but httpx2 (what
+# torch-audiomentations' file loader (AddBackgroundNoise reads the background
+# clips through it): the same torchaudio.info/load swap as data.py above.
+RUN f="$(python -c 'import torch_audiomentations.utils.io as m; print(m.__file__)')" && \
+    sed -i -e 's/^import torchaudio\r\?$/&\nfrom speechbrain.dataio import audio_io/' \
+           -e 's/torchaudio\.info(/audio_io.info(/g' -e 's/torchaudio\.load(/audio_io.load(/g' "$f" && \
+    grep -q "^from speechbrain.dataio import audio_io" "$f" && \
+    ! grep -n "torchaudio\.\(info\|load\)(" "$f"
+
+# Brotli 1.2 (in requirements.lock): Brotli 1.1.0 (the old base's) won't do: httpx2 (what
 # huggingface_hub downloads through) passes `output_buffer_limit` to
 # Decompressor.process(), which 1.1.0 refuses ("process() takes no keyword
 # arguments"). Any brotli-encoded response then crashes the download: the
 # one-time feature download failed this way on a household install and in a
 # reproduction after the server dropped the connection mid-file (2026-11-09).
 # The check below fails the BUILD if the pair ever disagrees again. MIT.
-RUN pip install --no-cache-dir "Brotli==1.2.0" &&     python -c "import brotli; from httpx2._decoders import BrotliDecoder as D; d = D(); s = b'x' * 100000; assert b''.join(d.decode(brotli.compress(s))) == s; print('brotli', brotli.__version__, 'decodes through httpx2')"
+RUN python -c "import brotli; from httpx2._decoders import BrotliDecoder as D; d = D(); s = b'x' * 100000; assert b''.join(d.decode(brotli.compress(s))) == s; print('brotli', brotli.__version__, 'decodes through httpx2')"
 
 # Bake openWakeWord's FEATURE models (melspectrogram.onnx + embedding_model.onnx,
 # plus the bundled wake models) into resources/models/ at BUILD time. AudioFeatures

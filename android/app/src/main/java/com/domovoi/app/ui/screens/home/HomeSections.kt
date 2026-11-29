@@ -26,7 +26,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Phone
@@ -36,6 +41,8 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +69,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -77,6 +85,10 @@ import com.domovoi.app.ui.components.fmtDur
 import com.domovoi.app.ui.components.relTime
 import com.domovoi.app.ui.shell.Route
 import com.domovoi.app.ui.shell.SidebarCounts
+import com.domovoi.app.ui.screens.music.MusicGroup
+import com.domovoi.app.ui.screens.music.RoomQueueButton
+import com.domovoi.app.ui.screens.music.groupChipText
+import com.domovoi.app.ui.screens.music.groupStopLabel
 import com.domovoi.app.ui.theme.Domovoi
 import kotlinx.coroutines.delay
 import java.time.ZoneId
@@ -268,6 +280,8 @@ internal fun HomeAttention(
     checking: Boolean,
     compact: Boolean,
     onOpen: (HomeTarget) -> Unit,
+    /** The update row's admin Update (UpdateNoticeLine); null on every phone today. */
+    onUpdate: (() -> Unit)? = null,
 ) {
     if (!attentionShown(view)) return
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -292,6 +306,10 @@ internal fun HomeAttention(
                     color = Domovoi.colors.fgFaint,
                 )
             }
+            view.extra.forEach { r ->
+                HorizontalDivider(color = Domovoi.colors.borderSoft)
+                AttentionLine(r, compact, onOpen, onUpdate)
+            }
         }
         is AttentionView.Rows -> {
             val rows = view.rows
@@ -307,35 +325,7 @@ internal fun HomeAttention(
                 rows.forEachIndexed { i, r ->
                     if (compact && i >= HOME_PHONE_ROWS && !expanded) return@forEachIndexed
                     if (i > 0) HorizontalDivider(color = Domovoi.colors.borderSoft)
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpen(r.target) }
-                            .heightIn(min = if (compact) 44.dp else 40.dp)
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        StatusDot(r.tone)
-                        Text(
-                            r.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Domovoi.colors.fg,
-                            // One line per problem on a phone, so three of
-                            // them and the timers leave the rooms above the fold.
-                            maxLines = if (compact) 1 else Int.MAX_VALUE,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        r.at?.let {
-                            Text(
-                                relTime(it),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = Domovoi.colors.fgFaint,
-                            )
-                        }
-                    }
+                    AttentionLine(r, compact, onOpen, onUpdate)
                 }
                 if (checking) QuietLine("checking…")
             }
@@ -343,6 +333,117 @@ internal fun HomeAttention(
         AttentionView.None -> Unit
     }
 }
+
+/** One "needs attention" row: its dot, its words, when; a tap opens it. */
+@Composable
+private fun AttentionLine(
+    r: AttentionRow,
+    compact: Boolean,
+    onOpen: (HomeTarget) -> Unit,
+    onUpdate: (() -> Unit)? = null,
+) {
+    r.update?.let {
+        UpdateNoticeLine(it, compact, onUpdate)
+        return
+    }
+    val target = r.target
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (target != null) Modifier.clickable { onOpen(target) } else Modifier)
+            .heightIn(min = if (compact) 44.dp else 40.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        StatusDot(r.tone)
+        Text(
+            r.text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Domovoi.colors.fg,
+            // One line per problem on a phone, so three of
+            // them and the timers leave the rooms above the fold.
+            maxLines = if (compact) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        r.at?.let {
+            Text(
+                relTime(it),
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                color = Domovoi.colors.fgFaint,
+            )
+        }
+    }
+}
+
+/**
+ * The update notice's row (web HomeUpdateNoticeRow): the words, the muted
+ * "An admin can install it.", and the release's highlights as plain-text
+ * bullets. Nothing here is a link and nothing is cut short: every line
+ * wraps at whatever width the card has (no maxLines, no fixed widths), a
+ * version can't split (digits and dots never break), and the lines break
+ * balanced rather than greedy ([UPDATE_LINE_BREAK]), so the narrowest phone
+ * gets "Domovoi 1234.5678.9012 / is available", not a lone last word.
+ *
+ * [onUpdate] is the admin's Update, shown only when the row allows it
+ * ([UpdateNoticeLines.canUpdate]) AND the screen wired one: no phone does
+ * yet (phone admin sign-in is on another branch).
+ */
+@Composable
+internal fun UpdateNoticeLine(u: UpdateNoticeLines, compact: Boolean, onUpdate: (() -> Unit)? = null) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (compact) 44.dp else 40.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // The dot sits on the title's first line, as on every other row.
+        Box(Modifier.heightIn(min = 20.dp), contentAlignment = Alignment.Center) { StatusDot(Tone.Brand) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                u.title,
+                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = UPDATE_LINE_BREAK),
+                fontWeight = FontWeight.SemiBold,
+                color = Domovoi.colors.fg,
+            )
+            u.sub?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall.copy(lineBreak = UPDATE_LINE_BREAK),
+                    color = Domovoi.colors.fgMuted,
+                )
+            }
+            u.highlights.forEach { h ->
+                Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("•", style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted)
+                    Text(
+                        h,
+                        style = MaterialTheme.typography.bodySmall.copy(lineBreak = UPDATE_LINE_BREAK),
+                        color = Domovoi.colors.fg,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (u.canUpdate && onUpdate != null) {
+                Button(onClick = onUpdate, modifier = Modifier.padding(top = 4.dp).heightIn(min = 44.dp)) {
+                    Text("Update")
+                }
+            }
+        }
+    }
+}
+
+/** The update row's line breaking: balanced lines (LineBreak.Heading's
+ *  strategy, for short text in a narrow column) with the normal rules of
+ *  where a line may break, so a wrapped line never leaves one word alone. */
+internal val UPDATE_LINE_BREAK = LineBreak(
+    strategy = LineBreak.Strategy.Balanced,
+    strictness = LineBreak.Strictness.Normal,
+    wordBreak = LineBreak.WordBreak.Default,
+)
 
 // ─── timers ───────────────────────────────────────────────────────────────
 
@@ -561,6 +662,12 @@ internal fun HomeRooms(
     onOpenRoom: (String) -> Unit,
     onAct: (String, String) -> Unit,
     onStopAll: (List<String>) -> Unit,
+    /** The room's queue button ([RoomQueueSheet], batch 2 §2). */
+    onOpenQueue: (String) -> Unit = {},
+    /** The household's named groups (V060); null hides every share menu
+     *  (an unpaired phone, not the household's view, an older server). */
+    musicGroups: List<MusicGroup>? = null,
+    onGroup: (String, GroupChoice) -> Unit = { _, _ -> },
 ) {
     val playing = if (stale) emptyList() else rooms.filter { roomRank(it) == 0 }.map { it.room_id }
     Column(Modifier.fillMaxWidth()) {
@@ -606,6 +713,11 @@ internal fun HomeRooms(
                             r = r, stale = stale, sinceReadSec = sinceReadSec,
                             nextTimerLeft = timerLeftByRoom[r.room_id], busy = busy[r.room_id] == true,
                             tile = tile, onOpen = { onOpenRoom(r.room_id) }, onAct = onAct,
+                            onQueue = { onOpenQueue(r.room_id) },
+                            groupChoices = if (musicGroups != null && r.online && !stale) {
+                                homeGroupChoices(r, rooms, musicGroups)
+                            } else emptyList(),
+                            onGroup = { onGroup(r.room_id, it) },
                         )
                     }
                     if (compact) {
@@ -694,6 +806,9 @@ private fun HomeRoomRow(
     tile: Boolean,
     onOpen: () -> Unit,
     onAct: (String, String) -> Unit,
+    onQueue: () -> Unit,
+    groupChoices: List<GroupChoice> = emptyList(),
+    onGroup: (GroupChoice) -> Unit = {},
 ) {
     val online = r.online
     val np = r.now_playing
@@ -774,27 +889,36 @@ private fun HomeRoomRow(
                 }
                 val weak = weakWifi(r)
                 val call = online && r.in_call_with != null
-                if (nextTimerLeft != null || call || kioskDead(r) || weak) {
+                // A room in a group hears one shared queue with other rooms (V060).
+                val groupText = if (online) groupChipText(r.room_id, np?.group) else null
+                if (nextTimerLeft != null || call || kioskDead(r) || weak || groupText != null) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         nextTimerLeft?.let { HomeChip(Icons.Filled.Timer, fmtLeft(it)) }
                         if (call) HomeChip(Icons.Filled.Phone, "in call with ${r.in_call_with}")
                         if (kioskDead(r)) Pill("screen stopped", Tone.Warn)
                         if (weak) HomeChip(Icons.Filled.WifiOff, "weak wi-fi")
+                        groupText?.let { HomeChip(Icons.Filled.Speaker, it) }
                     }
                 }
             }
             if (online && !stale) {
                 Row(Modifier.padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // The room's queue, one tap from the room (batch 2 §2).
+                    RoomQueueButton(r.room_id, onQueue)
+                    // In a group a stop stops every room of it, so it says so
+                    // (home.jsx HomeStopTitle); "leave the group" stops this one.
+                    val stopLabel = groupStopLabel(np?.group, "stop ${r.room_id}")
                     when {
                         playing -> {
                             TransportButton(Icons.Filled.Pause, "pause ${r.room_id}", canAct) { onAct(r.room_id, "pause") }
-                            TransportButton(Icons.Filled.Stop, "stop ${r.room_id}", canAct) { onAct(r.room_id, "stop") }
+                            TransportButton(Icons.Filled.Stop, stopLabel, canAct) { onAct(r.room_id, "stop") }
                         }
                         paused -> {
                             TransportButton(Icons.Filled.PlayArrow, "resume ${r.room_id}", canAct) { onAct(r.room_id, "resume") }
-                            TransportButton(Icons.Filled.Stop, "stop ${r.room_id}", canAct) { onAct(r.room_id, "stop") }
+                            TransportButton(Icons.Filled.Stop, stopLabel, canAct) { onAct(r.room_id, "stop") }
                         }
                     }
+                    if (groupChoices.isNotEmpty()) GroupMenu(r.room_id, groupChoices, canAct, onGroup)
                 }
             }
         }
@@ -811,6 +935,47 @@ private fun HomeRoomRow(
     } else {
         Box(Modifier.fillMaxWidth().then(dim)) { body() }
     }
+}
+
+/** A room's share menu (home.jsx HomeGroupMenu): one button, its choices in a menu. */
+@Composable
+private fun GroupMenu(room: String, items: List<GroupChoice>, enabled: Boolean, onPick: (GroupChoice) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }, enabled = enabled) {
+            Icon(
+                Icons.Filled.Groups, contentDescription = groupMenuLabel(room),
+                tint = if (enabled) Domovoi.colors.fgMuted else Domovoi.colors.fgFaint,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = Domovoi.colors.raised) {
+            items.forEach { c ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(c.label, style = MaterialTheme.typography.bodyMedium, color = Domovoi.colors.fg)
+                            c.hint?.let { h ->
+                                Text(h, style = MaterialTheme.typography.labelSmall, color = Domovoi.colors.fgFaint)
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(groupChoiceIcon(c.kind), contentDescription = null, tint = Domovoi.colors.fgMuted, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = { open = false; onPick(c) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+        }
+    }
+}
+
+private fun groupChoiceIcon(kind: GroupChoiceKind): androidx.compose.ui.graphics.vector.ImageVector = when (kind) {
+    GroupChoiceKind.Group, GroupChoiceKind.Everywhere -> Icons.Filled.Speaker
+    GroupChoiceKind.ShareRoom -> Icons.Filled.Add
+    GroupChoiceKind.Join -> Icons.AutoMirrored.Filled.Login
+    GroupChoiceKind.Leave -> Icons.AutoMirrored.Filled.Logout
 }
 
 @Composable
@@ -908,15 +1073,15 @@ internal fun HomeToday(
     compact: Boolean,
     onOpenCalendar: () -> Unit,
 ) {
-    HomeCard("today", action = { HomeLink("calendar", onClick = onOpenCalendar) }) {
+    HomeCard("today / next", action = { HomeLink("calendar", onClick = onOpenCalendar) }) {
         val list = events.orEmpty()
         // A phone shows three; the rest are one tap away, on Calendar.
-        val limit = if (compact) HOME_PHONE_ROWS else HOME_TODAY_ROWS
+        val limit = if (compact) HOME_PHONE_ROWS else HOME_NEXT_ROWS
         val days = if (answered && !failed) todayDays(list, nowMs, zone, shared, limit) else emptyList()
         when {
             !answered -> QuietLine("checking…")
             failed -> QuietLine("calendar unavailable")
-            days.isEmpty() -> QuietLine(todayEmptyText(list, nowMs, zone, shared))
+            days.isEmpty() -> QuietLine(HOME_CAL_EMPTY)
             else -> {
                 Column(Modifier.padding(bottom = 4.dp)) {
                     days.forEach { d ->
@@ -944,7 +1109,7 @@ private fun TodayRowView(row: TodayRow, zone: ZoneId, onOpen: () -> Unit) {
     ) {
         Column(Modifier.width(64.dp)) {
             Text(
-                homeClock(row.startMs, zone),
+                if (row.allDay) "all day" else homeClock(row.startMs, zone),
                 style = MaterialTheme.typography.labelLarge,
                 fontFamily = FontFamily.Monospace,
                 color = Domovoi.colors.fg,
@@ -958,6 +1123,11 @@ private fun TodayRowView(row: TodayRow, zone: ZoneId, onOpen: () -> Unit) {
                 )
             }
         }
+        // The calendar's own colour, as a dot only; the household's own
+        // events have none (the one accent stays amber).
+        row.dot?.let { c ->
+            Box(Modifier.size(8.dp).background(androidx.compose.ui.graphics.Color(c), androidx.compose.foundation.shape.CircleShape))
+        }
         Column(Modifier.weight(1f)) {
             Text(
                 row.title,
@@ -965,6 +1135,16 @@ private fun TodayRowView(row: TodayRow, zone: ZoneId, onOpen: () -> Unit) {
                 color = Domovoi.colors.fg,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
+            // Which calendar, in words: the dot's colour alone says
+            // nothing to someone who can't tell the colours apart.
+            row.calendar?.let { name ->
+                Text(
+                    name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Domovoi.colors.fgMuted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
             row.location?.let { loc ->
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Icon(Icons.Filled.Place, contentDescription = null, tint = Domovoi.colors.fgSubtle, modifier = Modifier.size(11.dp))

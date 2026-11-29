@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from domovoi import bootstrap
+from domovoi import ai_features, bootstrap
 from domovoi.config import settings
 from domovoi.handlers import register_handler, unregister_handler, HANDLERS
 from domovoi.handlers.base import Handler
@@ -309,6 +309,7 @@ class PluginLoader:
 
         cuda_before = _cuda_initialized()
         t0 = time.monotonic()
+        cpu0 = time.process_time()
         try:
             module = importlib.import_module(manifest.entry_core)
         except Exception as e:
@@ -321,6 +322,7 @@ class PluginLoader:
             )
             raise
         import_seconds = time.monotonic() - t0
+        import_cpu_seconds = time.process_time() - cpu0
         if first_import:
             self.imported_versions[slug] = manifest.version
         cuda_initialized = _cuda_initialized() and not cuda_before
@@ -337,6 +339,7 @@ class PluginLoader:
             slug,
             version=manifest.version,
             data_dir=Path.home() / ".domovoi" / "plugins" / "data" / slug,
+            permissions=dict(manifest.permissions),
         )
         ctx = PluginContext(slug, sdk)
         try:
@@ -366,6 +369,7 @@ class PluginLoader:
             if foreign_web_routes is not None
             else await self._foreign_web_routes(exclude=slug),
             import_seconds=import_seconds,
+            import_cpu_seconds=import_cpu_seconds,
             cuda_initialized=cuda_initialized,
             routers=ctx.routers,
             package_dir=install_dir / manifest.package_name,
@@ -390,6 +394,9 @@ class PluginLoader:
         # Every router at once: mounting is per slug (each call replaces
         # the slug's previous mount — on a re-enable, the torn-down load's
         # routes), so a router-at-a-time loop would leave only the last.
+        # What it makes with a model ([ai]): read by the router for a
+        # needs_ai handler's line and by the route gate (plugin_http).
+        ai_features.set_plugin_ai(slug, manifest.ai)
         if self._app is not None:
             mount_plugin_routers(self._app, slug, ctx.routers)
         set_plugin_enabled(slug, True)
@@ -410,9 +417,22 @@ class PluginLoader:
             degraded_reasons=degraded,
         )
         self.loaded[slug] = lp
+        if getattr(manifest, "isolated", None) is not None:
+            # Its decode-only containers (core 1.5.0): the pool is registered
+            # here; the image is built and a friend's container started on
+            # first use, through the build gate. Never fails the load.
+            from domovoi.plugins_runtime import isolated
+
+            isolated.start_for(slug, install_dir, manifest)
+            if sdk.friend_houses.schema is not None:
+                # SDK 1.19: on_mail's schema checks the decoder's answers.
+                isolated.set_schema(slug, sdk.friend_houses.schema)
         status = "degraded" if degraded else "ok"
+        # A slow import rides along as a soft note (the plugin stays
+        # enabled and loaded); the card shows it without an error pill.
+        notes = [*degraded, *([report.slow_import] if report.slow_import else [])]
         await self._record_status(
-            slug, status, "; ".join(degraded) or None,
+            slug, status, "; ".join(notes) or None,
             update=update_registry_status,
         )
         log.info(
@@ -436,6 +456,7 @@ class PluginLoader:
         hangs on the way out cannot hold a disable, an upgrade or the
         core's shutdown open."""
         set_plugin_enabled(slug, False)
+        ai_features.set_plugin_ai(slug, None)
         lp = self.loaded.pop(slug, None)
         if lp is None:
             return
@@ -451,6 +472,10 @@ class PluginLoader:
                 log.warning("plugin %s on_disable callback failed: %s", slug, e)
         await WORKERS.stop_owner(slug, timeout=worker_timeout)
         WORKERS.remove_owner(slug)
+        if getattr(lp.manifest, "isolated", None) is not None:
+            from domovoi.plugins_runtime import isolated
+
+            await isolated.stop_for(slug)
         for handler in lp.context.handlers:
             unregister_handler(handler)
         lp.sdk.teardown()

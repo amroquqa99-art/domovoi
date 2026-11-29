@@ -21,16 +21,17 @@ import time
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
 import web.backend.api.chat as chat_api
 from domovoi import chat_titles
+from domovoi.tests.chat_devices import DeviceTestClient
 from domovoi.tests.conftest import requires_db
 from web.backend.main import app
 
 
 def _client():
-    return TestClient(app, headers={"X-Requested-With": "domovoi-tests"})
+    # A device of its own: its chats are private to it (chat_access, V086).
+    return DeviceTestClient(app)
 
 
 def _sse(body: str) -> list[tuple[str, Any]]:
@@ -286,10 +287,14 @@ def test_no_title_job_with_the_households_ai_off(replies, titles, monkeypatch) -
     monkeypatch.setattr(chat_api, "_ai_turned_off", lambda: True)
     with _client() as c:
         t = c.post("/api/chat/threads", json={}).json()
-        _send(c, t["id"], "hello there")
+        # With AI off a message for the model is refused and nothing of it
+        # kept (typed chat still runs house commands: test_chat_ai_off), so
+        # no title is asked for and none is set from it.
+        r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "hello there"})
+        assert r.status_code == 409, r.text
         time.sleep(0.3)
         assert titles.asked == []
-        assert _thread(c, t["id"])["title"] == "hello there"
+        assert _thread(c, t["id"])["title"] != "hello there"
         c.delete(f"/api/chat/threads/{t['id']}")
 
 

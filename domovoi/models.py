@@ -35,6 +35,10 @@ MAX_WAKE_PHRASE_CHARS = 120
 # may resolve it to a room's music player or speak into it.
 PHONE_ROOM_PREFIX = "phone-"
 
+# ``Response.matched_path`` of a typed chat turn no fast tier took
+# (``Context.fast_paths_only``): never recorded, the chat's model answers it.
+DEFERRED_PATH = "deferred"
+
 
 def is_phone_room(room_id: str | None) -> bool:
     """Whether ``room_id`` names a phone rather than a satellite's room."""
@@ -69,6 +73,17 @@ class Context(BaseModel):
     # is someone known. Empty otherwise. "Who am I" reads it to say when
     # the two share a name (handlers/voice_profile.py).
     voice_candidates: list[int] = Field(default_factory=list)
+    # How voice ID scored this utterance (``voice_identifier.OUTCOME_*``),
+    # None when no voice was heard (a typed request). With ``person_id``
+    # None it tells "nobody matched" from "the voice was never scored"
+    # (too short, no embedding, timed out): a reply to the second must not
+    # say the speaker is unknown (``voice_identifier.unheard_text``).
+    voice_outcome: str | None = None
+    # How much speech the utterance held, as the voice embedder measured it
+    # (``IdentificationResult.speech_seconds``); None when unknown. The
+    # introduction adds it up until it has heard enough of a new voice
+    # (handlers/voice_profile.py).
+    voice_speech_sec: float | None = None
     # What opened the mic for this utterance: "wake_word", "barge_in",
     # "followup", or "push_to_talk" (None on non-satellite paths like
     # /v1/intent). Stamped from the `utterance_start` frame and persisted to
@@ -126,6 +141,11 @@ class Context(BaseModel):
     # stamps it on a voice turn; None everywhere else (the line is simply
     # not said).
     speak_interim: Any = None
+    # What ``speak_interim`` actually said this turn, in order (the
+    # cold-start notice). The room's history lists everything a room says,
+    # so the turn's conversation_log row carries these before the reply
+    # (router.heard_text; S2-16). Shared across the router's shallow copies.
+    interim_said: list[str] = Field(default_factory=list)
     # Whether the caller can speak a Q&A answer while it is being written.
     # The streaming layer sets it on a voice turn: route() then hands back
     # the answer as a stream (Response.qa_stream) instead of waiting for the
@@ -149,6 +169,18 @@ class Context(BaseModel):
     # is not asked — an action must come from a fast path said first, not
     # from whatever the TV said after it. False everywhere else.
     capped_capture: bool = False
+    # The command at the START of such a capture (overheard.COMMAND; 1.5.0,
+    # noisy rooms, domovoi/loud_room.py): a fast path that only reads is
+    # answered after "It's loud in here. I heard: ..."; one that would
+    # change the house is asked about first ("Should I ...?") and runs
+    # only on a yes. False everywhere else.
+    loud_command: bool = False
+    # The room is in a live drop-in (or was when this capture opened):
+    # what the mic heard may hold the other room's voice, played on this
+    # room's speaker. No follow-up listen, no voice learning, no
+    # introduction; "stop" / "hang up" end the call first
+    # (router._route_turn). The streaming layer sets it; False elsewhere.
+    in_call: bool = False
     # "phone" for a push-to-talk turn from the app's chat mic
     # (domovoi/phone_voice.py); None for a satellite, /v1/intent and the
     # dashboard. A phone is its own device (owner decisions 2026-10-08):
@@ -175,6 +207,52 @@ class Context(BaseModel):
     # (domovoi/phone_voice.py), so "print it" there means that chat's draft
     # (handlers/printing.py, documents plan D4). None everywhere else.
     chat_thread_id: int | None = None
+    # A TYPED chat turn (the text turn, domovoi/phone_voice.py): route()
+    # takes only its fast tiers (a parked choice or confirmation, a fast
+    # path) and never asks a model. When none takes the turn it stops
+    # right after the fast paths and answers with ``matched_path``
+    # :data:`DEFERRED_PATH` and no text, recording nothing, and the chat's
+    # own model answers it (domovoi/typed_chat.py). False everywhere else.
+    fast_paths_only: bool = False
+    # Handlers whose fast paths this turn must not take (a typed turn: the
+    # chat's own, domovoi/typed_chat.py); the turn goes on as if the path
+    # hadn't matched. Empty everywhere else.
+    skip_handlers: tuple[str, ...] = ()
+    # The client has no player of its own (the dashboard's typed chat): a
+    # media handler that would hand the phone a play records nothing of it
+    # (no listening history, no "last played"). False everywhere else.
+    no_player: bool = False
+    # The turn's words as said (or typed), before normalization: set by
+    # route() from the Intent. The fast paths match the lowercased form;
+    # a handler that says words back (the intercom's announcement) takes
+    # their casing from here. None outside a routed turn.
+    said: str | None = None
+    # Whether the server proved, for THIS turn, that the asker holds a live
+    # admin sign-in (N1, owner 2026-11-25). Set True in one place only, the
+    # dashboard's play box (main._admin_route_intent), from
+    # ``admin_auth.request_is_proven_admin(request)`` on that request: a
+    # live Bearer session ("ok"), never the cookie alone, never "no admin
+    # set up yet". (A dashboard chat, which builds no Context, asks the same
+    # check per message: web/backend/api/chat.py _help_turn; 1.5.0's phone
+    # admin grant sets this field on its own server path.)
+    # Checked per turn and never cached, so a sign-in that
+    # ended is a member from the next turn on. Never set by a voice turn
+    # (a satellite, room mode, the phone chat mic — even one voice ID says
+    # is the owner), /v1/intent, Friend Houses mail, timers or any
+    # background work. It is not a field of Intent or any request body:
+    # nothing a client sends can set it.
+    #
+    # WORDS ONLY: it picks the admin wording of an answer (the exact steps,
+    # off_answers.turn_on_line), never whether anything may be done. Every
+    # admin action keeps its own endpoint gate.
+    proven_admin: bool = False
+    # Set on the copy of a turn's context that routes the rest of a reply to
+    # a parked question (Response.then_route; router._answer_choice): what
+    # was actually said, and the question's own reply ("Thanks, Alex.").
+    # The router routes only the rest; the turn's rows record the whole of
+    # what was said, and the reply with the question's part in front. None
+    # on every other turn.
+    answered_first: tuple[str, str] | None = None
 
     @property
     def from_phone(self) -> bool:
@@ -222,6 +300,12 @@ class Response(BaseModel):
     # Skipped when the response was interrupted — the bot's question
     # got cut off, so the user wasn't given a chance to answer it.
     expect_followup: bool = False
+    # What this turn is remembered as in the conversation's context (the
+    # chat model's history), when that must differ from ``text``: an answer
+    # that quotes words from outside the house (a friend house's shared
+    # list items) is remembered with a stand-in, so those words never
+    # become the model's own (audit R6 FH-15). None: the text itself.
+    history_text: str | None = None
     # Pi-side action to trigger after the response audio drains. The
     # streaming layer copies this into the response_end frame; the
     # satellite executes the action once playback has fully drained
@@ -278,6 +362,13 @@ class Response(BaseModel):
     # the room for paused. A voice turn says ``text`` as it always did.
     # Never serialized.
     failure: str | None = Field(default=None, exclude=True)
+    # A reply to a parked question that also asked for something ("yes,
+    # wrong song though. Play X" to "was that you, X?"): the question's
+    # handler answered its part (``text``, may be empty) and puts the rest
+    # here; the router routes it in the same turn as if said alone and
+    # speaks its reply after ``text`` (router._answer_choice). Set only by a
+    # handle_choice_reply. Never serialized.
+    then_route: str | None = Field(default=None, exclude=True)
     # What the phone itself should do for a phone turn (Context.from_phone):
     # the media a satellite would have played in its room, played on the
     # phone with the app's own player, and the transport and volume

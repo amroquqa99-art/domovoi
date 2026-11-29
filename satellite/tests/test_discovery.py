@@ -65,6 +65,126 @@ def _opener(body: bytes, status: int = 200):
     return lambda url, timeout=None: _Resp(body, status)
 
 
+class _EndlessResp(_Resp):
+    """An HTTP-like answer whose body never ends."""
+
+    def __init__(self):
+        super().__init__(b"")
+        self.reads = 0
+
+    def read(self):  # what an uncapped reader would call: never returns
+        raise AssertionError("the whole body was asked for")
+
+    def read1(self, n):
+        self.reads += 1
+        return b'{"status": "ok", "bot_name": "Domovoi", "pad": "' if self.reads == 1 else b"x" * n
+
+
+def test_an_endless_health_body_is_cut_off_not_read_whole():
+    for call, miss in ((discovery.probe, False), (discovery.probe_house, None)):
+        resp = _EndlessResp()
+        assert call("192.168.1.66", opener=lambda url, timeout=None, r=resp: r) is miss
+        # Read in pieces, and only up to the cap.
+        assert 1 < resp.reads <= server_identity.HEALTH_BODY_MAX_BYTES // 1024
+
+
+def _serve_once(script):
+    """A loopback listener that runs ``script(conn)`` for one connection;
+    returns its port."""
+    import socket
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def run():
+        conn, _ = srv.accept()
+        try:
+            conn.recv(4096)
+            script(conn)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+            srv.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+def _drip(head: bytes):
+    import time
+
+    def script(conn):
+        conn.sendall(head)
+        for _ in range(100):       # one byte at a time, never a full line
+            conn.sendall(b"x")
+            time.sleep(0.05)
+    return script
+
+
+@pytest.mark.parametrize("head", [
+    b"HTTP/1.1 200 ",                                                    # the status line
+    b"HTTP/1.1 200 OK\r\nX-Pad: ",                                        # a header
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",           # a chunk size
+])
+def test_a_dripped_answer_stops_at_one_deadline(head):
+    import time
+
+    port = _serve_once(_drip(head))
+    started = time.monotonic()
+    with pytest.raises(Exception):
+        server_identity.get_bounded(f"http://127.0.0.1:{port}/v1/health", timeout=0.3)
+    assert time.monotonic() - started < 2.5   # 0.3 to connect + 1 s for the answer
+
+
+def test_a_bounded_get_reads_a_real_answer():
+    body = b'{"status": "ok", "bot_name": "Domovoi"}'
+
+    def script(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    port = _serve_once(script)
+    assert discovery.probe("127.0.0.1", port=port, timeout=0.5) is True
+
+
+def test_a_bounded_get_treats_an_error_status_as_unreachable():
+    port = _serve_once(lambda conn: conn.sendall(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"))
+    with pytest.raises(server_identity.IdentityError, match="could not reach"):
+        server_identity.verify_server(f"http://127.0.0.1:{port}", expected_fingerprint=None,
+                                      timeout=0.5)
+
+
+def test_a_name_with_a_crowd_of_addresses_gets_the_first_few():
+    infos = [(2, 1, 6, "", (f"192.168.1.{i}", 6370)) for i in range(40, 70)]
+    addrs = discovery.resolve_name("domovoi.local", resolver=lambda *a: infos)
+    assert addrs == [f"192.168.1.{i}" for i in range(40, 40 + discovery.MAX_NAME_ADDRS)]
+
+
+def test_a_stalled_probe_cannot_hold_the_sweep(monkeypatch):
+    import threading
+    import time
+
+    release = threading.Event()
+    monkeypatch.setattr(discovery, "SWEEP_DEADLINE_SEC", 0.3)
+
+    def probe_fn(host, port=None):
+        if host == "192.168.1.66":
+            release.wait(5)
+        return None
+
+    started = time.monotonic()
+    try:
+        assert discovery.find_houses(hosts=["192.168.1.66", "192.168.1.67"], probe_fn=probe_fn) == []
+        assert discovery.find_core(hosts=["192.168.1.66"], probe_fn=probe_fn) is None
+    finally:
+        release.set()
+    assert time.monotonic() - started < 3
+
+
 def test_probe_accepts_a_real_core():
     body = b'{"status": "ok", "bot_name": "Domovoi", "use_stubs": "false"}'
     assert discovery.probe("192.168.1.20", opener=_opener(body)) is True

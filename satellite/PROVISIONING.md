@@ -13,50 +13,35 @@
 > info**, then **Run anyway**. Both are described in
 > [docs/SPARE_DEVICE_SATELLITES.md](../docs/SPARE_DEVICE_SATELLITES.md).
 
-> **Shipped units use the Wi-Fi setup portal.** A card prepared with
-> `setup_transport = "portal"` never touches this checklist and never
-> touches the server: power the device on, join its `Domovoi-Setup-<id>`
-> network from a phone, and the setup page opens itself. Type the device's
-> six-digit code into the dashboard's approval card to finish. See
-> [docs/SATELLITE_HARDWARE.md](../docs/SATELLITE_HARDWARE.md). USB adoption
-> below remains the bench and manufacturing route. (A server on the Windows
-> install can't see USB devices, so it offers the portal only.)
+> **Most rooms don't need this checklist.** A card prepared from the
+> dashboard (**Settings → Household → Rooms → prepare a room's SD card**)
+> sets itself up in one of two ways:
 >
-> **The setup network's password, on the Windows install.** The dashboard
-> can't write the card there, so it builds a zip and the tray icon's
-> **Prepare a room's SD card** writes it. The zip carries no password, only
-> a one-time pass (`domovoi/claim.json`: the build's number and a random
-> secret). The tray trades it, once, over the PC's own loopback, for the
-> setup key and writes `domovoi/ap.json` onto the card itself, so nobody
-> types the key there; the pass never goes on the card and stops working
-> a day after the build. The person still needs the key for their phone:
-> **show setup details** in the dashboard shows it. If the pass was used,
-> has expired, or the server restarted since the build (the key lives in
-> its memory only), the tray says which and offers **Sign in as admin to
-> fetch it** (after a restart that makes a new key for the same network
-> and a new console login, since the zip holds the old login only as a
-> hash; the tray writes the new login's `userconf.txt` line in place of
-> the zip's, checks it, and shows both, and so does **show setup
-> details**), and typing the key stays the last way. A card written with
-> the pass while the server still remembers the build keeps the build's
-> own console login. After a restart, a build row whose details are gone
-> says so instead of offering **show setup details**. A card
-> written straight to a drive gets `ap.json` from the server, as before.
+> - **The Wi-Fi setup portal** (`setup_transport = "portal"`, the way
+>   shipped units are set up): power the device on, join its
+>   `Domovoi-Setup-<id>` network from a phone, and the setup page opens
+>   itself. Type the device's six-digit code into the dashboard's approval
+>   card to finish. With the server address left blank, the device asks
+>   every Domovoi server it finds (since 1.4.0) and joins only the one you
+>   typed the code into. See
+>   [docs/SATELLITE_HARDWARE.md](../docs/SATELLITE_HARDWARE.md). On the
+>   Windows install the tray icon's **Prepare a room's SD card** writes the
+>   card, and the dashboard's **show setup details** shows the setup
+>   network's key for your phone (how the tray gets the key without anyone
+>   typing it: `POST /api/satellites/media/claim` in
+>   [docs/API_REFERENCE.md](../docs/API_REFERENCE.md)).
+> - **USB adoption**, the bench and manufacturing route: boot the device
+>   and plug it into the Domovoi server's USB port; it presents as a
+>   `DOMOVOI-SET` flash drive (`satellite/provisioning_mode.py`; it needs
+>   `mtools`/`dosfstools` on the image and the USB-gadget boot config media
+>   prep writes) and an
+>   "adopt" card appears in Settings → Household → Rooms. Name it, enter
+>   Wi-Fi, and the device configures itself, pre-paired, and reboots onto
+>   your network. A wrong Wi-Fi password re-presents the drive with the
+>   error on the dashboard. A server on the Windows install can't see USB
+>   devices, so it offers the portal only.
 >
-> **Zero-touch path first (USB adoption).** If your SD card was prepared
-> with the Domovoi satellite payload (dashboard → Settings → Household →
-> Rooms → prepare a room's SD card, or an image that boots into provisioning
-> mode), you don't need
-> most of this checklist: **boot the device, plug it into the Domovoi
-> server's USB port**, and an "adopt" card appears in the dashboard's
-> Settings → Household → Rooms. Name it, enter Wi-Fi, done — the device configures
-> itself, pre-paired, and reboots onto your network. The device presents
-> as a `DOMOVOI-SET` flash drive while waiting (see
-> `satellite/provisioning_mode.py`; requires `mtools`/`dosfstools` on the
-> image and the USB-gadget boot config the media-prep pipeline writes).
-> A wrong Wi-Fi password re-presents the drive with the error shown on
-> the dashboard — re-adopt with corrected credentials. Everything below
-> is the MANUAL fallback path, still fully supported.
+> Everything below is the manual path, still fully supported.
 
 One-time setup per Pi Zero 2 W + ReSpeaker 2-Mics Pi HAT. Goal: a Pi that can capture audio from the HAT mics, play audio out the HAT's 3.5mm jack to powered speakers, and is ready to run the satellite client.
 
@@ -141,7 +126,7 @@ No DKMS / kernel headers needed — the audio driver is now a device-tree overla
 - `portaudio19-dev` + `libasound2-dev` — headers for `sounddevice`/PortAudio (mic capture, TTS playback).
 - `alsa-utils` — `arecord`/`aplay`/`alsamixer` for the smoke test in step 5.
 - `device-tree-compiler` — needed to build the ReSpeaker dtoverlay in step 4.
-- **`mpg123`** — MP3 stream consumer. The satellite client spawns `mpg123` as a subprocess to decode and play MPD's HTTP audio stream from the Domovoi server. Without it, "Hey Jarvis, play creep by radiohead" succeeds end-to-end on the server side but produces no sound on the Pi.
+- **`mpg123`** — MP3 stream consumer. The satellite client spawns `mpg123` as a subprocess to decode and play MPD's HTTP audio stream from the Domovoi server. Without it, a "play ..." request succeeds end-to-end on the server side but produces no sound on the Pi.
 
 ## 4. ReSpeaker driver — device-tree overlay
 
@@ -358,10 +343,12 @@ domovoi_url = "ws://<server-ip-or-hostname>:6370"    # or "auto": find it (below
 
 **How the satellite finds the server** (every start, and again after it has been unable to reach the server for a while): first the server's **name** — `domovoi.local`, plus any name the server told it about on an earlier connect — then the **last address that worked** (what `domovoi_url` holds), then, only as a last resort, a sweep of its own `/24` for `GET /v1/health`. A name is resolved on the satellite and each address it resolves to must sign a fresh challenge for that exact address with the pinned server key before it is used, so a name can never hand a paired satellite to another machine. What worked is written back: into `domovoi_url` once the device is approved (or was told an address), into `~/.domovoi/pending-server.json` before that. This is what keeps a satellite with its server when the server's DHCP lease moves it. A unit with no `server_fingerprint` pinned anywhere and an address you typed keeps that address as typed: there is no identity to check a name against.
 
+**Before it is approved, with `auto` and no server key (1.4.0): every server.** Such a unit does not pick one server. It looks the same way (names, the last address, the sweep) but collects every Domovoi server that answers — asking up to eight at a time (a server found by name or at the last address always, the rest in turns; one that cannot prove its identity takes no place), looking again every two minutes — parks a request with each, asks each again every ten seconds, and joins only the one that proves it knows the six digits the unit says (`satellite/house_pairing.py`; the check is `satellite/pairing_proof.py`, and the unit never sends its code). That server's address and key then go into `domovoi_url` and `server_fingerprint`, its own pairing token replaces `~/.domovoi/pairing_token`, and the unit withdraws from the others. Servers older than 1.4.0 are found but not asked — the journal says so, with their addresses: update that server, or type its address in the setup portal (a typed address, or a card prepared with the server's key, means that server only, and an older one is then asked the old way). The unit answers at most five challenges in thirty minutes and twenty a day of running time across all servers, holds back for a while a server whose run proved nothing, and declines (keeping its requests alive, the typed code waiting on the server) while it may not answer (`~/.domovoi/approval-proof-budget.json`), so a server that does not know the code cannot guess it. Setup writes no root record of a server for such a unit and takes no clock from one: the boot step after the approval records the server that proved the code (`/etc/domovoi/server.url` and `server-identity.json`), once that address has signed for that key to root itself. Why, in the threat-model terms: [docs/SECURITY_PRIVACY.md](../docs/SECURITY_PRIVACY.md#asking-every-house-an-approval-the-device-can-check-140).
+
 ```toml
 [wake]
-wake_word = "hey_jarvis"                             # dev wake word for now
-threshold = 0.5
+wake_word = "hey_jarvis"                             # boot word; the server then gives the room the household's
+threshold = 0.7
 ```
 
 The example file ships with sensible defaults for everything else (barge-in, noise gate, music ALSA device, etc.).
@@ -430,11 +417,11 @@ Expected log lines:
 
 ```
 connecting to ws://<server>:6370/v1/stream/<room>
-server ready: protocol=0.1 bot=Domovoi
+server ready: protocol=0.1 bot=Domovoi features=[...]
 listening for wake word 'hey_jarvis' in room '<room>'
 ```
 
-If you see all three, the Pi is provisioned. Say the wake word once: the LED turns to listening, the satellite acknowledges it (a spoken greeting by default — `[wake] ack_mode` picks greeting, chime or none), and only once that has finished does it listen, logging for example `wake ack: greet_121aac55.mp3 played 1106 ms; … listening 1331 ms after the wake word`. Wait for the greeting before you speak; anything said over it is not heard, by design. Hit Ctrl+C — the autostart wiring (systemd unit) is set up in step 9 below.
+If you see all three, the Pi is provisioned. Say the wake word once: the LED turns to listening, the satellite acknowledges it (a spoken greeting by default — `[wake] ack_mode` picks greeting, chime or none), and only once that has finished does it listen, logging for example `wake ack: greet_121aac55.mp3 played 1106 ms; … listening 1331 ms after the wake word`. Wait for the greeting before you speak; anything said over it is not heard, by design. Hit Ctrl+C — the autostart wiring (systemd unit) is set up in step 8 below.
 
 If you see the WebSocket connect immediately drop, or never see `server ready`, the Domovoi server isn't reachable from the Pi — check the server's firewall (port 6370 inbound from LAN) and `ping <server-ip-or-hostname>` from the Pi.
 
@@ -443,6 +430,10 @@ If you see the WebSocket connect immediately drop, or never see `server ready`, 
 The satellite's WiFi watcher recovers the link when the satellite has lost the server AND nothing on the network answers: not the server's machine (a connection **refused** by it counts as an answer — that is the server restarting, and since 2026-10-12 it never makes a satellite rejoin the Wi-Fi), and not the router. It never touches a link carrying a live session. The recovery needs root, so we add a single sudoers entry — no password prompt, exactly that one command, no other arguments.
 
 > **What the sudoers lines are, and are not.** A card from media prep renders all of these lines into `/etc/sudoers.d/domovoi-satellite` (see `domovoi/satellite_media/templates/sudoers.tmpl`), keeps the service account **out of the `sudo` group**, and masks Pi OS's `010_pi-nopasswd`, so that file is the whole of the account's root access — `sudo -n true` fails. Each line names one root-owned helper the account cannot edit; what the helper does with root is bounded by the helper (the plugin-payload helper, for instance, runs whatever post-install script the server declared for an enabled plugin — see [SECURITY_PRIVACY.md](../docs/SECURITY_PRIVACY.md), "The satellite service account"). On a hand-built satellite the user you created in the imager is normally in `sudo`; these entries then only remove the password prompt for the client's own calls. Remove the account from `sudo` (`sudo gpasswd -d <username> sudo`) and delete `/etc/sudoers.d/010_pi-nopasswd` if you want the prepared-card posture.
+>
+> **Support sessions (1.5.0) add no line here.** An admin's support session is a shell as this same account, inside this same unit; it adds no sudoers line and no helper. The client offers it (`support_shell` in its hello) only on a prepared card with the root-owned server pin, a watchdog socket (`NotifyAccess=main` in `domovoi-satellite.service`), no `domovoi*.service` running as root from a path the account can write, `sudo -n true` failing, and no sudoers rule that runs `ALL` or `xvf_host` with free arguments. A hand-built Pi whose user is still in `sudo` never offers one (the shell would be root there). A card prepared before 1.5.0 offers one only after its update has switched it to the layout below; until then its provisioning unit runs `~/domovoi` code as root and its sudoers names `xvf_host` with any arguments, and the check refuses both. See [SECURITY_PRIVACY.md](../docs/SECURITY_PRIVACY.md), "Support sessions".
+
+> **Root's own copy of the code (1.5.0).** On a card with this layout, root does not run the account's `~/domovoi` tree or venv. `domovoi-provisioning.service` runs `/usr/bin/python3 -E -s -m satellite.root_entry` from `/usr/local/lib/domovoi/root-code`, a link to one release under `/usr/local/lib/domovoi/root-code.d/` (root:root, writable by nobody else; `satellite/root_code.py`), and names the account (`DOMOVOI_SATELLITE_USER=<username>`) rather than a path in its home. The XVF3800 tool is reached only through `/usr/local/sbin/domovoi-xvf` (`satellite/xvf_guard.py`, root's), which runs `/opt/xvf3800/xvf_host` for the satellite's exact operations and nothing else: `led_effect 0`–`4`, `led_brightness` and `led_speed` 0–255, `led_color 0xRRGGBB`, `led_doa_color 0xRRGGBB 0xRRGGBB`, and the five DSP parameters `PP_AGCONOFF`, `PP_AGCMAXGAIN`, `PP_AGCGAIN`, `PP_MIN_NS`, `PP_MIN_NN` alone (a read) or with up to eight plain non-negative numbers; sudoers names the wrapper, never the tool, and no rule runs `ALL`. **Updates:** the client syncs the account's tree as before and keeps the signed manifest it accepted (`~/.domovoi/code-manifest.sig.json`); at every boot root checks that signature itself against the root-owned pin (and the serial against its own record, `/var/lib/domovoi/root-code-serial.json`), copies only files whose SHA-256 is the signed one into a new release, checks the release imports with the system Python, then points the link at it. A card with no root-owned pin keeps the copy it was given. **Cards prepared before 1.5.0** switch once, at the first reboot after the satellite update: the provisioning run (still the old unit, so still the account's tree) writes root's copy, the wrapper, the new unit and the new sudoers (checked with `visudo -cf` first), then reloads systemd; any failure puts every file back as it was and the next boot tries again. Reboot the satellite once after updating it. `/var/lib/domovoi/root-code.json` records which release root runs. On a hand-built satellite, `sudo /usr/bin/python3 -E -s -m satellite.root_code switch <username>` from `~/domovoi` does the same switch (`install-service.sh --with-provisioning` runs it). With this, a switched card has no known way from the account to root, and the support-session check above enforces it on every connect.
 
 **NetworkManager units (every Pi OS Bookworm/Trixie image, every prepared card).** The recovery brings the house network's profile back **by name**: `nmcli connection up id domovoi-home`. A card set up since 2026-10-12 names its house profile `domovoi-home` and has this line; on a hand-built unit, rename the profile you connected with and add the line:
 
@@ -483,7 +474,7 @@ sudo -n /usr/sbin/wpa_cli -i wlan0 reassociate
 - [ ] If it prints `OK`, you're set — the watcher will autonomously recover from rate-stuck WiFi without intervention.
 - [ ] If it prompts for a password or says `sudo: a password is required`, the username, path, or syntax is off. Re-check the line you pasted; `which wpa_cli` confirms the path (it's almost always `/usr/sbin/wpa_cli`).
 
-If you skip this step, the satellite still runs — the watcher will simply log a warning every time it decides the path to the server is broken, and you'll be back to manually running `sudo wpa_cli -i wlan0 reassociate` when chop appears.
+If you skip this step, the satellite still runs — the watcher will simply log a warning every time it decides the path to the server is broken, and you'll be back to running `sudo wpa_cli -i wlan0 reassociate` by hand when the audio starts breaking up.
 
 ## 7. Networking — names and addresses
 
@@ -692,7 +683,7 @@ printf '[Manager]\nRuntimeWatchdogSec=15\n' | sudo tee /etc/systemd/system.conf.
 sudo reboot
 ```
 
-After the next boot `journalctl -b | grep -i watchdog` shows systemd arming it (`Using hardware watchdog`). The **Health** card on the room's drawer (Settings → Household → Rooms → room → Overview; not the System → Health page) shows what the client sees of itself, and its **Last outage** block shows what the previous life left behind — see `docs/TROUBLESHOOTING.md`.
+After the next boot `journalctl -b | grep -i watchdog` shows systemd arming it (`Using hardware watchdog`). The **Health** card on the room's drawer (Settings → Household → Rooms → room → Settings tab, Health first; not the System → Health page) shows what the client sees of itself, and its **Last outage** block shows what the previous life left behind — see `docs/TROUBLESHOOTING.md`.
 
 ### 8.4 Network settings (applied as root at every boot)
 
@@ -712,7 +703,7 @@ Three settings every satellite carries since 2026-10-12, because the router kept
 - **When the boot step does the rename itself** (the first boot after the upgrade, before that unit exists, and the first boot after a room rename, which the helper cannot know of), it asks DHCP once more under the new name: `nmcli device modify wlan0 ipv4.dhcp-hostname domovoi-<room>`. This changes only the active connection; nothing is saved in the profile. NetworkManager restarts its DHCP client without leaving the network. It does this only right after an actual rename, only on the house profile, and only once the link is up (it waits up to 45 s). The router then shows the new name after a **single** reboot.
 - **A new card** is named before setup joins the house Wi-Fi, so even its first DHCP request carries `domovoi-<room>`.
 
-**What it did is on the Health card.** Each satellite's health sample carries `net_step` (what the step did on this boot) and `hostname` (the unit's name now). The Health card (Settings → Household → Rooms → room → Overview) and the Android app's satellite overview show them as **boot network step**, with the reason:
+**What it did is on the Health card.** Each satellite's health sample carries `net_step` (what the step did on this boot) and `hostname` (the unit's name now). The Health card (Settings → Household → Rooms → room → Settings tab) and the Android app's satellite overview show them as **boot network step**, with the reason:
 
 | State | Meaning |
 |---|---|
@@ -827,7 +818,7 @@ You should have:
 4. `~/.domovoi/config.toml` populated with the right `room_id` and `domovoi_url` (and, on a prepared card, `server_fingerprint`)
 5. The satellite client running under systemd as `domovoi-satellite.service` and auto-starting on boot
 6. Network reachability confirmed both directions between the Pi and the Domovoi server
-7. Both sudoers entries in place: WiFi self-heal (§6.7) and self-restart (§8.1)
+7. The sudoers entries in place: Wi-Fi self-heal (§6.7), self-restart (§8.1), the clock helper (§8.2) and the reboot and Wi-Fi helpers (§8.3)
 
 ---
 
@@ -854,7 +845,7 @@ rsync -av --exclude __pycache__ \
 ssh domovoi-<room>.local "sudo systemctl restart domovoi-satellite"
 ```
 
-**Status output to expect** when healthy: `Active: active (running)` plus a recent log line like `listening for wake word 'hey_jarvis' in room '<room>'`. If `Active:` shows `failed`, `journalctl --since "10 min ago"` gets you the death log. After fixing the underlying issue, `start` brings it back.
+**Status output to expect** when healthy: `Active: active (running)` plus a recent log line like `listening for wake word 'domovoi_v1' in room '<room>'` (`listening for wake words [...]` on a room with more than one). If `Active:` shows `failed`, `journalctl --since "10 min ago"` gets you the death log. After fixing the underlying issue, `start` brings it back.
 
 **Hard reset path** (rare — only if the satellite is wedged in a way `restart` doesn't fix): `sudo reboot` on the Pi. The systemd unit auto-starts on boot, so the satellite comes back without manual intervention.
 
@@ -933,7 +924,7 @@ Get the exact `CARD=` name from `arecord -L` (it's usually `Array`). The shippin
 
 The 12-LED ring is driven through Seeed's `xvf_host` CLI (it also configures the chip). Without it the satellite still runs — the ring just stays dark, which on a finished unit reads as a dead device rather than a plain one.
 
-> **A card from media prep has already done all of this.** The tool is fetched into the `xvf_host` cache bucket at one pinned upstream commit (`XVF_HOST_COMMIT` in `domovoi/satellite_media/fetchers.py`, with the sha256 of `xvf_host` and `libcommand_map.so` checked before anything reaches the cache — a branch tip never ships), travels in the payload, and stage 1 installs it to `/opt/xvf3800` with the sudoers entry and `libusb-1.0-0` alongside. The steps below are for a satellite you are building by hand; check out that same commit rather than the branch.
+> **A card from media prep has already done all of this.** The tool is fetched into the `xvf_host` cache bucket at one pinned upstream commit (`XVF_HOST_COMMIT` in `domovoi/satellite_media/fetchers.py`, with the sha256 of `xvf_host` and `libcommand_map.so` checked before anything reaches the cache — a branch tip never ships), travels in the payload, and stage 1 installs it to `/opt/xvf3800` with the root-owned wrapper `domovoi-xvf`, its sudoers entry and `libusb-1.0-0` alongside. The steps below are for a satellite you are building by hand; check out that same commit rather than the branch.
 
 `xvf_host` is **not** a single file — it loads `libcommand_map.so` (and other companion files) from its *own* directory, so it must stay alongside them. Install the whole `rpi_64bit/` folder, don't copy just the binary (a lone binary fails with `libcommand_map.so: cannot open shared object file`).
 
@@ -946,15 +937,16 @@ sudo chmod +x /opt/xvf3800/xvf_host
 
 - [ ] Quick LED test (runs with no missing-lib error): `sudo /opt/xvf3800/xvf_host led_effect 3 && sudo /opt/xvf3800/xvf_host led_color 0x00ff50` turns the ring solid green; `sudo /opt/xvf3800/xvf_host led_effect 0` turns it off.
 
-`xvf_host` typically needs root for USB access. The satellite probes a plain call first and falls back to `sudo -n`, so add a passwordless sudoers entry (mirrors §6.7's wpa_cli pattern — one root-owned binary, and the posture note there applies):
+`xvf_host` typically needs root for USB access. The satellite probes a plain call first, then `sudo -n` through the root-owned wrapper `/usr/local/sbin/domovoi-xvf` (`satellite/xvf_guard.py`: only the LED verbs and the five DSP parameters with plain numbers, see §6.7), then the tool itself. Install the wrapper and give it, not the tool, a passwordless sudoers entry: the tool has options that load a library and write the chip's saved settings, so a free-argument line for it is a way to root.
 
 ```bash
+sudo install -m 0755 -o root -g root ~/domovoi/satellite/xvf_guard.py /usr/local/sbin/domovoi-xvf
 sudo visudo -f /etc/sudoers.d/satellite-xvf
 # add (replace <username> with the service user):
-<username> ALL=(root) NOPASSWD: /opt/xvf3800/xvf_host
+<username> ALL=(root) NOPASSWD: /usr/local/sbin/domovoi-xvf
 ```
 
-- [ ] Verify no prompt: `sudo -n /opt/xvf3800/xvf_host led_brightness 64` returns without asking for a password.
+- [ ] Verify no prompt: `sudo -n /usr/local/sbin/domovoi-xvf led_brightness 64` returns without asking for a password, and `sudo -n /usr/local/sbin/domovoi-xvf SAVE_CONFIGURATION` is refused.
 - [ ] Point the client at it — since it's not on `PATH`, set the path in `~/.domovoi/config.toml`:
   ```toml
   [leds]
@@ -988,7 +980,7 @@ Selecting the profile auto-disables the ALSA mic-gain tune and the software nois
 
 ### G. Shared remaining steps
 
-§6.7 (wifi sudoers), §7 (DHCP reservation), §8 (systemd autostart), §9 (label — note "XVF3800 USB" instead of HAT version) all apply unchanged.
+§6.7 (wifi sudoers), §7 (networking), §8 (systemd autostart), §9 (label — note "XVF3800 USB" instead of HAT version) all apply unchanged.
 
 ---
 
@@ -1002,4 +994,4 @@ Selecting the profile auto-disables the ALSA mic-gain tune and the software nois
 - **Default codec gain is near-silent** — first playback after install will sound barely audible. Run `alsamixer -c 0` and push playback channels to 80%, then `sudo alsactl store` to persist.
 - **`pulseaudio` vs `pipewire`** — Pi OS Lite ships neither by default; ALSA direct is fine and simpler. Don't install pulseaudio unless something else demands it.
 - **Changed your router's security?** The satellite adapts (§8.5): mixed mode and WPA2 just work, at the next boot or within minutes. **WPA3-only needs mixed mode on a Pi Zero 2 W**: its radio can't do WPA3, so the ring goes red and the room's log says so, and it rejoins on its own once the router is back on WPA2/WPA3 mixed.
-- **Pi Zero 2 W memory** — 512 MB RAM. openWakeWord runs but is tight. If you hit OOMs later, swap is your friend; we'll deal with it then.
+- **Pi Zero 2 W memory** — 512 MB RAM. openWakeWord runs, with little headroom; it is one reason a Zero runs at most three wake words at once (a bigger Pi runs five).

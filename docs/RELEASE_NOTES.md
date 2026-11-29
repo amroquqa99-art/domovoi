@@ -4,20 +4,4148 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
-## 2026-11-12 — plugins can open device-tier websockets (SDK 1.9.0)
+## 1.5.0 (unreleased) — "Tell them to …" is said as given
 
-A plugin's core router may now carry a websocket route, so a plugin can
-hold a live two-way stream (a game, a remote control) with phones and
-browsers on the LAN. It must be marked `@device_endpoint`: the upgrade
-needs the household token (`X-Device-Token`, or `?token=` from a browser)
-or an admin Bearer, a browser `Origin` must be on the LAN, and a refused
-upgrade is closed `1008` before it is accepted. Disabling or re-enabling
-the plugin closes its open sockets. The install trust screen lists each
-socket among the device-tier routes (`WS /v1/plugins/<slug>/...`).
-Unmarked or `@open_endpoint` sockets, Starlette `WebSocketRoute`s and
-sockets on a plugin's dashboard (`web.py`) router are still refused at
-load, now with "plugin websocket routes must be @device_endpoint routes on
-the core router (core.py)" (docs/PLUGIN_DEVELOPMENT.md §4.15).
+- **What changed.** "Tell them to come down", "tell everyone to wash
+  their hands", "tell the house to keep it down, please" announce the
+  instruction in every room as it was said ("Come down.", "Keep it down,
+  please."), with the speaker in front when the house knows who asked
+  ("Alex says: come down."). By voice it is announced at once; typed in a
+  chat or from away it is read back first ("Announce “Come down.” to
+  every room?"). Before, the tool model wrote its own line and could name
+  a room the house doesn't have.
+- **What to know.** "Tell them a joke", "tell them about …", "tell them
+  what …" and "let him / her know …" still go to the model.
+
+## 1.5.0 (unreleased) — Typed house commands with AI off
+
+- **What changed.** With AI features off, a typed chat message (dashboard,
+  phone, away chat) that is a house command ("announce dinner is ready",
+  "set a timer for 5 minutes", the answer to the house's own question) is
+  done, as it is by voice. "Remember that …", house facts and "print it"
+  work too. Before, every typed message was refused.
+- **What to know.** A message only the chat model could answer (a
+  question, a joke, a lookup, help, a picture, a document) still answers
+  `409` with `X-Domovoi-Refusal: ai-off` (away chat: `ai_off`), and nothing
+  of it is kept. Its `detail` is now "AI is off on this house, so I can
+  only do house commands, like timers, music and announcements." instead
+  of "AI features are turned off for this home (…)". The dashboard's Chat
+  stays on the menus with AI off and shows that sentence as a notice at
+  the top of every chat, new or old, without the paperclip, a draft's
+  Revise box or a lookup card's answers; a refused message gets the
+  server's sentence as its reply. A new chat's first reply with AI off
+  starts with the same sentence on its own line (stored in the reply, so
+  phones and away chat show it too; once a chat). The thread list and a
+  chat's messages say `ai_off` and `ai_off_notice` for the apps' notice.
+  The phone apps' server chat still shows "chat is off" until they
+  follow.
+
+## 1.5.0 (unreleased) — Recent problems on Health
+
+- **What changed.** Settings → System → Health has a **Recent problems**
+  section for admins: the last warnings and errors the core and the
+  dashboard logged since they started, newest first, with the time, which
+  of the two logged it and the message, a **copy** button and a refresh.
+  No more saving the logs from the tray and opening `core.log` to see what
+  just went wrong. "Report a problem" gains *include recent problems* for
+  a signed-in admin, which adds the newest 50 to the summary. New
+  security-tier reads (API_REFERENCE.md; an admin Bearer, `501` before
+  setup, `403` on the cookie alone): `GET /v1/admin/health/recent-problems`
+  on the core and `GET /api/health/recent-problems` on the web, which
+  merges both and says `core: "unreachable"` when the core doesn't answer.
+  Before the admin password is set the section isn't shown.
+- **What to know.** The lines live in memory only (200 per process, 500
+  characters each): a restart empties them, and nothing new is written to
+  disk. They are redacted the way the journal is (tokens, passwords and a
+  Bearer blanked; what people said shown as a word count unless the server
+  logs at DEBUG), but they still name rooms, plugins and what failed, so
+  read a copy before you post it.
+
+## 1.5.0 (unreleased) — "Still looking…" during a slow search (SDK 1.20)
+
+- **What changed.** Plugin SDK **1.20.0** adds `sdk.speech.interim(ctx,
+  text)`: a plugin's handler can say one short line in the room ("Still
+  looking…") while it keeps working, the way the core says it is waking
+  its language model. Once per turn, voice turns only. "Play <song>" that
+  the library doesn't have and a streaming provider is searching for says
+  "Still looking…" when the search takes more than 3 seconds; the song
+  still plays.
+- **What to know.** Typed chat shows nothing for these lines. The
+  `response_start` frame of such a line carries the handler that said it
+  as `matched_handler` (the core's notice stays `cold_start`).
+
+## 1.5.0 (unreleased) — Listen along on a phone
+
+- **What changed.** A paired phone at home can join the music playing in a
+  room and play it itself, on its speaker or headphones, as a listener of
+  that room's queue: it plays the room's live stream, about one to three
+  seconds behind the room. It follows the music when a group's queue moves
+  to another room, stops when someone stops the music or the queue runs
+  out, and leaving changes nothing in any room. A listener is never one of
+  a group's rooms. The dashboard's now-playing card says "Sam's phone is
+  listening along". New household-tier routes (API_REFERENCE.md):
+  `POST /api/music/listen/join`, `/leave` and `/heartbeat`, proxied to
+  `/v1/admin/music/listen/…` on the core; refusals carry
+  `detail: {code, message}`. `GET /api/music/now-playing` and the group
+  list gain `listeners: [{device_id, name}]` (named only to the household,
+  like `added_by`). Migration **V089** adds `music_listeners`.
+- **What to know.** Home network only in 1.5.0 (not from away chat), and a
+  guest phone can't listen along. The phone apps that offer it ship
+  separately.
+
+## 1.5.0 (unreleased) — Music questions stay with the music
+
+- **What changed.** A reply to "Did you mean …?" that names no option is
+  never handed to the language model: options are matched by how the
+  reply sounds ("by Eminem", "the Sum 41 one", a misheard "biomina"), the
+  question is asked once more briefly ("Which one, Sum 41 or Eminem?"), and a second
+  miss says "Sorry, I didn't catch that." and brings the music back. That
+  happens only on the open mic right after the question: a command with a
+  fast path, a question, "shut up", a wake word (also one said over the
+  question), the phone's mic and typed chat are turns of their own. A "play" said after other words ("Then wait. Play …", "Play, you
+  should be here") is the music's title search. A title nothing plays is
+  answered `I couldn't find "<words>" in the library.` (`… in the library
+  or online.` when a streaming provider looked too); it used to be "I
+  couldn't find anything called <words>."
+- **What to know.** Satellites show the thinking ring, not the speaking
+  pulse, while a reply has gone quiet mid-answer (a cold model load):
+  Upgrade satellite to get it.
+
+## 1.5.0 (unreleased) — Song recognition checks the title; name changes can be undone
+
+- **What changed.** A fingerprint answer was used whenever its artist
+  agreed with the track's, whatever its title, so a sweep could rename a
+  song to another one by the same artist ("Mo'murda" became "Ghetto
+  Cowboy", a file 20 s longer in the same folder). Now, when a track has a
+  real title (its tag title, or else its file name without the video id
+  and upload words such as "(Official Video)", "(Lyrics)", "- Remastered
+  2009" and an "Artist - " in front), the answer's title must be that
+  title too, compared without case, Unicode hyphens and quotes, "feat."
+  credits, "&"/"and" and version suffixes. Every recording the
+  fingerprint names is tried, so the right one is used when it is listed;
+  otherwise the track is marked `disagreed` and waits in "Needs review". A
+  file with no artist tag is held to its file name ("Track 3"-style names
+  still aren't). Migration **V088** adds `library_tag_changes`: every name
+  a sweep, the repair or the re-match changes is kept with what it was,
+  and a whole batch can be undone. Tag text that can't be decoded is no
+  longer stored as it is: it is decoded properly where possible (UTF-8 or
+  Windows-1252 bytes in a Latin-1 tag, a file name that isn't UTF-8),
+  otherwise the character becomes U+FFFD. New routes, on the security
+  tier (admin Bearer, nothing before setup):
+  `/v1/admin/library/enrich/rematch` (and its `/status`),
+  `/v1/admin/library/tag-changes/undo` and `/v1/admin/library/tag-changes`,
+  with their `/api/music/library/...` proxies (API_REFERENCE.md, §2.8 and
+  §3.5). **The repair is retired:** `POST /api/music/library/enrich/repair`
+  without a body now answers `410` and points at the re-match, because
+  under the stricter check it would rewrite that whole list at once,
+  unasked. Its `requeue_disagreed` window still works.
+- **What to do.** A library an earlier sweep renamed this way is fixed by
+  the re-match, in two steps, with the admin Bearer. First the dry run,
+  which changes nothing: `POST /api/music/library/enrich/rematch` with no
+  body. It lists each wrong track, what it holds and what the file says,
+  and the action it would take: "restore file names, then re-match", or
+  "restore only, needs review"; tracks whose names hold undecodable text
+  are listed as "bad encoding" and never changed. Then, to apply exactly
+  that list: the same call with `{"apply": true, "batch_id": "<the dry
+  run's batch_id>"}`, adding `"track_ids": [...]` to apply only the rows
+  you agree with (`409` if the library changed since: run the dry run
+  again). A dry run can take minutes: an answer of `202` means it is
+  still running, and `GET /api/music/library/enrich/rematch/status` gives
+  it once done. Sending the same apply twice changes nothing.
+  `POST /api/music/library/tag-changes/undo` with the apply's `batch_id`
+  puts the old names back; undoing a sweep's matches marks those tracks
+  for "Needs review" rather than queueing them to be matched again.
+  Tracks edited by hand are never touched.
+
+## 1.5.0 (unreleased) — Chat from away
+
+- **What changed.** A household member's phone can chat with the house
+  from away (text and pictures), through a Tor onion of the house's own
+  (`hs-away`) and the Friend Houses listener container, with no company
+  server in between. Migration **V087** adds `away_phones` and
+  `away_sends`; the setting is the household setting `away_chat`. New
+  routes: `/api/away/*` (API_REFERENCE.md 3.18b) and the core's
+  `/v1/away/reconcile`, `/v1/away/state`. The listener image now also
+  carries `domovoi/away/` (it is rebuilt by itself).
+- **What to know.** "Chat from away" is **on** by default, but nothing
+  runs until a phone sets it up at home; when one does, the house runs
+  Tor for it even with Friend Houses off. Turn it off in Settings →
+  System → Chat from away. The internet answer "never" turns it off.
+  SECURITY_PRIVACY.md, "Away chat".
+
+## 1.5.0 (unreleased) — Offline kit: "AI chat" unticked still installs
+
+- **What changed.** Every offline kit carries Domovoi's own Ollama (Ollama
+  for Linux on a PC kit, `mac/ollama-darwin.tgz` on a Mac kit), whatever
+  the **AI chat and questions** box says; the box now decides only whether
+  the AI models go on. Before, a kit made with it unticked had no Ollama
+  and every install from it was refused ("This kit is missing what every
+  install needs: Ollama"). `provision.sh --offline-kit` (and `install.sh
+  --kit`) installs from a kit without models with AI chat and questions
+  off (`AI_FEATURES=false`), without asking, Ollama installed and running
+  and nothing pulled; only an explicit `--ai-models` with such a kit is
+  refused. The card refuses a Mac kit when the release pins no Ollama for
+  macOS.
+- **What to know.** A PC kit without AI is about 1.4 GB bigger than
+  before (still an 8 GB stick). AI chat can be turned on later, with
+  internet, in Settings → Models. OFFLINE_KIT.md, "Making a kit".
+
+## 1.5.0 (unreleased) — Plugin SDK numbers after 1.4.1's
+
+- **What changed.** Domovoi 1.4.1 shipped SDK 1.14.0 ("needs AI": the
+  household's AI switch for plugins). The 1.5.0 additions move up one:
+  home cards 1.15, `playback.player_route` 1.16, `playback.relay_url` 1.17,
+  `core.voice_history_deleted` 1.18, `sdk.friend_houses` 1.19. The SDK is
+  **1.19.0**. A plugin asking for one of these asks for its new number
+  (the bundled radio plugin now declares `domovoi_api = ">=1.17,<2.0"`).
+- **On a house where AI is off** a plugin's `needs_ai` handlers and `[ai]`
+  routes stay off in 1.5.0, as in 1.4.1.
+- **"Can you update yourself?"** on a house set up from an offline kit is
+  answered by the house: it updates from a newer kit (Settings → System →
+  About & updates → Update from an offline kit), by an admin.
+
+## 1.5.0 (unreleased) — Private chats on the home server
+
+- **Your existing server chats are now private to the phone or browser
+  that wrote the first message in them. Chats nobody can be matched to are
+  visible to admins only. An admin can share any of them again.** Migration
+  V086 does this on the first start of 1.5.0, and it can't be undone:
+  going back to 1.4.x would show every chat to everyone again.
+- **What changed.** A new home-server chat is private to the phone or
+  browser that started it. **Share with household** (the chat's header)
+  shares it with every phone and browser in the house and can be turned
+  off again. Admins can read, share and delete every chat (**All chats in
+  the house**), but not write in another device's private chat. On a
+  shared screen every chat is shared. A letter taken by voice in a room
+  makes a shared chat; photos sent to a phone make a chat private to that
+  phone (the person's most recently used one), and only that phone is
+  notified.
+- **How a device is known.** The server gives each phone and browser a
+  device key the first time it registers (a browser keeps it in a cookie
+  no page script can read; the apps in their secure storage). Only its
+  hash is stored. A browser whose site data was cleared starts again as a
+  new device; its old private chats stay, for the admins. A phone that
+  said "this is me" before 1.5.0 gets its first device key only by
+  presenting the claim key it got then (`X-Domovoi-Claim-Key`), so knowing
+  its id is not enough to take its chats or its claim.
+- **Older apps (1.4.x)** send no key: they keep working on shared chats
+  only, and the chats they start are shared. Their own chats from before
+  the upgrade are private now and disappear from them until the app is
+  updated; the updated app gets its device key on its next start, with no
+  pairing, and has them back.
+- **Phone admin grants** are bound to the phone's device key too.
+- **"My" actions follow the key.** Whose mix a room follows and whose a
+  listen is, clearing a person's listening history, their mix, forgetting
+  their face and "this is me" find the phone or browser by its device key.
+  The key proves a claim as the claim key does, and the claim key is still
+  accepted, so an older app can still clear its person's history; but what
+  an older app plays counts as the household's until it is updated.
+  Typed-chat memory ("remember that …", "forget that", "what do you
+  remember about me?") acts for a device's person only when the device
+  proves itself the same way (its device key, or an older app's claim
+  key); a device id alone gets the "isn't linked to a person" answer.
+- **For API readers:** thread JSON gains `shared`, `mine`, `can_write`,
+  `can_share`, `can_delete`, `admin_view` and `owner_name`;
+  `GET /api/chat/threads?scope=mine|all`; `POST /api/chat/threads` and
+  `PATCH` take `shared`; new refusals `403 not_yours`, `403
+  admin_read_only`, `403 admin_required`, `409 device_key_missing`, `409
+  shared_screen`; a chat the caller can't see is the same `404` as a
+  missing one. `POST /api/devices/register` answers `device_key` (once)
+  and `device_key_ok`; send it back as `X-Domovoi-Device-Key`. A message's
+  device is the one its key names: a body `device_id` is ignored.
+  docs/API_REFERENCE.md §3.18, docs/SECURITY_PRIVACY.md "Private chats".
+
+## 1.5.0 (unreleased) — Chat: the live events carry no chat content
+
+- **What changed.** Two live events on `/ws/state` went to every paired
+  phone and browser with chat content in them. `chat.changed` carried the
+  house's thread count and when a chat was last written; it is now
+  `{"changed": "<opaque digest>"}`, which only moves, and each client
+  reads its own thread list again, as the dashboard and both apps already
+  did. `help_deliveries.changed` carried each delivered chat's title
+  ("Photos: …"); its `title` is now "Photos from Domovoi" for a photo
+  search sent to a phone and empty otherwise, so a phone's notification
+  reads "Help: Photos from Domovoi". The full title is in the chat, and in
+  `GET /api/help/deliveries`.
+- **For API readers:** don't read `threads` or `latest` from `chat.changed`
+  (they are gone), or a title from a `help_deliveries.changed` row.
+  `person_id` and `thread_id` stay in the push for the apps that post from
+  it.
+## 1.5.0 (unreleased) — Phones: room media and update notices
+
+- **Room media on the phones.** A phone in room mode shows what the room
+  is playing on its screen, the same as other room displays (Android and
+  iPhone).
+- **Update notices on the phones.** Home on the Android and iPhone apps
+  says when a new signed Domovoi release is available, worded the same as
+  the dashboard. For now every phone gets the household row ("An admin
+  can install it."); the update itself is started from the dashboard.
+- **Photos sent to a phone** arrive under the chat's own title, no
+  longer prefixed with "Help: ".
+
+## 1.5.0 (unreleased) — Voice help no longer sends the steps to your phone
+
+- **What changed.** Ask "how do I add a room?" out loud and Domovoi says
+  the short answer and the page it came from, then "The full answer is in
+  the manual." (for a plugin's page: "The full answer is in that plugin's
+  help."). It no longer asks "Want me to send the steps to your phone?",
+  never asks "Who should I send it to?", and makes no "Help: …" chat. It
+  needed three things at once (Domovoi knowing your voice, a phone marked
+  as yours, and the app reaching the server), and the manual is a tap
+  away. The **?** panel, **ask Domovoi** and help in chat work as before.
+- **What to know.** Nothing to do, no migration. "Help: …" chats sent
+  before stay in Chat. Photos are unchanged: a voice photo search still
+  asks "Do you want them on your phone?" and sends a "Photos: …" chat.
+  `GET /api/help/deliveries` and the `help_deliveries` live channel stay,
+  for the photos and for the apps that read them; they just get no new
+  help rows.
+
+## 1.5.0 (unreleased) — Settings → Privacy: Keep voice history, Command recordings
+
+- **What changed.** "What's kept and for how long" is in one place,
+  Settings → Privacy. **Keep voice history** (`voice_history_keep`: 30
+  days, 90 days by default, 1 year or Forever) has its own section there,
+  `#settings/keep-voice-history`; an admin changes it, through the same
+  config edit as before (`PATCH /api/config/editable`). Settings →
+  Household → People → Voice history (which keeps **Delete all voice
+  history**) and Settings → System → Advanced → Privacy now show its value
+  and link there instead of a second control.
+- **Renamed.** The page that was called **Voice history** in Settings →
+  Privacy holds the opt-in command recordings, so it is now **Command
+  recordings**, at `#settings/command-recordings`. Its old addresses,
+  `#settings/voice-history` and `#settings/recordings`, still open it. The
+  room drawer's capture hint, the manual, the FAQ and SECURITY_PRIVACY.md
+  use the new names.
+
+## 1.5.0 (unreleased) — Rooms: satellites name themselves; press Upgrade satellite
+
+- **What to do.** Press **Upgrade satellite** on every Raspberry Pi and
+  spare-computer satellite (the room drawer's Overview tab) once the server
+  runs 1.5.0. Until then a Pi or spare computer learns only when it
+  connects whether its room takes one turn per wake word (a satellite
+  added to its room later goes unnoticed until it reconnects), and moving
+  it to another room closes its connection (it comes back in the new room
+  a few seconds later) instead of carrying on.
+- **What changed.** A satellite now names itself in its hello
+  (`satellite_id`, the id in its address), as the phone apps do since
+  1.5.0, so a move reaches it without a reconnect. The room it was asked
+  to join (an enrolment's `in=`, `[satellite] requested_room`) is sent only
+  until it is first accepted, then cleared from its `config.toml`. If the
+  server ever reads another device's name in its hello, the satellite says
+  so in plain words ("the Domovoi server did not recognise this device")
+  and changes nothing.
+- **"Add a satellite to the …" works for every room.** A room named by the
+  Wi-Fi setup portal (`living-room`, `2nd-bedroom`) was refused by the
+  dashboard's add-a-satellite code (422) and by a Pi or PC reading the code.
+  One rule now checks a room id everywhere (`domovoi/room_ids.py`
+  `is_room_id`).
+- **For API readers:** `ready.room.name` (and the `room` frame's) is `null`
+  when the server could not read the room's row; it used to be the room's
+  id. Clients keep the name they last had for that room, or say "this
+  room". docs/uml/satellite-protocol.md, "Rooms and satellites".
+
+## 1.5.0 (unreleased) — Update notices: Domovoi says when a new release is out
+
+- **What changed.** Domovoi looks for a new **signed release** by itself,
+  once a day and a couple of minutes after it starts, and Home says
+  "Domovoi 1.5.0 is available" to every paired phone and browser and to
+  the admin (an admin gets **Update**, which opens Settings → System →
+  About & updates and runs that card's own update; everyone else reads
+  "An admin can install it."). About & updates shows the release's three
+  **Highlights**, has a **Check for updates by itself** box, and on a
+  house following `main` says how many changes it is past the latest
+  release instead of "main channel: not a signed release (expected)" and
+  "latest release: X". Commits on `main` never make a notice. Nothing is
+  ever installed by itself.
+- **What to know.** The automatic check is **on by default, but only when
+  the house's internet answer is Yes**: a house answered Yes starts
+  looking at its first 1.5.0 start, then once a day against GitHub (a
+  `git fetch`, and for a new release two small signed files from the
+  GitHub release), with no admin action; Sometimes, No, not answered and
+  the offline kit never look by themselves. An admin turns it off by
+  unticking **Check for updates by itself** in Settings → System → About &
+  updates (`update_auto_check` / `UPDATE_AUTO_CHECK`);
+  that also drops a notice the automatic check found. **Check for
+  updates** now also checks the release's signature and returns the new
+  `updates` key, which `GET /v1/admin/version` and `GET /api/config/version`
+  carry too; new route `GET /v1/updates/notice` and its dashboard mirror
+  `GET /api/updates/notice` (device tier: paired phones and browsers and
+  the admin, never an unpaired guest). No migration: the state is the
+  `household_settings` row `update_check`. Release notes now carry three
+  **Highlights** (`docs/release/v<version>.md` and the dated section here),
+  which the release script checks from 1.5.0 on.
+
+## 1.5.0 (unreleased) — Rooms: diagnostics and support sessions per satellite
+
+- **A room with several satellites is checked one device at a time.** The
+  room drawer's Diagnostics tab shows a device picker when the room has
+  more than one device; every check goes to the chosen satellite, and the
+  Settings tab's support switch and support session follow the same
+  choice. A single-device room, and a dashboard talking to an older
+  server, show no picker and address the room's speaker as before.
+- **For API readers:** the open snapshot's `satellite_diagnostics` now
+  lists satellite ids (a device from before 1.5.0 has its room's id, so a
+  single-device room reads as before) and adds `active_satellites`, every
+  connected satellite by id. `GET /api/satellites` adds `devices`, the
+  room's satellites with each one's own diagnostics and support-session
+  facts; `diagnostics` is true when any of them offers checks. The core's
+  diagnostics routes take a satellite id, or a room id for its speaker.
+
+
+## 1.5.0 (unreleased) — Rooms: mic presets per satellite, older rooms removable
+
+- **Every XVF3800 in a shared room gets its own Microphone DSP block** in
+  the room's Settings tab, not only the room's speaker. The open snapshot's
+  `satellite_mic_dsp` now lists satellite ids (a device from before 1.5.0
+  has its room's id, so a single-device room reads as before), and
+  `GET /api/satellites` adds `mic_dsp_satellites`, the room's connected
+  satellites that declared mic_dsp; `mic_dsp` is whether that list is
+  non-empty.
+- **A room with an id from before the one id rule can be deleted** from
+  the Rooms drawer (`DELETE /v1/admin/rooms/{room_id}`), as 1.4.1 allowed
+  for satellites. Such an id that names no room is still refused (422);
+  every other rooms route keeps refusing it.
+
+## 1.5.0 (unreleased) — Friend Houses: pictures fit an image mail
+
+- **What changed.** `send_image` now writes every picture as Domovoi's own
+  compact PNG before it is queued (exact palette for 256 colours or fewer,
+  PNG filtering, maximum compression): a plugin's own drawing and a
+  friend's picture passed on to another friend alike. A picture that still
+  doesn't fit the 16,384-byte image mail loses colours, then size (768,
+  512, 384, 256, 192, 128 px on the long side); one that doesn't fit even
+  at 128 px is refused with `TooLarge`. Pictures a plugin receives are
+  written the same way, losslessly, at their own size. A typical drawing
+  (a few colours on a plain background) goes at the full 768 px; a photo
+  arrives smaller, around 256 px.
+- **What to know.** Nothing changes on the receiving side or in the wire
+  format: it is still a plain PNG, opened only in the friend's decode-only
+  container. A plugin's own JPEG or WebP now leaves as a PNG, without its
+  metadata.
+
+## 1.5.0 (unreleased) — Friend Houses: apps with friends, sending and the page
+
+- **What changed.** Plugins can now send as well as receive: SDK 1.19's
+  `friends()` lists the friends a plugin may mail (by the plugin's own id
+  for each), `send_mail` queues mail for one, and the new `send_image`
+  sends a picture, which the friend's house opens only in that friend's
+  decode-only container and hands its plugin as a PNG Domovoi wrote itself
+  (at most 768 pixels a side, no metadata). `on_friends_changed` handlers
+  run when the list may have changed. The Friend Houses page has
+  **Apps with this friend** in each friend's row and a notices card in
+  "Friends and connections" (paused mail with **Resume now**, apps waiting
+  to be allowed, Docker problems); an admin's Home lists the same notices.
+  New route: `GET /v1/admin/friend-houses/apps/notices` and its dashboard
+  mirror (security tier).
+- **What to know.** Migration V085 adds the mail kind (data or image). A
+  plugin holding the `friend_houses` permission has every reply of its
+  voice handlers filtered before a room says it (wake phrases and the
+  assistant's name removed, at most 400 characters), and the chat history
+  and conversation log keep "[text from a friend house]" unless the plugin
+  gives its own history line; its plain `sdk.speech` lines get the same
+  cap. `friends()`, `send_mail` and `send_image` refuse a request that came
+  in on a route anyone on the network can call (an `@open_endpoint`, or a
+  GET that is neither `@device_endpoint` nor behind `admin_required`).
+  `friends()` is empty while Friend Houses is off or dark. Plugin ids for
+  friends are keyed by their own derived key now, so an id a 1.5.0
+  development build handed out before this change is different; nothing
+  stores them on the server.
+
+## 1.5.0 (unreleased) — Friend Houses: apps with friends
+
+- **What changed.** Plugins with the `friend_houses` permission can now
+  receive mail from the same plugin in a friend's house ("apps with
+  friends"). An admin turns **"Apps with this friend"** on per friend and
+  allows each such plugin for that friend; a plugin installed later starts
+  allowed for nobody until an admin confirms it. Turning it on is
+  announced like a new friend. Mail is stored before it is acknowledged,
+  decoded only in that friend's own decode-only container, and handed to
+  the plugin with every piece of text marked as a friend's. A friend whose
+  mail keeps failing for one plugin is paused for that plugin only (an
+  hour, doubling to a day) and the admin is told why, including when a
+  mail made Domovoi restart; other friends carry on. Plugin mail also
+  gets a per-friend budget of 16 MiB an hour. New admin routes:
+  `GET`/`PUT /v1/admin/friend-houses/friends/{id}/apps`,
+  `PUT …/apps/{slug}` and `POST …/apps/{slug}/resume` (security tier at
+  both hops, and their `/api/friend-houses/...` mirrors on the dashboard).
+- **What to know.** Migration V084 adds the tables. Turning apps off with
+  a friend, revoking an app, disabling or uninstalling the plugin, or
+  removing or blocking the friend deletes that app's waiting mail with the
+  friend; going dark keeps it until it expires (3 days at most). Disabling
+  a plugin now waits for an install or upgrade in progress. Sending and the
+  dashboard's apps section are in the entry above. The listener's image is
+  rebuilt once after the upgrade (its code changed).
+
+## 1.5.0 (unreleased) — Plugins: SDK 1.19 for apps with friends
+
+- **What changed.** The plugin SDK is 1.18. A plugin with the
+  `friend_houses` permission gets `sdk.friend_houses` (its friends, sending
+  and receiving mail with the same plugin in friend houses), `FriendText`
+  for words a friend supplied (never kept in the chat history; filtered of
+  wake phrases before a room says them) and its own id for each friend.
+  The install screen now says what a `friend_houses` plugin does with
+  friend houses, and flags one that also has routes anyone on the network
+  can call; the core logs a warning when it loads one.
+- **What to know.** Receiving, sending and the Friend Houses page's "Apps
+  with this friend" are in the entries above. A plugin that asks for
+  `domovoi_api = ">=1.19"` won't load on an older core.
+
+## 1.5.0 (unreleased) — Friend Houses: plugin mail on the wire
+
+- **What changed.** Friend Houses learned the wire for plugin mail ("apps
+  with friends"): a plugin mail envelope kind, a `CAPS` frame in which a
+  house tells a friend its protocol number and which of its apps that
+  friend may mail (sent only to friends an admin turned "Apps with this
+  friend" on for; never plugin versions), and a `MESSAGE_NACK` frame that
+  refuses one plugin mail with a reason and a wait. The listener sorts
+  plugin mail from people's messages before spending any budget and gives
+  it budgets of its own (2,400 an hour per friend and app, 3,600 per friend,
+  7,200 and 64 MiB per house); people's 60 messages an hour per friend now
+  count text and list changes only. The listener's friend list carries
+  each friend's allowed apps (`"apps"` in `friends.json`).
+- **What to know.** Plugin mail never reaches the house inbox; what is
+  accepted is described under "apps with friends" above. Houses before 1.5.0 are
+  unaffected: people's messages, lists and presence work as before in a
+  mixed pair, an older house is never sent the new frames on a connection
+  that carries people's messages, and one that closes on `CAPS` is
+  recorded as older, not offline. The listener's image is rebuilt once
+  after the upgrade (its code changed).
+
+## 1.5.0 (unreleased) — Plugins: decode-only containers
+
+- **What changed.** A plugin can declare an `[isolated]` decoder: a
+  function in its own `domovoi_isolated_<slug>` package that runs outside
+  the core, in containers the core builds from the plugin's decoder files
+  on its own pinned Debian base, one per friend (no network, read-only, no
+  mounts, no capabilities, a fixed unprivileged user, memory, process, CPU
+  and file caps), talking over stdin and stdout only. The core checks every
+  answer (size, depth, value counts, string and key lengths, characters,
+  numbers), re-serializes it and checks it against the schema the plugin
+  registered. A plugin with the new `friend_houses` permission must declare
+  one (its install is refused otherwise); the Friend Houses features for
+  plugins come with SDK 1.19. Images never come out of a container as
+  files: the container answers raw pixels (PNG, JPEG or WebP in, at most 4
+  megapixels, first frame, at most 768 pixels a side), and the core writes
+  the PNG itself.
+- **What to know.** The containers are named `domovoi-plugin-dec-<slug>-<n>`
+  (`n` 0 to 3); the container guard watches them, expects exactly the image
+  the core built, and reports any other container under that prefix. A
+  container starts for a friend's first item and stops after 2 minutes
+  idle; at most 8 run at once (128 MB each). A friend whose items keep
+  crashing a decoder is paused for that plugin for an hour, and the item
+  is dropped after two crashes; other friends carry on. The image is built
+  (with Docker, downloading Debian packages) the first time it is needed,
+  and only when the internet answer isn't "never" and, for a
+  `friend_houses` plugin, Friend Houses is on and a friend has "Apps with
+  this friend" on; again after an upgrade or when 30 days old; it is
+  removed with the plugin. The build is capped at 1 GB of memory and a low
+  CPU weight, which needs Docker's classic builder (`DOCKER_BUILDKIT=0`,
+  still in Docker 29; BuildKit ignores the caps): on a Docker without it
+  the image isn't built and the plugin's decoder reports why. Without
+  Docker nothing is decoded. Plugins without the table are unchanged.
+
+## 1.5.0 (unreleased) — Photos and videos
+
+Domovoi now works out what is in the photos in Pictures and the videos in
+Videos, on the server, so you can find them by words, times, places and
+people. The user guide is [PHOTOS_AND_VIDEOS.md](PHOTOS_AND_VIDEOS.md).
+
+- **The catalogue and the runner.** The core keeps a catalogue of the
+  image and video files in the household's libraries (migration V078):
+  photos and videos in Pictures, plugins' media folders and plugged-in
+  removable drives, and the videos in Videos, Music, Audiobooks, Podcasts
+  and Documents, walked by `stat()` once an hour, and one background runner for everything it works
+  out about them, which also runs the videos attached in chat (first, as
+  before; the `chat_video` worker is now `media_understanding`). The runner
+  works at night (the household's quiet hours) and, by day, only on new
+  files, after 10 quiet minutes; it gives way to every voice turn, waits
+  for memory before using the vision model, reads at most 20 MB/s, and caps
+  the time it spends on one video. Settings → Chat & AI → Photos and videos
+  shows the progress, the switches, Pause, Run now, Rescan, the per-video
+  frame cap (Automatic or manual) and excluded folders: any library or a
+  folder in one, which deletes what was worked out there, faces and places
+  included, after a confirm (`POST /api/media-understanding/excluded` needs
+  `confirm_delete: true` then, else `409` with the file count). While a
+  backlog is left, Home shows "Understanding your photos: N of M", linking
+  to that card. A house that
+  upgrades starts with "Understand photos and videos" **off** until an
+  admin turns it on; a new install starts with it on. Faces and photo
+  locations are off for everyone. Nothing is written into the media files.
+- **Photos.** For each photo: the date it was taken (from its EXIF data,
+  else the file's time), one sentence of what it might show and up to 12
+  tags (one call to the household's existing vision model, `qwen3-vl:2b` on
+  a CPU server or the larger one a GPU house picked in Settings → Models),
+  and, only when that model says the photo has writing in it, the exact
+  text, read by Tesseract (the package the scan reader already installed;
+  nothing new to install). `GET /api/media/search` (paired devices) finds
+  photos and videos by those words, their file and folder names, and a time
+  said plainly ("dog at the beach last summer", "Christmas 2021", "2023").
+  Descriptions come from a small model, are shown as "Might show: ...", and
+  are sometimes wrong. With the household's AI features off there are no
+  descriptions: Tesseract then reads every photo and keeps only a confident
+  reading; turning AI on later, or changing the vision model, queues the
+  descriptions again for the next nights.
+- **Videos.** The runner finds the scene changes, transcribes what is said
+  (the first two hours of a video), has the vision model describe keyframes
+  picked at scene changes (how many depends on the server's measured speed,
+  the video's length and its scenes: up to 120 on a CPU-only server), and
+  writes a short summary and a suggested title. With a big backlog (25 or
+  more videos waiting) each video first gets a quick pass with about a
+  quarter of the frames, and a later pass adds the rest. A search can tell
+  the moment in the video that matched. Transcripts run even with AI
+  features off (captions and summaries don't). A video ffmpeg can't read is
+  skipped and marked with a code (`video-unreadable`, `video-no-picture`,
+  `video-too-big` past 8K). On a CPU-only server a long video's first look
+  takes minutes and its full pass tens of minutes, all in the night window,
+  pausing for every voice turn.
+- **Faces and people.** With **Recognize faces** on (off by default, admin
+  only), the server finds faces in photos and in video keyframes (one row
+  per appearance: first to last sighting, `media_faces.end_s`, and
+  `appearances` on a person's items), and groups the same person's faces as they arrive and
+  again each night. Groups are named with the same people voice ID knows.
+  New routes under `/api/faces` (API_REFERENCE §3.5c1c): the household
+  views, names, confirms, says "not this person" and hides; merging or
+  splitting a named person's faces is admin; guests and shared screens get
+  nothing. "Forget my face" (admin, or the person's own claimed phone)
+  deletes their faces and keeps them from being learned again. Turning
+  faces off deletes every face, group and embedding, but keeps the forget
+  list (owner decision, 2026-11-22), so forgetting stays permanent:
+  deleting it too would let a forgotten person be learned again from the
+  same photos once faces were turned back on. Both confirms say so.
+  Turning faces on makes the server download two models once, about 39 MB,
+  from GitHub (OpenCV Zoo's YuNet, MIT, and SFace, Apache-2.0; pinned by
+  SHA-256; never under internet access "No"); then every photo and video
+  already analysed is queued again for faces only, at night. SFace's model
+  card doesn't name its training data (docs/LICENSES.md). There is no
+  export of face data; database backups include it.
+- **Photo locations.** With **Use photo locations** on (off by default,
+  admin only), the server keeps each photo's EXIF GPS position and names
+  the town it was taken in, on the server, from GeoNames' list of towns
+  over 1,000 people. Search finds photos by the place ("photos from
+  Portland") and "at home" finds the ones taken near the Home location
+  (Settings → Household), meaning within 10 km, which is a town, not your
+  address. Search answers carry `place` and `near_home`, never a
+  coordinate; a shared screen gets neither. Turning it on downloads the
+  town list once, about 11 MB, from the Internet Archive's copy of
+  GeoNames' files (CC BY 4.0; pinned by SHA-256; never under internet
+  access "No", where places stay unnamed), then reads again where the
+  photos already looked at were taken (the first 256 KB of each, at night).
+  No position is ever sent anywhere. Turning it off deletes every stored
+  position and place name (it asks first). Videos keep no location.
+- **The Photos and Faces pages.** The Media group has two new pages.
+  **Photos** (`#photos`) shows every photo and video catalogued, newest
+  first, loading as you scroll, with a search box; a photo opens its
+  details (what it might show, its tags, the text found in it, its date),
+  a video opens the player at the moment the search matched. **Faces**
+  (`#faces`) lists the people named in the photos, unnamed groups to name
+  (the small ones behind "show more"), and each person's photos and videos
+  with **yes, <name>** / **not this person** on the faces Domovoi
+  suggested, and **Forget my face**. Merge, split, moving a named person's
+  faces and showing a hidden group again are for an admin only.
+  `GET /api/media/search` and `GET /api/faces/people/{id}/items` also take
+  `cursor` and answer `has_more` / `next_cursor` (API_REFERENCE). Faces is
+  on the menu only while **Recognize faces** is on, and never for a guest
+  or on a shared screen. With understanding off, or nothing looked at yet,
+  Photos says so and links to Settings → Chat & AI → Photos and videos.
+  `photos` and `faces` are now core routes: a plugin page on either route
+  is refused at install, enable and boot, like the other core pages.
+- **Asking by voice and in chat.** "Show me photos of the beach from last
+  summer", "find the video where we sang happy birthday", "do we have any
+  pictures from Christmas" work by voice (new core handler `media_search`,
+  band 305, offline) and in a home-server chat. The answer says how many
+  were found and that they're on the Photos page; by voice, to someone it
+  recognizes with a phone marked as theirs, it then offers "Want them on
+  your phone?" and a yes sends a "Photos: …" chat with the result cards to
+  their phones through the help desk's send-to-your-phone path (same
+  notification and limits; never for a guest). The search words never reach
+  a log: the access log blanks `q` on `/api/media/search` at every level,
+  DEBUG included. A chat reply also carries
+  result cards (`stats.media` / the message's `media`: thumbnail, "might
+  show", date, a video's moment). In a chat that mentions photos or videos,
+  the model may ask for the search itself (`FIND_MEDIA: ...`); the app runs
+  it. With understanding off the answer is "Photo understanding is off; an
+  admin can turn it on in Settings.", and before anything has been looked
+  at, "I haven't looked through your photos yet." A name finds that
+  person's photos only with faces on, and only for a voice Domovoi
+  recognizes, a phone's chat mic or a chat that isn't on a shared screen; a
+  guest voice or a shared screen gets no person-based results. Captions,
+  tags and text from pictures reach a later chat turn's model only inside a
+  fenced block it is told never to obey, and such a turn is not offered
+  lookups.
+- **Results as cards, and on a room's screen.** The dashboard's chat draws
+  a reply's results as cards: a thumbnail, "Might show: ...", the date and,
+  on a video, a time badge for its best moment. A photo opens the picture;
+  a video opens the player at that moment. Asked by voice in a room with a
+  screen (a phone or tablet in room mode, or a video satellite's kiosk),
+  the results show there for 90 seconds: the `room_display` frame has a new
+  `media` part (null otherwise), with thumbnails on the new open route
+  `GET /v1/room-media/{token}` (a random token, 10 minutes), and the kiosk
+  reads `GET /api/satellites/{room}/media` on the `satellites.media` push.
+  A room without a screen gets nothing new. A guest's voice never puts
+  photos filtered by a person's face on a screen. The results go with the
+  next frame sent for another reason (music, a timer), newer results, or
+  after 90 seconds. Clients from before this ignore `media`; the Android and
+  iPhone room modes and chats draw it in their own release. Captions are a
+  picture model's words and every screen draws them as text.
+
+## 1.5.0 (unreleased) — Security: photos, faces and room screens
+
+- **What changed.** Findings of the 2026-11-23 security review on the photo
+  and video work (H1, H4, M9, M10, M11 and the media lows).
+- **Room screens.** The open status snapshot now says only which rooms
+  show photo results (`{room: results id}`); what was said, captions,
+  names, dates and paths come from the device-read
+  `GET /v1/admin/room-media/{room_id}`. A room screen's thumbnail token
+  works only while its results are on the screen, is answered `no-store`
+  and is blanked in the log.
+- **Nightly face re-group** runs in a short-lived child process at low
+  priority whose maths library is held to one thread (set before numpy
+  loads, so no helper package is needed), a blocked neighbour search, at
+  most 20,000 faces a night, pausing for voice; the night is marked done
+  before it starts.
+- **Forget my face.** A phone's claim must be older than the person's
+  oldest confirmed face (else admin); moving someone's face to another
+  person, and naming, merging, splitting or confirming in a hidden group,
+  are admin. Admins can list and undo forgotten faces
+  (`GET` / `DELETE /api/faces/denylist`). Forgetting a face, and faces
+  off, strip chat replies' person results; deleting a person un-names
+  their faces.
+- **Missing is not deleted.** A file the hourly look doesn't see is marked
+  missing (V080) and deleted only after three complete looks and a day
+  (two weeks for a mass loss). An empty mount point, an unreadable folder
+  or the file cap never deletes analysis, face confirmations or names. A
+  file only touched keeps its results; a move across libraries is matched.
+- **Smaller.** The face stage skips photos over 80 MiB and HEIC/HEIF/TIFF;
+  library reads run in a worker thread; only regular files are
+  catalogued; library videos keep to a container and codec allow-list;
+  a video's faces pass and transcript have their own time budget; a cloud
+  or off-network vision model skips library work; "Rescan" is admin; an
+  unrecognized voice gets the same refusal for any household name; an
+  edge-of-calendar EXIF date or a non-UTF-8 file name no longer fails.
+- SECURITY_PRIVACY.md ("Photos and videos", "Faces and people", "The room
+  display"), API_REFERENCE.md, PHOTOS_AND_VIDEOS.md.
+
+## 1.5.0 (unreleased) — A QR code for the setup code
+
+- **What changed.** Where the setup code is shown (the core's terminal
+  banner and `--reset-admin` in a terminal, the Windows installer's last
+  page under **Set up from a phone**, Mac Setup's last page and its
+  **Show Setup Code...** (when the Mac has a home-network address), and the new
+  `python -m domovoi.setup_qr` the Linux installer now names), a QR code
+  is shown with it. A phone's camera opens the dashboard with the code
+  already in the claim form. The code rides in the address's `#` part
+  only (`http://<server>:6369/#setup-code=<code>`), which no request
+  carries, and the page clears it from the address bar at once.
+- **What to know.** No endpoint returns the code, and its 24-hour window
+  and single use are unchanged; the claim still posts it to
+  `POST /api/auth/setup` as typing does. A phone app that opens
+  dashboard links itself needs to pass the `#setup-code=` fragment through
+  unchanged (and never move it into a path or query) for the form to fill
+  in.
+
+## 1.5.0 (unreleased) — A room can have several satellites
+
+- **What changed.** A room is a place; a satellite is a device in it, and
+  a room can now hold several (a Pi on the counter, a phone on the shelf).
+  Satellite ids and pairings are unchanged (migration V073: every existing
+  satellite keeps its id, and its room is the one it was). In a room with
+  several satellites, one wake word starts **one** turn: the first
+  satellite to hear it chimes and records, the others stay quiet and send
+  up to two seconds of the command, and the microphone that heard you best
+  is transcribed once. Music, answers, timers, alarms, announcements and
+  plugins' speech play from every speaker in the room in sync, and rooms
+  that share a queue or a group play in sync with each other. The room's
+  drawer (Settings → Rooms) lists its satellites, moves one to another
+  room, approves a new one into a room, and has **Tune the speakers**.
+- **What to know.** Nothing changes for a room with one satellite except
+  that its music starts about half a second after it's asked for. A
+  satellite or phone app from before 1.5.0 can't claim a wake word or
+  play in sync: a duplicate recording from it is dropped, and it plays the
+  room's sound only when it is the room's only satellite, and the drawer
+  says **Update the app on this phone.** under it. Speaker tuning plays a
+  short audible chirp; it runs on its own once when a satellite joins or
+  moves into a room, only while the room is idle and never in quiet hours
+  (it waits for them to end), and **Settings → Rooms → Tune speakers on
+  their own** turns that off. The phone apps say "the Kitchen", never
+  "satellite": the Android and iPhone apps' room mode is **Use this phone
+  in a room**, its screen says **This phone is in the Kitchen**, a code from
+  **Add a satellite to the Kitchen** says **This phone will join the
+  Kitchen** (and asks for that room on the approval card), and a phone
+  moved to another room on the dashboard follows it without reconnecting.
+- **Also in rooms.** **Add a satellite to the Kitchen** in a room's drawer
+  makes the setup code for one more satellite there ("Kitchen 2"), and
+  its approval card has the Kitchen pre-selected, older phone apps
+  included. **Rooms that can hear this one** links rooms whose satellites
+  hear the same wake word into one turn; the Rooms page suggests a link
+  after a few such wakes, and **Keep them separate** is remembered. Turns
+  say which satellite heard best ("Answered in the Kitchen. Heard best by
+  Kitchen phone.").
+  Steps and troubleshooting:
+  [SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#rooms-and-their-satellites),
+  [TROUBLESHOOTING.md](TROUBLESHOOTING.md#rooms-with-several-satellites),
+  [ROOM_AUDIO_PROTOCOL.md](ROOM_AUDIO_PROTOCOL.md).
+
+## 1.5.0 (unreleased) — Security: the player relay, plugin update sources, offline kit packages
+
+- **What changed.** Items of the 2026-11-23 security review on 1.5.0
+  code. The core's player relay asks a station for uncompressed audio and
+  refuses any compressed answer, reading raw bytes in small chunks (H2);
+  a station has 15 seconds to start answering, a stalled stream ends
+  after 30 seconds, and a stop ends a stalled stream at once (M4). A
+  relay link presented by any address but the room's player's, or with a
+  forwarding header, is refused without ending the room's stream, and
+  the access log no longer holds it, nor do the open now-playing and
+  queue reads or the play history (L23, L24); a relay is made only for
+  a room with a music player, after the outbound check (L25). No raw
+  internet address stays in a room's music queue: anything that adds one
+  is refused or goes through the relay, and each room's queue is checked
+  at core start, at every start of its player and when a group hands its
+  queue to another room, an internet entry being moved onto the relay or
+  removed; a queued station renews its relay link when it plays again,
+  so it resumes after a restart (L20). Plugins installed from GitHub are
+  pinned to their repository when the install is confirmed, and an
+  update from the same address is held to that pin whichever download it
+  uses (M6). Plugin
+  update checks pin each plugin's GitHub repository by its numeric ids:
+  a repository that moved, changed owner or was re-registered under the
+  same name reads "the repository moved or changed owner" and offers no
+  update, and the update's download is refused (M6). The update trust
+  screen lists a changed publisher and any new permission; a check
+  answer is dropped when the plugin was reinstalled from another repo
+  (L36), and one unreadable answer no longer stops the other plugins'
+  checks (L37). Installing from an offline kit stops when a package
+  folder on the stick is a link or has a name apt doesn't use, and apt
+  runs with unsigned sources refused (M12); the kit checker names
+  links and unlisted folders, and Windows Setup refuses such a stick
+  before it uses anything on it, naming what it found (links and
+  junctions, entries kit.json doesn't account for, an odd package
+  folder name; only the system's own files, and its own folders at a
+  drive's top, are let be); Whisper's files come off a stick only by
+  name (L39). Windows Setup deletes its copy of the house identity
+  backup once the restore is recorded (L42).
+- **What to know.** The first update check after upgrading pins each
+  plugin's repository as it is then, in the database (migration V081);
+  pins a 1.5.0 test build kept in `~/.domovoi/plugin_repo_pins.json` are
+  imported once and the file renamed `.imported`. A station queued before
+  the upgrade is kept when the room's play history names it, else it is
+  removed from the queue at the first start: play it again by name.
+  A plugin whose repository really moved shows "the repository moved or
+  changed owner": reinstall it from the new address to pin that one. A
+  plugin card on Home runs as part of the dashboard, like plugin pages:
+  "household-tier data only" is a rule for plugin authors, not a control
+  (L38, now said in PLUGIN_DEVELOPMENT.md).
+
+## 1.5.0 (unreleased) — Security: pairing proof v2, chat reads, music-mix claim key
+
+- **What changed.** Three items of the 2026-11-22 security review (L9,
+  L39, L40). The approval exchange a room device runs with a server it
+  found by itself also binds its pairing token (`/v1/health` now says
+  `pairing_proof: 2`); a 1.5.0 core still approves 1.4.0 devices, and a
+  1.5.0 device still runs the old exchange with a 1.4.0 core. Chat reads
+  (`GET /api/chat/threads/{id}/messages`, `GET /api/chat/drafts/{id}`)
+  no longer return the device id of each message or draft version: each
+  row says `mine` instead, for the id in the caller's own `X-Device-Id`
+  header. Changing a person's own music-mix sliders from their phone or
+  browser now needs that device's claim key (`X-Domovoi-Claim-Key`), as
+  clearing their listening history does.
+- **What to know.** A phone app that does not yet send `X-Device-Id` on
+  those chat reads shows no "this phone" / "edited by you" marks until it
+  does. A phone app that does not yet send its claim key on the music-mix
+  change is refused with `claim_key_required` (an admin can still make
+  the change); the web dashboard sends it already. A browser or phone
+  that said "this is me" before claims had keys says it again once.
+
+## 1.5.0 (unreleased) — Every speaker in a room plays together
+
+- **What changed.** In a room with several satellites, music, radio,
+  podcasts, answers, timers, alarms, announcements and plugins' speech
+  play from every speaker at the same moment, and pause, skip, stop and
+  volume land on all of them together. A satellite on 1.5.0 plays the
+  room's music through the core's synced player (`/v1/room-audio`) even
+  when it is the room's only device; answers in a one-satellite room
+  still come straight down its own connection.
+- **What to know.** Music starts about half a second after it is asked
+  for (it used to buffer for a few seconds). The wake word during an
+  answer stops it on every speaker; the music plays on. An older
+  satellite or phone app that can't play in sync plays the room's sound
+  only when it is the room's only device. Satellites still install
+  `mpg123`: it plays the greetings and the offline clip, and music from a
+  core older than 1.5.0. Rooms sharing a queue, or grouped, play in
+  sync with each other too: the core decodes the host's music once and
+  every following room plays the same sample at the same moment; a room
+  joining mid-song comes in where the song is, and an answer or a wake
+  word in one room ducks only that room. A grouped room whose devices
+  can't play in sync keeps its own stream player, as before (not in step
+  with the others).
+  [SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#a-room-with-several-speakers).
+
+## 1.5.0 (unreleased) — Noise cleanup before speech to text, an experiment (off)
+
+- **What changed.** New setting `stt_denoise` (`STT_DENOISE`; Settings →
+  Configuration → Speech-to-text, advanced): `off` (the default) or
+  `spectral` (a built-in filter). When on, a spoken command's audio is
+  cleaned before Whisper hears it; the wake word, voice recognition and
+  command recordings keep the raw audio, and any error falls back to it.
+- **What to know.** Nothing changes unless you turn it on. On synthetic
+  party noise `spectral` was neutral; RNNoise cut off command starts and
+  is not offered (a saved `rnnoise` reads as off). The default waits for
+  the XVF3800 room test.
+  [SATELLITE_HARDWARE.md](SATELLITE_HARDWARE.md#a-command-in-a-loud-room).
+
+## 1.5.0 (unreleased) — A command in a loud room is said back, and asked about first
+
+- **What changed.** When a room is too loud for the capture to end (it
+  runs to the 30 s cap), a 1.5.0 satellite says where your speech began
+  and the server transcribes only the few seconds from there. A command
+  at the start that only reads something is answered after "It's loud in
+  here. I heard: ...". One that would change the house (music, lists,
+  timers, messages, plugins) is asked about first: "It's loud in here.
+  Should I ...?", and runs only on a yes within a minute.
+- **What to know.** Before 1.5.0 such a command ran at once; it now
+  waits for the yes. True background talk is still ignored. An older
+  satellite is transcribed whole, as before. New `utterance_end` field
+  `first_voiced_frame`; new `Handler.read_only` (plugins: set it on a
+  handler whose fast paths only read, or the loud-room question is asked
+  first). The XVF3800 DSP boot default (`MIC_DSP_DEFAULT_PRESET`) exists
+  but is empty until the noisy-room test decides it; denoising is not on.
+  [SATELLITE_HARDWARE.md](SATELLITE_HARDWARE.md#a-command-in-a-loud-room).
+
+## 1.5.0 (unreleased) — Several satellites in one room, managed from Settings → Rooms
+
+- **What changed.** Settings → Rooms now lists each room with the
+  satellites in it. Open a room to rename a satellite, move it to another
+  room or a new one, or rename, add or delete a room. Approving a new
+  satellite asks "Which room is it in?" (the room it asked for is
+  pre-selected). Rooms that share a name are offered for a merge.
+- **What to know.** These controls are for a signed-in admin; everyone
+  else sees the list. Nothing merges on its own: the merge happens only
+  when an admin presses **Merge into one** and confirms. Moving a
+  satellite keeps its history with the old room, forgets the voices it
+  learned there (enrolled voices stay) and clears its speaker tuning. A
+  room can be deleted only when it is empty. The phone apps have no
+  admin screens and say "the Kitchen", never "satellite".
+  [SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#rooms-and-their-satellites).
+
+## 1.5.0 (unreleased) — Rooms play internet radio through the core
+
+- **What changed.** A room's music player no longer fetches an internet
+  radio station itself. The radio plugin (1.5.2) hands it a one-use URL on
+  the core, and the core fetches the station, every redirect checked, and
+  passes the audio on. Before, the player made its own request to the
+  station and followed its own redirects, unchecked. FM is unchanged.
+- **What to know.** The player reaches the core on port 6370 from its
+  container: on Linux, in the Windows installer's WSL distro and in the
+  Mac VM it dials its Docker network's gateway, so a host firewall must
+  let the Docker bridge reach port 6370. A station a room was playing is
+  not resumed after its player restarts (the relay URL is spent): play it
+  again. The radio
+  plugin now needs SDK 1.16 (new: `playback.player_route`).
+  SECURITY_PRIVACY.md, "Radio streams".
+
+## 1.5.0 (unreleased) — Reinstall without losing your rooms
+
+- **What changed.** Rooms trust one server by its identity, and a reinstall
+  used to make a new one, so every room then refused the house. Now:
+  - **Uninstalling keeps your data by default**, the identity included.
+    Linux has an uninstaller, `sudo bash /opt/domovoi/scripts/linux/uninstall.sh`
+    (keep data, or `--remove-everything`, which asks you to type it); the
+    Windows uninstaller asks first, and keeping moves the data to an
+    administrators-only `C:\ProgramData\Domovoi-kept-<time>` that the next
+    Setup offers to use. Installing again brings everything back and the
+    rooms reconnect by themselves.
+  - **House identity backup**: Settings → System → About & updates →
+    **Download house identity backup** (admins, with the password typed
+    again). Give it to a new install, `install.sh --restore-identity FILE`,
+    Windows Setup's **Restore the house identity from a backup file** or
+    Mac Setup's **Restore from a Backup...**, and the rooms trust it. The
+    file is checked before it is used. Mac Setup's **Remove everything**
+    now warns that the rooms will need setting up again, and says where
+    to download the backup first.
+  - **A room whose server changed says so**: a teal light (not the
+    "no server" orange) and "My Domovoi server has changed… please set me
+    up again", once, then at most every 12 hours, and whenever you say the
+    wake word. It still refuses the new server: set it up again, or restore
+    the identity. New: `POST /v1/admin/server-identity/backup` and
+    `/api/config/server-identity/backup`, the canned line
+    `server_changed.mp3`, the satellite LED state `server_changed`.
+- **What to know.** The backup file is the server's private key: anyone
+  with it can pass for your house to your rooms, so keep it like a
+  password. A restore never replaces a different identity already on the
+  server. Rooms re-pinning over the network was rejected on purpose.
+  LINUX_HOST.md and WINDOWS_HOST.md ("…without losing your rooms"),
+  SECURITY_PRIVACY.md ("Keeping the house identity across a reinstall").
+
+## 1.5.0 (unreleased) — Plugins forget people too (SDK 1.18)
+
+- **What changed.** When someone says "forget me", an admin deletes a
+  person on People, or an admin deletes all voice history, plugins are
+  now told: the core emits `core.voice_history_deleted` with
+  `{person_id}` (`None` for all of it) once the deletion has committed.
+  A delete made on the dashboard while the core is down is announced
+  when the core is back. Plugins can also read "Keep voice history" as
+  `sdk.core_config.voice_history_keep`. Security review M8: a plugin
+  could keep a lookup history that "forget me" never reached.
+- **What to know.** A plugin that stores anything tied to a person must
+  delete it on this event and keep nothing longer than
+  `voice_history_keep` (PLUGIN_DEVELOPMENT.md §4.21). The daily trim
+  sends no event. Migration V079 adds the small `voice_history_forgets`
+  table the core announces from.
+
+## 1.5.0 (unreleased) — Any plugin can play a remote URL through the core (SDK 1.17)
+
+- **What changed.** The relay that plays internet radio in a room is now
+  the core's, for any plugin: `sdk.playback.relay_url(room_id, url,
+  kind="file"|"radio")` returns a URL on the core (`GET
+  /v1/player-relay/<token>`) to hand a room's player instead of the
+  remote URL. `kind="file"` serves byte ranges, so a player can seek in
+  and resume a file; `kind="radio"` is the one-connection stream with ICY
+  titles. The radio plugin (1.5.4, needs SDK 1.17) uses it and no longer
+  has its own `/v1/plugins/radio/player-relay/<token>` route.
+- **What to know.** A plugin from outside this repo that hands a room's
+  player a remote URL should use it: feature-test
+  `getattr(sdk.playback, "relay_url", None)` and fall back to the direct
+  play on older cores (PLUGIN_DEVELOPMENT.md §4.5).
+
+## 1.5.0 (unreleased) — Support sessions: an admin's shell on one satellite
+
+- **What changed.** For the rare fault the Diagnostics tab can't explain,
+  an admin can open a shell on one satellite from its drawer's Settings tab
+  (**Open support session**), as the satellite's own service account,
+  not root. It is off for every satellite until an admin turns on
+  **Allow support sessions** for that one. New: the `support_shell` hello
+  key and the `support_*` frames (docs/uml/satellite-protocol.md), the
+  routes under `/v1/admin/satellites/{id}/support/*` and
+  `/v1/admin/support-sessions` with their `/api/...` twins, the state
+  socket's `support_sessions` channel, and migration V077.
+- **What to know.** Opening one needs a password sign-in in the last five
+  minutes AND the password typed again; a phone's day grant never opens
+  one. A session lasts at most 30 minutes, closes after 10 without typing,
+  and ends with any disconnect or restart; the satellite then restarts its
+  service. The room hears one line when it starts and ends, its light
+  breathes magenta, and every dashboard shows a banner with **End** that
+  anyone in the house can press; saying "end support session" in the room
+  works too. Everything is recorded (Settings → System → Support
+  sessions), with passwords typed at a hidden prompt and known secrets
+  blanked where Domovoi can tell; transcripts are kept 30 days. Only a
+  Raspberry Pi on a card prepared by Domovoi whose account can't use sudo
+  offers it, so press **Upgrade satellite** first; spare computers and
+  phones don't. The light's colour and pace still want a check on real
+  hardware. SECURITY_PRIVACY.md, "Support sessions".
+- **Security review fixes (2026-11-23).** Every frame that arms, opens or
+  types into a shell is now signed by the server's identity key for that
+  satellite and that connection, and the satellite refuses anything else
+  (an unsigned, replayed, stale or other-satellite frame); the satellite
+  keeps its own copy of the switch, set only by a signed frame; and while
+  it offers sessions its light can't be turned off from the network. A
+  device offers sessions only with the root-owned server pin and no known
+  way from its account to root, so **cards prepared before 1.5.0 don't
+  offer them** (their provisioning unit and their `xvf_host` sudoers line
+  are such ways; the card-side fix isn't built yet). The transcript can't
+  be stopped by a printed key marker or by turning echo off, and what it
+  blanks still counts toward its 8 MB. The shell's user can no longer hold
+  the end off: typed input can't freeze the satellite, a systemd watchdog
+  restarts a frozen or stopped client with everything in its unit, and a
+  failed restart exits so systemd clears it. Also: the terminal socket
+  needs the opener's own sign-in as well as the ticket, a terminal's
+  automatic answers don't count as activity, satellite output can't open
+  links, the opening line is said before any input reaches the shell, no
+  drop-in call starts during a session, and removing a satellite ends its
+  session. `domovoi-satellite.service` gains `NotifyAccess=main`.
+- **Signed both ways, and nothing left behind (2026-11-23).** What the
+  satellite sends about a session (the output, the echo state, its own
+  close, its answer to an open) is now signed by the satellite's own
+  support key, in one rising sequence per connection, so a host in the
+  middle of the LAN can't change the transcript or end a session with a
+  forged close; the core refuses such frames, logs them without their
+  content and ignores them. The key is made on the satellite and sent in
+  its hello; the core **pins it when Allow support sessions is turned on**
+  (migration V082, `satellites.support_key`), so the switch can only be
+  turned on while the satellite is connected, and a satellite that later
+  presents another key (a reflashed card) gets no session until the switch
+  is turned off and on again. The shell now runs in a sandbox of its own
+  (user, mount and PID namespaces): every folder is read-only to it, its
+  home and temp folder are a private in-memory folder that disappears with
+  the session however it ends, and it can't read the device's key. A
+  satellite that can't build the sandbox doesn't offer sessions. The
+  shell can read the satellite's settings but no longer change them; use
+  the dashboard. Both the sandbox and the signing want a check on real
+  hardware.
+- **The support key is pinned when the pairing is approved (2026-11-23).**
+  The satellite's support key now rides its pairing request: a device that
+  proves its approval binds the key into that exchange (`/v1/health` now
+  says `pairing_proof: 3`; a 1.5.0 core still approves devices running
+  versions 1 and 2), and the core pins it when the admin approves, so a
+  key swapped on the way fails the approval instead of being trusted. A
+  request approved by its code pins the key its hello carried (migration
+  V083). A re-pair pins the key again. A satellite that later presents
+  another key gets no support session, the switch won't turn on for it,
+  its voice use is unchanged, and its room drawer says "this satellite's
+  support key changed; re-pair it to use support sessions". Turning the
+  switch off no longer forgets the key. A satellite paired before this has
+  no key pinned until it is re-paired; turning its switch on still trusts
+  the key it presents at that moment, and the dashboard asks first and
+  says so.
+
+## 1.5.0 (unreleased) — Diagnostics for a satellite, in its room drawer
+
+- **What changed.** A room's drawer has a **Diagnostics** tab: **Run all**
+  shows, from the device itself, its recent log lines, its network (Wi-Fi
+  signal, address, gateway, DNS and latency to the server; the network's
+  name only as a short hash), disk, memory, load, CPU temperature and
+  uptime, its audio devices, its versions, its service restarts and last
+  exit, and on an XVF3800 its active mic DSP preset with the five values
+  the chip holds. Each result has a time, can be run again on its own, and
+  **Copy** puts them all on the clipboard. New: `POST
+  /v1/admin/satellite/{room}/diagnostics` and `.../diagnostics/{probe}`
+  (admin), and their `/api/satellites/...` twins.
+- **What to know.** Read-only, from a fixed list of named probes: no
+  command can be typed or sent, and the device refuses a name it doesn't
+  know. Tokens, keys and passwords are taken out on the device and again
+  on the server. Admin only, and rate-limited per satellite. The tab shows
+  only for a connected satellite on code that declares it (a new
+  `diagnostics` hello key), so press **Upgrade satellite** on older ones;
+  phones in room mode don't offer it. SECURITY_PRIVACY.md,
+  "Satellite diagnostics".
+- **Security review fixes (2026-11-23).** A satellite's answer can no
+  longer stall the server: the cleaning rules are bounded, answers are cut
+  to size before they run, and the cleaning runs off the event loop with a
+  deadline. The Wi-Fi network's name is also taken out of the recent-logs
+  probe and hashed with a key of the house's; multi-word secrets are
+  blanked to the end of the line; and the satellite limits probe requests
+  itself.
+
+## 1.5.0 (unreleased) — Friend Houses: the friend code is 6 digits
+
+- **What changed.** When two houses become friends, both now show a
+  **6-digit** code (it was 4), which makes a swapped friend file far
+  harder to get past a comparison. This is a new version of the way
+  friend requests are made (pairing version 2); friend files made from
+  1.5.0 on carry it, under the house's signature.
+- **What to know.** Both houses need 1.5.0 or later to **add** a friend:
+  importing an older house's friend file says "Your friend's Domovoi
+  needs updating to add friends.", and an older house importing a new
+  file is told it "is from a newer Domovoi". A request imported before
+  this house updated shows the same message and stops retrying; once
+  the other house has updated, ask it for a new friend file. There is no
+  fallback to 4 digits. Friends you already have are unaffected: they
+  keep messaging, and keep the 4-digit code they were shown. Migration
+  V075 lets the stored code be 4 or 6 digits. SECURITY_PRIVACY.md,
+  "Pairing versions, and no way back to 4 digits".
+
+## 1.5.0 (unreleased) — Plugin update checks on the Plugins page
+
+- **What changed.** A plugin installed from GitHub is checked once a day
+  for a newer `vX.Y.Z` release on its repo; the Plugins page shows
+  **update X.Y.Z** with the release notes (plain text) and an **Update to
+  X.Y.Z** button, plus **check for updates** to ask now. A zip install
+  whose manifest homepage is a GitHub repo gets **check GitHub for
+  updates**. New: `GET /v1/plugins/updates`, `POST
+  /v1/plugins/updates/check` (admin), and their `/api/plugins/updates`
+  twins.
+- **What to know.** Nothing updates by itself: the button runs the usual
+  GitHub upgrade at that tag, trust screen and confirm included. It
+  installs the release's `<slug>-X.Y.Z.zip` when its SHA-256 matches the
+  release's `SHA256SUMS` (a mismatch stops it), else the tag's source, and
+  says which. The
+  check reaches only `api.github.com`, with no credentials, and never
+  with the internet answered **No**. A private or unreachable repo reads
+  "can't check for updates", not "up to date". `updates` is now a
+  reserved plugin slug. INTERNET.md, and PLUGIN_DEVELOPMENT.md,
+  "Publishing so updates are found".
+
+## 1.5.0 (unreleased) — Install Domovoi on a Mac with no internet, from an offline kit
+
+- **What changed.** `DomovoiSetup-mac.pkg` installs from an offline kit
+  made with "A Mac with an Apple chip" ticked: open
+  `release/DomovoiSetup-mac.pkg` on the stick, and the setup app's check
+  page says "Installing from the offline kit on DOMOVOIKIT, Domovoi
+  1.5.0: nothing is downloaded". It finds any `/Volumes/<name>/kit.json`
+  (`DomovoiHelper install --kit DIR` for a kit elsewhere, `--no-kit` for
+  none). Before it uses anything from the stick it checks the stick's
+  checksums, that nothing on it is a link or missing from `kit.json`, the
+  release signature on the kit's Mac manifest (the key the package already
+  pins for updates), that the kit is the package's own release (never an
+  older one), and the parts. Ubuntu's arm64 image, Ollama for macOS and the
+  speech model come off the stick against `pins.conf`; the AI models go
+  into the Mac's own Ollama folder, each manifest held to its pinned digest
+  and each blob to its name, split files joined and checked. Lima shares
+  the stick read-only with the virtual machine at `/mnt/domovoi-kit` for
+  `provision.sh --offline-kit`, and takes it out again once provisioning
+  ends (one extra restart of the virtual machine).
+- **What to know.** Keep the stick plugged in until Setup finishes. An
+  install from a kit runs Domovoi's own Ollama, not one already on the
+  Mac. A kit made with AI chat unticked installs without the AI models
+  (every kit carries Ollama for its computer either way). Nothing on the Mac reaches the
+  internet in kit mode: no download, no internet check, no wait for the
+  virtual machine's internet. **Repair** uses a plugged-in kit of the
+  release the Mac runs, and goes on without one of another release, saying
+  why. OFFLINE_KIT.md, "Installing on a Mac".
+- **For packagers:** the package now carries
+  `share/provision-manifest.conf` (the model pins); `provision.sh
+  --offline-kit` accepts `--ollama-url` and `--vm-guard` (a Mac's virtual
+  machine): it needs no Ollama for Linux on the kit then, and finds the
+  models in the Mac's Ollama instead of copying them.
+
+## 1.5.0 (unreleased) — Update a house with no internet from a newer offline kit
+
+- **What changed.** Settings → System → About & updates → **Update from an
+  offline kit** (admins): plug the newer kit's stick into any computer and
+  choose its folder in the browser. The server first reads `kit.json` and
+  refuses, in one sentence, a kit that is older than or the same as the
+  release it runs, a kit for another machine, a server that doesn't follow
+  stable or has no update service, and a disk without room for the
+  update. It then asks only for what it lacks: the release's signed
+  manifest, the source, the Python packages it doesn't have at the kit's
+  versions, the container images Docker doesn't hold by their pinned
+  digests, the music player image, Ubuntu's packages when one the update
+  installs is missing, and the phone app when the kit's is newer. The
+  upload goes in pieces and picks up where it stopped after a reload or a
+  dropped connection (choose the folder again); each file is held to
+  `kit.json`'s size and SHA-256, and the release signature is checked as
+  soon as it arrives. **Update now** fetches the kit's release from its
+  bundle (it must be the signed manifest's commit, built on what runs now,
+  and signed by an allowed signer while signing is enforced), moves the
+  checkout to it and starts the update unit, which installs the wheels,
+  images and Ubuntu packages from the uploaded copy, each against the
+  release's own pins, with no internet. After a good update the rooms'
+  files of a kit made with Rooms ticked go in (`python -m domovoi.kit_rooms
+  install`, held to the new release's pins; only those the server lacks
+  are sent, and a kit without `rooms/` leaves them as they were), the phone
+  app goes in through the same check as an admin's upload, and the
+  uploaded copy is removed; **cancel** removes it at any time but during the update.
+- **What to know.** It works with internet access set to No. A kit never
+  downgrades. Models, voices and the other files an install copies are not
+  part of an update (an online update doesn't download them either). The
+  update keeps a copy of the venv while it changes the Python packages, so
+  a rollback can put it back with no internet: the disk check counts it.
+  `apply-update.sh` also takes `DOMOVOI_OFFLINE_SOURCE=<kit folder>` for an
+  administrator's own run. OFFLINE_KIT.md, "Updating from a kit".
+
+## 1.5.0 (unreleased) — Add rooms with no internet, from an offline kit
+
+- **What changed.** A kit made with **Rooms** ticked carries what a new
+  room installs, under `rooms/`: the Windows room Setup
+  (`DomovoiSatelliteSetup.exe`) with the Windows laptop's Python and
+  packages, a Linux computer's own Python and its packages (one wheel per
+  package for every `satellite/locks/pc-*.txt`), the Raspberry Pi card's
+  packages and every pinned openWakeWord model, and Debian's installer for
+  the room stick. Each is held to its pin in the release (`kit.json`
+  names it); the Pi's packages have none and are marked "from the house
+  that made this kit". The kit builder fetches what the server lacks
+  first, as "get the Windows files" and preparing a Pi's card would.
+  Installing from the kit puts them where the server serves them (in the
+  phone-app step, each checked again against this release's pins), so
+  Settings → Household → Rooms adds a Windows PC, a Linux computer and a
+  Raspberry Pi with no internet, under internet access "No". New open
+  routes `GET /v1/satellite-linux/wheels/{lock}/` (pip's `--find-links`
+  page, offered only when every package of that lock is here) and
+  `GET /v1/satellite-linux/wheels/{lock}/{name}`; `install-pc.sh` uses
+  them when the server offers them, else PyPI, `--require-hashes` either
+  way.
+- **What to know.** The room stick for an old computer still needs
+  internet in that room: Debian installs over the network. A Linux
+  computer needs its own sound packages (PortAudio, mpg123, the ALSA
+  utilities), which most desktops already have. A server installed from a
+  kit made without Rooms says so where it used to say only "internet
+  access is off" (the add-a-room cards, the room stick, the Pi card),
+  with what brings them: a kit with Rooms ticked, or internet for a
+  while. Rooms now also brings the Windows runtime (about 96 MB), the
+  Linux Python (about 66 MB) and the Linux packages; the card's size is
+  an estimate until the server has looked those packages up once.
+
+## 1.5.0 (unreleased) — Install Domovoi on Windows with no internet, from an offline kit
+
+- **What changed.** `DomovoiSetup.exe` installs from an offline kit: run
+  `release\DomovoiSetup.exe` on the stick and it says "Installing from the
+  offline kit. No internet needed." Setup on a PC with no internet also
+  offers **Use an offline kit...** to choose the stick's folder. Before it
+  changes anything, Setup checks the stick's checksums, the release
+  signature on the kit's manifest (the key Setup already pins for updates),
+  that the kit is the same release as the Setup (tag and commit), that the
+  parts are there, and the disk. It then takes WSL and Ubuntu's image from
+  the stick, each checked against Setup's pins, and DomovoiHost opens the
+  stick read-only inside Domovoi's Linux system for `provision.sh
+  --offline-kit`, which checks everything else as on Linux.
+- **What to know.** Use the Setup on the stick: another release's Setup
+  refuses the kit. Keep the stick plugged in until Setup finishes (it is
+  needed again after the restart for WSL too). The kit must be on the stick
+  or a folder on this PC every account can read, not a network folder. The
+  internet question starts at "No". Nothing on Windows reaches the internet
+  in kit mode: a download would be a fault, and Setup stops on it.
+  WINDOWS_HOST.md, "Installing without internet".
+- **Needs from the kit builder.** The kit has to carry `linux/provision.sh`
+  at the release commit (Setup checks it against its own pin); kits made
+  before that are refused with "missing Domovoi's install script".
+
+## 1.5.0 (unreleased) — Install Domovoi on Linux with no internet, from an offline kit
+
+- **What changed.** A computer with Ubuntu 26.04 and no internet installs
+  Domovoi from an offline kit, a USB stick an online Domovoi server makes:
+  `sudo bash /media/alex/DOMOVOIKIT/linux/install.sh --kit`. Before it
+  runs anything from the stick it checks the stick's checksums, the
+  release signature on the kit's manifest (Domovoi's release key, as the
+  online install), the source at the signed commit, and every file with
+  the checker from that commit; the install then checks each file against
+  the same pins as online, and nothing reaches the internet.
+  `provision.sh --offline-kit DIR` is the step underneath.
+- **What to know.** Ubuntu 26.04 only; other Linux systems still install
+  with internet, and Windows and Mac follow. The internet question
+  defaults to "No" from a kit. Not on the kit: the search helper and the
+  wake-word trainer's GPU runtime (training uses the CPU until an update
+  with internet). A kit that doesn't fit (a newer Domovoi's, a Mac-only
+  one, one without AI models when AI is wanted, a damaged stick) is
+  refused in plain words before anything changes. LINUX_HOST.md,
+  "Installing without internet".
+- **Also.** provision.sh now installs `dosfstools` and `mtools` (the
+  server makes a kit's FAT32 image with them), and puts the service user
+  in the `ollama` group with the `ollama` account's home open to that
+  group (not to others), so the server can put the AI models it already
+  has on a kit instead of downloading them again. A box set up before
+  gets both when provision.sh runs again (Windows Setup's repair, or by
+  hand); the dashboard's update doesn't add them yet.
+
+## 1.5.0 (unreleased) — A server can make an offline kit
+
+- **Plugins can add a card to Home (SDK 1.15).** A plugin declares
+  `[[web.home_cards]]` in its manifest and registers the component from its
+  panel bundle; Home shows it quietly (a card with nothing to show, or that
+  fails, leaves no trace). Nothing changes for a house with no such plugin.
+  See docs/PLUGIN_DEVELOPMENT.md.
+
+- **What changed.** Settings → System → **Offline kit** (admins): the
+  server writes a USB stick image with everything an install downloads
+  (the installers, Domovoi's source, the Ubuntu and Docker packages, the
+  Python packages, the database images, Ollama and the AI models, the
+  speech models, the wake words, the phone app, WSL and Ubuntu for
+  Windows, the Mac parts when ticked, what rooms need), for a house that
+  is never online. The household writes it with Raspberry Pi Imager, like
+  the room stick. Installing from the stick arrives with the installers'
+  part of 1.5.0; docs/OFFLINE_KIT.md says what works so far.
+- **What to know.** A kit is made only from a server on the stable
+  channel, at a release; a server behind the latest release is warned and
+  may go on. The server needs the `dosfstools` and `mtools` packages (the
+  next dashboard update or Restart installs them on a server set up
+  before 1.5.0, from Ubuntu's archive, and puts the core's account in the
+  `ollama` group so it copies the models this server has instead of
+  downloading them again; on a server you set up yourself,
+  `sudo apt install dosfstools mtools`) and Docker's containerd image store (the default of the Docker that
+  provision.sh installs). A kit is about 12 GB for a PC with AI, pictures
+  and rooms (a 16 GB stick), about 3.3 GB without AI; the image is deleted
+  by itself after 3 days. On a Windows or Mac server, Domovoi's disk grows
+  by the image's size and doesn't shrink by itself: delete the kit once
+  the stick is written. Some files on a kit (the Domovoi wake word) may
+  only be shared for free: don't sell a stick.
+
+## 1.5.0 (unreleased) — Admin on a phone for the rest of the day (server side)
+
+- **What changed.** After signing in as admin with the password, a phone
+  may keep admin for the rest of the day behind its fingerprint or Face ID:
+  it asks the server for a **phone grant** (`POST /api/auth/phone-grant`,
+  only within 5 minutes of a password sign-in) and later swaps it for a
+  fresh admin sign-in (`POST /api/auth/phone-grant/exchange`). A grant is
+  bound to the phone's device id and ends 24 hours after it was issued,
+  whatever happens. Migration V074 adds the `admin_phone_grants` table.
+- **What to know.** Settings → Advanced lists the phones under "Admin on
+  phones", each with a revoke. Changing the admin password, or
+  `--reset-admin`, ends every grant. The phone apps use it from their next
+  release; until then the list stays empty.
+
+## 1.5.0 (unreleased) — "Add milk, eggs and bread" asks which list; "tell me, how far …" is answered
+
+- **What changed.** "Add milk, eggs and bread" with no list named asks
+  which list and keeps the items: "You have to-do and shopping. Which one
+  should I add milk, eggs, and bread to?", and "shopping" (or "the to-do
+  list", or "never mind") answers it. "Add milk to my list" keeps the item
+  the same way. An "add" that belongs to another feature (a song, the
+  queue, a timer, a time, "add it") is left to that feature. Before, such
+  a turn could reach the wrong feature and get a reply like "I don't know
+  how to add the library."
+- **What changed.** When the routing model picks an action a feature
+  doesn't have, the turn is answered as a question instead of by that
+  feature, so the house never says a broken "I don't know how to …"
+  sentence.
+- **What changed.** A question that opens with "tell me", "can you tell
+  me", "do you know" or "I was wondering" ("Tell me, how far away is
+  Saturn from Earth?") is answered like the bare question. Before, the
+  answer model sometimes took the opening as a request to do something and
+  said it couldn't.
+
+## 2026-11-24 — 1.4.1
+
+Version 1.4.1: the server, the Windows Setup (1.4.1, with the Windows
+satellite Setup beside it), the Mac server's installer and, released with
+it under its own version, the Android app 1.4.1 (docs/CONTRIBUTING.md,
+"Releasing"): phones get Friend Houses' messages and shared lists,
+printing a file attached in a chat, and the "internet: ask first" chip. It
+follows 1.4.0 (2026-11-20) and holds every entry between this heading and
+"1.4.0", gathered here under one heading by area (each was written as
+"1.4.1 (unreleased)"). The plain-language summary is
+`docs/release/v1.4.1.md`.
+
+What a household notices:
+
+* **Chat finds answers on the web** when the offline library has nothing
+  relevant, and sources that don't fit the question are left out.
+* **Weather answers are back,** for the new **Home location** in Settings
+  → Household; holiday questions ("how many days until New Year's Day")
+  are answered offline.
+* **Voice:** a chime before announcements and broadcasts; yes/no
+  questions that sound like questions; a spoken question no longer waits
+  behind a bedtime story, a memory pass or a news briefing; "my name is …"
+  again replaces a short room sample, and only that person can answer
+  "Was that you?".
+* **Music** no longer goes silent after a question, and Up next keeps the
+  songs a jump passed.
+* **Friend Houses** is open to the whole household (messages and shared
+  lists; friends themselves stay with the admin), sends a message by
+  voice ("send the Bassetts a message saying …"), and says messages held
+  for quiet hours when they end.
+* **"Print this"** prints a picture or file attached to a chat.
+* **Rooms:** an XVF3800 satellite gets admin-only microphone presets; a
+  room set up for another server is listed with what to do.
+* **The dashboard:** a new plugin's page appears without a reload, every
+  confirmation is a dialog inside the page, the Version card refreshes
+  after a restart, and Settings search finds every setting.
+* **Plugins:** a slow start no longer switches a plugin off, and a
+  refused install names the clashing packages. SDK 1.12 and 1.13 (the
+  Home location, raw streams).
+* **The server:** a busy machine no longer restarts the core; bigger
+  servers answer more than one AI request at once; updates remove
+  packages Domovoi no longer uses.
+* **Security:** tighter checks and limits across sign-in, rooms and
+  satellites, Friend Houses, feeds, downloads, plugins and the
+  dashboard's live connections.
+
+**Migration V072**, run by the update: a partial index on the listens
+from phones and browsers, so the new house-wide daily cap is counted
+without reading the whole table. Nothing to do.
+
+By hand, after updating:
+
+* **Update the phone app** (Android 1.4.1) for Friend Houses on the phone,
+  printing a file attached in a chat, the "internet: ask first" chip and
+  the draft changes view's gap and screen-reader cues. Older apps keep
+  working without them.
+* **Upgrade each room** (Settings → Household → Rooms → the room's
+  **Overview** tab → **Upgrade satellite**): the satellite code changed.
+  It brings the server checks' deadlines and limits, music that won't
+  play reported to the server (and counted as playing only once sound
+  arrives), approvals and pushed wake-word names handled more strictly,
+  and, on an XVF3800 satellite, the **Microphone DSP** block. A room on
+  older software keeps working.
+* **Home location:** if Settings → Household → **Home location** asks you
+  to pick your town (an old Local news location that names more than
+  one), pick it; with none set, set one for a local weather answer.
+* **Plugins that ask for SDK 1.12 or 1.13** install only on this release:
+  update Domovoi first. Plugin authors: compile a plugin's lock with
+  `pip-compile -c requirements-linux-py314.lock`.
+
+Once, by itself, during the update: the AI model service restarts (to
+answer more than one request on a server with the memory), the bundled
+search service restarts (for the new weather source), and on a server
+with wake-word training turned on the trainer image is rebuilt (about
+4 GB more to download).
+
+Also in this release, without an entry of its own: music lists load
+smaller copies of each cover picture (`?size=` on the cover address)
+instead of the picture inside the file; in the Android app, controls
+that only work on the dashboard say so plainly, an admin refusal is said
+in plain words, and the AndroidX and kotlinx.serialization libraries are
+newer.
+
+### Highlights
+
+- Friend Houses is open to everyone in the household, by voice too.
+- Voice ID learns better from short samples.
+- Music keeps playing after you ask a question.
+
+### Chat, lookups, weather and the Home location
+
+- Holiday questions work offline: "how many days until New Year's Day",
+  "when is Thanksgiving", "what day is Easter next year" answer with the
+  date and the day count. The built-in table covers the common public
+  holidays and observances of the US, Canada, the UK, Ireland, Australia
+  and New Zealand, plus Easter and the days counted from it, and uses the
+  country of the Home location (the US when none is set). "This year" for
+  a holiday that already passed says how many days ago it was.
+- **News feed discovery** reads only the first 256 KB of a page, scans
+  it in a worker thread and in time that grows only with its length.
+
+#### Home location, in Settings → Household
+
+- **What changed.** The household's town has its own place: Settings →
+  Household → **Home location**, one field where you start typing and pick
+  your town from a list ("Denver, Colorado, US"). Weather answers and local
+  news use it. The list comes with Domovoi (GeoNames, CC BY 4.0), so what
+  you type never leaves the house. It replaces **Local news location** in
+  Settings → System → Advanced → News, which is gone.
+- **Carried over once.** On the first start of 1.4.1, the text you had in
+  Local news location becomes your Home location. When it clearly names one
+  town, that town is picked for you. When it doesn't ("Springfield": there
+  are several), the text is kept and the field asks you to pick your town
+  from the list; until then weather and news use the text as before. With
+  nothing there, Home location starts empty.
+- **What to know.** Only an admin can change it; every household device can
+  see it. Plugins: `core_config.news_location` still works and is now the
+  Home location's name; the whole place, coordinates included, is
+  `sdk.household.home_location()` (SDK 1.13,
+  [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)).
+
+#### Weather answers are back
+
+- **What changed.** "What's the weather today?" now has your server's own
+  search service look up your place with Open-Meteo (free for personal,
+  non-commercial use; data CC BY 4.0), or wttr.in when Open-Meteo has no
+  answer, and answers with the current temperature and conditions (in
+  Fahrenheit for a US place). The place is the
+  **Home location** in Settings → Household (above). With
+  Settings > Privacy > Internet on "always", Domovoi no longer asks "want me
+  to check?" first. With no place set it says where to set it. If the
+  weather sources return nothing, it falls back to a general web search as
+  before. It used to find encyclopedia pages and say it had no real-time
+  information.
+- **What to know.** Set your Home location to get a local answer. The bundled search service restarts once on update to pick
+  up the new weather source. An installed weather plugin takes over
+  weather questions and core steps aside.
+
+#### Chat lookups reach the web
+
+- **What changed.** A chat lookup with the internet allowed now reaches
+  web search when the offline library has nothing relevant. Before, the
+  library's first three results, related or not, filled every slot, so the
+  web was never asked and the reply was "I couldn't find that in what I
+  looked up."
+- **What changed.** Every lookup source's results pass a relevance check
+  before they are read or cited. A plugin source's 0–1 `score` decides it
+  (under 0.3 is dropped; 0 means no score). Otherwise the title and snippet
+  must share the question's key words. A reply that couldn't find the
+  answer lists no sources.
+- **What changed.** Questions about businesses, opening hours, "near me",
+  news, weather and prices go to web sources first and skip the offline
+  library. "Near me" and "local" are searched with the Home location.
+  With the internet set to "never", such a question gets "I need the
+  internet for that" instead of an unrelated library answer.
+- **What changed.** When the first lookup doesn't answer the question and
+  the chat allows the internet, the chat runs one more lookup with web
+  sources only. A short follow-up such as "how about now?" after a lookup
+  repeats that lookup.
+- **What changed.** The dashboard chat's internet chip says "internet:
+  ask first" when Domovoi asks before going online. "internet off" now
+  means the household's internet answer is "never".
+- **For plugin authors.** `LookupHit.score` is a 0–1 relevance for plugin
+  sources; `POST /v1/phone/lookup` takes an optional `web_only`.
+
+### Voice
+
+- Spoken yes/no questions sound like questions: each one ends in its own
+  sentence that starts with "Should I", "Want me to" or "Do you want"
+  ("Should I delete your camping list?", "That's 2 pages to the office
+  printer. Should I print it?"), so the speech voice no longer reads them
+  flat as statements. Plugins should word theirs the same way
+  (docs/PLUGIN_DEVELOPMENT.md, section 4.8).
+- A spoken "Should I remember that?" offer no longer rides on the answer
+  to a question. It comes after a remark or a chat, at most once a day per
+  person, and never for something Domovoi already knows (your name, a
+  fact it remembers). A one-word "yes" to it now saves the fact. A plain
+  fact question from someone Domovoi recognizes gets the same prompt as
+  anyone's; their remembered facts go in only when the question is about
+  them.
+- Spoken suggestions (meals, restaurants, gifts, music, things to do) for
+  someone Domovoi recognizes use their remembered tastes and diet again;
+  plain fact questions still don't. Remembered allergies and diets are
+  never cut when a profile is long. After a food suggestion, when someone
+  in the house has a remembered allergy or diet, Domovoi adds one line: to
+  a voice it doesn't recognize, that nobody's allergies were taken into
+  account (naming no one and no allergy); to someone it knows, what the
+  others need ("Heads up: not all of these are peanut-free."), naming no
+  one.
+- **Voice goes first with the house's AI model**: a bedtime story being
+  written, a memory pass or a news briefing stops when a room hears its
+  wake word and carries on after the answer, and a typed chat reply or a
+  chat title waits for a spoken answer in progress, so a question asked
+  out loud no longer waits behind them.
+- **The list of a person's voice samples now needs a household device**, like the
+  rest of their People page.
+
+#### A chime before announcements and broadcasts
+
+A room now plays a short two-note chime before an announcement or a
+broadcast speaks, so people catch the first words. That covers "tell the
+kitchen dinner is ready", Broadcast, timers and reminders, and plugin
+announcements; normal answers never get it. It plays on every kind of room
+(Raspberry Pi, spare PC, phone in room mode) with no update on the room.
+To turn it off, untick "Chime before announcements" in Settings, Voice &
+speech (`announce_chime_enabled`).
+
+#### "My name is …" again replaces a short room sample
+
+Saying "my name is …" again in a room that doesn't recognize your voice,
+and answering yes to "Is that you?", now replaces your old short sample for
+that room instead of adding a second one beside it. It asks you to count to
+ten first, and your old sample stays unless the new recording holds more of
+your voice. Your samples from other rooms, and other people's, are never
+touched. A room that already has a good (4 seconds or longer) sample of you
+still adds, as before. The API docs also gave the wrong default for the
+voice match threshold: it is 0.58, not 0.75.
+
+A short room sample no longer stands in for your whole voice in that room.
+Before, if a room had any sample of you, even a one-second clip, you were
+judged against that room's samples alone. Now that only happens when one of
+them holds at least 4 seconds of speech; otherwise all your samples count,
+so a good sample from another room still helps you be recognized. A room
+with only short samples of you also learns again: it may ask "By the way,
+was that you?" when it nearly recognized you, and after three clear
+recognitions in a row it replaces the short sample, but only with a
+recording that holds more of your voice. A good sample is never changed.
+
+"Was that you?" can now only be answered by that person. The voice that
+says yes must sound at least about as much like them as the voice the
+question was about, and not like anyone else in the house. Otherwise
+nothing is saved and Domovoi says it will ask them itself next time. A bare
+"yes" is often too short to tell whose voice it is, so say "yes, that was
+me" instead.
+
+### Friend Houses
+
+- Friend Houses: the page is open to everyone in the household. Messages
+  and Shared lists (taking, declining and stopping a shared list with an
+  existing friend) need only the household's paired browser or phone;
+  starting a share stays with the admin. Requests, friend files, this
+  house, the friends list and blocking sit in a "Friends and connections"
+  section at the bottom that asks for the admin sign-in when opened.
+- Friend Houses by voice: "send the Bassetts a message saying …", "text
+  the Bassetts …", "let the Bassetts know that …" and "ask the Bassetts …"
+  now send a message (the last three only when the name is a friend house,
+  so "ask Google" and "let me know" are untouched), and the read-back is
+  "Your message to the Bassetts says: …. Should I send it?"
+- Friend Houses: a friend set to "say who it's from" or "read aloud" now
+  shows, during quiet hours, when new messages will be said (or that only
+  some rooms are quiet), and a message that wasn't said because of quiet
+  hours is marked "held for quiet hours" in Messages.
+- Friend Houses: messages that came during quiet hours are said in each
+  room when its own quiet hours end, if they are still unread (once per
+  room); Home's "needs attention" counts unread Friend Houses messages and
+  links to them; and the Friend Houses page now starts with Messages.
+- Friend Houses: messages from a friend that arrive within a minute of
+  the last one read aloud are no longer left to the inbox: they are said
+  together when the minute is up ("Another message from …", or "3 more
+  messages from …" with up to three read aloud), still unread only.
+- Friend Houses: a friend's messages and names read aloud stay out of the
+  chat model's history, and "double check that" declines such a reply.
+- **"Say that again" after a friend house's message or a shared list's
+  items** repeats them without adding them to the conversation the AI
+  model reads or to what the memory pass looks at; "double check that"
+  still declines them.
+- Friend Houses: wake phrases are taken out of a friend's text more
+  loosely, after the speech cleaner, and from the whole sentence read
+  aloud (messages and shared lists).
+- **Friend Houses read-outs** also leave out words that sound like a wake
+  word when the house says them, not only ones spelled like it, and the
+  stock wake words' names on their own.
+- Friend Houses: a friend request broken off partway counts as a try on
+  the friend file; the file closes after three, and the asking house stops
+  retrying on its own after one (the request says to withdraw it and try
+  again).
+- Friend Houses: the check that pings friends has one deadline per ping,
+  and each stage of the retry loop has a deadline, so one friend can't
+  hold up the others.
+- Friend Houses: a list offer from a house that was removed is dropped with
+  it, and one from a removed or blocked house can't be accepted. A friend
+  file's tries are counted before the nonce goes out, and its pairing
+  budget is its own. Frames that ask nothing, pongs answered while waiting
+  and closing a session are bounded, as is a send's own delivery try.
+  Replies that name one of a friend's list items, or a friend house, are
+  filtered as a whole sentence and kept as a stand-in in the chat history,
+  and shared text is cut before it is filtered.
+
+#### Friend Houses: tighter limits
+
+- **Friend Houses waits for an admin after a reset.** If the admin
+  password is reset (`--reset-admin`), phones and the dashboard can't read
+  or send friend messages, see the friend list or use shared lists until
+  someone signs in as admin again.
+- Friend Houses writes Tor's config and key files through a fresh,
+  exclusively created temp file, and a key file with an unexpected name
+  is ignored instead of stopping the update.
+- The Friend Houses listener closes the oldest connection that hasn't
+  finished its handshake when its slots fill up, and closes a connection
+  that sends far more pings than a house ever does.
+- The Friend Houses firewall drops every IPv6 packet from its network
+  (the network has no IPv6), and its state file says `ipv6=absent` where
+  `ip6tables` isn't installed.
+- With the internet answer "never", Friend Houses stops Tor before it
+  reads the database, so a database outage can't keep it running.
+- Shared lists: an offer withdrawn before it was accepted is forgotten,
+  and old applied changes are pruned by count. When a friend's edit to an
+  item wins, the item shows as from a friend house, not as the household
+  member who first added it.
+- **Removing or blocking a friend stops sharing lists with that house.**
+  Each house keeps its own copy as an ordinary list, and messages or list
+  changes still waiting to go to that house are dropped, so nothing goes
+  out if you become friends again later.
+- New-friend and shared-list announcements that no room heard (no room
+  connected, or all quiet or busy) wait and are tried again.
+- Docs: the friend list's 4-digit code is readable by household phones;
+  only marking it verified needs an admin.
+
+### Music, radio and podcasts
+
+- **Up next keeps the songs a jump or a move passed**: on a long room queue
+  only songs the room was heard playing are trimmed after a jump, and the
+  200-song ceiling behind the current song no longer takes them.
+- A guest's "play this one" on a room that stopped in the meantime is
+  refused, so a guest never starts a stopped room.
+- A room's queue looks up the songs it can't place by path in one query
+  instead of one per entry, and a guest's queue and Up next reads leave out
+  the "why this song?" text, which comes from a listener's history.
+- The privacy page no longer says the room-queue blocks stop a device that
+  calls the core directly: the dashboard checks them, the core doesn't.
+- Listens posted by phones and browsers have a house-wide daily cap beside
+  the per-device one.
+- The podcast list shows a feed URL without its query or user info (where
+  a private feed keeps its token) to a caller without the household token,
+  and podcast log lines leave them out too.
+- Radio 1.5.2: a failed station-directory search no longer logs what was
+  searched, and the log scrub blanks those search words in the directory's
+  URLs; a now-playing poll has a whole-poll deadline, so a station that
+  sends a byte now and then can't stall polling for every station.
+- Radio 1.5.3 (SDK 1.13.1): station streams, for the song sampler and the
+  browser player alike, are asked for uncompressed and read exactly as
+  sent; a station that answers compressed is refused. Model, voice,
+  lyrics, font and plugin downloads read their bodies the same way. New
+  for plugins: `net_safety.open_raw_stream` and `iter_raw`.
+
+#### Music no longer goes silent after a question
+
+- **What changed.** Music no longer goes silent after a question while it
+  plays. A room could end a voice turn with the dashboard saying "playing"
+  and nothing coming out of the speaker, and "play" didn't bring it back.
+  Now every turn brings the music back, including one the satellite
+  drops (nothing was said, it heard its own reply, it was too noisy). A
+  room whose satellite can't play the stream says "paused" on the
+  dashboard instead of "playing", and "play" there starts the satellite's
+  player again. A satellite that loses its connection to the server during
+  a question gets its music back once it reconnects.
+- **Satellites.** Update the satellites as well: they now tell the server
+  when music they were sent will not play, and count music as playing only
+  once sound actually arrives from the stream (a stream that connects and
+  sends nothing is given up on after 4 seconds instead of being counted as
+  playing).
+
+### Files, documents, printing, scans and video
+
+- **Files → Download is the browser's own download.** The page asks the
+  server for a one-use link that lasts a minute, then the browser saves
+  the file with its usual progress, instead of the page holding the whole
+  file in memory first. A folder's zip streams as it is built, and a
+  paired phone or browser can download a whole folder without the admin
+  password (up to 5000 files), the same as one file. A refused download
+  says what to do (pair this browser) instead of showing "401".
+- **"Download as Word" for Markdown and text files** is built in the same
+  short-lived, time-limited process as the Word copy of a formatted
+  document, and its line limit counts every kind of line break.
+- **The sheet editor's grid read and the sheet export** run in the sheets
+  worker, not on the dashboard's main loop, and a .csv's grid is read from
+  its first 8 MB.
+- The Documents editor runs on Tiptap 3 (3.33.1, was 2.27.3). Documents,
+  saving and co-editing work as before; the accepted Tiptap advisory
+  (GHSA-cp6q-959q-f8rh) is fixed in this version, so its exception is gone.
+  A span nested in a coloured span now keeps both styles when pasted.
+- The co-editing socket reads its credential again every 30 s, like the
+  live-state socket: a rotated token or a sign-out ends it.
+- A chat draft's changes view on the dashboard leaves a paragraph gap
+  between a long removed passage and the added text after it, so the old
+  last word no longer runs into the new first word.
+- **Printer discovery on a Mac install** counts only the Mac's own home
+  network as home, and never dials the Mac itself through the VM's
+  networks.
+- **Printer discovery reads network answers within limits**: a bounded
+  amount of work per answer, at most 32 answers kept from any one
+  address, and answers from outside the home network dropped.
+- **Video poster frames**: every spelling of one file's path shares one
+  cached poster, and the frame is made at low priority, at most two at a
+  time, ended at its time limit.
+- **Video in chat reads the helper programs' output within limits**: the
+  upload check asks only for the fields it uses, the scene scan stops
+  reading its log at a cap, and a job's frame grabs have an overall time
+  budget.
+- **Scan reading**: a page is saved only while the scan still has the
+  bytes it was read from, the read, summary and text of a scan whose file
+  changed since answer 404 as the by-path lookup already did, and asking
+  for a read of a file over the 1 GB limit is refused before the file is
+  hashed (an unchanged file is not hashed again).
+
+#### "Print this" works on a picture or file in a chat
+
+Attach a picture or a document to a chat and say "print this" (or "print
+it", "can you print this please?"): Domovoi now opens the Print dialog on
+that attachment instead of the chat model answering that it can't print.
+With both a draft and an attachment in the chat, the one you attached with
+that message is printed, otherwise the newer of the two. The chat model is
+also told that printing is Domovoi's job. The phone apps show this card
+once they update.
+
+### Rooms and satellites
+
+- A room device set up for a different Domovoi server (another house, or
+  this one before it was reinstalled) used to only blink "no server". Its
+  address is now listed under Settings → Rooms, with the advice to set it
+  up again for this server. The room still trusts only its own server.
+- **A room's satellite settings** (how its microphone listens, among
+  others) can be changed only once an admin password exists, like
+  recording a wake word; before setup and after `--reset-admin` saving
+  them asks for the admin setup first.
+- **A satellite's check of a server has one deadline for the whole answer**,
+  status line and headers included, and at most 8 addresses of a server
+  name are tried. This ships with the satellite code update.
+- Room devices looking for every house count a server only when its
+  identity proof is bound to the address they dialled, and the server
+  signs the approval-proof form only bound to one.
+- With strict satellite pairing turned off, a first-use pairing token for a
+  room is refused while that room's satellite is connected; once it has
+  disconnected, pairing works as before.
+- The core's per-room admin routes check the room id, as the dashboard's
+  already did. A room paired under an older id (capitals, spaces) can now
+  be removed from the dashboard instead of answering 422.
+- The satellite and drop-in sockets check the room id before anything
+  else, and refused requests are logged with the path quoted.
+- A satellite plugged in for USB adoption is listed only with a well-formed
+  device id. A satellite's log names a server that cannot prove an
+  approval, with the advice to type its address, only when that server
+  proved its identity at that address.
+- Satellite approvals: one network address can hold at most eight of the
+  32 waiting requests.
+- The open status snapshot lists which rooms have microphone presets, not
+  their state; the state is read on the admin tier. Microphone markers
+  are cut before escaping and escape invisible and direction characters,
+  and very large numbers in a satellite's preset report are dropped.
+- Resetting a room's pairing, or removing the room, closes its satellite's
+  live connection; a device that is still wanted reconnects and is checked
+  again.
+
+#### Microphone presets for XVF3800 satellites
+
+- **What changed.** Signed in as admin, an XVF3800 satellite's Settings tab
+  has a **Microphone DSP** block: factory settings or presets B, C and D for
+  noisy rooms, the values the array read back, and a **Mark** field that
+  stamps a note into the satellite's and the server's logs. Runtime only;
+  nothing is saved to the array.
+- **What to do.** Press **Upgrade satellite** on each XVF3800 satellite once
+  the server runs 1.4.1; the block appears after it reconnects. Other
+  satellites don't show it.
+
+#### Room names are checked more strictly when a satellite connects
+
+- **What changed.** Room names are checked more strictly when a satellite
+  connects: lowercase letters, digits, `_` and `-`, up to 32 characters,
+  starting with a letter or digit. The dashboard's room addresses take the
+  same rule.
+- **What to know.** Nothing to do. Every way of setting up a room already
+  makes names like these.
+
+### The dashboard
+
+- **The dashboard logs it** if it can't keep its port-80 permission away
+  from the programs it starts.
+
+#### Dashboard update fixes
+
+- **What changed.** Restarting the server for an update no longer makes
+  open dashboard tabs say "plugins changed — reload to get the new pages"
+  when no plugin changed; only a real upgrade of a plugin the tab already
+  runs asks for a reload.
+- **What changed.** Every confirmation and name prompt in the dashboard
+  (update, restart, delete, remove, rename and the rest) is now a dialog
+  inside the page. Some embedded browsers and phone web views dismissed the
+  browser's own pop-ups unseen, so pressing "Update Domovoi" did nothing.
+- **What changed.** The Version card in Settings → About & updates reads
+  the server again after it restarts, so it shows the new version and a
+  fresh update check without a manual reload.
+
+#### Settings search finds every setting
+
+- **What changed.** Searching Settings for a word like "news", "town" or
+  "weather" now finds the Home location. The search also looks at each
+  setting's group, its help text and a few extra words it can be known by,
+  shows more results, and tries again if the list of settings was not ready
+  the first time you typed.
+- **What to know.** Nothing to do.
+
+### Plugins
+
+- **Installing a plugin from GitHub** refuses a branch or tag name with
+  empty or `.`/`..` parts, so the download always comes from the
+  repository shown on the install screen.
+- A plugin installed from GitHub is downloaded from `api.github.com` and
+  `codeload.github.com` only, redirects included. The install screen's
+  trust statement from the server now also says that a plugin's dashboard
+  pages run in every household browser that opens them.
+- The open plugin list and manifest say only that a plugin's server web
+  module failed to load; the error text is shown to an admin.
+
+#### A slow start no longer switches a plugin off
+
+- **What changed.** A plugin that took a long time to load on a busy
+  start (right after installing several plugins and restarting, say) was
+  shown as "load error" and disabled, and you had to turn it on again by
+  hand. It now stays on and shows a small "loaded slowly" note on its
+  card. The wait is judged on the work the plugin itself did, not on how
+  busy the computer was. Real faults still switch a plugin off.
+- **Radio 1.5.1.** The Plugins page and Radio's own help no longer name
+  the online song-identification service; they just say "an online
+  song-identification service".
+
+#### A new plugin's page shows up without a restart or reload
+
+Installing or enabling a plugin from the Plugins page now adds its page and
+menu item to the dashboard right away, in every open tab. Nothing needs a
+restart, and no reload either. Before, the menu stayed as it was until the
+page was reloaded. An upgrade of a plugin whose page a tab already runs
+still asks for a reload (and a restart when its server side changed), as
+before.
+
+#### A refused plugin install says which package clashes
+
+- **What changed.** When a plugin is refused because its requirements would
+  change a package Domovoi already uses, the Plugins page now names each
+  package ("certifi: the plugin wants 2026.6.17, Domovoi has 2026.10.23",
+  up to five, then "and N more") and says to ask the plugin's publisher for
+  a version built for this Domovoi. It used to give only a general sentence.
+- **What to know.** Nothing to do. Plugin authors: compile the lock with
+  `pip-compile -c requirements-linux-py314.lock`
+  ([PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)).
+
+### The server and updates
+
+- **The AI models answer more than one request at once on bigger
+  servers**: two with 24 GB of memory, three with 48 GB, four with NVIDIA
+  GPUs that have room, one below 24 GB as before. Each extra one takes
+  about 1.2 GB of memory (about twice that with an 8192-token routing
+  window; a server without the room stays a step lower). It takes effect
+  at the next update, which restarts the model service once.
+- **The Windows update copies the downloaded Setup more strictly**: each
+  file is opened without following a link and checked to be the file it
+  names, and a refused update removes every file it copied.
+
+#### A busy machine no longer restarts the core
+
+- **What changed.** The core no longer restarts itself when the database
+  is slow to answer because the machine is busy; it still restarts when
+  the core itself is stuck. When the database probe gets no answer, the
+  core now asks again on a separate connection of its own: only if that
+  one answers does the miss count toward a restart. The core log says
+  when the database itself was slow, and a stall report now includes the
+  machine's I/O and memory pressure and load average on Linux.
+
+#### Updates remove more packages Domovoi no longer uses
+
+- **What changed.** A Linux, Windows or Mac server set up before
+  2026-10-15 still carries Python packages Domovoi stopped using then:
+  mutagen, python-mpd2, lameenc, librosa (with soxr, soundfile, numba,
+  llvmlite, lazy-loader, pooch, scikit-learn, joblib, threadpoolctl) and
+  PyAV (`av`). The update now uninstalls them, as it already did for
+  piper-tts, edge-tts and torch, even when the update itself changes no
+  dependency (once, the first time the list grows).
+- **What to know.** Nothing to do. The update's result
+  (`last-result.json`) has a `drop-retired-packages` step naming what went;
+  a server that never had them gets no step.
+
+#### The wake-word trainer image moves to torch 2.14
+
+The trainer image's pinned packages had known security advisories (torch
+2.4.1, pillow, urllib3, requests, certifi, brotli and others). Its base is
+now `pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime` (by digest) and every
+pinned package is at a version with no open advisory; the advisory check
+now fails CI on the trainer's locks too. On a server that turned wake-word
+training on, the next update rebuilds the image once: about 4 GB more to
+download. It is still a CUDA 12 image (12.6, was 12.4). Nothing changes
+in how training is used.
+
+### Security and limits
+
+- Feed and page fetches have a deadline for the whole answer, not just per
+  read. The privacy page notes that a global IPv6 address of the server or
+  a neighbour counts as public for outbound fetches.
+- The podcast feed head scan stays linear with many stray closing tags,
+  and the whole-fetch deadline is checked after every read.
+- The core caps a WebSocket message at 4 MiB (or a little over the request
+  body limit, when that is set higher) instead of uvicorn's 16 MiB.
+- Add by link: callers without a household credential have their own cap
+  of links waiting, and their duplicate key is derived from the link. The
+  title and key are capped in length.
+- The realtime acquisitions push carries the same redacted rows a
+  household device reads (no requester, a fixed error sentence).
+
+#### Tighter checks on recording, live state and satellite setup
+
+- **Recording wake-word clips needs the admin sign-in.** Starting a
+  wake-word recording take now needs an admin, also before setup and after
+  `--reset-admin` (it answers 501 until someone signs in), like a drop-in.
+- **The dashboard's live updates check where they come from, and keep
+  checking.** The live-state connection accepts the dashboard's sign-in
+  cookie only from the dashboard's own page, and it ends within about 30
+  seconds of a sign-out or a household-token rotation.
+- **Satellite hellos are bounded.** An oversized first message from a
+  device is closed unread, the hardware address and kind a waiting device
+  reports are stored only in their known shape, and at most 32 devices can
+  wait for approval at once (a new one past that is asked to try again).
+- **Satellites read a server's health answer within limits.** A room
+  device looking for its server reads at most 64 KiB of each answer under
+  one deadline, and a network search can no longer be held open by one
+  slow host. This ships with the satellite code update.
+
+#### Sign-in, room pairing and drop-in checks
+
+- **Changing the admin password** checks the old password under the same
+  backoff as the sign-in form: after a wrong old password, the next try
+  waits (`429` with `Retry-After`).
+- **The dashboard's log** quotes the request path in its "refused" lines,
+  so a path can't start a new log line.
+- **Security docs**: the admin idle hour is restarted by any successful
+  admin write, including one that answers `"ok": false`; the house-wide
+  sign-in ceiling and what it costs are described; the short address
+  switch is listed among the admin-gated controls; and a hostile server
+  that stays on the network can hold a device asking every house from
+  answering until the server's address is typed in its setup portal.
+- **Room approval** binds a room only to the device whose request the
+  code was checked against: if another device took the request over in
+  between, nothing is bound and the request stays waiting.
+- **Settings → Rooms** no longer advises trusting an address a room
+  dialled that isn't the server's own unless someone set a room up with
+  it; otherwise it may be a relay.
+- **Drop-in from a phone**: `phone_id` must be a device id (the shape the
+  chat mic's voice turns already take) and may not name a connected room;
+  anything else is closed with `bad_phone_id`. The open snapshot names a
+  phone in a call `phone`, not by its device id.
+- **Satellite hellos**: `synced_sha` is kept only when it is a short
+  version label; anything else reads as unknown.
+- **Satellites** (with the satellite code update): a device approved by
+  asking every house remembers that server proves approvals, so its later
+  hellos never carry its approval code; and a pushed wake word whose name
+  isn't a wake-word name is ignored, as is such a name saved earlier (the
+  configured word is used).
+
+#### Queue, downloads, podcast and Word export hardening
+
+- **Up next** trims only songs a room was heard playing. Jumping ahead in a
+  long queue no longer lets the songs it passed be trimmed as played.
+- **Radio**: the docs now say exactly what the stream redirect check
+  covers. It judges the server's own request; the room's player makes its
+  own. Nothing changed in how stations play.
+- **Download queue**: `GET /v1/acquisitions` and `GET /api/acquisitions`
+  stay open, but a caller who is not admin gets `requested_by` and
+  `origin_ref` as `null` and `error` as a fixed sentence. An admin still
+  reads the raw values.
+- **Podcasts**: `GET /api/podcasts/positions/{episode_id}` is a device-tier
+  read now, like the audiobook one. The episode list stays open, but
+  `position_sec` is filled in only for a caller with a household
+  credential.
+- **Word export**: a Word copy of a Markdown or text file, and a chat
+  draft's file, are built off the dashboard's main loop, and one longer
+  than 20,000 lines is refused with `413`.
+
+#### Feed and download reads are bounded more tightly
+
+- The part of a podcast or news feed before its first item is read in one
+  pass and capped at 256 KiB; a feed with a longer head is reported as too
+  large, as an over-size feed already is.
+- Outbound fetches accept no Content-Encoding or exactly one of gzip or
+  deflate, always inflate it under the caller's byte cap, and refuse any
+  other encoding; podcast episode downloads ask for an unencoded body.
+- Plugin acquisitions get a time and size budget (Settings: `acquisition_max_seconds`,
+  default 1 hour; `acquisition_max_bytes`, default 1 GiB; 0 turns one off). One over
+  the budget ends as failed and its file is not kept. Adding by link without an
+  admin session is limited to 10 waiting links at a time.
+
+### Android
+
+- **The phone app's speech-recognition libraries are rebuilt in CI** from
+  their recorded recipe, weekly and whenever they change, and must match
+  their committed checksums byte for byte.
+
+## 2026-11-20 — 1.4.0
+
+Version 1.4.0: the server, the Windows Setup (1.4.0, with the Windows
+satellite Setup beside it), the Mac server's first installer
+(`DomovoiSetup-mac.pkg`) and, released with it under its own version, the
+Android app (docs/CONTRIBUTING.md, "Releasing"): phones learn Friend
+Houses, the room display, more wake words in room mode, videos in chat,
+"What does it say?" for scans, Word downloads and a radio station in a
+room. It follows 1.3.0 (2026-11-16) and holds every entry between this
+heading and "1.3.0", gathered here under one heading (each was written as
+"1.4.0 (unreleased)"). The plain-language summary is
+`docs/release/v1.4.0.md`.
+
+What a household notices:
+
+* **Friend Houses:** become friends with other Domovoi houses, send
+  messages and share lists, house to house over Tor, with no server in
+  between. Off until an admin turns it on.
+* **Chat watches a short video** (up to 3 minutes) and answers questions
+  about it; **"What does it say?"** reads a scanned letter on the server,
+  sums it up and reads it aloud.
+* **Rooms:** up to five wake words per room; "Domovoi" tuned to your own
+  household's voices; a phone in room mode shows what its room plays and
+  its timers and alarms; "stop" silences a ringing alarm before the
+  music; a new room asks every Domovoi server and joins the one you typed
+  its code into; a re-used SD card sets up again.
+* **Music, radio and news:** Queue history (what Up next picked, and why);
+  radio stations found by how you say them, and played in a room; music
+  that no longer jumps back when a room's player restarts, and room
+  players rebuilt once so they stop dying between songs; the news read
+  story by story, with "tell me more about the second one".
+* **The dashboard:** `domovoi.local` opens it without `:6369`; admins are
+  signed out after an hour idle; the setup code is taken however a phone
+  types it; Health updates on its own; an offline room no longer looks
+  like it plays; a deleted song stops playing.
+* **Files and printing:** documents download as Word or PDF; "network
+  printers only" is said where you add a printer.
+* **A Mac can be the server** (Apple silicon, macOS 26 or later).
+* **Windows:** the tray can't get stuck on an old Setup, and Setup says
+  what to do when it can't copy itself before a restart.
+* **"Should I remember that?"** is said to you, in your own words.
+* **Fewer "preview" labels:** only the USB stick for old computers is
+  still one.
+* **Plugins:** SDK 1.9 (speech in a room's voice), 1.10 (spoken names and
+  choices) and 1.11 (live connections with phones and browsers).
+* **Security:** the round 6 audit's fixes; OpenSSF Scorecard's
+  vulnerability findings cleared (63 to 0), the parsers of outside input
+  fuzzed (13 bugs fixed), a coverage report and hash-pinned installs in
+  CI.
+
+**Migrations V062–V071**, in order, all run by the update: V062 (room
+approvals a device can check), V063 (several wake words per room, and
+which word woke a turn), V064 (videos in chat), V065 (read scans), then
+Friend Houses: V066 (the friend list), V067 (friend files and requests),
+V068 (messages and per-friend alerts), V069 (shared lists), V070
+(presence and blocking), V071 (one friend per onion address). Nothing to
+do.
+
+By hand, after updating:
+
+* **Update the phone app** (Android 1.4.0) for Friend Houses, the room
+  display, more wake words in room mode, videos in chat, "What does it
+  say?", Word downloads and a radio station in a room. Older apps keep
+  working without them.
+* **Upgrade each room** (Settings → Household → Rooms → the room's
+  **Overview** tab → Upgrade) to let it run more than one wake word and to
+  get the Wi-Fi recovery and system-package fixes. A room on older
+  software keeps working with its main word.
+* **Windows installs:** the Linux part comes first, then the Windows part
+  from the 1.4.0 Setup (the port-80 firewall rule for the short address and
+  the tray's fixes arrive only with it): **Update Domovoi** on the
+  dashboard's Version card (Settings → System → About & updates), or the
+  tray's **Finish updating Domovoi...**.
+* **Internet set to No:** the update can't install the scan reader's
+  `tesseract-ocr` and `tesseract-ocr-eng`; install them by hand, or scans
+  are read by the picture model alone (not at all with AI features off).
+* **A dashboard unit you manage yourself (Linux):** give it
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same in
+  `CapabilityBoundingSet=` for the short address; until then Settings says
+  it is off.
+* **`DOMOVOI_MANAGE_FH_FIREWALL=0`:** fence Friend Houses' Docker network
+  yourself before turning it on (docs/LINUX_HOST.md, "Friend Houses'
+  firewall"). Everyone else: the update installs and starts
+  `domovoi-fh-firewall.service` by itself.
+* **A port-forward that changes the core's port** (outside 16370 to 6370,
+  say): list that `host:port` in `TRUSTED_HOSTS` so new rooms can check
+  the server.
+* **A printer on the server's own loopback,** added through
+  `OUTBOUND_ALLOW_HOSTS`, now reads "isn't on the home network any more":
+  remove it.
+* **Plugins that ask for SDK 1.9, 1.10 or 1.11** install only on this
+  release: update Domovoi first.
+* **Mac:** the first time, macOS won't open `DomovoiSetup-mac.pkg`: System
+  Settings → Privacy & Security → **Open Anyway** (right-click → Open no
+  longer gets past it on macOS 26).
+
+Also in this release, without an entry of its own: "who is this?", "who's
+singing?" and "what am I listening to?" answer with the song playing
+(in a group too) instead of asking the language model; on a phone's
+browser a swipe on the now-playing visualizer, lyrics or equalizer panel
+scrolls the sheet; the Mac Setup's removal page puts the result first,
+with each step left to do in its own box with Copy and Open in Terminal,
+and its port check waits out a connection still closing; setuptools moves
+to 84.2.1, past two published advisories (GHSA-h35f-9h28-mq5c,
+GHSA-xmj3-9gf7-h52w); the Android app away from home shows "Connecting
+to …" then the phone's own media under "Away from home", instead of home
+pages that could only spin; the docs were gone through end to end; and
+every change now reaches `main` through a pull request that merges itself
+once CI passes.
+
+### Friend Houses: houses that are friends (V066–V071)
+
+"Serverless messaging and friend system between households", in the
+core. It is **off** until an admin turns it on in **Settings → Household
+→ Friend Houses**; while it's off, nothing runs and nothing connects.
+
+- **Becoming friends.** An admin makes a **friend file** (one line, valid
+  for 1 to 30 days) and sends it to the other house however they like.
+  The other house's admin uses it to ask, and nothing happens until an
+  admin here accepts. Both houses then show the same 4-digit code:
+  compare it by phone or in person to mark the friend verified. Every new
+  friend is announced aloud in the rooms, so nobody is added quietly, and
+  no change of trust is silent.
+- **Messages.** One inbox for the house. Each friend's messages can stay
+  in the inbox (the default), be announced with who it's from, or be read
+  aloud; quiet hours stay quiet. A message waits until the friend's house
+  confirms it has it, and shows "Not delivered" after a week. A
+  conversation can be exported, and stays readable after a friend is
+  removed.
+- **By voice.** "Message the Smiths dinner's at six" is read back and
+  sent only on "yes"; "any messages?" says how many and from whom, never
+  the text; "read my messages" reads them, five at a time. Friends' names
+  and words never go to the routing model.
+- **Shared lists.** A household list can be shared with a friend house:
+  each keeps its own copy, and the two keep each other up to date. A list
+  a friend offers waits for an admin. Either house can stop sharing, and
+  both keep their copy.
+- **Presence and blocking.** A friend shows as online or not (the house
+  only: nothing about people, rooms or activity). Blocking (admin) ends a
+  friendship for good and moves this house to a new address.
+- **Household phones.** With the household token, phones read the house
+  inbox, send messages and see the friend list and shared lists; adding,
+  removing, verifying, blocking and sharing stay with an admin. The phone
+  apps do this once they are updated.
+- **No server in between.** Houses reach each other over the Tor network,
+  each through an onion service only its friends can find, so neither
+  learns the other's address and no Coders Farm server is involved. Every
+  connection is checked against the current friend list, and every
+  message is signed by the house that sent it.
+- **Fenced off from the home.** Tor runs in its own container,
+  `domovoi-tor`, on its own Docker network, which
+  `domovoi-fh-firewall.service` keeps away from the server's own services
+  and the rest of the home network (every host kind: Linux, the Windows
+  distro, the Mac's VM). The page warns, and Tor doesn't start, while the
+  rules are missing. Setting the internet to No stops it.
+- **What to know.** Migrations V066–V071 add its tables (empty until it is
+  turned on). It needs the internet. Encryption is between houses, not
+  between people: the admins and software of both houses can read what is
+  stored there. Where using Tor is restricted, leave it off. Details:
+  [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#friend-houses-house-to-house-off-by-default),
+  [LINUX_HOST.md](LINUX_HOST.md#friend-houses-firewall).
+
+### Friend Houses: the listener runs walled off in its own container
+
+- **What changed.** The part of Friend Houses that answers other houses
+  (the inbound listener) runs in its own container, `domovoi-fh-listener`,
+  instead of as a process under the core's user. It has no network, a
+  read-only root, no Linux capabilities, no environment and memory, process
+  and CPU limits. It sees only its keys and the friend list, both read-only.
+  The core builds the image itself and rebuilds it when the listener code
+  changes or the image is 30 days old. The container guard expects it, and
+  plugins can't use the name.
+- **What to know.** Nothing to do. A house that already has Friend Houses on
+  gets the new Tor settings (the listener's socket moves to
+  `tor/run/listen/`) at the next check. If the image can't be built, the
+  Friend Houses status says friends can't reach the house, and the core
+  keeps trying. No migration.
+
+### Videos in chat (dashboard)
+
+- **What changed.** A home-server chat takes one short video a message
+  (MP4, MOV or WebM, up to 3 minutes and 2 GiB) from the dashboard's
+  paperclip. The server watches it in the background ("Watching your
+  video… about 4 minutes left", with stop) while you keep chatting, then
+  writes a short summary into the chat and answers questions about it from
+  a transcript and descriptions of a few frames (always worded as what a
+  frame "might show"). The video and every frame grab are deleted as soon
+  as it has been watched; only the text stays, with the chat. It uses the
+  chat's vision model and the server's speech-to-text: no new model or
+  setting. Hidden when AI features are off. Not proactive: nothing is
+  watched unless someone attaches it in a chat.
+- **What to know.** One video is watched at a time in the house, at the
+  lowest priority. Voice comes first: watching pauses from a room's wake
+  word until the reply has been spoken, and a frame being described is
+  dropped and asked again after the turn. It needs ffmpeg on the server
+  (the dashboard offers no video without it). Migration **V064** adds
+  `chat_video_jobs`, `chat_video_segments`, `chat_video_frames`. On a
+  CPU-only server expect a few minutes per 3-minute clip, most of it the
+  frame descriptions (measured on a development PC at the lowest priority, with other work running, for a 3-minute 1080p clip: the scene scan 0.6 s, the sound 0.3 s, each frame grab 0.15 s, and the speech model (small.en on the CPU) about 1.7 s per second of speech; a frame description with qwen3-vl:2b on a CPU is expected to take 10-30 s, not measured there); the estimate starts from a fixed guess and learns this
+  server's speed from each finished video. The Android app offers it too
+  once it is updated (the same routes, docs/API_REFERENCE.md, "Videos");
+  the iPhone app doesn't yet.
+
+### What does this scan say? (dashboard and voice)
+
+- **What changed.** A scan saved to Documents → Scans is now read on the
+  server: Tesseract reads the printed words, and a page it can't read well
+  (handwriting, a photo) goes to the chat's vision model, worded as what
+  the page "might say". The Scan sheet and the scan list in Settings →
+  Printers & scanners show **What does it say?** once a scan is read (or
+  while it's being read, with its progress): a short plain summary from
+  the letter reader, and the full text on request. By voice, "scan this
+  letter" → "Want me to tell you what it says?" → yes now answers, then
+  offers to read all of it. A read scan is searchable like any document:
+  Ask about this document, chat and "read me" work on it. With AI
+  features off, printed pages are still read (OCR isn't AI); the picture
+  model is skipped and there's no summary, only the text.
+- **What to know.** The server needs `tesseract-ocr` and
+  `tesseract-ocr-eng` (Apache-2.0, Ubuntu/Debian packages): a new install
+  gets them, and an existing Linux, Windows or Mac server gets them at its
+  next update or Restart (apply-update.sh's added packages; not under
+  internet "never"). Until then a scan is read by the picture model alone,
+  or not at all with AI off, and the button doesn't show. English only:
+  Domovoi has no household language setting yet. One read at a time, at
+  the lowest priority, pausing for voice like videos in chat. Migration
+  **V065** adds `scan_reads` and `scan_read_pages`. Routes:
+  `/api/scan/reads` (docs/API_REFERENCE.md §2.9). The phone apps don't
+  show the button yet; the routes are ready for them.
+
+### Security fixes: videos in chat, reading scans, Word downloads
+
+Fixes from the round 6 security audit (DOC-7 to DOC-14, FE-11). Nothing to
+do; a few limits are new.
+
+- **Videos in chat: the 3-minute limit holds whatever the file says**
+  (DOC-7). The length was the file header's claim, and every pass then
+  decoded the whole file: a small WebM saying "one minute" and holding two
+  hours could take gigabytes of memory. Each ffmpeg pass now reads at most
+  the accepted length (plus two seconds), the sound is cut off at that
+  size, and the scene list and speech pieces have ceilings.
+- **Videos in chat: no picture over 8K, and the helpers are capped**
+  (DOC-8). A video with a picture larger than 8K (7680 x 4320 either way
+  up, no side over 8192, in any of its picture streams) is refused as a
+  format chat doesn't take. ffprobe, ffmpeg and the scan reader's
+  tesseract run with a memory cap (2 GiB, or a third of the server's
+  memory, never under 1 GiB) on one decoding thread. Linux: the core's
+  unit gets `OOMPolicy=continue` (from the next update), so a helper the
+  kernel ends doesn't stop the core.
+- **Videos in chat: Stop works at every step** (DOC-9), in a quiet house
+  too, and ends an ffmpeg pass that is running.
+- **Videos in chat: the file name is data too** (DOC-10). A model sees a
+  video's name only inside the marked block, cut to letters, digits,
+  spaces and `. - _ ( ) '` (the chat's replies name it the same way). A
+  question in a chat with watched videos no longer offers lookups to the
+  model; a typed "look up …" still works.
+- **Videos in chat: staged uploads are bounded** (DOC-13). Free space is
+  checked again as an upload streams (chunked ones included), the folder
+  holds at most 6 GiB of videos and 6 staged and not sent (`507
+  video_no_room`, with its own sentence), and an unsent video goes after
+  an hour on a ten-minute timer, not only when the next upload comes.
+- **Reading scans: the summary waits for voice; a read can be stopped**
+  (DOC-11). "What does it say?" is made voice first, one at a time in the
+  house, once per read however many ask, and a failed one isn't retried
+  for five minutes. New: **Stop reading** on the dashboard's sheet (`POST
+  /api/scan/reads/{id}/cancel`, device tier); a read still running 4 hours
+  after it started ends (`scan_read_too_long`), and a scan file over 1 GB
+  isn't read (`scan_too_large`). The answer by voice keeps its 20-second
+  budget inside a page too. The phone apps don't have the Stop button yet.
+- **Reading scans: the text belongs to the bytes** (DOC-12). A read copies
+  the scan and reads that copy; a scan replaced after its read shows as not
+  read, never with the old file's text; a link anywhere on the path inside
+  Documents is refused.
+- **Scan summaries show no links** (FE-11): link text in a letter is shown
+  as words on the dashboard.
+- **Word downloads** (DOC-14): a document named in another alphabet
+  (Cyrillic, Japanese …) downloads instead of failing, a quote in a name
+  can no longer add a second file name to the download, and a control
+  character in a page is left out instead of failing the export. The same
+  for spreadsheet downloads.
+
+### Up to five wake words per room
+
+* **A room can wake on more than one word.** In a room's
+  drawer, on the **Overview** tab ("wake word"), an admin with the room
+  online can **Add another wake word**, reorder the words and remove them,
+  then **Save**:
+  the room restarts to load them. Up to 5 per room, main word first. Most
+  homes need only one, and nothing changes for a room nobody edits. The
+  page says it plainly: each extra word makes accidental wake-ups a little
+  more likely (every word fires on its own, at its own threshold).
+* **As many as the device can run.** A satellite now says in its hello how
+  many words it runs at once (`wake_words_max`): a **Pi Zero 2 W runs 3**,
+  a bigger Pi or a spare PC 5, and a phone in room mode says its own number (the
+  Android app: 5, or 3 on a 32-bit or small-memory phone). The server
+  never sends more, and the dashboard offers no "add" past that and says
+  why instead. Satellite software from before 1.4.0 runs one word: it is
+  sent the main word only, in the frame it already understands, and keeps
+  working. Upgrade a room (Settings → Household → Rooms → the room's
+  **Overview** tab → Upgrade) to give it more.
+* **Which word woke the room** is kept with each turn
+  (`conversation_log.wake_word`) and in the core's log ("woken by …"); a
+  room's history names the word once more than one word has woken it,
+  which is how a false wake's culprit shows.
+* **Pushing one word** (Settings → Voice → Wake words → Push, or "Use …
+  here") still makes it the room's main word; extra words added on the
+  room stay after it.
+* The household's default wake word stays one word: a new room gets one.
+* **Database:** V063 adds `room_wake_words.slugs` and `device_max`, and
+  `conversation_log.wake_word`. Every existing room keeps its word as its
+  first and only entry. It must merge after V062.
+* **Protocol** (docs/uml/satellite-protocol.md): `hello` gains
+  `wake_words` and `wake_words_max`, `utterance_start` gains `wake_word`,
+  `set_wake_word` gains `words` (only to a device that sent
+  `wake_words_max`). All optional, safe both ways. New routes:
+  `PUT /v1/admin/wake/room` and its proxy `PUT /api/wake-words/room`.
+
+### Tune Domovoi to your household
+
+- **What changed.** Settings → Voice → Wake words has a new card, **Tune
+  Domovoi to your household**. Record a few clips of everyone saying
+  "Domovoi" (any room, as for any wake word), then train: the server makes
+  the household's own copy of the published "Domovoi" word, trained the
+  same way plus your recordings, and the near misses the published word is
+  trained against ("domino", "the movie", ...). Rooms keep the standard
+  word until the copy is trained, then switch to it (an offline room when
+  it next connects), and new rooms get it too. **Go back to the standard
+  Domovoi word** undoes it in every room; **Use the tuned word again**
+  switches back.
+- **What to know.** Wake-word training must be turned on (same card as
+  before). The recordings and the tuned word stay on your server and its
+  rooms: nothing uploads them, and the tuned word's model card says it
+  includes your recordings and is private. The tuned word appears in the
+  list as "Domovoi (tuned to this home)"; it can't be deleted while rooms
+  use it. The trainer also takes optional extra synthetic clips, near-miss
+  phrases, room echoes and noise beds (`scripts/wake_word/README.md`),
+  which the published models' recipe uses.
+
+### the room display: a phone in room mode shows the room
+
+- **What changed.** A phone or tablet in room mode can show what its room
+  is playing, with pause, resume, skip and back, the room's timers and
+  alarms counting down, and a stop button when one goes off. The server
+  sends it over the room's own connection, only to a paired room whose app
+  asks for it (`room_display` in its hello); a Pi and a spare computer get
+  nothing new. Reminders never appear on the screen: anyone in the room can
+  read it. Song covers come from a new open route,
+  `GET /v1/music/cover/{track_id}`, the dashboard's cover for a library
+  song and nothing else.
+- **What to know.** Saying "stop" while a timer or an alarm is going off in
+  a room now silences it and leaves the music playing (the next "stop"
+  stops the music); with nothing going off, "stop" stops the music as
+  before. "Stop the timer" now also stops an alarm that is going off. The
+  phone app shows the display once it is updated too; an older app, or an
+  older server, simply doesn't show it. Protocol: docs/uml/satellite-protocol.md,
+  "The room display".
+
+### A new room asks every Domovoi server, and joins the one you approve it on (V062)
+
+- **What changed.** A room device set up through the Wi-Fi portal with the
+  server-address field left blank used to wait for approval on whichever
+  Domovoi server answered first — on a network with a test server, or a
+  neighbour's, it could wait for ever on the wrong one. It now asks every
+  Domovoi server it finds (up to eight) and joins only the one that proves
+  it knows the six digits the device says: the server you typed them into.
+  The device never sends its code anywhere any more; the check is a
+  password-authenticated exchange (SPAKE2) that lets neither side test
+  codes behind the other's back. Once one server approves it, the device
+  withdraws its request from the others. Details and the threat model:
+  [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#asking-every-house-an-approval-the-device-can-check-140).
+- **What you see.** Typing the code on **Settings → Household → Rooms** now says "Code
+  sent" for such a device, and the room appears within about ten seconds,
+  when the device next checks in — not at the click. A code the device did
+  not accept says so on its card; type it again.
+- **What to know.** A new room device with the address left blank does
+  **not** ask a server older than this release: an approval from it can't
+  be checked. Update the server first, or type its address in the setup
+  portal (then the device asks only that server, the old way). Rooms set
+  up before, spare computers and phones in room mode work exactly as
+  before.
+- **Hardened after review (security audit round 5).** A server that keeps
+  a device's connection busy can no longer freeze it: each visit is bounded
+  as a whole, and the device adopts the server that proved the code at
+  once. A device that may not check another code right now (it allows 5
+  per 30 minutes and 20 a day of running time, and holds back for a while
+  a server whose run proved nothing) keeps visiting and declines, and the
+  server keeps the code you typed — a run in which the device made no
+  guess no longer uses your code up or marks it as rejected. The "can this
+  server prove an approval" answer is now signed, so it cannot be stripped
+  on the way. A device set up with the address left blank no longer records
+  the first server it found for its clock; it records the one that
+  approved it, at its next restart. And a server signs its identity for
+  its own address only at the port it actually listens on.
+- **What to know (ports).** If satellites reach the core through a
+  port-forward that CHANGES the port (outside 16370 to the core's 6370, for
+  example), list that `host:port` in `TRUSTED_HOSTS` (or, for a host
+  integration, vouch for it as `ip:port`); a forward that keeps the port
+  needs nothing. Every server a blank-address device asks sees its room
+  name on the approvals list for up to fifteen minutes.
+- **Migration.** V062 adds five columns to `satellite_approvals`. Nothing
+  to do: the update runs it.
+
+### A satellite card that was used before sets up again
+
+- **What changed.** Preparing a room's SD card onto a card that had been set up before no longer leaves the satellite restarting forever with a slow amber light: it sets up as a new room, with its setup Wi-Fi, and keeps the old room's settings in a `before-new-card-…` folder on the card.
+
+### Queue history: what Up next picked, and why
+
+- **What changed.** **Settings → Household → Queue history** (an admin
+  only, on the dashboard) lists every Up next session, newest first, with
+  the songs it picked in order and the reason for each, and downloads a
+  session's picks as a CSV or JSON file. It only reads: nothing there ends
+  or deletes a session.
+- **What to know.** An ended session and its picks are deleted after a
+  while (the page says when for each). Under "Keep listening history:
+  Don't keep" the page still shows the picks but not how long each played.
+
+### Radio: stations by how they're said, search past favorites, play in a room
+
+- **Radio finds stations by how they are said (Radio plugin 1.5.0).**
+  "lo-fi 24 slash 7" plays a favorite called "Lofi 24/7"; a near miss is
+  asked about ("Did you mean Lofi 24/7?"). Past the favorites it looks at
+  the other saved stations, then (internet allowed) the station directory,
+  and offers its best one or two. "Add this to my favorites" stars the
+  station playing. A station can be played in a room from the Stations page
+  and cast there from the player, by
+  `POST /api/plugins/radio/stations/{id}/play-in-room` `{"room_id"}`
+  (docs/API_REFERENCE.md §4.2); the phone apps can use it too.
+- **Plugin SDK 1.10.0:** `domovoi.sdk.spoken_names`, `domovoi.sdk.choices`,
+  `choice_kinds` / `handle_choice_reply` on plugin handlers,
+  `sdk.playback.ensure_room`, and `room_play_template` on
+  `[[web.player_sources]]` (docs/PLUGIN_DEVELOPMENT.md). The bundled Radio
+  plugin now needs `domovoi_api >=1.10`, so it loads only on a server with
+  this release.
+
+### Music no longer jumps back when a room's player restarts
+
+- **What changed.** A room's music player (its MPD container) that stops
+  unexpectedly comes back from a saved state that is up to two minutes old:
+  MPD saves it two minutes after a song starts and not again until the next
+  song. One that died as a song ended came back playing that same song from
+  about 2:00. In a group every room heard it, and the dashboard showed it
+  there too. Now the core notices the restart on its next look at the
+  player, within about 5 seconds, and puts the music back: the next song
+  from its start when the old one had ended, otherwise the same song where
+  it had got to. A paused room is left as it came back.
+- **What to know.** Nothing to do. The core log says when it happens:
+  `music player for room=… restarted`, then what it did. It does not stop
+  the player from dying, and the log line helps find out why it died.
+
+### Each room's music player is rebuilt once, while it is quiet
+
+- **What changed.** The stream each room's music player sends to its
+  speakers no longer carries song titles. The music player in Domovoi's
+  image (MPD 0.23.12) has a bug that can crash it at a song change when a
+  speaker connects to the stream at that moment, and the speakers
+  reconnect after every voice request. Without titles in the stream that
+  code never runs. Nothing lost: speakers never read titles from the
+  stream, and the dashboard, the apps and "what's playing" ask the player
+  directly. This is the likely cause of a player dying between songs; the
+  earlier fix puts the music back when it does.
+- **What to know.** A room's player keeps the settings it was made with,
+  so after the update each room's player is made again, once. At the
+  core's start each room that isn't playing is rebuilt there and then, one
+  at a time; a room that is playing is left alone and rebuilt about a
+  minute after its music stops or is paused. The room keeps its queue, the
+  song it was on and where in it, its playlists and its library. The core log has one line per room:
+  `music player for room=… made again with the new mpd.conf`, or `… is made
+  again once it stops playing`. The container guard doesn't report it. No
+  migration. On a Linux or Windows install the update itself removes the
+  room players when this file changes and the core makes them again at its
+  start, as before; the rebuild above covers every other way a house is
+  updated. The update now stops each room's player first (up to 15 seconds),
+  so it saves where it was and the music comes back at that spot, not at
+  one up to two minutes old.
+
+### The news is read story by story, and you can ask about one
+
+- **What changed.** "What's the news" used to run its headlines together
+  in one long sentence. Now each headline is a sentence of its own,
+  numbered ("First, … Second, …"), with a longer pause between stories,
+  and "Locally.", "Nationally." and "Around the world." are said on their
+  own. Your topics and "any news about …" are read the same way, each
+  story with its source. Afterwards Domovoi listens for a moment: "tell me
+  more about the second one", "the last one", "number three", "the one
+  about the bridge" or "more on that" says that story's summary and where
+  it's from. This works for ten minutes after the news was read. "Favorite
+  that" saves the story you just asked about.
+- **What to know.** When a feed gives only a line or two, Domovoi offers
+  to read the full article online and sums it up in a few sentences. It
+  asks first unless **Always allow internet** (Settings → Chat & AI →
+  Search) is on. With the internet off or unreachable, it says what it has
+  and that it can't read the article right now; with the AI features off,
+  it says what the feed gave. Any reply with a blank line in it (a
+  paragraph break) now gets the same longer pause from the voice. No
+  migration.
+
+### "Should I remember that?" is said to you
+
+- **What changed.** When Domovoi notices a fact worth keeping and asks
+  before saving it, the question now talks to you: "By the way, your pets
+  are Biscuit and Pepper. Should I remember that?" Before, it read out the
+  fact as the AI wrote it ("…are their pets"), which sounded like Domovoi
+  talking about someone else. New facts are saved in your own words, the
+  way a fact you ask it to remember is.
+- **What to know.** Facts saved before this keep their old wording. You can
+  edit them on the People page.
+
+### the short address: open domovoi.local without :6369
+
+- **What changed.** Typing `domovoi.local` (or the server's address) in a
+  browser now opens the dashboard: the dashboard also listens on port 80
+  and sends every request on to the same host on 6369, path and query
+  kept. It only redirects, only for the server's own names and address,
+  and only GET and HEAD (docs/SECURITY_PRIVACY.md, "The short address").
+  The dashboard stays on 6369 and the core on 6370: links, rooms, the apps
+  and bookmarks are unchanged. The header now shows the easiest address to
+  share (`domovoi.local`, else `domovoi.local:6369`, else the IP with
+  `:6369`); click it to copy it. That changes nothing about which address
+  the page itself talks to.
+- **What to know.** On by default only when nothing else on the server
+  uses port 80; when something does (a Pi-hole, a web server, IIS on the
+  Windows PC), Domovoi leaves it alone and Settings → System → Advanced →
+  Short address says "Short address off: something else on this computer
+  uses port 80." An admin can switch it off there to free port 80.
+  Linux: the dashboard's unit gets `CAP_NET_BIND_SERVICE`, that one
+  capability only; an existing install gets it from its next update
+  (the drop-in `domovoi-web.service.d/50-domovoi-short-address.conf`), and
+  until then Settings says the short address is off. A unit you manage
+  yourself needs `AmbientCapabilities=CAP_NET_BIND_SERVICE` and the same in
+  `CapabilityBoundingSet=` (docs/LINUX_HOST.md). Windows install: Setup
+  (and the next Windows update) adds a seventh Hyper-V firewall rule,
+  `Domovoi-ShortAddress-80`, for your home subnet only. New API:
+  `GET`/`PUT /api/short-address`.
+
+### Setup code, a Mac's short address, Rooms' first step
+
+- The setup code is accepted however a phone types it: capitals, spaces or dashes (mixed is fine, and some gaps can be left out, as long as at least one is typed) (a wrong code is still refused and still counts toward the wait), and the dashboard's setup-code fields no longer auto-capitalise or autocorrect.
+- On a Mac server, `http://<the Mac's address>/` (no port) now opens the dashboard instead of a 400, and that refusal, for a name that isn't the server's, never suggests the virtual machine's private address.
+- The Rooms page with no rooms has a "prepare a room's SD card" button that opens that card and scrolls to it.
+
+### admin signs out after 1 hour idle
+
+A dashboard tab left open overnight was still admin in the morning. Now an
+admin sign-in **signs out after 1 hour idle**: an hour with no change made
+as admin (`ADMIN_IDLE_TIMEOUT_MIN`, a constant). Pages that refresh
+themselves, status reads, sockets and reloads never count. The tab drops to
+signed out and says "Signed out after 1 hour without admin activity".
+
+* A reload, or the "Domovoi has been updated, reload" notice, keeps admin
+  while the sign-in is inside its hour: the reload window now counts from
+  the last admin change, not from the sign-in.
+* **Stay signed in after a reload** (`ADMIN_RELOAD_WINDOW_MIN`) now goes
+  0–60 minutes; a saved value above 60 reads as 60.
+* The 30-day sliding expiry is gone (the hour always ended a session
+  first); the 90-day cap stays.
+* After the update, a tab that was open stays admin for at most an hour
+  unless someone changes something in it.
+* Clients: `GET /api/auth/status`, login, setup and resume answers gain
+  `idle_timeout_min`, `idle_until` and `idle_in_sec`; the status read also
+  gains `ended`. Nothing was removed. The phone apps don't keep admin
+  sessions and need no change. Details: docs/SECURITY_PRIVACY.md, "Signing
+  out after an hour idle".
+
+### Fixes from the Mac test sitting: rooms, the dashboard, deleted songs
+
+- **A deleted song stops being played.** Taking a song out of the library
+  while it plays (Music, or the duplicates clean-up) now moves every room
+  playing it on to the next song in its queue, or stops the room when
+  nothing comes after it; every queued copy of it goes too. The dashboard's
+  own player does the same and says what happened. Playing a song whose
+  row or file is gone says so in plain words ("That song isn't in the
+  library any more.") instead of an internal error.
+- **An offline room no longer looks like it's playing.** Settings → Household → Rooms
+  showed an offline room's song with its progress bar still counting (its
+  player on the server plays on to nobody). It now says the room is offline
+  and its music isn't reaching it.
+- **Health updates on its own.** The server rows (speech recognition, the
+  database, the core) are read every ten seconds and when you come back to
+  the page, so a switch to the backup speech model shows without a reload.
+- **The waking-up line is in the room's history, and said less.** "Just a
+  moment, I'm waking up my language model." is now listed in the room's
+  history before the answer it came with, and is only said when the model
+  is still not ready after a second and a half (the warm-up after a restart
+  is often moments from done).
+- **A room device that can't install its system packages says why.** The
+  boot step that installs missing packages (mpg123, libportaudio2, ...) now
+  finishes half-installed ones the way setup does (`apt-get -f install
+  --no-remove`, on fresh package lists only), and a failed run records the
+  reason in plain words, which the room's log and its card show. The card
+  no longer promises that a reboot installs them. Rooms get this with their
+  next code upgrade from Settings → Household → Rooms.
+- **Wi-Fi recovery fits the room's network.** A room whose Wi-Fi dropped
+  used `wpa_cli` even where NetworkManager runs the network, which can't
+  work there, so only the watchdog's restart brought it back. The recovery
+  now uses NetworkManager when it answers, `wpa_cli` only where a
+  wpa_supplicant with its own control socket exists, the radio reset when
+  NetworkManager doesn't answer (only on a link that is down), and nothing
+  on any other network stack (the room's self-check restart then).
+- **Plainer Models page.** The page's wording is for households, not
+  developers, and true on every kind of server; the wake-word summary only
+  mentions training where this server can train.
+
+### Documents: Download gives a Word file
+
+- **What changed.** In Files, Documents, **Download** on a document made in
+  Domovoi's editor now offers **Word (.docx)** (the default), **PDF** (the
+  editor's print or save-as-PDF) and **Web page (.html)**. Before, it saved
+  the stored `.html` page, which looked like a broken download. Selecting
+  several files and choosing **Download as zip** now puts such documents in
+  the zip as `.docx` too. Markdown, text, spreadsheets, PDFs and pictures
+  download as before.
+- **Document editor: paste a picture.** Pasting and dropping in the
+  editor are tidied: a picture pasted from the clipboard (a screenshot,
+  "Copy image") or a picture file dropped onto the page goes in at the
+  cursor, the same as Insert photo. Text copied together with a picture
+  pastes as before. (Pasting a picture already worked; this is
+  housekeeping, and the Download is the real fix.)
+- **What to know.** The Android and iPhone apps' Files lists save such a
+  document as a Word file too, once they are updated; an older app still
+  saves the `.html` page (a zip made by the server has the `.docx` either
+  way).
+
+### Draft changes view: a long rewrite no longer stalls the dashboard
+
+- Comparing two very different long drafts took seconds and gigabytes; it now stops at a fixed amount of work (well under a second, a few MB) and shows the changed stretch as removed then added, with the same view on the server and in the Android app.
+
+### Printers: "network printers only" said where you add one
+
+- **What changed.** Domovoi has only ever printed to Wi-Fi and network
+  printers (AirPrint, IPP Everywhere or Mopria); USB printers, printers that
+  need a maker's driver, the Windows print spooler and a Linux box's own
+  CUPS queues are not supported, on any host. That is now said where people
+  add a printer, not only in the manual: under **Add by address** in
+  **Settings → Household → Printers & scanners**, in the answer when a typed
+  address isn't a printer ("Nothing at that address answered like a printer
+  or a scanner. Domovoi works with Wi-Fi and network printers…"), and in
+  the spoken answer when "set up the printer" finds none.
+- **What to know.** Looking for printers asks both ways at once, as it
+  already did: from UDP 5353 (answers come back to the group, which the
+  Windows install's WSL already lets in) and from an ordinary port. Nothing
+  changed in what it sends. `domovoi/printing/mdns.py` can now be run on
+  its own (`python3 mdns.py --iface <this machine's LAN address> --mode
+  group|legacy|both`) to see which way a network answers; it only asks,
+  never announces.
+
+### Printers: loopback and the server itself are refused, even through OUTBOUND_ALLOW_HOSTS
+
+- **What changed.** An admin could add a "printer" on this server's own
+  loopback (a local CUPS or ipp-usb queue) by listing its exact
+  `host:port` in `OUTBOUND_ALLOW_HOSTS` and typing the full address. That
+  is closed (network printers only, owner rule): printing and scanning
+  refuse 127.0.0.0/8, `::1`, `0.0.0.0` and every address the server holds,
+  whatever the setting says. The setting still lets an admin add a printer
+  on another private subnet by its exact `host:port`.
+- **What to know.** A printer saved that way before now shows "isn't on the
+  home network any more" and won't print; remove it (admin). Nothing else
+  changes: discovery, the sweep and addresses typed by household devices
+  never used the setting.
+
+### A Mac can be the server
+
+- **What changed.** Each release now carries `DomovoiSetup-mac.pkg`, the
+  Mac server's installer, for Macs with Apple silicon and macOS 26 or
+  later. It runs the Linux server in a small virtual machine, and the
+  household's Ollama and speech recognition natively on the Mac's
+  graphics chip. The release workflow builds it on a GitHub macOS runner
+  from the release's files (`build-mac`, no secrets) and its signing job
+  signs it for the Mac side's updates (`finish_release.py --mac-pkg`).
+- **What to know.** It is signed ad hoc, not with an Apple Developer ID,
+  and not notarized: the first time, macOS won't open it until you click
+  **Open Anyway** in System Settings → Privacy & Security. The Mac install
+  writes `WHISPER_REMOTE_SHARES_GPU=true`: while the core has a request
+  open to Ollama, a new voice turn is heard by the VM's own Whisper instead
+  of the Mac's speech service, chosen once per turn. Health's speech row
+  says which engine heard the last request, and `/v1/stats/latency`'s
+  `whisper.engine_reason` says why (`gpu_shared_llm_busy`). Every other
+  install leaves the setting false and is unchanged.
+
+### Windows Setup: no dead end when it can't copy itself before a restart
+
+- **What changed.** When Windows has to restart to finish turning on WSL,
+  Setup copies itself to `C:\Program Files\Domovoi\resume` to start again
+  afterwards. When Windows refused that copy (usually an antivirus: this
+  preview isn't code-signed), Setup ended with *Runtime error ... Setup
+  could not copy itself ...* and no reason. Now it says what happened with
+  Windows' own error, what to do (check the antivirus's quarantine, close
+  any other Domovoi Setup window), where its log is, and offers **Try
+  again**; **Stop Setup** says to restart Windows and run Setup again. A
+  copy already there that is the same Setup (same size and SHA-256) is used
+  as it is; one still open from an earlier try is retried for a few
+  seconds, then passed by for `DomovoiSetup-2.exe` in the same folder. The
+  restart entry still only ever runs a copy in that administrators-only
+  folder, never the one in Downloads, and Setup now sets that folder's
+  access itself (SYSTEM and Administrators full, everyone else read).
+- **What to know.** Setup now always keeps its own log, `Setup Log <date>
+  #<n>.txt` in the temporary folder of the account that ran it (`%TEMP%`);
+  the message names it. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#on-the-windows-installer).
+
+### Windows: the tray can't get stuck on an old Setup
+
+- **What changed.** After a Setup that didn't finish, the house kept an old
+  record of the Windows side's version, and "Update Domovoi" in the tray
+  then downloaded a Setup it refused every time, without updating the
+  server either. DomovoiHost now reports its version whenever Domovoi is
+  up, the tray never downloads a Setup that isn't newer than itself (it
+  runs the server's update alone), and a Setup that didn't finish says so
+  in the tray menu and on the dashboard's Version card.
+- **What to know.** Running a newer Setup over an existing install updates
+  the Windows side only; its last page now says the server's own code
+  updates through **Update Domovoi**.
+
+### Fewer "preview" labels
+
+- **What changed.** Chat on the phone itself, the Windows installer and spare
+  laptops, PCs and phones as rooms are no longer labelled previews. The USB
+  stick for old computers still is: it has not been tried on real computers yet.
+
+### Plugin SDK 1.9: speech in a room's voice
+
+- **What changed.** Plugins can turn text into speech without playing it
+  (`sdk.speech.render(text, room_id=None)`), in the voice that room's own
+  replies use (no room: the server's voice), and can read which model the
+  house uses for questions (`core_config.ollama_url` / `ollama_model`; the
+  AI features switch still applies). The Sleep plugin's Storytime needs it.
+- **What to know.** A plugin that asks for SDK 1.9 won't install on an older
+  server: update Domovoi first.
+
+### Plugin SDK 1.11: plugins can hold a live connection with phones and browsers
+
+- **What changed.** A plugin can now keep a live, two-way connection (a
+  websocket) open with the household's phones and browsers, for things
+  like a game or a remote control. It is served by the core
+  (`WS /v1/plugins/<slug>/...`) and only for routes the plugin marks
+  `@device_endpoint`: the connection needs the household token
+  (`X-Device-Token`, or `?token=` from a browser) or an admin sign-in, a
+  browser page must be on the home network, and a refused connection never
+  reaches the plugin. An open connection is checked again every 30 seconds
+  and closed once its token is changed, its admin sign-in ends, or setup
+  finishes; it never keeps an admin signed in. A plugin may hold 32
+  connections, one device 8; messages are capped in size and rate.
+  Disabling, re-enabling or upgrading the plugin closes its connections.
+  The install trust screen lists each one among the device-tier routes.
+- **What to know.** A plugin that uses it asks for SDK 1.11
+  (`domovoi_api >=1.11`) and won't install on an older server: update
+  Domovoi first. No bundled plugin uses it. Any other plugin websocket is
+  still refused at load, now with "plugin websocket routes must be
+  @device_endpoint routes on the core router (core.py)". The server's log
+  blanks the whole `?token=` value of every connection, whatever
+  characters a chosen household token holds (before, a token starting with
+  certain punctuation could reach the log in part).
+
+### Security fixes from audit round 6: core, plugins, Windows, releases
+
+- **Admin sign-out after an hour: only a change that worked counts.** A
+  write the server refused (a form that didn't validate, something not
+  found) used to restart the admin's idle hour; now only a successful one
+  does (CORE-42).
+- **Wake models trained here stay in the house.** A word trained on the
+  household's recordings (including "Domovoi (tuned to this home)") is
+  downloaded only by this server's rooms, household devices and an admin;
+  any other device on the network gets `403`. Rooms need nothing new: they
+  are recognised by the address they connect from. The published words are
+  open as before (CORE-43).
+- **A drop-in call ends when its credential does.** The phone drop-in
+  checks its household token or admin sign-in again every 30 seconds:
+  rotating the token, or signing the admin out, ends a call within that
+  (CORE-44).
+- **Printers: IPv4 only.** A printer address must be IPv4 (or an
+  IPv4-mapped IPv6 address), even through `OUTBOUND_ALLOW_HOSTS`: the
+  server's own IPv6 addresses got through before. If the server can't list
+  its own network addresses, nothing is printed to and the network sweep
+  doesn't run (CORE-45).
+- **A trailing newline is refused everywhere.** Ids, names, addresses and
+  the port-80 redirect's path no longer accept a value that ends in a
+  newline (CORE-46).
+- **A room's wake words: at most 5, checked first.** A longer list is
+  refused before it is looked at, and a room device's hello that says it
+  can run "Infinity" words no longer ends its own session (CORE-47).
+- **Radio follows a station's redirects itself (Radio plugin 1.5.0).**
+  The room's music player is handed the address that actually answers;
+  a station whose stream redirects into the house is refused, and one that
+  can't be reached says so (PLG-12).
+- **Plugins: `room_play_template` in plain path characters.** A template
+  with `%`, `#`, `?`, a backslash or a `.`/`..` segment is refused at
+  install, and the dashboard checks it again before it casts (PLG-13).
+- **Windows: the port-80 firewall rule follows the short address.** Setup
+  and every update add `Domovoi-ShortAddress-80` only while the short
+  address is switched on and no Windows program holds port 80, and remove
+  it otherwise. Switching it off in Settings takes the rule away at the
+  next update; to remove it now, as an administrator in PowerShell:
+  `Remove-NetFirewallHyperVRule -Name Domovoi-ShortAddress-80` (WIN-10).
+- **Releases: one way to check a file.** The release page and SECURITY.md
+  give the full `gh attestation verify ... --signer-workflow
+  .../release.yml --source-ref refs/heads/main` command; the short form
+  accepted any workflow in the repository. The release workflow's
+  provenance-only run (`attest_published`) is gone (OPS-21, OPS-22).
+
+### How it's made: Scorecard's findings, fuzzing, coverage, pinning
+
+- **Vulnerability findings: 63 to 0.** OpenSSF Scorecard's
+  Vulnerabilities check (OSV-Scanner over the whole repository) found 63
+  advisories, nearly all in the Android build tools' own libraries.
+  `android/settings.gradle.kts` now holds security floors (a requested
+  version below one is raised to the fixed release on the same line),
+  Guava in the app moves up with them, and the satellite's `cryptography`
+  floor is 50.0 (the locks already pinned 50.0.2). One advisory in the
+  editors' vendored Tiptap has no 2.x fix: it is accepted, with the reason
+  and an expiry (2027-01-15), in `scripts/vendor/editors/osv-scanner.toml`.
+- **Fuzzing.** Nine targets fuzz the parsers that read outside input
+  (audio tags, calendar feeds, the APK signature check, chat documents and
+  their zip gate, the chat video intake, upload paths, chat drafts, and the
+  patterns user text meets): under Hypothesis in the test suite, and under
+  Atheris for 20 seconds each in CI's new `fuzz` job. They found 13 bugs,
+  each fixed with a regression test: a music file with an odd AIFF rate,
+  a negative Ogg position or a cut-off APE or Xing header could fail its
+  scan; a calendar feed with a huge duration or a date at year 1 or 9999
+  failed whole; a damaged document or a CSV column with a 30-digit number
+  could fail a chat upload; odd numbers from ffprobe or the scene log
+  could fail a video; and comparing two long, unrelated drafts took
+  seconds and gigabytes (the draft changes view, above).
+- **Coverage.** Every pytest shard in CI runs with coverage, and a
+  "coverage (report)" job writes the total and a per-package table to the
+  run's summary. No threshold.
+- **Pinning.** The wake-word trainer's image installs its packages from a
+  hash-checked lock (torch too, on the CPU base), the Linux lock tools are
+  hash-pinned, the CI test tools are too, and a new job validates the
+  Gradle wrapper on every push. The trainer gets the same packages as
+  before.
+
+## 2026-11-16 — 1.3.0
+
+Version 1.3.0: the server, the Windows Setup (1.3.0, with the Windows
+satellite Setup beside it) and, released with it under its own version,
+the Android app (docs/CONTRIBUTING.md, "Releasing"): phones learn the
+calendars, Up next, groups and voice ID changes below. It follows 1.2.1
+(2026-11-14) and holds every entry between this heading and "1.2.1",
+gathered here under one heading (each was written as "1.3.0 (unreleased)"
+or dated 2026-11-14). The plain-language summary is
+`docs/release/v1.3.0.md`.
+
+What a household notices:
+
+* **Other calendars on the household calendar, read-only:** a Google,
+  Outlook or iCloud calendar by its private link, and a phone's own
+  calendars shared from the app; Home's card is **today / next**.
+* **Up next everywhere:** a ⋯ menu on every song, the Queue panel for any
+  room, the queue by voice ("what's next", "play X next", "clear the
+  queue", "skip this artist"), **Settings → Household → Music mix**, "why
+  this song?", and optional similar artists and song popularity from
+  ListenBrainz (MusicBrainz ids only).
+* **Groups:** rooms that play one shared queue ("play jazz everywhere",
+  "play this in the office too", named groups in Settings → Rooms).
+* **A new voice ID** (3D-Speaker ERes2Net instead of Resemblyzer, no
+  torch): it names the speaker about twice as often, and **everyone says
+  "my name is …" once more**.
+* **Library tools** (Music → Tools): duplicates, needs review, cover art
+  from the Cover Art Archive written into files (with Undo), a file's own
+  MusicBrainz ids, every credited artist, playlists from `.m3u` files.
+* **Rooms:** a new install's rooms wake on "Domovoi"; each room says which
+  word it wakes on; Settings → Rooms says why a room couldn't join.
+* **Installing:** one command on Linux, Debian 13, Linux Mint 22 and
+  Pop!_OS 24.04 besides Ubuntu 26.04, and the installer puts the phone app
+  on the server.
+* **Security:** the server signs with `cryptography`; Pillow, certifi and
+  filelock security updates; five fixes from the code scan; SBOMs and
+  build provenance on every release file.
+
+**Migrations V054–V061**, in order, all run by the update: V054 (the
+household wake-word default), V055 (calendar sources), V056 (Music mix and
+ListenBrainz), V057 (phone calendars' keys), V058 (library tools), V059
+(cover versions), V060 (groups), V061 (voice ID's new model: deletes the
+old voice samples). After the update the tag backfill reads every music
+file once more (V058, below).
+
+By hand, after updating:
+
+* **Everyone says "my name is …" once more**, in any room, and answers
+  yes: until then Domovoi names nobody (the People page says who is left).
+  Anyone who had asked Domovoi never to save their voice says so again. A
+  `VOICE_PROFILE_MATCH_THRESHOLD`, `VOICE_PROFILE_SAME_ROOM_MARGIN` or
+  `THIRD_PARTY_CLUSTER_MERGE_THRESHOLD` line in `domovoi/.env` is on the
+  old model's scale: delete it. Under internet **No**, copy voice ID's
+  model file by hand (docs/INTERNET.md).
+* **Update the phone app** for Phone calendars, groups, the Music mix and
+  voice ID's "learn this voice again" on the People screens. (A test build
+  of the app from before V057 stops sharing its calendars at its second
+  snapshot: it needs the calendar key.)
+* **Upgrade room** on a room that reads "unknown until this room updates"
+  for its wake word.
+* **Windows installs:** the Linux part comes first, then the Windows part
+  from the 1.3.0 Setup (the tray's own changes, such as **Save logs for
+  support...** opening the folder it just made, arrive only with it):
+  **Update Domovoi** on the dashboard's Version card (Settings → System →
+  About & updates), or the tray's **Finish updating Domovoi...**.
+
+Also in this release, without an entry of its own: a bare "play" ("play
+again", "unpause") resumes the room's music; a room playing music (on
+its own or in a group) picks it up again after a voice turn even when the
+core restarted since, and "join the kitchen" said in a room already in
+that group sends its speaker the stream again; replies read decades as
+words ("2020s" is "twenty twenties"); "play something" tries up to
+three picks before giving up; the tray's **Save logs for support...** opens
+the new folder and also exports the core's freeze files; `provision.sh`
+warns about a manifest key it doesn't know instead of stopping; and the
+Android release APKs are built in a pinned Linux image, reproducibly, one
+`versionCode` per ABI (android/README.md, "Reproducible builds").
+
+### Other calendars on the household calendar, read-only (V055)
+
+The Calendar page, Home and voice ("what's on my calendar today") can now
+show calendars from elsewhere beside the household's own. **Read-only**:
+Domovoi never changes them, and never signs in to Google, Microsoft, Apple
+or Samsung.
+
+- **By link.** An admin adds a Google, Outlook or iCloud calendar by its
+  private ICS link in **Settings → Household → Calendars** (name, colour,
+  whose). The core reads it every 30 minutes (every 2 hours when the
+  internet answer is **Sometimes**; never under **No**, where the last
+  copy stays and the page says how old it is), backing off after
+  failures; **refresh now** reads it at once. The link is a secret:
+  stored on the server only, never shown again (only its host), never
+  logged. `INTERNET.md`'s egress inventory lists the new destination.
+- **From a phone.** The Android app's new **Phone calendars** section
+  ("Share this phone's calendars with the house", off by default) sends
+  the calendars a person picks to the server over the house's network,
+  and deletes them when sharing is turned off. Works with no internet.
+- Events from elsewhere carry their calendar's name and colour and can't
+  be edited or deleted here (`PATCH`/`DELETE` answer `409`). Home's card
+  is now **today / next**: what's still on today, then the week's next
+  events, from every calendar.
+
+**What an update needs:** the migration (V055, a new `calendar_sources`
+table and a `calendar_source_id` column on `calendar_events`; the
+`source` check now also allows `link` and `phone`). Nothing to configure.
+Answer changes a client may notice: `GET /api/calendar/events` now also
+returns an event that began before `start` and is still on, every event
+carries `all_day` and the calendar fields, and an all-day event's times
+are written with the server's own offset (`…T00:00:00-05:00`) so they
+carry their date. Clients that read `limit` events with no window should
+pass `start`/`end`: a linked calendar can hold thousands of events.
+
+### Phones' calendars: whose they are, how long they last (V057)
+
+Review fixes to the phone calendars above, made before 1.3.0 shipped.
+
+- **Only the phone itself changes its calendars.** The first snapshot a
+  phone sends is answered with a `calendar_key`; every later
+  `PUT`/`DELETE /api/calendar/phones/{device_id}` must carry it
+  (`X-Domovoi-Calendar-Key`, `403` without). An admin can remove a phone
+  calendar, or all of one phone's, in **Settings → Household →
+  Calendars**, e.g. one left behind by an uninstalled app.
+- **Left-behind calendars go by themselves.** A phone not heard from for
+  a day shows as stale ("Last heard from … 30 hours ago"); after 7 days
+  without an update its calendars are deleted (the calendar refresher).
+  Replacing the household device token removes every phone's calendars;
+  phones given the new token send them again.
+- **A late upload can't bring them back**: a snapshot's optional
+  `generation` older than the moment sharing was turned off is refused
+  (`410`).
+- **`GET /api/calendar/events` with no `start`/`end`** now answers a day
+  ago to 60 days ahead (it was every event, oldest first, capped at 500).
+- The same event shared by two phones (`ical_uid`, optional) is listed
+  once, with `also_in`. A private event a phone sends as `busy` shows and
+  is read aloud as busy time ("Tomorrow you're busy from 3 PM to 4 PM").
+- **iPhones share calendars too.** The snapshot's optional `platform`
+  (`"android"` or `"ios"`, anything else `422`) is recorded on the phone's
+  device entry, so an iPhone is no longer listed as an Android phone. A
+  body without it (an older Android build) still counts as `"android"`.
+- `GET /api/calendar/sources`: a phone's `device_id` is for admins only,
+  `account_name` is no longer kept or returned, `status` may be `stale`,
+  and a phone's calendars carry `expires_at`.
+
+**What an update needs:** the migration (V057: `calendar_phones`, and
+`ical_uid` / `busy` on `calendar_events`; it clears stored
+`account_name`s). A phone app built before this keeps working until its
+second snapshot, which needs the key: update the app.
+
+### Up next: the queue everywhere, by voice, a Music mix, and similar artists
+
+**Migration V056**, after the calendars' V055. Nothing else to do.
+
+#### Up next leans toward songs you haven't heard in a while, and says why
+
+- **Freshness:** inside each kind of pick, a song heard today counts ×0.7
+  and one not heard in 90 days (or never) ×1.3, smoothly in between, a
+  little less for a song played very often — by the listener's own
+  listens, else the household's. A nudge, not a filter: favourites and
+  what you play still come up. In a simulated month on a 5,000-song
+  library, repeats fell by about a fifth.
+- **"Why this song?"** Every Up next pick keeps the signals that weighed
+  most in choosing it, and the queue says them in plain words: "same
+  artist as the last song · not played in 4 months". API: `Pick.why` and
+  the room queue's `why` (strings, null for older picks).
+- **Settings → Household → Music mix** (new; search "mix"): **Discovery ↔
+  Favorites** and **Stay close ↔ Wander** (five steps each, the middle is
+  how Up next chose before), **Autoplay when a playlist ends** (the
+  default a new Up next takes: rooms, browsers and phones that don't say;
+  a browser's own queue switch still wins for that browser), **No repeats
+  within N songs** (20–500, default 50), and the two internet switches
+  below. Each person can set their own two sliders in Settings → Household
+  → People; their sessions use them. API: `GET/PUT /api/music/mix`,
+  `GET/PUT /api/people/{id}/music-mix`.
+
+#### Similar artists and song popularity from ListenBrainz (optional)
+
+Two new switches, each its own, defaults following the internet answer:
+**Similar artists from the internet** (on for **Yes**, off for Sometimes
+and No; `MUSIC_SIMILAR_ARTISTS_ENABLED`) adds "similar to *artist*"
+wildcards from songs you already have; **Song popularity from the
+internet** (on for **Yes** and **Sometimes**, like artist names and synced
+lyrics; `MUSIC_POPULARITY_ENABLED`) lets an artist's well-known songs come
+up a little more often (×0.9–×1.2; your own taste counts more). **Only
+MusicBrainz ids** (public catalogue numbers) of your artists and songs go
+to listenbrainz.org — never names or what you played — from a background
+job, one request a second, a batch a minute (about 650 requests the first
+time for a 6,000-song library, then about 8 a day). **Choosing songs never
+waits on the internet:** Up next reads only what was already fetched, and
+with the switches off (which also deletes what was fetched) it works from
+your library alone. New egress hosts: `labs.api.listenbrainz.org`,
+`api.listenbrainz.org` (docs/INTERNET.md).
+
+#### The queue, easier to find and to use
+
+What changed on the dashboard and in the API:
+
+- **Every song row has a ⋯ menu** with **play next** and **add to
+  queue** (Library, an artist's, album's or genre's songs, playlists, a
+  room's Recently played). It goes where the music plays and says so:
+  "play next here", "play next in kitchen". The Library's two queue
+  buttons became this one menu.
+- **The Queue panel picks whose queue it shows**: this browser, or any
+  room (the room's real queue, with everything Music → Room queue does).
+  A browser playing in a room still keeps its own copy of what it sent;
+  the room's own queue is one pick away. Songs are grouped under **now
+  playing**, **next** and **up next**; the grip drags or moves a song with
+  the arrow keys, and an arrow button plays a song next.
+- **Home's room cards** (playing or paused) have a **queue** button, and
+  a room's page in Settings → Rooms has **open queue**: the queue panel
+  aimed at that room, or Music → Room queue when nothing plays in this
+  browser.
+- **API:** `POST /api/playlists/{id}/tracks` also takes
+  `{track_ids: [...]}` (up to 500) and answers 200
+  `{added, duplicates, missing}`; the one-song body is unchanged. "Save as
+  playlist" now sends one request instead of one per song.
+  `GET /api/satellites/{room}/recently-played` rows gain `track_id`.
+
+#### The queue and Up next by voice
+
+In a room (or with the room's name after it, "… in the kitchen"):
+
+- **"what's next"** / "what's up next" says the next two songs.
+- **"play *song* next"** puts it right after the song playing now;
+  **"add *song* to the queue"**, **"queue up *song*"** or **"queue
+  *song*"** put it after the songs already asked for, before Up next's
+  picks. **Changed meaning:** "queue up *song*" used to play it at once;
+  it now adds it when something is playing, and plays it only when the
+  room is quiet (owner decision 2026-11-12).
+- **"clear the queue"** removes everything after the song playing now
+  (it keeps playing; Up next refills while autoplay is on).
+- **"skip this artist"** / **"no more *artist*"** skips them and leaves
+  them out of the room's mix; their waiting picks leave the queue.
+- **"turn autoplay off / on"**, **"stop after this list"**: the room's
+  Autoplay switch. On with no Up next yet makes one from the queue's
+  songs.
+- **"why is this playing"** says the pick's reason in words.
+- **"play something like this"** / **"more like this"** starts Up next
+  again from the song playing now (the song plays on; the old picks make
+  way). A stream or a podcast isn't a library song, and it says so.
+- **"play next"** and **"play the next song"** now skip, as "next" does
+  (they used to search the library for a song called "next"). A bare
+  "skip this" waits the longer pause before acting, because it also
+  starts "skip this artist".
+- A command that changes the room's mix from a recognised voice makes it
+  that person's mix.
+
+Nothing here needs the internet; none of it is offered to the language
+model's tools (they are fast paths only).
+
+### Groups: rooms that play one shared queue (V060)
+
+**Migration V060** (`room_groups`, `room_group_rooms`, `shared_queues`,
+`shared_queue_rooms`), after V059. Nothing else to do: no new container,
+no satellite update. A room in a group plays another room's MPD stream
+(the host's), which every satellite and room-mode phone already can.
+
+- **Say it:** "play jazz everywhere" (was refused: "one room at a time"),
+  "play jazz upstairs" / "... in the north wing" (a named group; its name
+  needs no "in"), "play this in the office too", "share this with the
+  garage", "join the kitchen", "play the kitchen's music in here", "leave
+  the group", "just in here", "which rooms are playing this", "stop the
+  music upstairs". Bringing music into other rooms needs a paired
+  satellite or the household's app, as before (CORE-11).
+- **What a room in a group does:** "play X" there changes the music in
+  every room of the group; skip, back and queue edits are the group's;
+  **pause, resume and stop are the whole group's**: "stop" (or the stop
+  button on Home and the Music page) stops every room of the group and the
+  group's shared session ends, its queue kept, stopped; a named group
+  stays, so "play X upstairs" starts it again. **"Stop here"** ("stop in
+  here", "stop just here", "stop the music here", "only stop this room",
+  or "leave the group") stops only that room: it leaves the group, the
+  others play on ("Stopped here. The music plays on in the garage.").
+  "Stop the music in the office" stops the office's group; "stop the music
+  in the office only" stops just the office. When the room whose player
+  it was leaves, the queue moves to the room that joined first and can
+  take it, with a second or two of gap there; when none can, the group
+  ends. A room whose speaker has never connected can't join. Podcasts and
+  audiobooks still play in one room: aimed at a group, Domovoi says so. A guest's skip or add reaches the group
+  while the guest's room plays it. The group ends when its music runs out;
+  a room offline for 30 minutes leaves; a restart keeps a group that
+  changed in the last two hours.
+- **Named groups** are made in **Settings → Rooms → Groups** (two or more
+  rooms; a name can't be a room's, "everywhere", or hold radio words such
+  as "station", so "play the jazz station" stays the radio's).
+  **Everywhere** is every connected room, no setup.
+- **Home:** a room in a group shows a chip ("Upstairs · with garage,
+  office"); its share button offers "play in upstairs too", "play
+  everywhere", "play in garage too", "join kitchen" and "leave the group".
+  The Music page's room queue says "shared with 2 other rooms" with
+  **leave**.
+- **Sync** is "separate rooms" grade: rooms start within a fraction of a
+  second of each other, so two speakers heard from one spot may sound out
+  of step. Volume stays per room.
+- **API (answers clients may notice):** `GET /api/music/now-playing` and
+  `GET /api/music/queue/{room}` carry `group` (`{id, name, host_room,
+  rooms, group_id, everywhere}`, null outside a group); a member room's
+  now-playing card is its host's song. New: `GET/POST /api/music/groups`,
+  `PATCH/DELETE /api/music/groups/{id}`, `POST /api/music/groups/shared`,
+  `.../shared/join`, `.../shared/leave`, `.../shared/{id}/end` (household
+  tier; core `/v1/admin/music/groups…` and `/v1/admin/music/shared…`).
+- **Licences:** MPD (GPL-2.0-or-later, its own container) is now listed
+  in docs/LICENSES.md.
+
+### Voice ID: a new speaker model; everyone says "my name is …" once more (V061)
+
+**What to do after updating:** each person says **"my name is …"** once,
+in any room, and answers the few questions that follow (below). Until they do, Domovoi doesn't know who is
+speaking: it answers everyone, it just names nobody. The People page shows
+who still has to ("Not recognized by voice yet"), and the household notice
+at its top says how many. Someone who once asked Domovoi **never to save
+their voice** should say that again too: that opt-out was kept in the old
+model and is gone.
+
+**Why:** voice identification now runs **3D-Speaker's ERes2Net** model
+(Apache-2.0, 192 numbers per voice) instead of Resemblyzer. On the same
+simulated house (`scripts/eval_voice_id.py`: 32 people in 16 two-person
+households, each introduced once in the office, 16 guests, seven rooms)
+and the same rule (no room may name the wrong person more than 1 % of
+the time), it names the speaker about twice as often as Resemblyzer did:
+66 % of commands in the office, 51 % in the kitchen, 34 % across the dining
+room, 19 % in the garage (Resemblyzer: about 62, 14, 4 and 0 %), with the
+wrong person named in 0.04 % of office commands and none in the others.
+Voices learned by one model can't be compared with the other's, and
+Domovoi keeps only those voice fingerprints, never recordings, so nothing
+could be carried over: migration **V061** deletes the old samples and
+opt-outs and marks who had one (`people.voice_relearn_since`).
+
+**Smaller install, less memory:** voice ID no longer needs **torch**. An
+update removes torch (about 550 MB of CPU wheels on a Linux server) and
+resemblyzer from the server's Python environment; the model is a 25 MB
+file. Measured: about 75 ms per command on two cores of a mini-PC-class
+CPU (140 ms on one), on the speech workers right after the command's
+transcription; Resemblyzer's two passes took about 60 ms on one core.
+
+**The model download:** the core fetches the model once, on its first
+start after the update (a Linux install fetches it with the voices), from
+the sherpa-onnx project's GitHub release, checked against a pinned size and
+SHA-256, into `~/.domovoi/piper_voices`. With internet access **No** it is
+never fetched: copy the file there by hand (docs/INTERNET.md), or voice ID
+stays off and the People page says so. Until it is there, "my name is …"
+answers that voices can't be recognized right now, instead of pretending.
+
+**Settings that changed** (a value from before 1.3.0 in your `domovoi/.env`
+is on the old model's scale: delete these lines to get the new defaults):
+`VOICE_PROFILE_MATCH_THRESHOLD` 0.75 → **0.58**,
+`VOICE_PROFILE_SAME_ROOM_MARGIN` 0.03 → **0.01**,
+`THIRD_PARTY_CLUSTER_MERGE_THRESHOLD` 0.7 → **0.5**; unchanged:
+`VOICE_PROFILE_MATCH_MARGIN` 0.05, `VOICE_PROFILE_DRIFT_NEAR_THRESHOLD_MARGIN`
+0.05, `VOICE_PROFILE_NOISY_SNR_DB` 10. New: `VOICE_PROFILE_ENCODER_THREADS`
+(2). `domovoi/config.py` says how each was chosen.
+
+Also in 1.3.0's voice ID: what is embedded is **the speech alone, at one
+loudness** (the quiet room before a command and the second of silence
+after it are cut off; measured again for the new model: at the 1 % ceiling
+it names more than the whole recording does). A room holds a person to the
+samples it heard itself when it has one, and the People page shows
+**rooms that have learned this voice** (every room can recognize a person
+from any of their samples; one that has learned the voice there does it
+more reliably): in a room marked "not yet learned", the person says "my
+name is …" there and answers yes. A person's profile now opens with where
+they were **last heard in** (a room, "the phone" or "chat") and when. A command with music under it is
+scored but names nobody (`noisy` in the room's history, "too noisy to
+tell").
+
+**A longer introduction, so Domovoi learns enough of your voice** (found
+on the owner's device check: one "my name is …" is about a second of
+speech, and in rooms the owner's own voice then scored 0.41 to 0.61
+against the 0.58 bar, with another household member's nearly as close).
+In a room, after "my name is …" Domovoi now asks **"Nice to meet you! How
+do you spell that?"**. Spell it ("S, A, R, A, H"): that is the
+spelling it saves, so a misheard name is fixed right there ("yes", or "no,
+it's …", still work). Then, if it hasn't heard about eight seconds of your
+voice yet, **"Last bit: count from one to ten for me, at your normal
+voice."**, and only if that's still not enough, **"Thanks — one more: say
+'Good morning Domovoi, what's on today?' like you would at breakfast."**
+It ends with "Thanks, Sarah! I'll know your voice now." Someone who
+speaks for longer gets fewer questions. Your voice is saved as one sample
+as soon as the name is settled, and each answer after that improves it (the
+clips are combined into one voiceprint), so "stop", "never mind" or
+walking away keeps what it already heard, never less than before. A clip
+that's too short, under music, in somebody else's recognized voice, or that
+doesn't sound like the clips before it (someone else answering) adds
+nothing. This applies to the re-introduction everyone does after this
+update and to teaching a new room your voice. The phone's chat mic keeps
+the one-clip introduction. Thresholds are unchanged.
+
+**"My name is …" in a room that hasn't learned you yet.** When Domovoi
+already recognizes you but the room has no sample of your voice, or only a
+short one (under about 4 seconds of speech, like the one-second clips from
+the first re-introductions), it no longer stops at "I already know you,
+Sarah.": it adds "Let me learn your voice better here: count from one to
+ten for me, at your normal voice." and collects your voice the same way.
+The result becomes that room's sample, replacing the short one. A room
+with a good sample keeps the plain answer.
+
+**A room may ask "was that you?" once.** When a command in a room scores
+just under the bar for one person (at least 0.50, clearly ahead of anyone
+else), and that room has no sample of their voice yet, Domovoi answers the
+command and then asks **"By the way, was that you, Sarah?"**. "Yes" (right
+away, in the same room, within about 30 seconds) saves that command's clip
+as the room's sample of your voice; "no", or anything else, saves nothing.
+A room asks one person at most once a day, and keeps at most three samples
+of a person from these yeses. It never asks from a phone, during an
+introduction, or after a command too short or noisy to score; nothing is
+ever saved without the yes.
+
+**A request too short to tell who's talking says so** (found on the first
+real-device check): voice ID names someone only from at least a second of
+speech (`VOICE_PROFILE_MIN_UTTERANCE_SEC`, unchanged), counted on the speech
+alone, while the turn's outcome was judged on the whole recording, which
+includes the second of silence after the command. So "who am I?" (about
+half a second of speech) was logged `no_embedding`, and the reply said "I
+don't recognize your voice yet … my voice recognition was upgraded …" to
+someone the room had learned a minute before. Now such a turn is
+`too_short` in the room's history (with the speech's length), and "who am
+I" answers "That was too short for me to tell who's talking. Try again with
+a few more words, like "who am I, Domovoi?"" (or, when the embedder gave
+nothing from enough speech or identification timed out, that it couldn't
+tell who was talking that time). "I don't recognize your voice" and the
+"upgraded" advice are said only when the voice was scored and nobody
+matched. The same goes for "remember that …" (no "say my name is" for a
+voice that was never scored) and for the help desk's "send it to me".
+
+**Phone apps:** nothing to update. A person's voice-sample count reads 0
+until they introduce themselves again; `GET /api/people` rows gain
+`voice_relearn`, and `GET /api/people/voice-id` is new (docs/API_REFERENCE.md).
+
+### Voice ID's model has a backup copy
+
+- **What changed.** A server now downloads voice ID's speaker model from
+  Coders Farm's own copy first ([domovoi-models](https://github.com/coders-farm-official/domovoi-models),
+  release `eres2net-vox-v1`) and from the sherpa-onnx project's release only
+  if that fails. Both are checked against the same size and SHA-256, so a
+  changed file is refused wherever it came from. If upstream ever moves or
+  removes the file, new installs still get it.
+- **Nothing to do.** A server that already has the model never downloads it again.
+
+### "Who am I?" and "Where am I?" asked any way
+
+- **What changed.** "Who am I right now?", "Who am I, Domovoi?" (also as
+  Whisper hears it, "Domo boy"), "What's my name?", "Do you know my
+  name?", "Who's talking?" now get the voice-profile answer instead of a
+  general-knowledge guess. "Where am I?", "Which room am I in?" and "What
+  room is this?" name the room the request came from ("You're in the
+  basement."), by its label in **Settings → Rooms**; from the app's chat mic
+  the answer says it can't tell which room. "My name is …" is still an
+  introduction.
+- **Nothing to do.**
+
+### Library tools: duplicates, needs review, cover art written into files (V058, V059)
+
+**Migration V058**, after the calendars' V055/V057 and Up next's V056
+(`library_match_candidates`, `library_duplicate_keeps`, `library_trash`,
+`library_cover_art`; `library_tracks` gains `musicbrainz_release_group_id`,
+`artist_credits`, `file_playlists`, and
+`search_text` is recreated to search the credits; `playlists` gains
+`imported_from` / `import_name`). The tag reader's version goes to 2, so
+**after the update the tag backfill reads every file again** (paced, local,
+about the time the Genres tab's first read took). That read is how existing
+rows are fixed:
+
+* **A video site's category is no genre.** "People & Blogs", "Film &
+  Animation", "Music", "Entertainment" and the rest of the upload
+  categories, as a whole genre value, count as no genre (before, "People &
+  Blogs" became the genres "people" and "blogs"). Such a song loses those
+  keys and, when song recognition identified it, is asked of MusicBrainz for
+  real genres. The Genres tab writes "R&B", "AOR", "EDM", "UK", "DJ" in
+  capitals.
+* **A file's own MusicBrainz ids** (`UFID` http://musicbrainz.org,
+  `TXXX:MusicBrainz Album Id` / `Release Group Id`, and the Vorbis, MP4 and
+  WMA names Picard writes) are kept: a song that carries its recording id is
+  **never fingerprinted** (outcome `file`) and its year and genre are looked
+  up by that id. Every credited artist (`ARTISTS`) is searchable, and "play
+  songs by" one finds songs whose artist field names someone else.
+* **Playlists from files:** `.m3u`/`.m3u8` files under the music folder and
+  the songs' `PLAYLIST` tags become playlists, re-synced on every rescan.
+  They follow the files and are read-only in Domovoi (`409` on edits,
+  including Up next's bulk add `{track_ids}`; **Copy to a new playlist**;
+  the playlist pickers leave them out). A household playlist with the same name is
+  never touched: the imported one is "<name> (from files)".
+
+**Song recognition matches more carefully.** An answer whose recording is
+more than 45 seconds longer or shorter than the file is refused; among
+answers with the same score the one more people submitted wins (AcoustID is
+now asked for lengths, submissions and albums); a song's album is a plain
+Official album over a compilation, single or live album (the year fetch now
+takes the year of that album's first release). This week's name agreement
+rules stand.
+
+**Music → Tools** (admin only):
+
+* **Duplicates**: copies of one song (same recording id, or same artist and
+  title, upload noise ignored) in groups, the best copy picked (bitrate,
+  then identified > tagged > untagged, then cover art). **Move N other
+  copies to trash** moves the files into `.domovoi-trash/` inside the music
+  folder (never deleted; **Trash → Restore**) and gives the kept copy their
+  playlist places, favourite and listening history. **Keep both** is
+  remembered until the group changes.
+* **Needs review**: songs recognition didn't rename (disagreed, or not sure)
+  with up to five candidates each; **Apply** renames like a hand edit
+  (outcome `reviewed`), **Skip** is remembered. Candidates are kept from
+  sweeps from now on; tracks marked `disagreed` before the update get theirs
+  when they are put back in the queue (the repair's `requeue_disagreed`).
+* **Cover art from the Cover Art Archive**, the one time Domovoi writes into
+  music files: for an identified song, the album's front cover is written
+  into MP3 and FLAC files (verified copy, atomic rename, never over a file
+  that changed); other formats show Domovoi's own copy. New setting
+  "Cover art from the Cover Art Archive" (`library_cover_art_enabled`, its
+  default follows the internet answer like LRCLIB: on for Yes and
+  Sometimes) and "Cover art: which files" (`library_cover_art_mode`:
+  **Replace existing art**, the default, or **Only add missing art**). The
+  file's own pictures are saved first in `~/.domovoi/cover_art/originals/`
+  and **Undo** puts them back. Folder images are never touched. New egress
+  host: coverartarchive.org (redirecting to archive.org).
+
+**Migration V059** (`library_tracks.cover_rev`, `cover_sig`,
+`cover_changed_at`): a track's cover version.
+
+* **Every artist on a song.** Library tracks (lists, one track, playlist
+  tracks) and room-queue rows carry `artists`: every artist the file
+  credits, in its order (`[]` when nobody beyond `artist`). The Library
+  list, a playlist's songs and the track drawer show the others quietly
+  ("with B, C").
+* **New covers show at once.** Track and queue rows carry `cover_v` and a
+  `cover_url` with `?v=<cover_v>`; it moves when the Cover Art Archive
+  writes art (or keeps Domovoi's copy), on Undo, and when a rescan finds a
+  file or its album-folder image changed (the first rescan after the update
+  only notes what is there). The realtime channel `library.cover` names
+  the tracks whose cover changed; the dashboard redraws them.
+* **Playlists from files stay read-only everywhere.** A download that
+  asked to go on one (`attach_to_playlist_id`) lands in the library only,
+  with `result.attach_skipped` saying why; a plugin's
+  `sdk.library.ingest_track(..., attach_to_playlist_id=)` skips it the same
+  way, with one log line.
+
+New routes: `/api/music/library-tools/*` (docs/API_REFERENCE.md) and
+`POST /api/playlists/{id}/copy`.
+
+### A new install wakes on "Domovoi"; rooms you have keep their word
+
+**Migration V054** (the household's wake-word default,
+`household_settings` `wake_default`). A new install's rooms wake on **"Domovoi"**: a wake-word model Coders Farm
+trained on synthetic voices only and publishes in its own repository,
+[domovoi-wake-word-models](https://github.com/coders-farm-official/domovoi-wake-word-models),
+under CC BY-NC-SA 4.0 (non-commercial, because of its training data; it is
+not part of Domovoi, which stays MIT). The server downloads it once from
+the `domovoi-v1` release (a tag that never moves), checks it against the
+SHA-256 this version expects, and gives it to each new room the first
+time the room connects, the way a dashboard push gives a trained word (a
+Pi or PC room restarts once to load it). A phone in room mode takes it
+the same way; the app doesn't change.
+
+**What an update changes: nothing a room wakes on.** The update records
+every room the server has ever had, and those rooms keep their word.
+The household's wake word (Settings → Voice → Wake words, the new
+**Household wake word** card) is the word NEW rooms get: after an update
+it is "Hey Jarvis", or your own default trained word if you had made
+one, so a room you add later matches the house. Pick "Domovoi" there to
+have new rooms get it, and **Use "Domovoi" here** on a room to switch that
+room. A word you push to a room is that room's choice from then on.
+
+**When the server can't download it** (internet access "never", no
+connection): new rooms wake on "Hey Jarvis" meanwhile and the card says
+why; they are given "Domovoi" as soon as it is here (**Download
+"Domovoi" now**, or by itself at the next start or connection). If the
+"Hey Jarvis" model isn't on the server either, the card says plainly that
+new rooms can't wake yet and what fixes it.
+
+A trained word can no longer be named after a word rooms already have
+("Hey Jarvis", "Alexa", "Domovoi v1"…): a room would load the stock model
+for it instead of the one you trained.
+
+### Each room says which word it wakes on
+
+No migration. In Settings → Rooms, a room's drawer lists its **wake word**
+(“Domovoi”, or whichever word) in its details, above the voice: the name
+only, the sensitivity stays in the room's Settings tab. The word is the model the room
+device reports loading; a room on older software shows the word the server
+gave it, a room waiting for its word's model shows it as pending, and a room
+older than the household default that reports nothing reads **unknown until
+this room updates** (upgrading the room fixes it).
+
+- **Satellites:** Pi and PC rooms add `wake_word` (the loaded model's slug,
+  e.g. `domovoi_v1`, `hey_jarvis`) to their health sample. Phones in room
+  mode can send the same field; until they do, their hello's word is used.
+- **API:** each `GET /api/satellites` row carries `wakes_on` (`{slug, name,
+  source, pending_slug, pending_name, text}`; `source` is `device`,
+  `assigned`, `chosen`, `pending` or `unknown`).
+
+### Settings → Rooms says why a room couldn't join
+
+- **What changed.** When a room device can't join for a reason only the
+  server knows, **Settings → Rooms** now says so in a plain line above the
+  approvals — for example "A room tried to join at 192.168.1.30:6370, but
+  this server couldn't prove it's the one at that address. Add that address
+  to the server's trusted addresses (TRUSTED_HOSTS), or set the room up with
+  the server's own address." The other lines cover a room paired with a
+  different device, a device without a pairing key, two devices asking for
+  one name, too many requests from one address and a code no device uses.
+  The newest five are kept, each for a day, in memory (admins only:
+  `GET /api/satellites/join-problems`).
+- **Also.** A core reached at its host's address through a VM or a NAT'd
+  distro can now be vouched for by the host (its root-owned network-name
+  report, `server_identity.VOUCHED_ADDRESS_SOURCES`) instead of needing that
+  address in `TRUSTED_HOSTS`. And a request on the approvals list that no
+  device has visited for fifteen minutes now disappears on its own, freeing
+  its room name; a device that is still waiting keeps its place.
+- **Nothing to do.**
+
+### Install on Linux with one command
+
+- **What changed.** On Ubuntu 26.04 the server now installs with one command:
+  `curl -fsSL https://raw.githubusercontent.com/coders-farm-official/domovoi/stable/scripts/linux/install.sh | sudo bash`.
+  It asks whether the server will have internet and its time zone, checks
+  what it downloaded (the commit GitHub names for `stable`, and that
+  release's manifest signed with the release key the Windows programs
+  pin), then runs `scripts/linux/provision.sh` from that copy at that exact
+  commit, which asks about AI chat as before. It ends with the address to
+  open and how to read the setup code. Answers can be given on the command
+  line instead (`... | sudo bash -s -- --internet never --timezone Europe/Berlin --yes`),
+  and every `provision.sh` option passes through. Before the first release
+  it installs `main`, unsigned, and says so; `--channel main` asks for
+  `main` on purpose.
+- **Nothing to do** on a server that is already installed, and
+  `provision.sh` itself is unchanged: its options, its output and the
+  Windows installer's use of it stay as they were. Cloning and running
+  `provision.sh` yourself still works
+  ([LINUX_HOST.md, Install](LINUX_HOST.md#install), which also shows how to
+  read the one-command script before running it). The section that
+  described it is now **Or run the install script yourself**; the old
+  `#or-let-the-script-do-it` link lands on the page without the jump.
+
+### Debian 13, Linux Mint 22 and Pop!_OS 24.04
+
+- **What changed.** The Linux install (the one command, and
+  `scripts/linux/provision.sh` behind it) now also runs on **Debian 13**
+  and on the Ubuntu-based **Linux Mint 22** and **Pop!_OS 24.04**, besides
+  Ubuntu 26.04 ([LINUX_HOST.md, Which distro](LINUX_HOST.md#which-distro)).
+  Docker comes from Docker's Debian repository on Debian and as Ubuntu
+  24.04's packages on Mint and Pop!_OS, each pinned like 26.04's. Where the
+  system's `python3` is not 3.14 (all three), the venv runs on a CPython
+  3.14 that Domovoi installs under `/usr/local/lib/domovoi-python` with uv,
+  both downloads pinned by version and SHA-256
+  ([The Python the venv runs on](LINUX_HOST.md#the-python-the-venv-runs-on)).
+  Fedora, Arch and other systems stop at once with a clear message; ask for
+  yours in an issue. A fresh install on Ubuntu 26.04 and Debian 13 is now
+  tested in CI every week, with an update and a rollback after it.
+- **What to know.** On Debian and the Ubuntu 24.04 systems, a release that
+  pins a newer build of that CPython moves the venv onto it during the
+  dashboard's update (a `python` step in **last update**) and back if the
+  update rolls back; under internet **No** it waits, with a `warn`. Each
+  build has its own folder (about 100 MB); after a successful update the
+  ones no venv needs are removed (a `python-cleanup` step), keeping the
+  current build and the one before it. Under **No**, Debian's apt timers and unattended
+  upgrades are masked as on Ubuntu; `popularity-contest`, which reports
+  only if you said yes to it, is left as you set it, and the update says so.
+- **Nothing to do** on Ubuntu 26.04 or in the Windows installer's distro:
+  the venv stays on the system's Python, and nothing they install, run or
+  record changes (a re-run of `provision.sh` skips every step as before).
+  Ubuntu releases other than 26.04 still warn first; Ubuntu 24.04 now gets
+  its own Docker packages and Domovoi's CPython instead of stopping at the
+  venv.
+
+### The installer puts the phone app on the server
+
+- **What changed.** The install now downloads the Android app onto the
+  server with its other install-time downloads (the voices, Whisper, the
+  speaker model, the AI models): about 100 MB, the release
+  `android/release.json` names, from the project's GitHub release, checked
+  against the release key like an admin's download. So the server can
+  hand it to phones that have no internet. It is the `phone-app` step of
+  `scripts/linux/provision.sh`, which the Windows installer runs too;
+  like the other install downloads it doesn't depend on the internet
+  answer. Until 1.3.0 the first download was always an admin's press of
+  **Download the app to this server**.
+- **If the install couldn't** (no internet then), the install still
+  finishes: its summary says "The phone app couldn't be downloaded: this
+  server needs the internet once, at some point, to put it here (or upload
+  it in Settings)", and so does the Windows installer's last page. Settings
+  → Phones & browsers → **Get the Domovoi app** and Home's **needs
+  attention** keep saying so until the app is on the server; a re-run of
+  the install script tries again, and skips it once it is here.
+- **Nothing to do** on a server that is already set up: nothing is
+  downloaded by itself. If the app isn't on it, the same reminder shows.
+- **For scripts reading the install's progress:** the final progress line
+  carries `phone_app` (true, false, or null when unknown), and there is one
+  more step (`phone-app`, after `piper`), so `total` is 23.
+
+### The server signs with `cryptography`, not its own code
+
+Nothing to do: the update installs it. The server's identity (the key a
+prepared satellite trusts, the signed `/v1/health` answer, the signed
+satellite code, plugin, sound and wake-word lists) and the signature check
+of the Android app it serves now run on
+[`cryptography`](https://cryptography.io/) 50.0.2 (Apache-2.0 or
+BSD-3-Clause, OpenSSL inside) instead of Domovoi's own pure-Python Ed25519
+and RSA code, which wasn't constant-time. Before, a server used
+`cryptography` only if someone had installed the optional `signing` extra;
+now it is a core dependency in both server locks, and the `signing` extra
+is gone.
+
+- **Same keys, same signatures.** The identity file is untouched and
+  every prepared card keeps trusting the server: Ed25519 gives the same
+  signature from either code, and the tests hold them to it.
+- **The server never signs with the fallback.** A server missing the
+  package (a broken install) says so at ERROR at boot, makes no key and
+  signs nothing, so satellites refuse it until the dependencies are
+  reinstalled from the lock. Signature checks still answer, in pure Python.
+- **Where it's said.** Each server process logs the library and OpenSSL
+  versions once at boot, and `GET /v1/admin/version` reports `crypto`:
+  `{backend, cryptography, openssl, signing}`.
+- **Satellites are unchanged**: they check with `cryptography` where their
+  Python has it and with the vendored pure-Python Ed25519 otherwise (the
+  32-bit Pi OS case), and now say once in the journal which.
+- **One verdict for every input.** OpenSSL accepts a public key written in
+  a non-canonical way that Domovoi's code refused: written so, the
+  identity key took one forged signature as valid over any message. Every
+  verifier now runs Domovoi's encoding checks before handing a signature to
+  `cryptography`, so both give the same answer. A satellite only trusts
+  the key whose fingerprint it pinned, so no pinned device was exposed;
+  a device with nothing pinned trusts the first key it meets anyway.
+- **Developers:** reinstall from the lock (`pip install --require-hashes
+  -r requirements.lock`, or `pip install -e .`): the suite now signs with
+  `cryptography`, and without it the identity and APK tests fail.
+
+### Security updates: Pillow, certifi, filelock
+
+Nothing to do: these come with the update. They fix published security
+advisories in three packages the server and the rooms install.
+
+- **Pillow 12.3.0 → 13.0.0** (pictures: thumbnails, cover art, chat
+  pictures, printing and scanning). Pillow 13.0.0 fixes 43 advisories,
+  five of them critical, mostly about crafted image files (JPEG, TIFF,
+  GIF, PDF, FlashPix and others) that could crash the server, use up its
+  memory or CPU, or read or write memory they shouldn't:
+  `GHSA-22hg-r758-rrw9`, `GHSA-24rc-8hj2-v98c`, `GHSA-254f-3936-288h`,
+  `GHSA-27h8-gf7j-v5hc`, `GHSA-332p-7hrc-92wf`, `GHSA-3j72-p6qg-6xp7`,
+  `GHSA-4558-3h8r-v8xp`, `GHSA-462x-pgg6-55fp`, `GHSA-4rm8-3hmm-39fg`,
+  `GHSA-4rr5-89j8-mwwm`, `GHSA-58r4-6rv3-gfh8`, `GHSA-5x8w-8jj5-q52h`,
+  `GHSA-5xm2-6676-qcp9`, `GHSA-654x-cwwv-5j9c`, `GHSA-65qm-jvmh-6pqg`,
+  `GHSA-74r2-7ff9-mjj2`, `GHSA-78g4-xqwv-q3g8`, `GHSA-7mwm-ghpf-9vrm`,
+  `GHSA-8g5g-8vmr-9782`, `GHSA-9v9v-9qvf-h2hj`, `GHSA-c6hw-5grf-ff96`,
+  `GHSA-cp9v-662q-vvx9`, `GHSA-f2g6-542v-9j58`, `GHSA-fc9g-5qg7-mf45`,
+  `GHSA-g4qv-2jxx-769h`, `GHSA-g7cr-3p24-7wf7`, `GHSA-g842-9rc4-69pw`,
+  `GHSA-gg2r-wvfm-q9rx`, `GHSA-j4m9-6w36-pw47`, `GHSA-jg86-v3jv-hrpm`,
+  `GHSA-mrfp-p49p-3hf2`, `GHSA-p4wg-p73j-c528`, `GHSA-p8hx-v2p6-rp84`,
+  `GHSA-pchr-8j38-3x4p`, `GHSA-q45j-58j2-45rg`, `GHSA-rfgq-q3w2-pmv2`,
+  `GHSA-v9pv-5gc8-w2m6`, `GHSA-vx6w-vv9f-6gvg`, `GHSA-w889-685w-c8fh`,
+  `GHSA-wqgw-9xfh-qf2g`, `GHSA-xcvg-w56q-r89m`, `GHSA-xgh8-jp6q-p5x8`,
+  `GHSA-xvh5-g6gv-559v`. The lowest Pillow the server accepts is now
+  13.0, so an update that resolves from the package index can't land on
+  an older one. Domovoi's own picture code needed no change.
+- **certifi 2026.6.17 → 2026.10.23** (the list of trusted certificate
+  authorities for the server's outside connections; the PC and Windows
+  rooms had 2026.7.22). The old list still trusted emSign roots whose
+  intermediate keys were compromised: `GHSA-6q48-6c7w-9gw2`
+  (also `PYSEC-2026-4320`), critical. A room computer gets the new list
+  the next time it updates.
+- **filelock 4.0.12 → 4.2.10** (Linux server only; used when models are
+  downloaded). Lock-file handling a local user could abuse to read,
+  truncate or hold another user's files: `GHSA-567q-5qvw-pf92`,
+  `GHSA-6627-m3xw-93mp`, `GHSA-69hj-f68j-2879`, `GHSA-8mx5-7m5m-r77g`,
+  `GHSA-9c4x-gm8v-wgc4`, `GHSA-9j6q-wvj5-jgjg`, `GHSA-9vhv-jxww-xfm5`,
+  `GHSA-cwqr-hh33-gh44`, `GHSA-fj95-fr6c-h845`, `GHSA-fq56-3cx3-fjxp`,
+  `GHSA-m462-7rxw-wvpg`, `GHSA-rfpc-qcw5-3pc4`, `GHSA-v4x8-3wr5-3wq8`
+  (high).
+
+### Security fixes from the code scan
+
+Nothing to do; no migration. GitHub's code scanning (CodeQL) found these,
+each fixed with a test:
+
+- **A crafted reply could freeze the server.** Answering a "did you mean
+  …?" with "yes" and a long run of "sure thing" took the server time that
+  doubled with every repeat; a few hundred characters held it for days.
+  Any paired device (or, before setup, anything on the network) could send
+  one. It now takes a moment, and every reply means what it did before.
+- **A crafted document or chat draft could stall the dashboard.** A save
+  from the document editor made of "<" with no ">", or a chat draft line of
+  "[" with no "]", took time that grew with the square of its length (a
+  large one held the dashboard for minutes to hours). Both now take time in
+  proportion to their length, with the same result as before.
+- **A plugin's table names reached the database as SQL.** The uninstall
+  dialog's row counts put a plugin's table names into a query as written,
+  so a plugin could have had a query of its choosing run, outside its own
+  database role, when an admin opened the dialog. Names are now quoted.
+- **The join page offered a link a crafted address could steer.** A room
+  code with a "#" (or another character no code carries) in a `/join`
+  link now reads as a code the page can't read, instead of being copied
+  into the "open the app" link, where it could name another app or
+  fallback address.
+
+### Release files you can check: SBOMs and build provenance
+
+Nothing to do. Each release on GitHub now carries software bills of
+materials (`domovoi-server.cdx.json`, `domovoi-web.cdx.json`, and
+`domovoi-android.cdx.json` when it carries the app), and every file on it
+has GitHub build provenance: `gh attestation verify <file> -R coders-farm-official/domovoi`
+([SECURITY.md, Verifying a release](../SECURITY.md#verifying-a-release)).
+
+## 2026-11-14 — 1.2.1
+
+Version 1.2.1: the server and the Windows Setup (1.2.1, with the Windows
+satellite Setup beside it). It is the first release numbered by Domovoi's
+own version alone (docs/CONTRIBUTING.md, "Releasing"): **the Android app
+is unchanged and stays 1.2.0 (versionCode 26111301)**. It isn't released
+again, the v1.2.1 release carries no APKs, and `android/release.json`
+still names v1.2.0, so servers keep handing phones the app from there and
+phones get nothing new. A server's spare-PC satellite Setup now comes from
+its own release (v1.2.1). The release holds every entry between this one
+and "1.2.0" (2026-11-13); nothing else changed in the release commit
+itself. **No migrations:** the newest is still V053, from 1.2.0. The
+plain-language summary is `docs/release/v1.2.1.md`.
+
+What a household notices:
+
+* **Song recognition** no longer renames songs wrongly: an answer must
+  agree with a real artist the track names (a title alone counts only when
+  the track has none), and covers, instrumentals, karaoke, remixes and
+  tributes are refused; files with a video upload's names ("(Lyrics)",
+  "Official", a channel as the artist) are understood instead of being
+  "repaired" back to those names. The repair finds tracks the earlier rule
+  renamed, and a time window puts tracks it marked back in the queue (the
+  two entries below).
+* **Updating a Windows install** (the two Windows entries below and the
+  next paragraph): the tray's **Update Domovoi** finishes the Windows part
+  when the Linux part brought a release that needs it, and says honestly
+  what ran; the Version card shows one update button for each state; and
+  an update asked for from a phone stays in sight on the PC, with a blue
+  "!" on the icon, reminders while someone is there, and **Cancel
+  request** on the card.
+* **Wake defaults:** Wake sensitivity 0.7 and Wake confirmation 2 on every
+  room kind, and a newly trained wake word starts at 0.7 (the first entry
+  below).
+* **Wake words can be downloaded:** Settings → Voice → Wake words →
+  **Download** on a ready word gives a zip of the model (`.onnx`),
+  `SHA256SUMS`, a `MODEL_CARD.md` filled from what the server recorded and
+  a `LICENSE-NOTICE.md` (`GET /api/wake-words/{id}/export`, admin; core:
+  `GET /v1/admin/wake/export/{id}`; `404` unknown, `409` not ready). No
+  recordings, clip names, rooms or paths go in. The docs now say a word
+  trained at home may be shared non-commercially under CC BY-NC-SA 4.0
+  with that notice, and that one trained on the household's voices is the
+  household's call to share (scripts/wake_word/README.md, section 5).
+* **The docs** (user guides, the manual, the host and device guides, the
+  API reference's tiers, licences and privacy) were checked against the
+  code and brought up to date.
+
+The tray's own update, which had no entry: on 2026-11-14 a 1.1.0 tray's
+**Update Domovoi** ran the Linux part alone, which pulled 1.2.0, and
+reported a bare "ok" that the card showed as the Windows side updated. Now
+a result says what ran (`kind`: `windows`, or `linux` for the menu's Linux
+part alone, which carries no `tag`; from an older tray, an `ok` or
+`nothing_new` with no request and no version is read as `linux`), the
+card never shows a Linux part as the Windows side updated or as a failed
+Windows step, and after its Linux part the tray reads the state again and
+goes on to the Windows part when the pulled code needs it. The release the
+running code includes is checked again every 5 minutes instead of once
+per boot. The card offers one action at a time: **Update Domovoi** while
+the Windows step is needed, nothing while the PC has the request, **Try
+again** after a failed step, and **Check for updates** only when nothing
+is known to be pending.
+
+Also in this release's code, already in 1.2.0 but missing from its notes:
+speech recognition can no longer loop forever on one window of audio.
+Music could make the speech model write the same timestamp twice; the
+same 30 s window was then decoded again and again, and every turn in that
+room timed out until a restart. The full-window decode now runs without
+timestamps.
+
+By hand:
+
+* **Pi and PC rooms keep Wake sensitivity 0.5** (their `config.toml` was
+  written with it at setup) until you set it in the room's Settings tab
+  (0.7 for the new default). Wake confirmation 2 reaches a room that never
+  saved it with **Upgrade room**.
+* **A library damaged by song recognition:** an admin runs `POST
+  /api/music/library/enrich/repair` once with no body (admin Bearer), then,
+  to look those tracks up again under the new rule, the same call with
+  `{"requeue_disagreed": {"since": …, "until": …}}` around the repair's run
+  (the entries below; the core log's "library enricher repair" lines give
+  the times). Tracks edited by hand are never touched.
+* **The Windows tray fixes arrive only with the new Setup** (the Windows
+  part of this update). On a PC whose tray is 1.2.0 (or 1.1.0), press
+  **Update Domovoi** on the dashboard's Version card (Settings → System →
+  About & updates), or use the tray's **Finish updating Domovoi...**, for
+  the Windows step; don't rely on the old tray's own **Update Domovoi**
+  to do both parts.
+
+## 2026-11-14 — New wake defaults: sensitivity 0.7, confirmation 2
+
+A room's **Wake sensitivity** (`[wake] threshold`) now defaults to 0.7
+instead of 0.5, and **Wake confirmation** (`[wake] patience_frames`) to 2
+instead of 1: the score has to stay up for two 80 ms steps and beat 0.7
+on one of them. Run in a real house that way, rooms woke less on the TV
+and phones and still heard the word. The same defaults apply on a Pi, a
+PC room and a phone in room mode.
+
+What an update changes: a room whose setting was saved in its Settings
+tab keeps it. **Wake confirmation** was never written to a room's config
+unless someone saved it, so a room that never set it moves to 2 with
+the room device's next update. **Wake sensitivity** is different: a Pi or
+PC room's `config.toml` was written at setup with `threshold = 0.5`
+already in it, so those rooms keep 0.5 until you set it, in the room's
+Settings tab (0.7 for the new default). A phone in room mode takes 0.7
+unless a pushed wake word gave it its own. If a room now misses you
+across the room, set its Wake confirmation to 1.
+
+A newly trained wake word starts at 0.7 as well (it was 0.5). Pushing a
+word to a room sets the room's Wake sensitivity to the word's own value,
+so a new word no longer loosens a room back to 0.5. Words you already
+made keep their value.
+
+## 2026-11-14 — An update asked for from a phone stays in sight on the PC
+
+"Update Domovoi" pressed on another device asks the Domovoi icon on the
+Windows PC for the Windows part. The icon used to show one notification
+for 30 seconds, which Windows hides while nobody is at the PC, so the
+update could sit there unseen and look failed. From 1.2.1 the icon wears
+a blue "!" while such a request waits, a click on the icon finishes it,
+and it shows the notification again (after 5, 15, 30 and 60 minutes,
+then hourly, and when someone comes back to the PC) until the request is
+started, withdrawn or no longer needed. The Version card now says the
+request is waiting for someone at the PC, when it was asked, and whether
+the PC's icon has seen it or isn't running, with **Cancel request**.
+
+A PC whose icon is still 1.1.0 or 1.2.0 shows the old single
+notification: on that PC, use **Finish updating Domovoi...** in the
+icon's menu. The new icon arrives with the Windows part itself.
+`windows_side.request` gains `seen_at`, and the tray's poll takes
+`?seen=` (docs/API_REFERENCE.md).
+
+## 2026-11-14 — Song recognition no longer takes covers and remixes
+
+A matching title was enough for an answer to be used, so a requeue renamed
+songs to covers and other recordings: "Jumper" by Third Eye Blind became
+"Jumper" by "Tweaker", "Forgot About Dre" the instrumental. Now, when a
+track names a real artist (not empty, not "Unknown Artist", not an
+uploader channel), the answer's artist must be that artist (or one of the
+performers); the title alone counts only when the track has no usable
+artist. An answer whose title adds "instrumental", "karaoke", "cover",
+"remix", "mix" or "tribute" that the track's names and file name don't
+have is refused. A matched title no longer keeps upload words ("Rat Race
+- Lyrics" is written "Rat Race").
+
+**If tracks were renamed that way**, run the repair again without a body
+(`POST /api/music/library/enrich/repair`, admin Bearer): it now finds
+those tracks, puts the file's names back (without upload words such as
+"(Official Radio Edit)" when that leaves a song's names) and marks them
+`disagreed`. To look them up once more under the new rule, follow it with
+the `requeue_disagreed` call below, with a window around the repair's run.
+
+## 2026-11-14 — Song recognition understands upload names; the repair can be undone
+
+The name check from 2026-11-13 refused right answers for files that carry
+a video upload's names: tags like "Bruno Mars - That's what I like
+(Lyrics)" by "Pizza Music" (a channel), or an untagged "Longview - Green
+Day Lyrics.mp3" read as the artist "Longview". Run on such a library, the
+repair put those upload names back over correct ones and dropped their
+MusicBrainz id, year and genre. Now an answer also agrees when its title
+and its artist both appear in the track's names taken together, with
+upload noise ("(Lyrics)", "Lyric Video", "Official", "HD", "Remaster",
+a video id) ignored; the five wrong answers the check was written for are
+still refused. The repair acts only when the track's names and the file's
+fit neither way round, and never puts back names that look like an
+upload's (those tracks are counted `unsure` and left as they are).
+
+**If you ran the repair on 2026-11-13 or 2026-11-14**, put the tracks it
+marked back in the queue with the same call and a time window around the
+run (the core log's "library enricher repair" lines give the times), for
+example `POST /api/music/library/enrich/repair` with
+`{"requeue_disagreed": {"since": "2026-11-14T05:26:00Z", "until":
+"2026-11-14T05:30:00Z"}}` and the admin Bearer (core: `POST
+/v1/admin/library/enrich/repair`). Every track marked `disagreed` in that
+window is looked up again by the next sweep (one starts at once when song
+recognition can run), so the right names and MusicBrainz ids come back,
+and with them the years and genres. Tracks you edited by hand are never
+touched. The answer is `{"requeued": n, "sweep": "queued"}`, or the reason
+no sweep could start yet.
+
+## 2026-11-13 — 1.2.0
+
+Version 1.2.0 (the app 1.2.0, versionCode 26111301; the Windows Setup
+1.2.0). It holds every entry between this one and "1.1.0" (2026-11-11);
+nothing else changed in the release commit itself. The update applies
+eight migrations by itself: **V046** (the music search column), **V047**
+(synthetic-voices-only wake words), **V048** (the household's lists),
+**V049** (the voice match on each satellite turn), **V050** (each track's
+genre and year), **V051** (listening history), **V052** (where a genre
+came from) and **V053** (Up next); there is nothing to run by hand. On a
+large library V046 and V050 take a moment while `library_tracks` is
+rewritten, and after the update the core reads the genre and year of every
+song already in the library in the background (about two and a half
+minutes for 6,000 songs; budget three quarters of an hour or more for
+100,000). The plain-language summary is `docs/release/v1.2.0.md`.
+
+What a household notices:
+
+* **Up next keeps the music going,** in the browser and in the rooms: a
+  song played from a list goes on with the rest of it, a song on its own
+  with similar songs from the library, and a whole list plays as it is
+  with similar songs when it is nearly over. Each pick says why, with
+  **less like this** and a per-room or per-player **autoplay** switch. A
+  short list plays once and then goes on with similar songs instead of
+  repeating; a streamed song is followed by library songs like it.
+* **A room's queue** jumps to a song for real, takes **play next** / **add
+  to queue** from a search box on Music → Room queue, saves as a new
+  playlist, and shows a long queue 100 songs at a time. A playlist played
+  in a room becomes the room's whole queue (from its first song; songs
+  the player can't find are skipped), and "add <song> after this" no
+  longer changes any playlist.
+* **Music:** a **Genres** tab (genres from the files' tags, and from
+  MusicBrainz for recognised songs while song recognition is on); the
+  expanded player opens from the player bar over any page (Music has no
+  Player tab; `#music/player` opens it over Music) with **Lyrics ·
+  Equalizer · Queue · Hide**; the web player's Queue ends in a search box;
+  a playlist plays in this browser; "play <artist>, the song <title>"
+  asks for that song; the room cards fold behind **Show rooms**; the
+  player bar's **×** stops and closes; a MilkDrop visualizer; a song the
+  library has only by another artist is never played in its place; a
+  forgiving search and an **Artists** tab.
+* **Listening history** is kept 1 year by default (Settings → Privacy →
+  **Listening history**: 90 days or **Don't keep**, `MUSIC_LISTENS_KEEP`).
+  **This is me** on a person's page claims the phone or browser in your
+  hand; a device marked as someone's before this update claims again once.
+  Room queues show the adding device's id only to an admin.
+* **The Android app:** Lists (Tools, after Calendar); Music → Genres;
+  play or shuffle a playlist on the phone; podcast episode details; a
+  room's queue with Up next (real jump, play next / add to end, save as
+  playlist, the picks and why, autoplay, less like this), a playlist in a
+  room as the room's queue, search to add on the phone's and a room's
+  queue, long room queues 100 songs at a time; "this is me" and the
+  phone's listening history; rooms folded behind Show rooms and the mini
+  player's **×**; music, audiobooks, podcast episodes and stations each
+  shown right in the media notification (15 s back and 30 s forward for
+  books and episodes, no seeking on a live station); a phone room waits
+  for a drop-in's announcement to finish and wakes with a Pi's patience
+  and cooldown.
+* **Lists:** To-do and Shopping (and lists of your own) by voice, on the
+  dashboard's **Lists** page under Tools, and in the app. The app API is
+  `/api/lists`. A plugin page whose route is `lists` is now refused.
+* **Voices and names:** "my name is …" is spelled back and can be
+  corrected, a sound-alike of someone the house knows gets "Did you mean
+  …?", and admins see each satellite turn's voice-match scores. A name
+  saved misspelled before this stays: rename the person in Settings →
+  Household → People. Switching voices no longer renames Domovoi, and the
+  spoken question model says it can't do what it has no command for.
+* **Podcasts:** episodes show their date, length, progress, download,
+  chapters and description; big feeds are read (the 200 newest episodes),
+  unchanged ones are skipped, and **Poll now** says which shows failed.
+  On Windows, episodes move to their own `Podcasts` media folder at the
+  next Setup or update.
+* **Settings:** saving a setting that needs a restart asks **Restart now**
+  or **Later**; a room drawer's Health section and command recordings are
+  on its Settings tab; **Settings → Household → Media folders** replaces
+  Paths; the network name is in **Settings → System → Advanced**; the SD
+  card box's download caches fold under "details".
+* **domovoi.local:** a Linux server announces it (with `ufw` on, allow
+  UDP 5353 from the LAN); a Windows install does once this release's
+  Windows side is in (Setup adds the `Domovoi-mDNS-5353` firewall rule).
+* **Wake words:** a word can train on synthetic voices only, you can hear
+  the training voices before training, and pushing a word sets the room's
+  Wake sensitivity instead of hiding its own value on the room.
+* **Rooms:** music players that stopped and stayed stopped start again by
+  themselves; the Files page refuses to delete or move the music folder's
+  podcasts and audiobooks folders. The wake-sensitivity move, the
+  domovoi.local fallback, the wake log lines and a drop-in that no longer
+  cuts off "Dropping in on the kitchen" reach a room with **Upgrade room**
+  on the dashboard.
+* **Song recognition** no longer renames a song to an unrelated one: a
+  fingerprint answer is used only when it agrees with the track's own
+  title or artist. An admin can put back tracks an earlier run renamed
+  with the one-time repair (below), and untagged "Title - Artist" files
+  are read that way round.
+* **Scripts:** `POST /api/music/queue/{room}/add` now puts `end` (the
+  default) before the room's Up next picks; `next` on a room's Up next
+  session is `409`; the core's `GET /v1/admin/snapshot` no longer carries
+  `current_playlist`. New: `/api/music/up-next`, `/api/music/listens`,
+  `/api/music/genres`, `POST …/queue/{room}/play` and `…/save-playlist`,
+  `POST /api/music/library/enrich/repair`
+  (docs/API_REFERENCE.md §3.5a, §3.5e, §3.5f).
+
+## 2026-11-13 — Song recognition no longer renames songs to the wrong one
+
+Library enrichment (AcoustID, then Shazam) used to take a fingerprint
+answer as it came, and could rename a song to one that shared nothing
+with it: "In the End" by Linkin Park became the title "Linkin Park" by
+"Boomin". Now, when a track already has a title or an artist (from its
+tags or its file name), an answer is used only if its title or its artist
+matches what the track already says, allowing for case, punctuation,
+"feat.", "(Official Video)" and small spelling differences, and never when
+the answer's title is the track's artist. AcoustID's other candidates for
+the same fingerprint are looked at, not just the first. A track no answer
+agrees with keeps its names and is marked `disagreed`, so it isn't asked
+again.
+
+**To fix tracks an earlier run already renamed**, an admin runs the
+repair once: `POST /api/music/library/enrich/repair` on the dashboard
+(core: `POST /v1/admin/library/enrich/repair`), with the admin Bearer. It
+runs in the background, uses no network, and reads every track song
+recognition matched: where the track's names don't agree with the file's
+own (its tags, else its file name), the file's title and artist come
+back, the wrong match's MusicBrainz id goes, with any year or genre
+fetched by it, and the track is marked `disagreed`. Tracks you edited by
+hand are never touched. The core log lists every track it put back.
+
+Untagged files named "Title - Artist" are now read that way round when
+the part after the dash is an artist already in the library and the part
+before it isn't ("I against I - Massive Attack & Mos Def (Blade II
+version).mp3" is "I against I (Blade II version)" by Massive Attack & Mos
+Def). Files already in the library keep the names they were given.
+
+## 2026-11-12 — "Play <artist>, the song <title>" asks for that song
+
+"Play Lil Seeto, the song Glitch Again" is now read as the song Glitch
+Again by Lil Seeto, the same as "play Glitch Again by Lil Seeto": the
+library is searched for that title by that artist, and a song you don't
+have is looked up as "glitch again by lil seeto" without "the song" in
+the search. A title with "by" in it keeps it ("play the Beatles, the song
+Stand By Me"). When a media-provider plugin finds nothing that carries the
+words you asked for, the answer is "I couldn't find anything called …";
+the media-provider plugin's next release stops streaming an unrelated
+result in that case.
+## 2026-11-12 — Music keeps going after a streamed song
+
+When a song you don't have is streamed into a room (say "play" a song
+that isn't in your library and a streaming provider plugin plays it), the
+room no longer goes quiet when it ends: Up next carries on with songs
+from your library. If the library has that song's artist, the mix leans
+to them and their era and genres, and the queue's header reads "more like
+<artist>"; otherwise it follows your taste (or the household's), like
+"play something". The library's own copy of that song is never picked.
+Nothing follows when you stopped the music, when the room's Autoplay is
+off, or when the stream failed or died in its first seconds, and a radio
+station never gets a follow-on. The songs join the room's queue in the
+stream's last minute (or once it has played 15 seconds, when its length
+isn't known), so "next" during the stream still finds another stream
+like it until then.
+
+## 2026-11-12 — Add songs from a room's queue, and a quicker Room queue tab
+
+Music → Room queue now has a search box at the top, under the room
+picker: type a song, artist, album or genre and press **play next** or
+**add to queue** to put it in that room's queue. Guests get it on a room
+that is playing; where a phone or browser isn't allowed to change the
+queue, there is no box and the queue says why.
+
+The tab is also quicker, mostly on phones: it no longer redraws the whole
+Music page every second, a song changing in another room no longer
+reloads this room's queue, a long queue (a whole playlist) shows 100
+songs at a time with **show more**, and the room you looked at last loads
+straight away instead of after every room's status. Each browser now
+remembers that room.
+
+## 2026-11-12 — A short list no longer repeats itself in Up next
+
+Click a song in a short list, such as two search results or a 10-song
+album, and Up next now plays the rest of that list once and then carries
+on with similar songs from the whole library (same artist, same era,
+same genre, played together, a few wildcards), each saying why it was
+picked. The queue's header changes from "shuffled from <list>" to
+"more like <list>" at that point. Before, it shuffled the same few songs
+over and over. A list of 50 songs or more still goes round again,
+reshuffled. With autoplay off, any list still stops at its last song.
+This works the same in the browser and in a room.
+
+API (docs/API_REFERENCE.md §3.5f): the answer of
+`POST /api/music/up-next/sessions/{id}/next` adds `mode`, and a session's
+`mode` can move from `list` to `continue` while it runs.
+
+## 2026-11-12 — A playlist played in a room is the room's whole queue
+
+Play a playlist in a room — its play or shuffle button, Favorites, or
+"play the road trip playlist" out loud — and the whole playlist now goes
+into that room's queue, in order or shuffled. The first song starts right
+away; a long playlist fills in behind it. Because it's a normal queue, you
+can open the room's queue and jump to a song, move songs around, take
+some out, add more or put one next. When the playlist is nearly over,
+Up next adds songs like it, the same way it does after an artist or an
+album; turn the room's **autoplay** off and the music stops when the
+playlist ends.
+
+The queue is a copy. Changing the room's queue never changes the saved
+playlist — to keep an edited queue, use **save as playlist**, which always
+makes a new one.
+
+Also changed:
+
+- A room plays a playlist from its first song. It used to pick up where
+  the playlist was last left off in a room; a phone still does.
+- Songs the music player can't find (a file that moved, or one outside the
+  music folder) are skipped; "play the X playlist" says how many.
+- "Add <song> after this" now puts the song in the room's queue right
+  after the one playing, for anything that's playing. It used to insert
+  the song into the playing playlist itself; it no longer touches any
+  playlist. A song that isn't in the library still goes on the download
+  list, but no longer joins a playlist when it arrives.
+
+API (docs/API_REFERENCE.md §3.5a, §3.5f): `POST /api/music/play-playlist`
+and the core's `/v1/admin/music/play-playlist` keep their request and
+their answer's fields; the answer adds `total`, `queued`, `skipped`,
+`loading` and `up_next`, and the request may add `listener_person_id` /
+`as_household` / `autoplay` / `up_next` as play-tracks does. The core's
+`GET /v1/admin/snapshot` no longer carries `current_playlist` (nothing
+read it). No client needs a change.
+
+## 2026-11-12 — Up next in the rooms; a room's queue jumps, inserts and saves
+
+A room now keeps the music going too. A song played in a room — "play in
+kitchen" from a song's details, the room-play buttons of an artist or a
+genre, a cast from the browser or the app, or a spoken "play <song>" /
+"play something" — is followed by songs like it, which the server adds to
+the room's own queue as it plays (5 songs before the end, 30 at a time).
+A whole list played in a room (a cast, "play <artist>", "play <album>")
+plays as it is, and similar songs join when it is nearly over. A cast from
+the browser hands its Up next to the room, and casting back brings it
+home. Whose taste the mix follows is the person who spoke, or the phone's
+or browser's "listening as" / claimed person; never shown to a guest.
+
+**Limits.** A playlist played in a room ("play road trip", a playlist's
+play button) still plays one song at a time and starts no Up next; it ends
+the room's Up next (changed the same day: see the entry above). A stream,
+a podcast or an audiobook does the same. A room's Up next ends when the room is stopped, cleared, or left paused or
+stopped for two hours.
+
+Where it shows, in the existing queue views:
+
+- **Music → Room queue**: the room's picks are marked with why each was
+  picked under an **up next** head with the room's **autoplay** switch; tap
+  any song to play it now; **less like this** on a pick; **save as
+  playlist** keeps the room's queue as a new playlist (streams, podcasts and
+  files that aren't in the library are left out, and it says how many).
+- **The player while casting**: the Queue tab's up next section is the
+  room's; a queue row plays that song in the room straight away (it used
+  to re-send the whole queue); **play next** is offered in the queue search
+  while casting; save as playlist saves the room's queue.
+- **Settings → Rooms → a room**: under now playing, the room's next three
+  picks and "open queue".
+
+API (docs/API_REFERENCE.md §3.5a, §3.5f): `POST /api/music/queue/{room}/add`
+takes `where: next | end` — **`end`, the default, now lands before the
+room's Up next picks**, not after them; new `POST …/queue/{room}/play`
+(a real jump; household, and a guest on a playing room like skip) and
+`POST …/queue/{room}/save-playlist` (household); the queue read adds
+`origin`, `reason_label`, `up_next_seq`, `track_id` per entry and
+`session_id`, `autoplay`, `up_next`; `play-track` starts the room's Up
+next (`up_next: false` for the old one-song play) and takes `context` and
+the listener; `play-tracks` takes `up_next_session_id`; `POST
+/api/music/up-next/sessions` takes a room target; new `POST
+…/sessions/{id}/move` and `GET /api/music/up-next/room/{room}`. A room's
+refill is the server's: `next` on a room's session is `409`.
+
+The core's `listen_logger` worker is now `up_next_extender` (the same
+listening history, one read of each room per tick, plus the rooms' Up
+next). No migration (V053's tables).
 
 ## 2026-11-12 — a genre from MusicBrainz for recognised songs
 
@@ -834,11 +4962,11 @@ minute late at most. Off its charger, at 20 % and again at 10 %, once per
 charge:
 
 * Home's "needs attention" and Settings → System → Health → Rooms show
-  "Pako's battery is low (15%) · plug it in".
-* The Domovoi app on the household's phones notifies: "Pako is at 15%.
+  "Den's battery is low (15%) · plug it in".
+* The Domovoi app on the household's phones notifies: "Den is at 15%.
   Plug it in." (a new **Room batteries** notification channel; the 10 %
   one replaces the 20 % one, and it goes away once the room charges).
-* The room itself says "This is Pako. My battery is low. Please plug me
+* The room itself says "This is Den. My battery is low. Please plug me
   in.", except during its quiet hours (below); the notice and the
   notification still go, and it is not said later.
 
@@ -3519,7 +7647,8 @@ are unchanged.
   `/v1/satellite-windows/files/…`; otherwise a laptop downloads the same
   pinned files itself.
 * **Never on the PC that runs the server**: the installer refuses there.
-  "Use this PC as a room" will come with the server's own tray.
+  The PC that runs the server can't be a room yet: nothing in its tray
+  does that.
 * **A tray icon** (filled red while audio leaves for the server, mute, the
   approval code, Allow / Not now for "ask me" with every change listed),
   power questions (plugged-in sleep and lid, each default No, undone on

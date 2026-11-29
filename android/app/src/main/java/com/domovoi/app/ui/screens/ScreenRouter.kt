@@ -63,14 +63,17 @@ fun ScreenRouter(route: Route, navigate: (Route) -> Unit, counts: SidebarCounts 
         // Audiobooks' device side: the books saved on this phone.
         Route.Audiobooks -> SourceSwitchPage(DevicePage.Audiobooks, server = { AudiobooksScreen() }, device = { SavedBooksScreen() })
         Route.Videos -> SourceSwitchPage(DevicePage.Videos, server = { VideosScreen() }, device = { YourDeviceVideos() })
-        // Screens a plugin provides sit in its frame (ui/components/PluginFrame.kt):
-        // its name, publisher and colour, as the dashboard frames its pages.
+        // The app's own screens that use a plugin of ours sit in its frame
+        // (ui/components/PluginFrame.kt): "Uses the <plugin> plugin", its
+        // publisher and colour. Reached only while the server runs that
+        // plugin (visibleWith above; net/Capabilities.kt AppScreenPlugins).
         Route.Images -> PluginScreenFrame(CAP_IMAGEGEN, route.icon) { ImagesScreen() }
         Route.News -> NewsScreen()
         Route.People -> PeopleScreen()
         Route.Satellites -> SatellitesScreen()
         Route.Calendar -> CalendarScreen()
         Route.Lists -> ListsScreen()
+        Route.FriendHouses -> com.domovoi.app.ui.screens.friendhouses.FriendHousesScreen(navigate)
         Route.Stations -> PluginScreenFrame(CAP_STATIONS, route.icon) { StationsScreen() }
         Route.Files -> SourceSwitchPage(DevicePage.Files, server = { FilesScreen() }, device = { YourDeviceFiles() })
         Route.Settings -> SettingsScreen(navigate)

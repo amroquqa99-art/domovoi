@@ -106,7 +106,9 @@ const useLibraryPage = ({ pageSize = 50 } = {}) => {
     return `/api/music/library?${params.toString()}`;
   }, [qDebounced, source, favoritedOnly, sort]);
 
-  const list = usePagedList(path, { pageSize, eventTypes: ['library.indexer.changed'] });
+  // `library.cover.changed`: a cover moved (V059), so the rows' cover_v —
+  // and with it each cover URL — is read again.
+  const list = usePagedList(path, { pageSize, eventTypes: ['library.indexer.changed', 'library.cover.changed'] });
 
   return {
     list, items: list.items, total: list.total ?? 0, loading: list.loading,
@@ -117,6 +119,30 @@ const useLibraryPage = ({ pageSize = 50 } = {}) => {
 };
 
 /* ---- Now Playing card ------------------------------------- */
+/* Seconds since this room's now-playing was read, ticking once a second
+ * while it plays, so the elapsed time advances between pushes (the server
+ * only says play / pause / skip / new song; the seconds between need a
+ * local clock). Back to 0 whenever the room's state, song or elapsed time
+ * changes: the server's elapsed_sec is canonical, the tick adds to it.
+ * Per card, not per page: the page-wide tick re-drew the whole Music page
+ * (every tab, a long room queue included) every second. */
+const useRoomTick = (np) => {
+  const [tick, setTick] = React.useState(0);
+  const playing = !!(np && np.state === 'play' && np.song);
+  const sig = `${roomPlaySig(np)}|${np ? np.elapsed_sec : ''}`;
+  React.useEffect(() => { setTick(0); }, [sig]);
+  React.useEffect(() => {
+    if (!playing) return undefined;
+    const i = setInterval(() => setTick((t) => t + 1), 1000);
+    return () => clearInterval(i);
+  }, [playing]);
+  return tick;
+};
+const TickingNPCard = (props) => {
+  const tick = useRoomTick(props.np);
+  return <NPCard {...props} tick={tick}/>;
+};
+
 // `guest` (data.js isGuestViewer): a browser with no household credential.
 // It may pause, resume and skip a room that is playing and change its
 // queue (owner decision 2026-10-10), but not stop it, favorite for the
@@ -133,7 +159,7 @@ const NPCard = ({ np, tick, guest, onPlayRandom, onPause, onResume, onSkip, onSt
   const sourceHref = webHref(np.source_url);  // http(s) only, else no pill
   // A library file the room plays has a cover; now-playing maps MPD's
   // current file to its track id. A stream, or nothing, keeps the plain tile.
-  const coverSrc = (playing || paused) && np.track_id != null ? libraryCoverUrl(np.track_id) : null;
+  const coverSrc = (playing || paused) && np.track_id != null ? libraryCoverUrl(np.track_id, undefined, 52) : null;
   return (
     <div className="card" style={{ padding: 0 }}>
       <div style={{ padding: '14px 16px', display: 'grid', gridTemplateColumns: '52px 1fr', gap: 12, alignItems: 'center' }}>
@@ -184,6 +210,23 @@ const NPCard = ({ np, tick, guest, onPlayRandom, onPause, onResume, onSkip, onSt
           )}
           {/* The room's current timed line (lyrics.jsx), household tier only. */}
           {(playing || paused) && typeof LyricsRoomLine === 'function' && <LyricsRoomLine np={np} tick={tick}/>}
+          {/* Phones listening along (1.5.0): they play this room's music
+              themselves. A footnote like "added by", household tier only
+              (the server leaves the list empty for anyone else). */}
+          {(playing || paused) && np.listeners && np.listeners.length > 0 && (
+            <div title={np.listeners.map((l) => l.name).join(', ')}
+                 style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4, fontSize: 11,
+                          color: 'var(--fg-faint)', minWidth: 0 }}>
+              <Icon name="headphones" size={11}/>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {np.listeners.length === 1
+                  ? `${np.listeners[0].name} is listening along`
+                  : np.listeners.length === 2
+                    ? `${np.listeners[0].name} and ${np.listeners[1].name} are listening along`
+                    : `${np.listeners[0].name} and ${np.listeners.length - 1} more are listening along`}
+              </span>
+            </div>
+          )}
         </div>
       </div>
       {(playing || paused) ? (
@@ -198,7 +241,10 @@ const NPCard = ({ np, tick, guest, onPlayRandom, onPause, onResume, onSkip, onSt
             <IconButton name="skip-back" disabled/>
             <IconButton name={playing ? 'pause' : 'play'} onClick={() => playing ? onPause(np.room_id) : onResume(np.room_id)}/>
             <IconButton name="skip-forward" onClick={() => onSkip(np.room_id)}/>
-            {!guest && <IconButton name="square" onClick={() => onStop(np.room_id)}/>}
+            {!guest && <IconButton name="square"
+                                  title={np.group && np.group.rooms && np.group.rooms.length > 1
+                                    ? `stop ${np.group.name || 'the group'}: ${np.group.rooms.join(', ')}` : 'stop'}
+                                  onClick={() => onStop(np.room_id)}/>}
             {!guest && (
               <IconButton name="heart" onClick={() => onFavorite(np.room_id)}
                           style={np.favorited ? { color: 'var(--brand-ink)' } : undefined}
@@ -509,7 +555,7 @@ const Drawer = ({ track, rooms, onClose, onDelete, onEdit, onPlayInRoom, onQueue
           <IconButton name="x" onClick={onClose}/>
         </div>
         <div style={{ padding: 16, display: 'flex', gap: 14, alignItems: 'center', borderBottom: '1px solid var(--border-soft)' }}>
-          <CoverArt src={libraryCoverUrl(track.id)} size={72}/>
+          <CoverArt src={libraryCoverUrl(track.id, track.cover_v, 72)} size={72}/>
           {editing ? (
             <div style={{ minWidth: 0, flex: 1, display: 'grid', gap: 6 }}>
               {TRACK_TAG_FIELDS.map(tagInput)}
@@ -525,6 +571,9 @@ const Drawer = ({ track, rooms, onClose, onDelete, onEdit, onPlayInRoom, onQueue
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={{ fontSize: 16, fontWeight: 600 }}>{track.title || 'unknown title'}</div>
                 <div style={{ fontSize: 13, color: 'var(--fg-muted)' }}>{track.artist || 'unknown artist'}</div>
+                {creditedWith(track) && (
+                  <div style={{ fontSize: 12, color: 'var(--fg-faint)' }}>{creditedWith(track)}</div>
+                )}
                 <div style={{ fontSize: 12, color: 'var(--fg-faint)' }}>{track.album || '—'}</div>
               </div>
               {onEdit && <IconButton name="pencil" title="edit tags" onClick={startEdit}/>}
@@ -620,7 +669,8 @@ const LibraryTab = ({ lib, libraryTotal, sourceOptions, onSelect, onToggleFavori
   const toggleAll = () => setSelected(allSelected ? new Set() : new Set(items.map(t => t.id)));
   // A new list (search, filter, sort) starts with nothing selected.
   React.useEffect(() => { setSelected(new Set()); }, [q, source, sort, favoritedOnly]);
-  const realPlaylists = (playlists || []).filter(p => !p.is_virtual);
+  // A playlist made from the music files (V058) is read-only: not a target.
+  const realPlaylists = (playlists || []).filter(p => !p.is_virtual && !p.imported);
   const doBulkAdd = async () => {
     if (!bulkPid || selected.size === 0) return;
     await onBulkAddToPlaylist(Number(bulkPid), [...selected]);
@@ -722,7 +772,7 @@ const LibraryTab = ({ lib, libraryTotal, sourceOptions, onSelect, onToggleFavori
                     "Library table"); the copy that isn't shown never loads. */}
                 <td onClick={e => e.stopPropagation()}>
                   <span className="lib-play">
-                    <span className="lib-cover-phone"><CoverArt src={libraryCoverUrl(t.id)} size={32} icon={null}/></span>
+                    <span className="lib-cover-phone"><CoverArt src={libraryCoverUrl(t.id, t.cover_v, 32)} size={32} icon={null}/></span>
                     <IconButton name="play" onClick={() => onBrowserPlay(t, rowContext, items)} title="play in this browser"/>
                   </span>
                 </td>
@@ -732,10 +782,14 @@ const LibraryTab = ({ lib, libraryTotal, sourceOptions, onSelect, onToggleFavori
                     button). */}
                 <td style={{ paddingTop: 8, paddingBottom: 8 }}>
                   <div className="lib-track">
-                    <span className="lib-cover-desk"><CoverArt src={libraryCoverUrl(t.id)} size={40}/></span>
+                    <span className="lib-cover-desk"><CoverArt src={libraryCoverUrl(t.id, t.cover_v, 40)} size={40}/></span>
                     <div className="lib-track-text">
                       <div style={{ fontWeight: 500 }}>{t.title || '—'}</div>
-                      <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>{t.artist || '—'}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
+                        {t.artist || '—'}
+                        {/* Further credited artists (the file's ARTISTS tag), quieter than the artist. */}
+                        {creditedWith(t) && <span style={{ color: 'var(--fg-faint)' }}> · {creditedWith(t)}</span>}
+                      </div>
                       <div style={{ fontSize: 12, color: 'var(--fg-faint)' }}>{t.album || '—'}</div>
                     </div>
                   </div>
@@ -743,10 +797,7 @@ const LibraryTab = ({ lib, libraryTotal, sourceOptions, onSelect, onToggleFavori
                 <td className="mono">{fmtDur(t.duration_sec)}</td>
                 <td className="actions" onClick={e => e.stopPropagation()}>
                   <div className="lib-acts">
-                    <IconButton name="list-plus" onClick={() => onQueueTrack(t)}
-                                title="add to browser queue"/>
-                    <IconButton name="corner-down-right" onClick={() => onPlayNextTrack(t)}
-                                title="play next in browser"/>
+                    <MusicSongMenu track={t} fire={fire}/>
                     <IconButton name="heart" onClick={() => onToggleFavorite(t)}
                                 style={t.favorited ? { color: 'var(--brand-ink)' } : undefined}
                                 title={t.favorited ? 'unfavorite' : 'favorite'}/>
@@ -835,7 +886,7 @@ const ArtistsTab = ({ onOpen }) => {
                              width: '100%', padding: '8px 16px', font: 'inherit', textAlign: 'left',
                              background: 'transparent', color: 'var(--fg)', border: 0, cursor: 'pointer',
                              borderBottom: i === items.length - 1 ? 'none' : '1px solid var(--border-soft)' }}>
-              <CoverArt src={a.cover_track_id != null ? libraryCoverUrl(a.cover_track_id) : null} size={40}/>
+              <CoverArt src={a.cover_track_id != null ? libraryCoverUrl(a.cover_track_id, undefined, 40) : null} size={40}/>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</div>
                 <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)' }}>
@@ -857,6 +908,20 @@ const ArtistsTab = ({ onOpen }) => {
   );
 };
 
+/* What a refused play in a room says: the server's own sentence, as it is
+ * ("The music player in the garage can't find "Mo'murda" yet. …"), never
+ * a status code, "play failed:" or JSON. null when the shared rule owns
+ * it (a blocked device, a dismissed or open pair / sign-in prompt) or the
+ * server gave no sentence — then reportMutationFailure speaks. */
+const roomPlayFailureText = (e) => {
+  if (!e || deviceBlockReason(e) || e.authCancelled || isAuthFailure(e)) return null;
+  const detail = e.detail && e.detail.detail;
+  if (typeof detail !== 'string') return null;
+  const text = detail.trim();
+  if (!text || text[0] === '{' || text[0] === '[') return null;
+  return clipSentence(text, 240);
+};
+
 /* A random order of `ids` (Fisher-Yates), for "shuffle". */
 const shuffledIds = (ids) => {
   const out = [...ids];
@@ -875,7 +940,7 @@ const shuffledIds = (ids) => {
  * most ROOM_TRACK_CAP at once); this browser the songs loaded so far. */
 const ROOM_TRACK_CAP = 500;
 const ArtistDrawer = ({ artist, rooms, onClose, onPlayTracks, onQueueTracksInRoom,
-                        onBrowserPlayTracks, onBrowserQueueTracks, onSelectTrack, onBrowserPlay, onQueueTrack }) => {
+                        onBrowserPlayTracks, onBrowserQueueTracks, onSelectTrack, onBrowserPlay, onQueueTrack, fire = null }) => {
   const [room, setRoom] = React.useState(rooms[0] || null);
   const [album, setAlbum] = React.useState(null);     // null = all songs; '' = no album
   React.useEffect(() => { setRoom(rooms[0] || null); }, [artist?.name, rooms.join(',')]);
@@ -924,7 +989,7 @@ const ArtistDrawer = ({ artist, rooms, onClose, onPlayTracks, onQueueTracksInRoo
           <IconButton name="x" onClick={onClose} title="close"/>
         </div>
         <div style={{ padding: 16, display: 'flex', gap: 14, alignItems: 'center', borderBottom: '1px solid var(--border-soft)' }}>
-          <CoverArt src={artist.cover_track_id != null ? libraryCoverUrl(artist.cover_track_id) : null} size={56}/>
+          <CoverArt src={artist.cover_track_id != null ? libraryCoverUrl(artist.cover_track_id, undefined, 56) : null} size={56}/>
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 16, fontWeight: 600 }}>{artist.name}</div>
             <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
@@ -947,7 +1012,7 @@ const ArtistDrawer = ({ artist, rooms, onClose, onPlayTracks, onQueueTracksInRoo
                          context={context}
                          onClose={onClose} onPlayTracks={onPlayTracks} onQueueTracksInRoom={onQueueTracksInRoom}
                          onBrowserPlayTracks={onBrowserPlayTracks} onBrowserQueueTracks={onBrowserQueueTracks}/>
-        <TrackSetSongs songs={songs} onSelectTrack={onSelectTrack} onBrowserPlay={onBrowserPlay}
+        <TrackSetSongs fire={fire} songs={songs} onSelectTrack={onSelectTrack} onBrowserPlay={onBrowserPlay}
                        onQueueTrack={onQueueTrack} context={context}
                        sub={(t) => [t.album, t.artist !== artist.name ? t.artist : null].filter(Boolean).join(' · ')}/>
       </aside>
@@ -972,11 +1037,11 @@ const TrackSetActions = ({ rooms, room, onRoom, ids, songs, what, context = null
       <RoomChips rooms={rooms} room={room} onPick={onRoom}/>
       <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
         <Button variant="primary" icon="play" disabled={!room || ids.length === 0}
-                onClick={() => { if (room) { onPlayTracks(roomIds(false), room, what, false); onClose(); } }}>
+                onClick={() => { if (room) { onPlayTracks(roomIds(false), room, what, false, context); onClose(); } }}>
           play
         </Button>
         <Button icon="shuffle" disabled={!room || ids.length === 0}
-                onClick={() => { if (room) { onPlayTracks(roomIds(true), room, what, true); onClose(); } }}>
+                onClick={() => { if (room) { onPlayTracks(roomIds(true), room, what, true, context); onClose(); } }}>
           shuffle
         </Button>
         <Button icon="list-plus" disabled={!room || ids.length === 0}
@@ -1007,7 +1072,7 @@ const TrackSetActions = ({ rooms, room, onRoom, ids, songs, what, context = null
  * drawer, the buttons play or queue one in this browser. `sub(t)` is the
  * line under the title. Play starts Up next on `context`, the drawer's
  * list (the artist, album or genre; the loaded songs for an `ids` one). */
-const TrackSetSongs = ({ songs, sub, onSelectTrack, onBrowserPlay, onQueueTrack, context = null }) => {
+const TrackSetSongs = ({ songs, sub, onSelectTrack, onBrowserPlay, onQueueTrack, context = null, fire = null }) => {
   const loaded = songs.items || [];
   return (
     <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
@@ -1034,7 +1099,7 @@ const TrackSetSongs = ({ songs, sub, onSelectTrack, onBrowserPlay, onQueueTrack,
               </button>
               <div style={{ display: 'flex', gap: 2 }}>
                 <IconButton name="play" onClick={() => onBrowserPlay(t, context, loaded)} title="play in this browser"/>
-                <IconButton name="list-plus" onClick={() => onQueueTrack(t)} title="add to browser queue"/>
+                <MusicSongMenu track={t} fire={fire}/>
               </div>
             </div>
           ))}
@@ -1170,7 +1235,7 @@ const GenresTab = ({ onOpen }) => {
  * ?genre=&sort=artist, loaded as it scrolls) with the Artists drawer's
  * actions. `genre.key` '' is the tracks whose tags name no genre. */
 const GenreDrawer = ({ genre, rooms, onClose, onPlayTracks, onQueueTracksInRoom,
-                       onBrowserPlayTracks, onBrowserQueueTracks, onSelectTrack, onBrowserPlay, onQueueTrack }) => {
+                       onBrowserPlayTracks, onBrowserQueueTracks, onSelectTrack, onBrowserPlay, onQueueTrack, fire = null }) => {
   const [room, setRoom] = React.useState(rooms[0] || null);
   React.useEffect(() => { setRoom(rooms[0] || null); }, [genre?.key, rooms.join(',')]);
   const key = genre ? genre.key : null;
@@ -1207,7 +1272,7 @@ const GenreDrawer = ({ genre, rooms, onClose, onPlayTracks, onQueueTracksInRoom,
         <TrackSetActions rooms={rooms} room={room} onRoom={setRoom} ids={ids} songs={songs} what={genre.name}
                          context={context} onClose={onClose} onPlayTracks={onPlayTracks} onQueueTracksInRoom={onQueueTracksInRoom}
                          onBrowserPlayTracks={onBrowserPlayTracks} onBrowserQueueTracks={onBrowserQueueTracks}/>
-        <TrackSetSongs songs={songs} onSelectTrack={onSelectTrack} onBrowserPlay={onBrowserPlay}
+        <TrackSetSongs fire={fire} songs={songs} onSelectTrack={onSelectTrack} onBrowserPlay={onBrowserPlay}
                        onQueueTrack={onQueueTrack} context={context}
                        sub={(t) => [t.artist, t.album].filter(Boolean).join(' · ')}/>
       </aside>
@@ -1354,6 +1419,15 @@ const JobsTab = ({ jobs, availability, loading, rooms, onCancel, fire, refresh }
  * who is asking (`guest`, `admin`); an admin gets a ban button on an entry
  * a guest added.
  */
+/* The shared queue and song-row parts (components.jsx, P5), through
+ * wrappers: this file is also drawn on its own (the test harnesses), where
+ * they aren't loaded; there the parts are simply left out. */
+const MusicSongMenu = (props) => (typeof SongRowMenu === 'function' ? <SongRowMenu {...props}/> : null);
+const MusicQueueSec = ({ children }) => (typeof QueueSectionHead === 'function'
+  ? <QueueSectionHead className="rq-sec">{children}</QueueSectionHead> : null);
+const MusicQueueGrip = (props) => (typeof QueueGrip === 'function'
+  ? <QueueGrip {...props}/> : <Icon name="grip-vertical" size={13}/>);
+
 const fmtQueueDur = (sec) => {
   if (sec == null) return '—';
   const m = Math.floor(sec / 60);
@@ -1405,30 +1479,98 @@ const queueTapTarget = (kind, idx, cur, count) => {
   return null;
 };
 
+// The Room queue tab's rows are drawn this many at a time ("show more").
+const QUEUE_ROWS_STEP = 100;
+// Songs played before the one playing that stay drawn above it.
+const QUEUE_FOLD_AFTER = 20;
+// The room this browser last picked on the Room queue tab.
+const QUEUE_ROOM_KEY = 'domovoi.music.queueRoom';
+// What makes a room's queue worth re-reading on a now-playing event: its
+// state and its song (from the event's per-room value or a now-playing row).
+const roomPlaySig = (np) => (np ? `${np.state || ''}|${np.song ? `${np.song.file || ''}|${np.song.title || ''}` : ''}` : '');
+
 /* The Room queue tab. `room` is the Music page's (a room card's queue
- * button picks it); null falls back to a room that's playing. */
-const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }) => {
-  // Default to a room that's actually playing — that's the queue you came
-  // here to look at.
+ * button picks it); null falls back to a room that's playing.
+ *
+ * Up next (P4): the songs the room's Up next picked are marked (a sparkle
+ * and why: "same artist", "90s", "from road trip") under an "up next"
+ * head that holds the room's Autoplay switch; tap any song to play it now
+ * (a real jump in the room's queue); "less like this" on a pick takes that
+ * artist out of the mix; "save as playlist" keeps the queue. A guest gets
+ * the jump, the moves and remove on a playing room — no switch, no "less
+ * like this", no saving.
+ *
+ * The same rows as the player's queue (P5: components.jsx QueueGrip,
+ * QueueSectionHead): "now playing", "next", then "up next"; the grip drags
+ * or moves a song with the arrow keys. `embedded`: drawn inside the
+ * player's queue panel aimed at this room (player.jsx PlayerQueueView),
+ * whose head already picks the room, so no room chips. */
+const QueueTab = ({ rooms, nowPlaying, npError, npLoading = false, fire, room: pickedRoom, onRoom,
+                    embedded = false }) => {
+  // Default to the room this browser looked at last (kept per browser), so
+  // the queue is read at once rather than after now-playing has answered;
+  // else a room that's actually playing — that's the queue you came here to
+  // look at. A kept room that no longer exists is dropped once the rooms
+  // are known.
   const playingRoom = (nowPlaying.find(np => np.state === 'play') || {}).room_id;
   // Rendered on its own (no `onRoom`), the tab keeps its own pick.
   const [ownRoom, setOwnRoom] = React.useState(null);
-  const room = pickedRoom || ownRoom || playingRoom || rooms[0] || null;
+  const [kept] = React.useState(() => {
+    try { return localStorage.getItem(QUEUE_ROOM_KEY) || null; } catch { return null; }
+  });
+  const roomsKnown = rooms.length > 0 || !npLoading;
+  const keptRoom = kept && (!roomsKnown || rooms.includes(kept)) ? kept : null;
+  const room = pickedRoom || ownRoom || keptRoom || playingRoom || rooms[0] || null;
   const setRoom = onRoom || setOwnRoom;
+  const chosen = pickedRoom || ownRoom;
+  React.useEffect(() => {
+    if (!chosen) return;
+    try { localStorage.setItem(QUEUE_ROOM_KEY, chosen); } catch { /* kept for the visit */ }
+  }, [chosen]);
 
   const [order, setOrder] = React.useState(null);   // local drag order, or null
   const [busy, setBusy] = React.useState(false);
   const dragFrom = React.useRef(null);
+  // Rows drawn: a whole playlist can be a room's queue (1,500 songs), and
+  // drawing every one of them is what made the tab crawl on a phone.
+  const [shown, setShown] = React.useState(QUEUE_ROWS_STEP);
+  const [earlier, setEarlier] = React.useState(false);
+  React.useEffect(() => { setShown(QUEUE_ROWS_STEP); setEarlier(false); }, [room]);
 
   const deviceId = DeviceIdentity.id();
   // Quiet: opening the tab, or switching rooms, is nobody pressing
   // anything. A refused read renders its own state; it never pops the pair
   // prompt (a guest's phone used to get one just for looking).
-  const { data: queue, loading, error, refresh } = useApiObject(
+  const { data: answer, error, refresh } = useApiObject(
     room ? `/api/music/queue/${encodeURIComponent(room)}`
            + `?device_id=${encodeURIComponent(deviceId)}` : null,
-    { eventTypes: ['music.now_playing.changed'], quiet: true },
+    { quiet: true },
   );
+  // Another room's answer (the read for a room just picked is still out)
+  // is not this room's queue: it would show the old room's songs under the
+  // new room's name.
+  const queue = answer && (!answer.room_id || answer.room_id === room) ? answer : null;
+
+  // Re-read when THIS room's song or state changed. The event carries
+  // every room's now-playing (realtime.py `music.now_playing.changed`):
+  // a song changing in another room used to re-read, and re-draw, this
+  // room's whole queue. An event without the rooms re-reads, as before.
+  const npNow = React.useRef(nowPlaying);
+  npNow.current = nowPlaying;
+  const seen = React.useRef(null);
+  React.useEffect(() => { seen.current = null; }, [room]);
+  useStateEvents(['music.now_playing.changed'], (ev) => {
+    const all = ev && ev.data;
+    if (!room || !all || typeof all !== 'object' || Array.isArray(all)) { refresh(); return; }
+    if (seen.current === null) {
+      const np = (npNow.current || []).find((x) => x && x.room_id === room);
+      seen.current = roomPlaySig(np);
+    }
+    const now = roomPlaySig(all[room]);
+    if (now === seen.current) return;
+    seen.current = now;
+    refresh();
+  });
 
   // A guest's tab has no live socket to say the queue moved on: re-read it
   // on the same 15 s beat as the page's now-playing (MusicPage).
@@ -1448,9 +1590,12 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
   const serverKey = (queue?.items || []).map(i => i.song_id).join(',');
   React.useEffect(() => { setOrder(null); }, [serverKey, room]);
 
-  // No rooms is two different states: the now-playing list came back
-  // empty (nothing provisioned) or it never came back at all.
-  if (rooms.length === 0) {
+  // No rooms is three states: now-playing hasn't answered yet, it came
+  // back empty (nothing provisioned) or it never came back at all.
+  if (!room) {
+    if (npLoading && !npError) {
+      return <div style={{ padding: 40, textAlign: 'center', fontSize: 12, color: 'var(--fg-muted)' }}>loading rooms…</div>;
+    }
     if (npError) {
       return <Empty glyph="headphones" title="rooms unavailable"
                     sub={`couldn't load now-playing: ${apiErrorText(npError)}`}/>;
@@ -1460,6 +1605,7 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
   }
 
   const items = order || queue?.items || [];
+  const roomChoices = rooms.length ? rooms : [room];
   const editable = queue ? queue.editable !== false : true;
   // The server says who is asking (music_queue.py RoomQueue): a guest
   // never clears and never removes the song playing now; an admin may ban
@@ -1513,8 +1659,49 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
     } finally { setBusy(false); }
   };
 
+  // Tap a song: the room plays it now (POST …/play, a real jump).
+  const playNow = async (item) => {
+    if (!editable || item.playing || busy) return;
+    setBusy(true);
+    try {
+      await roomPlayEntry(room, item.song_id, send);
+      fire(`playing "${item.title || 'track'}" in ${room}`);
+      refresh();
+    } catch (e) {
+      refused('play', e);
+    } finally { setBusy(false); }
+  };
+
+  // The room's Up next: its Autoplay switch and "less like this" (both the
+  // household's, never a guest's).
+  const sessionId = queue?.session_id || null;
+  const setAutoplay = async (on) => {
+    if (!sessionId) return;
+    setBusy(true);
+    try {
+      await apiPatch(`/api/music/up-next/sessions/${sessionId}`, { autoplay: !!on });
+      fire(on ? `autoplay on in ${room}` : `autoplay off in ${room} — the queue stops at the end`);
+      refresh();
+    } catch (e) {
+      reportMutationFailure(fire, 'autoplay', e);
+    } finally { setBusy(false); }
+  };
+  const lessLike = async (item) => {
+    if (!sessionId || item.up_next_seq == null) return;
+    setBusy(true);
+    try {
+      const r = await apiPost(`/api/music/up-next/sessions/${sessionId}/feedback`,
+        { seq: item.up_next_seq, kind: 'less_like_this' });
+      const n = Math.max(0, ((r && r.removed) || []).length - 1);
+      fire(`no more ${item.artist || 'of that'} in this mix${n ? ` (${n} more taken out)` : ''}`);
+      refresh();
+    } catch (e) {
+      reportMutationFailure(fire, 'less like this', e);
+    } finally { setBusy(false); }
+  };
+
   const clearQueue = async () => {
-    if (!window.confirm(`Clear ${room}'s queue and stop playback?`)) return;
+    if (!await askConfirm(`Clear ${room}'s queue and stop playback?`)) return;
     setBusy(true);
     try {
       await apiPost(`/api/music/queue/${encodeURIComponent(room)}/clear`,
@@ -1530,7 +1717,7 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
   // queue and transport (by the id it sent and its address; household
   // policy, not a lock — Settings → Phones & browsers lists and lifts bans).
   const banGuest = async (item) => {
-    if (!window.confirm('Ban the guest that added this? They can no longer change '
+    if (!await askConfirm('Ban the guest that added this? They can no longer change '
       + 'the music in any room, as a guest, until you lift it in Settings → Phones & browsers.')) return;
     try {
       await apiPost('/api/music/guest-bans', {
@@ -1549,6 +1736,74 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
     try { if (typeof ConnectAsk !== 'undefined') { ConnectAsk.open(); return; } } catch { /* below */ }
     try { Auth.requestPairing(); } catch {}
   };
+  // The "up next" head: before the first pick still to come, or after the
+  // list when the room's Up next has none waiting. Nothing without one.
+  const pickRows = roomUpNextRows(items);
+  const firstPick = pickRows.length ? pickRows[0].i : -1;
+  const unLine = queue ? roomUpNextLine(queue, pickRows) : null;
+  const unBasis = roomUpNextBasis(queue);
+  const upNextHead = sessionId ? (
+    <div className="rq-un-head" role="group" aria-label={`up next in ${room}`}>
+      <span className="label">up next</span>
+      {unBasis && <span className="rq-un-basis">{unBasis}</span>}
+      <span style={{ flex: 1 }}/>
+      {!guest && editable && (
+        <label className="mp-un-auto" title="keep playing similar songs when the queue ends">
+          <input type="checkbox" role="switch" checked={!!queue.autoplay} aria-checked={!!queue.autoplay}
+                 disabled={busy} aria-label={`autoplay in ${room}: keep playing similar songs when the queue ends`}
+                 onChange={(e) => setAutoplay(!!e.target.checked)}/>
+          <span>autoplay</span>
+        </label>
+      )}
+      {unLine && <div className="rq-un-line" role="status">{unLine}</div>}
+    </div>
+  ) : null;
+
+  // Search the library and add to this room's queue: the tab's main
+  // control, under the room chips. Shown only where adding works — the
+  // queue has answered for this room and says this caller may change it
+  // (a guest: while the room plays, unless banned; a household device:
+  // unless an admin blocked it). Otherwise the box isn't drawn and the
+  // queue's own words say why.
+  const canAdd = !!queue && editable && typeof QueueSearchAdd === 'function';
+  const addToRoom = async (tracks, next, label) => {
+    const n = tracks.length;
+    try {
+      await send(roomQueuePath(room, '/add'), {
+        track_ids: tracks.map((t) => t.id), device_id: deviceId, where: next ? 'next' : 'end',
+      });
+    } catch (e) {
+      if (!guest) throw e;
+      refresh();
+      return guestRefusalText('add', e);
+    }
+    refresh();
+    return `${next ? 'Playing next' : 'Added'} in ${room}: ${label}${n > 1 ? ` (${n} songs)` : ''}`;
+  };
+
+  // Groups (V060): this room hears one shared queue with other rooms; a
+  // change here is everyone's. "leave": this room stops, the others play on.
+  const leaveGroup = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiPost('/api/music/groups/shared/leave', { room_id: room });
+      fire(`${room} left the group`);
+    } catch (e) {
+      reportMutationFailure(fire, 'leave the group', e);
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  // The rows drawn: QUEUE_ROWS_STEP at a time, "show more" for the rest.
+  // Deep into a long queue the songs already played fold away (one press
+  // shows them) so the song playing is near the top.
+  const from = earlier || cur < QUEUE_FOLD_AFTER ? 0 : cur - 2;
+  const to = Math.min(items.length, from + shown);
+  const visible = items.slice(from, to);
+
   const tapButton = (name, title, to, from) => (
     <IconButton name={name} title={title} disabled={busy || to == null}
                 onClick={() => moveTo(from, to)}/>
@@ -1557,8 +1812,8 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
   return (
     <div>
       <div className="rq-rooms" style={{ borderBottom: '1px solid var(--border-soft)' }}>
-        <span className="label">room</span>
-        {rooms.map(r => (
+        {!embedded && <span className="label">room</span>}
+        {!embedded && roomChoices.map(r => (
           <button key={r} className="rq-room" onClick={() => setRoom(r)}
                   style={{ background: room === r ? 'var(--brand-soft)' : 'var(--card)',
                            color: room === r ? 'var(--brand-ink)' : 'var(--fg)' }}>{r}</button>
@@ -1572,7 +1827,31 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
         )}
       </div>
 
-      {!editable && queue?.blocked_reason && items.length > 0 && (
+      {queue?.group && (
+        <div className="rq-group" role="status"
+             style={{ padding: '8px 16px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                      fontSize: 12, borderBottom: '1px solid var(--border-soft)', background: 'var(--sunken)' }}>
+          <Icon name="speaker" size={13}/>
+          <span style={{ color: 'var(--fg)' }}>
+            {queue.group.name ? `${queue.group.name} · ` : ''}
+            shared with {queue.group.rooms.length - 1} other room{queue.group.rooms.length === 2 ? '' : 's'}
+            {' '}({queue.group.rooms.filter((r) => r !== room).join(', ')})
+          </span>
+          <span style={{ flex: 1 }}/>
+          {!guest && (
+            <Button variant="ghost" icon="log-out" disabled={busy} onClick={leaveGroup}>leave</Button>
+          )}
+        </div>
+      )}
+
+      {canAdd && (
+        <div className="mp-q-save rq-add" key={`add-${room}`}>
+          <QueueSearchAdd onAdd={addToRoom} idBase="rq-add" where={room}
+                          ariaLabel={`search the library to add to ${room}'s queue`}/>
+        </div>
+      )}
+
+      {!editable && queue?.blocked_reason && !(guest && items.length === 0) && (
         <div style={{ padding: '10px 16px', display: 'flex', alignItems: 'center', gap: 8,
                       background: 'var(--warn-soft, var(--sunken))',
                       borderBottom: '1px solid var(--border-soft)' }}>
@@ -1586,8 +1865,14 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
       {editable && guest && items.length > 0 && (
         <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--fg-muted)',
                       borderBottom: '1px solid var(--border-soft)' }}>
-          You're a guest: while {room} is playing you can reorder, play next and
-          remove songs, and add them from a track's details.
+          You're a guest: while {room} is playing you can play a song now, reorder,
+          play next and remove songs, and add songs with the search above.
+        </div>
+      )}
+
+      {!guest && items.length > 0 && typeof PlayerQueueSave === 'function' && (
+        <div className="rq-save" style={{ padding: '6px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+          <PlayerQueueSave queue={[]} roomId={room}/>
         </div>
       )}
 
@@ -1598,7 +1883,7 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
         </div>
       )}
 
-      {loading && items.length === 0 ? (
+      {!queue && !error ? (
         <div style={{ padding: 40, textAlign: 'center', fontSize: 12, color: 'var(--fg-muted)' }}>loading queue…</div>
       ) : error && !queue ? (
         /* A failed fetch is not an empty queue (F-020): say what failed
@@ -1618,11 +1903,26 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
                sub={`cast from the player, or say "play something" in ${room}`}/>
       ) : (
         <div>
-          {items.map((item, idx) => {
+          {from > 0 && (
+            <button type="button" className="rq-more" onClick={() => setEarlier(true)}>
+              show {from} played song{from === 1 ? '' : 's'}
+            </button>
+          )}
+          {visible.map((item, i) => {
+            const idx = from + i;
             const canRemove = editable && !(guest && item.playing);
             const canBan = admin && (item.guest_device_id || item.guest_source);
+            const pick = item.origin === 'auto' && idx > cur;
+            const head = idx === firstPick ? upNextHead : null;
+            // "now playing" over the song playing, "next" over what was
+            // asked for after it (the player's queue has the same heads).
+            const secHead = item.playing ? 'now playing'
+              : (idx === cur + 1 && cur >= 0 && !pick ? 'next' : null);
             return (
-              <div key={item.song_id} className="rq-row"
+              <React.Fragment key={item.song_id}>
+              {head}
+              {secHead && <MusicQueueSec>{secHead}</MusicQueueSec>}
+              <div className="rq-row"
                    draggable={editable}
                    onDragStart={() => { dragFrom.current = idx; }}
                    onDragOver={(e) => { if (editable) e.preventDefault(); }}
@@ -1630,23 +1930,37 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
                    style={{ background: item.playing ? 'var(--brand-soft)' : 'transparent',
                             cursor: editable ? 'grab' : 'default' }}>
                 <span className="rq-grip">
-                  <Icon name={editable ? 'grip-vertical' : 'minus'} size={13}/>
+                  {editable
+                    ? <MusicQueueGrip index={idx} count={items.length} disabled={busy}
+                                 onMove={(f, t) => moveTo(f, t)} label={item.title || 'this song'}/>
+                    : <Icon name="minus" size={13}/>}
                 </span>
                 <span className="rq-num">
                   {item.playing
                     ? <Icon name="volume-2" size={13} style={{ color: 'var(--brand-ink)' }}/>
                     : <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>{idx + 1}</span>}
                 </span>
-                <div className="rq-main">
+                <div className="rq-main"
+                     role={editable && !item.playing ? 'button' : undefined}
+                     tabIndex={editable && !item.playing ? 0 : undefined}
+                     title={editable && !item.playing ? `play now in ${room}` : undefined}
+                     style={{ cursor: editable && !item.playing ? 'pointer' : undefined }}
+                     onClick={() => playNow(item)}
+                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); playNow(item); } }}>
                   <div style={{ fontSize: 13, fontWeight: item.playing ? 600 : 400,
                                 overflow: 'hidden', textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap' }}>
+                    {pick && <Icon name="sparkles" size={11} style={{ color: 'var(--fg-muted)', marginRight: 4 }}/>}
                     {item.title || item.file || 'unknown'}
                   </div>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)',
                                                  overflow: 'hidden', textOverflow: 'ellipsis',
                                                  whiteSpace: 'nowrap' }}>
                     {item.artist || 'unknown artist'}
+                    {item.origin === 'auto' && (item.reason_label || item.why) && (
+                      <span className="rq-why"> · <UpNextWhy className="rq-why-chip" label={item.reason_label}
+                                                              why={item.why}/></span>
+                    )}
                     {item.added_by && (
                       <span style={{ color: 'var(--fg-faint)' }}> · added by {item.added_by}</span>
                     )}
@@ -1665,6 +1979,11 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
                       {tapButton('chevron-down', 'move down', queueTapTarget('down', idx, cur, items.length), idx)}
                     </>
                   )}
+                  {pick && editable && !guest && sessionId && (
+                    <IconButton name="thumbs-down" disabled={busy}
+                                title={`less like this: no more ${item.artist || 'of this artist'} in this mix`}
+                                onClick={() => lessLike(item)}/>
+                  )}
                   {canBan && (
                     <IconButton name="user-x" title="ban the guest that added this"
                                 onClick={() => banGuest(item)}/>
@@ -1675,8 +1994,16 @@ const QueueTab = ({ rooms, nowPlaying, npError, fire, room: pickedRoom, onRoom }
                   )}
                 </span>
               </div>
+              </React.Fragment>
             );
           })}
+          {to < items.length && (
+            <button type="button" className="rq-more"
+                    onClick={() => setShown((n) => n + QUEUE_ROWS_STEP)}>
+              show more ({items.length - to} more)
+            </button>
+          )}
+          {(firstPick < 0 || firstPick >= to) && upNextHead}
         </div>
       )}
     </div>
@@ -1865,6 +2192,16 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
     { eventTypes: ['playlists.changed', 'library.indexer.changed'] },
   );
   if (!playlist) return null;
+  // A playlist made from the music files (V058) is the files': no edit,
+  // reorder, remove or delete here; "Copy to a new playlist" to change it.
+  const fixed = !!(playlist.is_virtual || playlist.imported);
+  const onCopy = async () => {
+    try {
+      const p = await apiPost(`/api/playlists/${playlist.id}/copy`);
+      fire(`copied to “${p.name}”`);
+      onClose();
+    } catch (e) { reportMutationFailure(fire, 'copy playlist', e); }
+  };
   const items = order || tracks || [];
   // The header count follows the track list, not the playlist row
   // captured when the drawer opened: removing a track refreshes the list
@@ -1908,7 +2245,7 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
                       boxShadow: 'var(--shadow-md)', zIndex: 41,
                       display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '14px 16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--border)' }}>
-          <div className="eyebrow">{playlist.is_virtual ? 'virtual' : 'playlist'} · #{playlist.id}</div>
+          <div className="eyebrow">{playlist.is_virtual ? 'virtual' : playlist.imported ? 'from your music files' : 'playlist'} · #{playlist.id}</div>
           <IconButton name="x" onClick={onClose}/>
         </div>
         <div style={{ padding: 16, display: 'flex', gap: 14, alignItems: 'center', borderBottom: '1px solid var(--border-soft)' }}>
@@ -1932,10 +2269,13 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
                     onClick={() => { if (room) { onShuffle(playlist, room); onClose(); } }}>
               shuffle
             </Button>
-            {!playlist.is_virtual && (
+            {!fixed && (
               <Button icon="edit-2" onClick={() => (editing ? setEditing(false) : startEdit())}>
                 {editing ? 'cancel' : 'edit'}
               </Button>
+            )}
+            {playlist.imported && (
+              <Button icon="copy" onClick={onCopy}>Copy to a new playlist</Button>
             )}
           </div>
           <div className="label" style={{ margin: '12px 0 6px' }}>this browser</div>
@@ -1945,7 +2285,13 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
             <Button icon="shuffle" disabled={items.length === 0}
                     onClick={() => { onBrowserPlayTracks(shuffledIds(items), playlist.name, context); onClose(); }}>shuffle here</Button>
           </div>
-          {editing && !playlist.is_virtual && (
+          {playlist.imported && (
+            <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 10 }}>
+              This playlist comes from your music files (a playlist file or the songs' own tags),
+              so it changes when they do. Copy it to change it here.
+            </div>
+          )}
+          {editing && !fixed && (
             <div style={{ marginTop: 12 }}>
               <PlaylistForm form={form} setForm={setForm} onSubmit={saveEdit} submitLabel="save"/>
             </div>
@@ -1964,14 +2310,14 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
             <div style={{ padding: '4px 0' }}>
               {items.map((t, i) => (
                 <div key={t.id}
-                     draggable={!playlist.is_virtual}
+                     draggable={!fixed}
                      onDragStart={() => { dragFrom.current = i; }}
                      onDragOver={e => e.preventDefault()}
                      onDrop={() => onDrop(i)}
-                     style={{ display: 'grid', gridTemplateColumns: '32px 1fr auto auto',
+                     style={{ display: 'grid', gridTemplateColumns: '32px 1fr auto auto auto',
                               alignItems: 'center', gap: 8,
                               padding: '8px 16px',
-                              cursor: playlist.is_virtual ? 'default' : 'grab',
+                              cursor: fixed ? 'default' : 'grab',
                               borderBottom: i === items.length - 1 ? 'none' : '1px solid var(--border-soft)' }}>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', textAlign: 'right' }}>{i + 1}</div>
                   <div style={{ minWidth: 0 }}>
@@ -1980,22 +2326,26 @@ const PlaylistDrawer = ({ playlist, rooms, onClose, onPlay, onShuffle, onBrowser
                     </div>
                     <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {t.artist || '—'}
+                      {creditedWith(t) && <span style={{ color: 'var(--fg-faint)' }}> · {creditedWith(t)}</span>}
                     </div>
                   </div>
                   {onBrowserPlay && (
                     <IconButton name="play" onClick={() => onBrowserPlay(t, context, items)}
                                 title="play in this browser" aria-label={`play ${t.title || 'this song'} in this browser`}/>
                   )}
-                  <IconButton name="x"
-                              onClick={() => onRemoveTrack(playlist, t).then(refresh)}
-                              title="remove from playlist"/>
+                  <MusicSongMenu track={t} fire={fire}/>
+                  {!playlist.imported ? (
+                    <IconButton name="x"
+                                onClick={() => onRemoveTrack(playlist, t).then(refresh)}
+                                title="remove from playlist"/>
+                  ) : <span/>}
                 </div>
               ))}
             </div>
           )}
         </div>
 
-        {!playlist.is_virtual && (
+        {!fixed && (
           <div style={{ padding: 16, borderTop: '1px solid var(--border)', background: 'var(--sunken)' }}>
             <Button variant="secondary" icon="trash-2"
                     onClick={() => onDelete(playlist)}
@@ -2027,7 +2377,9 @@ const LibraryAddDrawer = ({ track, onClose, fire, onMutated }) => {
   );
   if (!track) return null;
   const memberIds = new Set((memberships || []).map(p => p.id));
-  const playlists = allPlaylists || [];
+  // Playlists made from the music files (V058) are read-only: the server
+  // refuses adds and removes, so they aren't offered here.
+  const playlists = (allPlaylists || []).filter(p => !p.imported);
 
   const closeAndPing = () => { onMutated && onMutated(); onClose(); };
 
@@ -2181,13 +2533,14 @@ const MUSIC_PAGE_TABS = [
   // No 'player' since 2026-11-12: #music/player opens the expanded player
   // over this page (player.jsx PLAYER_SHEET_ROUTE).
   { id: 'library' }, { id: 'artists' }, { id: 'genres' }, { id: 'queue' },
-  { id: 'playlists' }, { id: 'stats' }, { id: 'jobs' },
+  { id: 'playlists' }, { id: 'stats' }, { id: 'jobs' }, { id: 'tools' },
 ];
 
 const MusicPage = () => {
   // #music/queue opens Room queue, a tab click writes its address, Back
   // goes to the tab before.
   const [tab, setTab] = useRouteTab('music', MUSIC_PAGE_TABS, 'library');
+  const adminSignedIn = useAdminSignedIn();
   const [selected, setSelected] = React.useState(null);
   // The rooms strip is folded away until asked for (a simple page by
   // default); the choice is kept per browser, and the page works without it.
@@ -2209,8 +2562,7 @@ const MusicPage = () => {
   const [openArtist, setOpenArtist] = React.useState(null);
   // Genres tab: the genre whose drawer is open.
   const [openGenre, setOpenGenre] = React.useState(null);
-  const [tick, setTick] = React.useState(0);
-  const [fire, toastNode] = useToast();
+  const [fire, toastNode, dismissToast] = useToast();
 
   // App-level browser playback context (docked mini-player lives in the
   // shell, its expanded view opens from the bar; here we drive it from
@@ -2277,7 +2629,7 @@ const MusicPage = () => {
   const { data: acqData, loading: acqLoading, refresh: refreshAcquisitions } =
     useApiObject('/api/acquisitions?limit=100', { eventTypes: ['acquisitions.changed'] });
   const acquisitions = acqData?.acquisitions || [];
-  const { items: nowPlaying, error: npError, refresh: refreshNP } =
+  const { items: nowPlaying, error: npError, loading: npLoading, refresh: refreshNP } =
     useApiList('/api/music/now-playing', { eventTypes: ['music.now_playing.changed'] });
   // Playlists list — driven by /api/playlists which includes the
   // virtual Favorites row. Refetches on any playlists_changed event
@@ -2332,19 +2684,6 @@ const MusicPage = () => {
     return () => clearInterval(t);
   }, [guest]);
 
-  // Tick once a second so the elapsed-time display advances
-  // between WS pushes (domovoi only emits on play/pause/skip
-  // boundaries; the seconds in between need a local clock).
-  React.useEffect(() => {
-    const i = setInterval(() => setTick(t => t + 1), 1000);
-    return () => clearInterval(i);
-  }, []);
-
-  // Reset tick whenever the now-playing payload changes — the new
-  // elapsed_sec from the server is canonical, the local tick is
-  // additive to it.
-  React.useEffect(() => { setTick(0); }, [JSON.stringify(nowPlaying)]);
-
   // ── Action handlers — all hit the real backend. ──────────────
   // Every mutation's catch reports through reportMutationFailure (data.js):
   // a refusal the pair / sign-in prompt owns stays quiet, a dismissed
@@ -2377,11 +2716,25 @@ const MusicPage = () => {
     const key = `${room_id}|${what}`;
     if (playsInFlight.current.has(key)) return;
     playsInFlight.current.add(key);
-    fire(startedMsg);
+    // The optimistic "playing … in garage…" carries a key, so a failure
+    // REPLACES it: the error alone, never beside a toast saying it plays.
+    const toastKey = `room-play|${key}`;
+    fire(startedMsg, { key: toastKey });
     try { await send(); refreshNP(); }
-    catch (e) { reportMutationFailure(fire, verb, e); }
+    catch (e) {
+      const plain = roomPlayFailureText(e);
+      if (plain) fire(plain, { help: { code: apiErrorCode(e) }, key: toastKey });
+      // A refusal the pair / sign-in prompt owns says nothing; the
+      // optimistic toast goes too.
+      else if (!reportMutationFailure(fire, verb, e, { key: toastKey })) dismissToast(toastKey);
+    }
     finally { playsInFlight.current.delete(key); }
   };
+  // What every room start sends for its Up next: who is asking, whose
+  // taste the mix follows, and this browser's Autoplay switch.
+  const roomStartBody = (body) => Object.assign({ device_id: DeviceIdentity.id() }, body,
+    typeof upNextListenerFields === 'function' ? upNextListenerFields() : {},
+    typeof upNextAutoplayPref === 'function' && !upNextAutoplayPref() ? { autoplay: false } : {});
   const onPlayRandom = (room_id) => playInRoom(room_id, 'random', 'play', `shuffle requested in ${room_id}…`,
     () => apiPost('/api/music/play', { room_id, query: 'something random' }));
   const onPlayInRoom = (track, room_id) => {
@@ -2392,8 +2745,9 @@ const MusicPage = () => {
     // Direct-play by id: skips the router entirely, so no
     // conversation_log entry, and no fuzzy-match streaming-provider
     // fallthrough when ID3 tags don't line up with what MPD indexed.
+    // The song starts the room's Up next (P4): songs like it follow it there.
     return playInRoom(room_id, `track ${track.id}`, 'play', `playing "${track.title || 'track'}" in ${room_id}…`,
-      () => apiPost('/api/music/play-track', { room_id, track_id: track.id }));
+      () => apiPost('/api/music/play-track', roomStartBody({ room_id, track_id: track.id })));
   };
   // Append to what the room is playing (the room queue), rather than
   // replacing it — the one way a guest adds a song (owner decision
@@ -2417,10 +2771,14 @@ const MusicPage = () => {
   // The Artists drawer: a list of library tracks into a room — replacing
   // what it plays (play / shuffle, POST /api/music/play-tracks) or after
   // it (the room queue, as onQueueInRoom).
-  const onPlayTracks = (track_ids, room_id, label, shuffle) => playInRoom(
+  // The list plays as it is; the room's Up next carries on with songs like
+  // it when it is nearly over (P4: `context` names the list).
+  const onPlayTracks = (track_ids, room_id, label, shuffle, context = null) => playInRoom(
     room_id, `tracks ${label}${shuffle ? ' shuffled' : ''}`, shuffle ? 'shuffle' : 'play',
     `${shuffle ? 'shuffling' : 'playing'} ${label} in ${room_id}…`,
-    () => apiPost('/api/music/play-tracks', { room_id, track_ids, device_id: DeviceIdentity.id() }));
+    () => apiPost('/api/music/play-tracks', roomStartBody({
+      room_id, track_ids, context: context && context.kind !== 'ids' ? context : { kind: 'ids', name: label, track_ids },
+    })));
   const onQueueTracksInRoom = async (track_ids, room_id, label) => {
     if (guest && !activeRooms.has(room_id)) {
       fire(`${room_id} isn't playing — connect this browser to start music there`);
@@ -2439,7 +2797,7 @@ const MusicPage = () => {
   };
   const transport = (verb) => async (room_id) => {
     try {
-      const path = `/api/music/${verb}/${room_id}`;
+      const path = `/api/music/${verb}/${encodeURIComponent(room_id)}`;
       await (guest ? guestSend(path) : apiPost(path));
       refreshNP();
     } catch (e) {
@@ -2479,7 +2837,7 @@ const MusicPage = () => {
 
   const onFavorite = async (room_id) => {
     try {
-      const r = await apiPost(`/api/music/now-playing/${room_id}/favorite`);
+      const r = await apiPost(`/api/music/now-playing/${encodeURIComponent(room_id)}/favorite`);
       const label = r.title || 'track';
       if (r.already_favorited) {
         if (r.kind === 'library') fire(`${label} is already favorited`);
@@ -2509,7 +2867,7 @@ const MusicPage = () => {
     // the next library indexer sweep will resurrect the row), so
     // we don't bother gating that with a confirm.
     if (alsoFile) {
-      const ok = window.confirm(
+      const ok = await askConfirm(
         `Permanently delete the file for "${track.title || 'track'}" `
         + `from disk? This can't be undone.\n\n${track.file_path || ''}`,
       );
@@ -2578,7 +2936,7 @@ const MusicPage = () => {
     }
   };
   const onDeletePlaylist = async (playlist) => {
-    if (!window.confirm(`Delete playlist "${playlist.name}"?`)) return;
+    if (!await askConfirm(`Delete playlist "${playlist.name}"?`)) return;
     try {
       await apiDelete(`/api/playlists/${playlist.id}`);
       fire(`deleted ${playlist.name}`);
@@ -2727,6 +3085,9 @@ const MusicPage = () => {
     { id: 'playlists', label: 'Playlists', count: playlists.length || undefined },
     { id: 'stats',     label: 'Stats' },
     { id: 'jobs',      label: 'Jobs',      count: activeJobs || undefined },
+    // Duplicates, Needs review, Cover art, Trash (V058; library_tools.jsx):
+    // they move and change files, so only a signed-in admin sees them.
+    ...(adminSignedIn ? [{ id: 'tools', label: 'Tools' }] : []),
   ];
 
   return (
@@ -2737,7 +3098,7 @@ const MusicPage = () => {
         actions={
           <>
             <input ref={fileInputRef} type="file" multiple
-                   accept=".mp3,.m4a,.mp4,.flac,.ogg,.oga,.opus,.wav,.wma,.aac,.alac,.zip,audio/*,application/zip"
+                   accept=".mp3,.m4a,.mp4,.flac,.ogg,.oga,.opus,.wav,.wma,.aac,.alac,.zip,audio/*,application/zip,application/x-zip-compressed,application/x-zip"
                    style={{ display: 'none' }}
                    onChange={e => onUploadFiles(e.target.files)}/>
             <Button variant="primary" icon="upload" disabled={uploading}
@@ -2782,7 +3143,7 @@ const MusicPage = () => {
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
           {nowPlaying.map(np => (
-            <NPCard key={np.room_id} np={np} tick={tick} guest={guest}
+            <TickingNPCard key={np.room_id} np={np} guest={guest}
                     onPlayRandom={onPlayRandom}
                     onPause={onPause} onResume={onResume}
                     onSkip={onSkip} onStop={onStop}
@@ -2801,10 +3162,13 @@ const MusicPage = () => {
         {tab === 'library'   && <LibraryTab   lib={lib} libraryTotal={libraryTotal} sourceOptions={sourceOptions} onSelect={setSelected} onToggleFavorite={onToggleFavorite} onAddToPlaylist={setAddToPlaylistTrack} playlists={playlists} onBulkAddToPlaylist={onBulkAddToPlaylist} onBrowserPlay={onBrowserPlay} onQueueTrack={onQueueTrack} onPlayNextTrack={onPlayNextTrack} fire={fire}/>}
         {tab === 'artists'   && <ArtistsTab onOpen={setOpenArtist}/>}
         {tab === 'genres'    && <GenresTab onOpen={setOpenGenre}/>}
-        {tab === 'queue'     && <QueueTab rooms={rooms} nowPlaying={nowPlaying} npError={npError} fire={fire}
+        {tab === 'queue'     && <QueueTab rooms={rooms} nowPlaying={nowPlaying} npError={npError} npLoading={npLoading} fire={fire}
                                           room={queueRoom} onRoom={setQueueRoom}/>}
         {tab === 'playlists' && <PlaylistsTab playlists={playlists} loading={playlistsLoading} onSelect={setOpenPlaylist} onPlay={onPlayPlaylistInFirstRoom} onCreate={onCreatePlaylist} fire={fire}/>}
         {tab === 'stats'     && <StatsTab     stats={stats} loading={!stats}/>}
+        {tab === 'tools'     && (adminSignedIn
+          ? <LibraryToolsTab fire={fire}/>
+          : <Empty glyph="sleeping" title="sign in as admin" sub="the library tools move and change files, so they need the admin sign-in"/>)}
         {tab === 'jobs'      && <JobsTab jobs={acquisitions} availability={acqData} loading={acqLoading} rooms={rooms} onCancel={onCancelAcquisition} fire={fire} refresh={refreshAcquisitions}/>}
       </Card>
       </div>
@@ -2821,13 +3185,13 @@ const MusicPage = () => {
                       onDelete={onDeletePlaylist} onEdit={onEditPlaylist}
                       onReorder={onReorderPlaylist}
                       fire={fire}/>
-      <ArtistDrawer artist={openArtist} rooms={rooms}
+      <ArtistDrawer artist={openArtist} rooms={rooms} fire={fire}
                     onClose={() => setOpenArtist(null)}
                     onPlayTracks={onPlayTracks} onQueueTracksInRoom={onQueueTracksInRoom}
                     onBrowserPlayTracks={onBrowserPlayTracks} onBrowserQueueTracks={onBrowserQueueTracks}
                     onSelectTrack={(t) => { setOpenArtist(null); setSelected(t); }}
                     onBrowserPlay={onBrowserPlay} onQueueTrack={onQueueTrack}/>
-      <GenreDrawer genre={openGenre} rooms={rooms}
+      <GenreDrawer genre={openGenre} rooms={rooms} fire={fire}
                    onClose={() => setOpenGenre(null)}
                    onPlayTracks={onPlayTracks} onQueueTracksInRoom={onQueueTracksInRoom}
                    onBrowserPlayTracks={onBrowserPlayTracks} onBrowserQueueTracks={onBrowserQueueTracks}

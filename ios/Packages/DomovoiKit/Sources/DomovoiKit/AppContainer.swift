@@ -33,7 +33,7 @@ public protocol ShellStore: IdentityGate.PinStore, TokenHealth.RejectedBook {
     /// the dialog is part 3's — but the **token-trouble card** has a
     /// `use this phone's media` button of its own (`TokenTroubleScreen.kt:155`,
     /// `app.prefs.setPreferLocal(true)`), and that card is drawn in this
-    /// batch. A button that cannot do what it says is the one thing Kamron
+    /// batch. A button that cannot do what it says is the one thing the owner
     /// has asked for twice not to ship, so the write comes with the button.
     func setPreferLocal(_ value: Bool)
 
@@ -110,9 +110,73 @@ public protocol ShellStore: IdentityGate.PinStore, TokenHealth.RejectedBook {
     /// ``TrustBook/forgetActiveServer()``: the address forgotten, or nil.
     @discardableResult
     func forgetActiveServer() -> String?
+
+    // MARK: - what the local network has ever done
+
+    /// Whether anything on the local network has **ever** answered this
+    /// install.
+    ///
+    /// Not a verdict about the network and not about now: one bit of install
+    /// history, set the first time a sweep or a typed address reaches a
+    /// dashboard and never cleared.
+    ///
+    /// It is here because of what the picker is entitled to say about an
+    /// empty sweep. iOS asks about Local Network access on the first local
+    /// connection and gives **no API that reports the answer** (TN3179), so
+    /// the sweep that runs while that alert is on screen has every probe
+    /// fail, finishes `.swept` with nothing found, and the picker said
+    /// *"nothing answered on port 6369 — is the web backend running?"* — an
+    /// accusation against the person's own server, for Apple's prompt.
+    /// The owner hit it within a minute of the first install.
+    ///
+    /// Once something has answered, the permission is settled and an empty
+    /// sweep really is about the house. Until then it is not, and the line
+    /// has to say so: ``ServerPickerNotice/nothingAnsweredYet(port:)``.
+    var localNetworkHasAnswered: Bool { get }
+
+    /// Something answered. Called by the picker for a sweep that found a
+    /// dashboard and for a typed address that reached one — the two things in
+    /// this app that prove a local connection was allowed.
+    func noteLocalNetworkAnswered()
+
+    /// Call `sink` after a write that changes **which server this phone is
+    /// pointed at** — the address, the "this phone" choice, or the active
+    /// server being forgotten.
+    ///
+    /// Without it a store is a place writes go to die. The connection
+    /// dialog's picker writes straight to the store through
+    /// ``ServerTrustGate``, and ``ShellModel/inputs`` is a snapshot that only
+    /// ``ShellModel/refresh()`` retakes, so picking a server left the app
+    /// pointed at nothing until something unrelated refreshed it. A registry
+    /// rather than a line at the call site, for the reason
+    /// ``onServerChange(_:)`` gives: a future caller cannot forget it.
+    ///
+    /// One sink, last one wins — the container installs it at init and is
+    /// expected to be the only caller.
+    func notifySelectionChanges(to sink: @escaping @Sendable () -> Void)
+
+    /// Call `sink` with a server's address whenever this store lets go of
+    /// what the phone was told by it: the server forgotten (the active one
+    /// or any saved row), or its pin replaced — a different machine at the
+    /// same address. **The one place every forget goes through**, so what
+    /// the shell keeps per server beside the household token (whose phone
+    /// this is, its claim key, the "listening as" pick) goes with it, as
+    /// `Prefs.forgetServer` takes it on Android (security review of the
+    /// claim unit, 2026-11-14).
+    ///
+    /// **Required, with no default**: a store that could forget a server
+    /// without saying so would leave a claim key behind.
+    ///
+    /// One sink, last one wins; called outside the store's lock.
+    func notifyServerForgotten(to sink: @escaping @Sendable (String) -> Void)
 }
 
 public extension ShellStore {
+
+    /// A store that cannot tell anyone, doesn't. The shell then behaves as it
+    /// did before the hook existed, which is a stale snapshot — so this is a
+    /// default for conformers that never move, not a reasonable one to take.
+    func notifySelectionChanges(to sink: @escaping @Sendable () -> Void) {}
 
     /// The pin for a saved address, through ``IdentityGate/pinKey(_:)``.
     /// Kotlin's `Prefs.pinForServer`, which is the same two lines wherever a
@@ -136,6 +200,9 @@ public final class InMemoryShellStore: ShellStore {
         var book = TrustBook()
         var preferLocal = false
         var phoneBar: String?
+        var localNetworkHasAnswered = false
+        var onSelectionChange: (@Sendable () -> Void)?
+        var onServerForgotten: (@Sendable (String) -> Void)?
     }
 
     private let state = Mutex(State())
@@ -176,7 +243,28 @@ public final class InMemoryShellStore: ShellStore {
 
     public var phoneBar: String? { state.withLock { $0.phoneBar } }
 
-    public func setPreferLocal(_ value: Bool) { state.withLock { $0.preferLocal = value } }
+    public var localNetworkHasAnswered: Bool { state.withLock { $0.localNetworkHasAnswered } }
+
+    public func noteLocalNetworkAnswered() {
+        state.withLock { $0.localNetworkHasAnswered = true }
+    }
+
+    public func notifySelectionChanges(to sink: @escaping @Sendable () -> Void) {
+        state.withLock { $0.onSelectionChange = sink }
+    }
+
+    /// **Outside the lock, always.** A sink re-enters the store — the shell's
+    /// does, through ``AppContainer/shellInputs()`` — and `Mutex` is not
+    /// recursive, so firing it under `withLock` deadlocks the main thread.
+    private func selectionChanged() {
+        let sink = state.withLock { $0.onSelectionChange }
+        sink?()
+    }
+
+    public func setPreferLocal(_ value: Bool) {
+        state.withLock { $0.preferLocal = value }
+        selectionChanged()
+    }
     public func setPhoneBar(_ raw: String?) { state.withLock { $0.phoneBar = raw } }
 
     public func token(for url: String) -> String? {
@@ -188,8 +276,23 @@ public final class InMemoryShellStore: ShellStore {
     }
 
     public func pinFor(_ key: String) -> ServerIdentity.Pin? { state.withLock { $0.book.pins[key] } }
-    public func pin(_ key: String, _ pin: ServerIdentity.Pin) { state.withLock { $0.book.pins[key] = pin } }
+    public func pin(_ key: String, _ pin: ServerIdentity.Pin) {
+        let before = adminMark()
+        state.withLock { $0.book.pins[key] = pin }
+        adminWrote(before)
+    }
     public func mayPinOnFirstProof(_ key: String) -> Bool { false }
+
+    /// What an admin session is bound to, before a write (L57; ``AdminSessions/storeWrote(before:after:)``).
+    private func adminMark() -> AdminSessions.StoreMark {
+        state.withLock { AdminSessions.StoreMark(server: $0.book.serverURL, pins: $0.book.pins) }
+    }
+
+    /// After the write and outside the lock (forgetting reads the server),
+    /// before this store's own sinks.
+    private func adminWrote(_ before: AdminSessions.StoreMark) {
+        AdminSessions.shared.storeWrote(before: before, after: adminMark())
+    }
 
     public func isTokenRejected(_ url: String) -> Bool {
         state.withLock { $0.book.rejected.contains(ServerCredentials.normalize(url)) }
@@ -211,11 +314,19 @@ public final class InMemoryShellStore: ShellStore {
     public func isTrusted(_ url: String) -> Bool { state.withLock { $0.book.isTrusted(url) } }
 
     public func trustServer(_ url: String, identity: ServerIdentity.Pin? = nil) {
+        let before = adminMark()
         state.withLock { $0.book.trust(url, identity: identity) }
+        adminWrote(before)
     }
 
     public func setServerURL(_ url: String) -> Bool {
-        state.withLock { $0.book.setServerURL(url) }
+        // Only a write that took is a change: `false` means the book refused
+        // an untrusted address and wrote nothing.
+        let before = adminMark()
+        let written = state.withLock { $0.book.setServerURL(url) }
+        adminWrote(before)
+        if written { selectionChanged() }
+        return written
     }
 
     public func upsertKnownServer(url: String, name: String? = nil) {
@@ -223,17 +334,41 @@ public final class InMemoryShellStore: ShellStore {
     }
 
     public func replacePin(url: String, pin newPin: ServerIdentity.Pin) {
+        let before = adminMark()
         state.withLock { $0.book.replacePin(url: url, pin: newPin) }
+        adminWrote(before)
+        serverForgotten(url)
     }
 
     @discardableResult
     public func removeKnownServer(_ url: String) -> TrustBook.ForgetReach {
-        state.withLock { $0.book.forget(url) }
+        let before = adminMark()
+        let reach = state.withLock { $0.book.forget(url) }
+        adminWrote(before)
+        serverForgotten(url)
+        return reach
     }
 
     @discardableResult
     public func forgetActiveServer() -> String? {
-        state.withLock { $0.book.forgetActiveServer()?.url }
+        let before = adminMark()
+        let gone = state.withLock { $0.book.forgetActiveServer()?.url }
+        adminWrote(before)
+        if let gone {
+            serverForgotten(gone)
+            selectionChanged()
+        }
+        return gone
+    }
+
+    public func notifyServerForgotten(to sink: @escaping @Sendable (String) -> Void) {
+        state.withLock { $0.onServerForgotten = sink }
+    }
+
+    /// Outside the lock, for ``selectionChanged()``'s reason.
+    private func serverForgotten(_ url: String) {
+        let sink = state.withLock { $0.onServerForgotten }
+        sink?(url)
     }
 }
 
@@ -355,12 +490,26 @@ public final class AppContainer: Sendable {
 
     public let store: any ShellStore
     public let vault: TokenVault
+    /// The device keys and the per-server device ids (1.5.0, ``DeviceKeyStore``):
+    /// the app hands the Keychain's; a test's container keeps them in memory.
+    public let deviceKeys: DeviceKeyStore
     public let network: NetworkWatch
     public let tokenHealth: TokenHealth
     public let identity: IdentityGate
 
     /// The app's client: the only one that carries the household token.
     public let client: DomovoiClient
+
+    /// Admin on this phone (``AdminSession``): the password signs in, the
+    /// Bearer is held in memory only, and today's grant may be kept behind
+    /// Face ID or Touch ID (`AdminGrant.swift`). One for the app, so a
+    /// sign-in holds across screens — Android's `AppContainer.admin`. No
+    /// screen uses it yet.
+    ///
+    /// It proves the server through ``identity`` (``IdentityAdmission``),
+    /// and it is in ``AdminSessions/shared``, which the store's writes and
+    /// the room-mode seal reach (L57).
+    public let admin: AdminSession
 
     /// Room mode's seal, kept so ``start()`` can ask it. Android reads
     /// `RoomStore.isActive` in `DomovoiApplication.onCreate` and starts the
@@ -424,16 +573,30 @@ public final class AppContainer: Sendable {
         lock: HouseholdLock = .shared,
         clock: @Sendable @escaping () -> Int64 = TokenHealth.monotonicMs,
         configuration: URLSessionConfiguration = DomovoiClient.defaultConfiguration(),
-        log: @Sendable @escaping (String, String) -> Void = { _, _ in }
+        deviceKeys: DeviceKeyStore = DeviceKeyStore(),
+        log: @Sendable @escaping (String, String) -> Void = { _, _ in },
+        adminGrants: (any GrantShelf)? = nil,
+        adminLocker: (any GrantLocker)? = nil,
+        deviceID: @Sendable @escaping () -> String = { "" }
     ) {
         self.store = store
         self.vault = vault
+        self.deviceKeys = deviceKeys
         let observers = SinkRegistry()
         self.networkObservers = observers
+        let healthSinks = SinkRegistry()
+        self.tokenHealthObservers = healthSinks
+        // The store's writes, fanned out. Installed here because the
+        // container is the one thing that holds both the store and the
+        // registry, and because a picker that writes the store has no way to
+        // reach the shell otherwise.
+        let selectionSinks = self.selectionObservers
+        store.notifySelectionChanges(to: { selectionSinks.fire() })
 
         let book = ServerBook(
             activeServer: { store.serverURL },
-            tokenForServer: { url in store.token(for: url) }
+            tokenForServer: { url in store.token(for: url) },
+            deviceKeyForServer: { url in deviceKeys.deviceKey(for: url) }
         )
 
         let sink = DeferredSink(log: { log("NetworkWatch", $0) })
@@ -451,7 +614,12 @@ public final class AppContainer: Sendable {
         // must add the cancellation here in the same change.
         self.network = NetworkWatch(onChange: { sink.fire() }, log: { log("NetworkWatch", $0) })
 
-        self.tokenHealth = TokenHealth(book: store, clock: clock, log: { log("TokenHealth", $0) })
+        self.tokenHealth = TokenHealth(
+                book: store,
+                clock: clock,
+                log: { log("TokenHealth", $0) },
+                changed: { healthSinks.fire() }
+            )
 
         // The circularity, resolved in one call: see
         // ``DomovoiClient/graph(book:health:lock:configuration:gate:)``.
@@ -474,6 +642,20 @@ public final class AppContainer: Sendable {
         self.client = graph.app
         self.identity = graph.gate
         self.lock = lock
+        let adminSession = AdminSession(
+            client: graph.app,
+            prove: IdentityAdmission.fingerprintOf(graph.gate),
+            grants: adminGrants,
+            locker: adminLocker,
+            // The id this phone uses at the ACTIVE server, which the grant
+            // is bound to: the install's own, unless it lost its device key
+            // there and started over under a new one (``DeviceKeyStore``).
+            deviceID: { deviceKeys.startedOverID(for: store.serverURL) ?? deviceID() }
+        )
+        // A phone that starts over at a server under a new id drops a grant
+        // kept there (it was issued to the old id).
+        self.admin = adminSession
+        deviceKeys.startedOver = { server in adminSession.startedOver(server) }
 
         // The socket, built from the client that was just made rather than
         // from `self.client`, because not every stored property is set yet.
@@ -597,6 +779,16 @@ public final class AppContainer: Sendable {
 
     private let networkObservers: SinkRegistry
 
+    /// ``onTokenHealthChange(_:)``'s sinks. Held here rather than on
+    /// ``TokenHealth`` because the health object is built before anything
+    /// that would subscribe to it, and because one registry per kind of
+    /// change is how the other two are done.
+    private let tokenHealthObservers: SinkRegistry
+
+    /// Whoever re-derives when the saved server, or the "this phone" choice,
+    /// is written. ``ShellStore/notifySelectionChanges(to:)`` says why.
+    private let selectionObservers = SinkRegistry()
+
     /// The reads keyed to the saved server's address — ``onServerChange(_:)``.
     private let serverObservers = SinkRegistry()
 
@@ -634,6 +826,42 @@ public final class AppContainer: Sendable {
     public func removeNetworkChangeSink(_ token: Int) {
         networkObservers.remove(token)
     }
+
+    /// Whoever wants to know that ``TokenHealth`` has learnt something — a
+    /// token refused, or a wait starting — because both change what the shell
+    /// should be showing and neither is a thing the shell can notice by
+    /// itself. Same shape, same ownership and same removal rule as
+    /// ``onNetworkChange(_:)``.
+    ///
+    /// ``TokenHealth``'s own `changed` note says what was broken without
+    /// this: the `.waiting` card had no way to appear.
+    @discardableResult
+    public func onTokenHealthChange(_ sink: @Sendable @escaping () -> Void) -> Int {
+        tokenHealthObservers.add(sink)
+    }
+
+    public func removeTokenHealthChangeSink(_ token: Int) {
+        tokenHealthObservers.remove(token)
+    }
+
+    /// Whoever has to re-derive when the phone is pointed somewhere else —
+    /// the connection dialog's picker writing the store, Settings forgetting
+    /// the active server, the "this phone" switch.
+    ///
+    /// ``ShellStore/notifySelectionChanges(to:)`` has the failure this was
+    /// built for: on a real phone, picking a discovered server moved nothing.
+    @discardableResult
+    public func onServerSelectionChange(_ sink: @Sendable @escaping () -> Void) -> Int {
+        selectionObservers.add(sink)
+    }
+
+    public func removeServerSelectionSink(_ token: Int) {
+        selectionObservers.remove(token)
+    }
+
+    /// How many sinks are keyed to the selection, for a test that has to say
+    /// one really joined and really left.
+    public var selectionSinkCount: Int { selectionObservers.count }
 
     /// Whoever has to be re-keyed when the saved server changes.
     ///
@@ -782,14 +1010,15 @@ public final class AppContainer: Sendable {
     // MARK: - out-of-band navigation (map §1.5)
 
     /// What something outside the UI may ask for: Home (a timer alert), the
-    /// Containers screen (a container incident) and Chat (help steps).
+    /// Containers screen (a container incident), Chat (help steps) and
+    /// Friend houses (a message from a friend house, Android 394473e2).
     /// **Anything else is ignored.**
     ///
     /// Android's `MainActivity.ROUTES_FROM_OUTSIDE`
     /// (`MainActivity.kt:151`), and the map asks for it by name: "a deep
     /// link should not be able to name an arbitrary screen". The route names
     /// are the Kotlin's — `"home"`, `CONTAINERS_ROUTE`, `CHAT_ROUTE`.
-    public static let routesFromOutside: Set<String> = ["home", "containers", "chat"]
+    public static let routesFromOutside: Set<String> = ["home", "containers", "chat", "friend-houses"]
 
     /// Ask for a route from outside the UI — a notification tap, a deep link.
     /// Returns whether it was accepted; a name not in
@@ -1042,7 +1271,7 @@ public final class AppContainer: Sendable {
     /// `unreachable` is passed in, not read from the container: it is the
     /// ``Reachability`` verdict, and the container does not own the loop that
     /// produces it.
-    public func serverChoice(_ inputs: ShellInputs, label: String, unreachable: Bool) -> ServerChoice {
+    public func serverChoice(_ inputs: ShellInputs, label: String, unreachable: Bool, looking: Bool = false) -> ServerChoice {
         let needsToken: Bool
         if case .notRecognised = inputs.trouble { needsToken = true } else { needsToken = false }
         return DomovoiKit.serverChoice(
@@ -1051,7 +1280,8 @@ public final class AppContainer: Sendable {
             unreachable: unreachable,
             notOurs: inputs.notOurs,
             pairingRequired: inputs.pairingRequired || needsToken,
-            coreDown: inputs.coreDown
+            coreDown: inputs.coreDown,
+            looking: looking
         )
     }
 }

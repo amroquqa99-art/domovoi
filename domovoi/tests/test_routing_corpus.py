@@ -91,9 +91,18 @@ GATED = {
     # (or hands a how-to-worded command to its handler); its tool would be
     # bait for every other "how do I" question.
     "help_desk",
+    # friend_houses never: friend names and friend text stay out of the
+    # model (handlers/friend_houses.py); its fast paths are the whole surface.
+    "friend_houses",
+    # offered only when the turn says photo, picture, video or clip
+    # (handlers/media_search.py)
+    "media_search",
+    # house_facts never: its fast paths are whole questions answered from
+    # the house's state; its tool would be bait for every other question.
+    "house_facts",
 }
 # Never offered to the routing model.
-NEVER_OFFERED = {"help", "help_desk"}
+NEVER_OFFERED = {"help", "help_desk", "friend_houses", "house_facts"}
 
 
 def _normalize(utterance: str) -> str:
@@ -167,7 +176,10 @@ def test_library_is_catch_all_no_longer_poaches_yes_no_questions() -> None:
     """Regression: `^is (.+)` with an OPTIONAL 'in my library' owned every
     yes/no question from band 310."""
     assert _fast_path_winner("is it true that the great wall is visible from space") == "double_check"
-    assert _fast_path_winner("is the oven on") is None
+    # Not the library's: a plain yes/no question about something else. (Since
+    # N17 this one is house_facts' fixed "can't check" answer.)
+    assert _fast_path_winner("is the oven on") != "library"
+    assert _fast_path_winner("is the sky blue") != "library"
     assert _fast_path_winner("is creep in my library") == "library"
     assert _fast_path_winner("do i have ok computer") == "library"
 
@@ -549,7 +561,7 @@ def test_every_registered_handler_is_offered_for_a_plain_command() -> None:
     music_alias's on-request tool) in it must see every tool."""
     names = _offered(
         "double check the latest news about the 3 timers i set and their other names"
-        " on my calendar for the printer and write a letter on my list"
+        " on my calendar for the printer and write a letter on my list with the photos"
     )
     assert set(names) == {h.name for h in HANDLERS} - NEVER_OFFERED
 

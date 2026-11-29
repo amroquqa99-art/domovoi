@@ -39,6 +39,7 @@ from web.backend.api import capabilities as capabilities_api
 from web.backend.api import chat as chat_api
 from web.backend.api import collab as collab_api
 from web.backend.api import help as help_api
+from web.backend.api import recent_problems as recent_problems_api
 from web.backend.api import config as config_api
 from web.backend.api import containers as containers_api
 from web.backend.api import denylist as denylist_api
@@ -47,6 +48,9 @@ from web.backend.api import audiobooks as audiobooks_api
 from web.backend.api import documents as documents_api
 from web.backend.api import files as files_api
 from web.backend.api import fonts as fonts_api
+from web.backend.api import friend_houses as friend_houses_api
+from web.backend.api import away as away_api
+from web.backend.api import offline_kit as offline_kit_api
 from web.backend.api import printers as printers_api
 from web.backend.api import files_security
 from web.backend.api import greetings as greetings_api
@@ -60,6 +64,8 @@ from web.backend.api import music_genres as music_genres_api
 from web.backend.api import lyrics as lyrics_api
 from web.backend.api import lists as lists_api
 from web.backend.api import music_queue as music_queue_api
+from web.backend.api import music_groups as music_groups_api
+from web.backend.api import library_tools as library_tools_api
 from web.backend.api import nav_layout as nav_layout_api
 from web.backend.api import news as news_api
 from web.backend.api import playlists as playlists_api
@@ -69,9 +75,19 @@ from web.backend.api import podcasts as podcasts_api
 # /api/plugins/radio via the plugin host — no static import.
 from web.backend.api import plugins as plugins_api
 from web.backend.api import satellite_media as satellite_media_api
+from web.backend.api import short_address as short_address_api
+from web.backend.api import rooms as rooms_api
 from web.backend.api import satellites as satellites_api
+from web.backend.api import support_sessions as support_sessions_api
 from web.backend.api import stats as stats_api
 from web.backend.api import up_next as up_next_api
+from web.backend.api import up_next_history as up_next_history_api
+from web.backend.api import media_details as media_details_api
+from web.backend.api import media_search as media_search_api
+from web.backend.api import media_understanding as media_understanding_api
+from web.backend.api import faces as faces_api
+from web.backend.api import music_mix as music_mix_api
+from web.backend.api import home_location as home_location_api
 from web.backend.api import videos as videos_api
 from web.backend.api import visualizer as visualizer_api
 from web.backend.api import voice as voice_api
@@ -84,6 +100,7 @@ from web.backend.static_cache import (
     current_bundle,
 )
 from web.backend import plugin_host
+from web.backend import short_address
 from web.backend import realtime as realtime_mod
 from web.backend.middleware import (
     BodyLimitMiddleware as UploadBodyLimitMiddleware,
@@ -108,6 +125,12 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 from domovoi import log_privacy  # noqa: E402
 
 log_privacy.install()
+# Recent problems (Settings → System → Health): this process's last
+# warnings and errors, in memory only, redacted like the lines above
+# (domovoi/recent_problems.py; web/backend/api/recent_problems.py).
+from domovoi import recent_problems  # noqa: E402
+
+recent_problems.install()
 log = logging.getLogger(__name__)
 
 
@@ -210,6 +233,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     image_safety.configure_pillow()
 
+    # This process signs too (satellite-media prepare bakes the server
+    # identity into a card): say once at boot which library does it, or,
+    # at ERROR, that cryptography is missing (domovoi/crypto_backend.py).
+    from domovoi import crypto_backend
+
+    crypto_backend.backend()
+
     # Fonts: a download a restart cut short leaves a staging folder behind.
     try:
         from web.backend.api import fonts as _fonts_api
@@ -284,6 +314,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await poll_loop.start()
     await listen_task.start()
 
+    # The short address (web/backend/short_address.py): port 80 hands a
+    # browser over to this port, when port 80 is free and the admin's
+    # switch is on. Not under stubs: the suite never binds port 80.
+    if not settings.use_stubs:
+        await short_address.SERVICE.start(host=_HOST, target_port=_PORT)
+
     # NOTE (stage C6): the Office-Suite stale-lock sweeper
     # (domovoi/workers/document_lock_sweeper.py) moved onto the core
     # process's declarative worker registry (design §4.5) with the rest
@@ -295,6 +331,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await short_address.SERVICE.stop()
         await chat_doc_jobs.shutdown()
         await chat_api.stop_unsent_sweeper()
         # Co-editing rooms: last edits to Postgres, a version kept, sockets
@@ -328,10 +365,14 @@ app = FastAPI(
 # actually meets, outermost in:
 #
 #   SecurityHeaders → CORS → process-wide body cap → Host → upload budgets
-#   → X-Requested-With → the router
+#   → X-Requested-With → admin activity stamp → the router
 #
 # Every one of those refuses before a route is chosen, and the header
 # middleware is outermost so its headers are stamped on their refusals too.
+
+# CORE-42. The very innermost: an admin write restarts the idle hour only
+# once the route answered 2xx, never on a refusal (422, 404, 409...).
+app.add_middleware(admin_auth.AdminActivityMiddleware)
 
 # WEB-6. A write under /api/ without X-Requested-With is refused in front
 # of the router, so no endpoint runs and nothing reads the body.
@@ -412,10 +453,32 @@ app.include_router(music_aliases_api.router)
 app.include_router(music_artists_api.router)
 # Genres (V050): the Music page's Genres tab, open reads like Artists.
 app.include_router(music_genres_api.router)
+# Library tools (V058): /api/music/library-tools/* — its own literal
+# prefix, clear of music_api's /library/{track_id} matchers.
+app.include_router(library_tools_api.router)
 # Listening history (V051, Up next P1): the players' listens, the summary,
 # clearing a person's and deleting all. Literal paths, its own module.
 app.include_router(music_listens_api.router)
 app.include_router(up_next_api.router)
+# Queue history (1.4.0): /api/music/up-next/history — admin reads of
+# what Up next picked and why; read-only, its own literal prefix.
+app.include_router(up_next_history_api.router)
+app.include_router(music_mix_api.router)
+app.include_router(media_understanding_api.router)
+app.include_router(media_search_api.router)
+# One photo's or video's details (the Photos Info sheet): household, the
+# search's tier; places and faces follow their switches and shared screens.
+app.include_router(media_details_api.router)
+# Faces and people (1.5.0): household views and trains, admin merges named
+# people; guests and shared screens get nothing.
+app.include_router(faces_api.router)
+app.include_router(home_location_api.router)
+# Groups (V060): /api/music/groups — named sets of rooms and the shared
+# queues; its own literal prefix, proxied to the core.
+app.include_router(music_groups_api.router)
+# Listen along (1.5.0): /api/music/listen — a paired phone plays a room's
+# music itself; proxied to the core like the groups.
+app.include_router(music_groups_api.listen_router)
 # Lyrics (V021): the household tier's synced-lyrics reads. Its own module,
 # like the names above, so /api/music/lyrics/* and the /lyrics leaves stay
 # clear of music_api's /library/{track_id} matchers.
@@ -439,11 +502,17 @@ app.include_router(satellite_media_api.router)
 app.include_router(satellite_media_api.claim_router)
 # The container guard: the banner's reads and the admin actions (docs/CONTAINER_GUARD.md).
 app.include_router(containers_api.router)
+# Satellite support sessions (1.5.0): literal /support paths and the
+# /api/support-sessions prefix, ahead of the /{room_id} matchers.
+app.include_router(support_sessions_api.router)
+# Rooms and their satellites (1.5.0): the room drawer, proxied to the core.
+app.include_router(rooms_api.router)
 app.include_router(satellites_api.router)
 app.include_router(satellites_api.timers_router)
 app.include_router(calendar_api.router)
 app.include_router(lists_api.router)
 app.include_router(config_api.router)
+app.include_router(short_address_api.router)
 app.include_router(playlists_api.router)
 app.include_router(greetings_api.router)
 app.include_router(voices_api.router)
@@ -461,12 +530,34 @@ app.include_router(files_api.blocks_router)
 app.include_router(fonts_api.router)
 # Printers, printing and scanning: proxies to the core's /v1/printers, /v1/print, /v1/scan.
 app.include_router(printers_api.router)
+app.include_router(offline_kit_api.router)
+# Friend Houses: proxies to the core's /v1/admin/friend-houses (security tier at both hops).
+app.include_router(friend_houses_api.router)
+# Away chat (1.5.0): the phone's setup on the home network, System's list
+# and switch, and the core's relay for requests from away.
+app.include_router(away_api.router)
 app.include_router(podcasts_api.router)
 app.include_router(audiobooks_api.router)
 app.include_router(videos_api.router)
 app.include_router(images_api.router)
 app.include_router(chat_api.router)
+
+
+# A chat the caller can see but may not do this to (domovoi/chat_access.py):
+# 403/409 as {"detail", "code"}, the shape the apps branch on.
+async def _chat_access_refused(request, exc):  # noqa: ANN001 — FastAPI's handler signature
+    from domovoi import chat_access as _chat_access
+
+    return _chat_access.refusal_response(exc)
+
+
+from domovoi.chat_access import ChatAccessRefused as _ChatAccessRefused  # noqa: E402
+
+app.add_exception_handler(_ChatAccessRefused, _chat_access_refused)
 app.include_router(help_api.router)
+# Settings → System → Health → Recent problems: this process's and the
+# core's last warnings and errors, an admin read.
+app.include_router(recent_problems_api.router)
 app.include_router(models_api.router)
 app.include_router(news_api.router)
 app.include_router(stats_api.router)
@@ -501,7 +592,7 @@ async def bundle() -> dict[str, str | None]:
 # verbatim and nothing with a newline in it is ever signed. The Android app
 # sends 32 hex characters.
 HEALTH_CHALLENGE_MAX_LEN = 128
-_HEALTH_CHALLENGE_RE = re.compile(rf"^[A-Za-z0-9._~-]{{1,{HEALTH_CHALLENGE_MAX_LEN}}}$")
+_HEALTH_CHALLENGE_RE = re.compile(rf"^[A-Za-z0-9._~-]{{1,{HEALTH_CHALLENGE_MAX_LEN}}}\Z")
 
 
 def health_challenge_ok(challenge: str) -> bool:
@@ -547,6 +638,7 @@ async def health(challenge: str | None = None) -> HealthResponse:
     core_ok = False
     core_alive: bool | None = None
     stt: str | None = None
+    stt_engine: dict[str, Any] | None = None
     speech: dict[str, Any] | None = None
     identity: dict[str, str] | None = None
     import httpx
@@ -567,6 +659,12 @@ async def health(challenge: str | None = None) -> HealthResponse:
                 doc = r.json()
                 if isinstance(doc, dict) and isinstance(doc.get("stt"), str):
                     stt = doc["stt"]
+                # The Mac's speech service, when the core has one: passed
+                # through (only the known keys), the same signal-not-cause.
+                if isinstance(doc, dict) and isinstance(doc.get("stt_engine"), dict):
+                    stt_engine = {k: doc["stt_engine"].get(k) for k in (
+                        "active", "host_state", "local_standby", "use_host", "down_since",
+                        "shares_gpu", "last_engine", "last_reason", "last_at")}
                 # The turn watchdog's speech-recognition block (ok / slow /
                 # stalled), for the Health page's row; absent from an older
                 # core.
@@ -594,6 +692,7 @@ async def health(challenge: str | None = None) -> HealthResponse:
         db_reachable=db_ok,
         domovoi_reachable=core_ok,
         stt=stt,
+        stt_engine=stt_engine,
         speech=speech,
         identity=identity,
         core_alive=core_alive,
@@ -709,16 +808,40 @@ async def _authorize_state_socket(ws: WebSocket) -> object | None:
     token, offered = _offered_token_subprotocol(ws)
     try:
         result = await admin_auth.check_device_request(ws)
-        if result in ("ok", "admin", "pre-setup", "cookie-only"):
+        if result in ("ok", "admin"):
+            return offered
+        # What a browser attaches on its own (the cookie, or nothing before
+        # setup) counts only from a page of this dashboard: the cookie
+        # reaches every port of this host, and another service's page must
+        # not read the household's state with it (the collab socket's rule).
+        if result in ("pre-setup", "cookie-only") and collab_api.origin_ok(ws):
             return offered
         if result != "throttled" and token:
-            if await admin_auth.check_device_credential(ws, token) in (
-                "ok", "admin", "pre-setup", "cookie-only"
-            ):
+            if await admin_auth.check_device_credential(ws, token) in ("ok", "admin"):
                 return offered
     except admin_auth.AuthCheckUnavailable:
         pass   # the database did not answer: refused, and the client retries
     return _REFUSE
+
+
+async def _state_socket_still_admitted(ws: WebSocket) -> bool:
+    """Would the credentials this open socket carries still let it in? Read
+    only (nothing charged to the wrong-token backoff, no session clock
+    moved): a rotated household token, a sign-out or an idled-out session
+    ends the subscription instead of leaving it fed until it reconnects.
+    The ambient credentials count under the handshake's Origin rule."""
+    token, _ = _offered_token_subprotocol(ws)
+    ambient = collab_api.origin_ok(ws)
+    async with admin_auth.session_scope() as s:
+        if not await admin_auth.has_admin_auth(s):
+            return ambient
+        for candidate in (admin_auth.device_token_from_request(ws), token):
+            if candidate and await admin_auth.validate_device_token(s, candidate):
+                return True
+        bearer = admin_auth.bearer_token(ws)
+        if bearer and await admin_auth.validate_token(s, bearer):
+            return True
+        return ambient and await admin_auth.validate_cookie(s, admin_auth.cookie_token(ws))
 
 
 @app.websocket("/ws/state")
@@ -754,7 +877,8 @@ async def websocket_state(ws: WebSocket) -> None:
     await ws.accept(subprotocol=subprotocol)
     broadcaster: StateBroadcaster = ws.app.state.broadcaster
     await broadcaster.connect(ws)
-    try:
+
+    async def _serve() -> None:
         while True:
             # Keep the socket alive + accept subscription updates.
             try:
@@ -766,6 +890,14 @@ async def websocket_state(ws: WebSocket) -> None:
                 await broadcaster.set_subscriptions(
                     ws, [str(c) for c in channels if isinstance(c, str)]
                 )
+
+    try:
+        # The credential is read again while the socket lives (the drop-in
+        # socket's cadence), not only at the handshake.
+        await admin_auth.run_while_admitted(
+            ws, None, _serve(), what="state socket",
+            still=lambda: _state_socket_still_admitted(ws),
+        )
     finally:
         await broadcaster.disconnect(ws)
 
@@ -795,6 +927,10 @@ else:
 def main() -> None:
     import uvicorn
 
+    # Before any thread starts: the unit's CAP_NET_BIND_SERVICE (for the
+    # short address on port 80) stays with this process and out of every
+    # program it runs (web/backend/short_address.py).
+    short_address.keep_bind_capability_from_children()
     uvicorn.run(
         "web.backend.main:app",
         host=_HOST,

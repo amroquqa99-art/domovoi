@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import itertools
 import json
 import logging
@@ -47,25 +48,32 @@ from websockets.exceptions import ConnectionClosed
 
 from satellite import (
     _volume,
+    adaptive_gate,
     base_packages,
     chime,
     code_sync,
     config_writer,
     debug_audio,
     devices,
+    diagnostics,
     discovery,
     display_power,
+    enrolment,
     engine_platform,
     kiosk,
     health,
     log_buffer,
     log_spool,
+    mic_dsp,
     net_settings,
     pc_engine,
     remote_config,
     sound_sync,
+    support_shell,
+    wake_claim,
     wake_gate,
     wake_model_sync,
+    wake_words,
     wifi_adapt,
     wifi_profiles,
 )
@@ -160,6 +168,20 @@ REPLY_DEADLINE_ERROR_HOLD_SEC = 1.5
 # the satellite then plays nothing rather than the network clip, which says
 # to move the unit closer to the router, wrong advice here.
 NO_ANSWER_CLIP = "server_no_answer.mp3"
+# "My server changed" (1.5.0, S3-4): the server at this room's address
+# proved a DIFFERENT identity from the one the room was set up for (the
+# house was reinstalled without keeping its identity, or another house took
+# the address). The room keeps refusing it (no re-pin, ever) and says so:
+# this clip, which the core renders per voice like the two above and this
+# device synced while it was still connected, and the teal LED pattern
+# (satellite/leds.py, "server_changed") instead of the no-server orange.
+SERVER_CHANGED_CLIP = "server_changed.mp3"
+# Said once when the change is first seen, then at most this often, so it
+# doesn't nag all night. When it was last said is kept on disk, so a
+# restart (or a crash loop) doesn't say it again either. A wake word heard
+# meanwhile is someone asking: that is answered with the clip every time.
+SERVER_CHANGED_SAY_EVERY_SEC = 12 * 3600.0
+SERVER_CHANGED_SAID_SIDECAR = Path("~/.domovoi/server-changed-said").expanduser()
 
 # openWakeWord's `Model.reset()` refills its feature buffer by running the
 # speech-embedding model over 4 s of random noise: 41 embedding windows, the
@@ -192,6 +214,8 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 # handler BEFORE the client is constructed — a startup failure is exactly
 # the thing you want to be able to read back afterwards.
 LOG_RING = log_buffer.RingLogBuffer()
+# When this process started (wall clock), for the diagnostics probes.
+_PROCESS_STARTED_WALL = time.time()
 
 # Characters of log text per `logs_chunk` frame. Small on purpose: one 10 MB
 # frame is a bad bet at both ends (uvicorn caps inbound WS messages, and JSON
@@ -202,6 +226,14 @@ LOG_CHUNK_CHARS = 128 * 1024
 
 CONFIG_DIR = Path.home() / ".domovoi"
 CONFIG_PATH = CONFIG_DIR / "config.toml"
+
+#: `error {reason: "satellite_id_mismatch"}` (1.5.0), in plain words: the
+#: journal and a spare computer's tray say this (at most 200 characters,
+#: the tray's limit).
+MISMATCH_TEXT = (
+    "the Domovoi server did not recognise this device: the name in its hello "
+    "and in its address differ. Remove it on the dashboard and set it up again."
+)
 
 # The offline spool beside the ring (satellite/log_spool.py): every line
 # the ring receives while the WebSocket is down also lands in this bounded
@@ -234,6 +266,10 @@ WIFI_ADAPT_TIMEOUT_SEC = 150.0
 # the 30 s this used to allow, and a kill here cancels nothing in
 # NetworkManager — it only stops waiting for the answer.
 NMCLI_UP_TIMEOUT_SEC = 45.0
+#: `nmcli device status` on a Pi Zero 2 W under load (a boot, a wake
+#: model loading) has taken over five seconds; a slow answer must not read
+#: as "no NetworkManager" and send the recovery to wpa_cli (S2-15).
+NMCLI_STATUS_TIMEOUT_SEC = 12.0
 # The radio reset: off, 3 s, on, up to 15 s for the radio to come back, then
 # `nmcli --wait 45 connection up` (satellite/scripts/domovoi-wifi-reset).
 WIFI_RESET_TIMEOUT_SEC = 90.0
@@ -315,6 +351,40 @@ def _wifi_reset_helper_installed(cfg: Any) -> bool:
     return not engine_platform.is_windows_pc(cfg) and WIFI_RESET_HELPER.exists()
 
 
+#: Where a wpa_supplicant that wpa_cli can talk to keeps its per-interface
+#: control socket (Debian's ctrl_interface=DIR=/run/wpa_supplicant).
+WPA_CTRL_DIRS = (Path("/run/wpa_supplicant"), Path("/var/run/wpa_supplicant"))
+NMCLI_PATHS = (Path("/usr/bin/nmcli"),)
+
+
+def _wpa_ctrl_socket(iface: str, dirs: tuple[Path, ...] | None = None) -> bool | None:
+    """True when a wpa_supplicant control socket for ``iface`` exists (wpa_cli
+    can reach it), False when none does, None when a folder that may hold it
+    can't be read by this account."""
+    unreadable = False
+    for d in dirs or WPA_CTRL_DIRS:
+        try:
+            if (d / iface).exists():
+                return True
+        except OSError:
+            unreadable = True
+            continue
+        try:
+            if d.exists() and not os.access(d, os.X_OK):
+                unreadable = True
+        except OSError:
+            unreadable = True
+    return None if unreadable else False
+
+
+def _nm_installed(paths: tuple[Path, ...] | None = None) -> bool:
+    """NetworkManager is on this image (its nmcli is), answering or not."""
+    try:
+        return any(p.exists() for p in (paths or NMCLI_PATHS)) or shutil.which("nmcli") is not None
+    except OSError:
+        return False
+
+
 def _hard_exit(code: int) -> None:
     """The backstop for a self-check exit stuck in its own shutdown."""
     try:
@@ -355,6 +425,12 @@ VOICE_SIDECAR = CONFIG_DIR / "voice"
 # `_effective_voice` sidecar-override pattern exactly.
 WAKE_SIDECAR = CONFIG_DIR / "wake"
 WAKE_MODELS_DIR = CONFIG_DIR / "wake_models"
+# Several wake words per room (1.4.0, satellite/wake_words.py): the room's
+# whole list, main word first, each with its own threshold (null = the
+# [wake] threshold). Kept only while the room has more than one word, and
+# used only while its first entry is the main word WAKE_SIDECAR / the config
+# names, so a single-word push from an older core leaves one word running.
+WAKE_WORDS_SIDECAR = CONFIG_DIR / "wake_words.json"
 # LEGACY: the per-word detection threshold older satellites stored beside a
 # pushed wake model. It overrode the [wake] threshold, so a room woke at the
 # pushed word's 0.5 while its Settings tab showed the 0.8 set there
@@ -455,6 +531,9 @@ def _read_synced_sha() -> str | None:
     return None
 
 
+_PAIRING_TOKEN_OVERRIDE: str | None = None
+
+
 def _effective_pairing_token() -> str | None:
     """This satellite's WS pairing token (V002), generated on first boot.
 
@@ -465,6 +544,10 @@ def _effective_pairing_token() -> str | None:
     (older-protocol) hello rather than crashing the client. The value is sent as the
     hello frame's ``pairing_token``; the server binds the room to its sha256
     on first sight and refuses any later mismatch."""
+    if _PAIRING_TOKEN_OVERRIDE:
+        # The approving house's own token, when it could not be saved over
+        # the sidecar (_adopt_approved_house): still the right one this boot.
+        return _PAIRING_TOKEN_OVERRIDE
     try:
         if PAIRING_TOKEN_SIDECAR.is_file():
             tok = PAIRING_TOKEN_SIDECAR.read_text(encoding="utf-8").strip()
@@ -505,6 +588,20 @@ def _effective_voice(cfg: "Config") -> str | None:
     return cfg.voice_name
 
 
+# A pushed wake word's slug, as a file name: the stem of `<slug>.onnx` in
+# WAKE_MODELS_DIR. The words-list rule (wake_words.clean_slug), with room
+# for the core's longest trained-model slug (wake_model_card: 80). No path
+# separator, so it never names a file outside the cache.
+_WAKE_FILE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
+
+
+def _safe_wake_slug(raw: object) -> str | None:
+    """``raw`` stripped when it is a wake-word slug, else None."""
+    if isinstance(raw, str) and _WAKE_FILE_SLUG_RE.match(raw.strip()):
+        return raw.strip()
+    return None
+
+
 def _effective_wake_word(cfg: "Config") -> str:
     """The wake word this satellite should listen for: the runtime sidecar
     slug if present (a model pushed from the dashboard), else the configured
@@ -514,10 +611,10 @@ def _effective_wake_word(cfg: "Config") -> str:
     slug. Mirrors `_effective_voice`."""
     try:
         if WAKE_SIDECAR.is_file():
-            slug = WAKE_SIDECAR.read_text(encoding="utf-8").strip()
+            slug = _safe_wake_slug(WAKE_SIDECAR.read_text(encoding="utf-8"))
             if slug:
                 return slug
-    except OSError:
+    except (OSError, ValueError):
         pass
     return cfg.wake_word
 
@@ -531,12 +628,12 @@ def _effective_wake_model_path(cfg: "Config") -> str | None:
     precedence: a dashboard-pushed model overrides the TOML."""
     try:
         if WAKE_SIDECAR.is_file():
-            slug = WAKE_SIDECAR.read_text(encoding="utf-8").strip()
+            slug = _safe_wake_slug(WAKE_SIDECAR.read_text(encoding="utf-8"))
             if slug:
                 model = WAKE_MODELS_DIR / f"{slug}.onnx"
                 if model.is_file():
                     return str(model)
-    except OSError:
+    except (OSError, ValueError):
         pass
     if cfg.wake_word_model_path and cfg.wake_word_model_path.exists():
         return str(cfg.wake_word_model_path)
@@ -559,6 +656,67 @@ def _effective_wake_threshold(cfg: "Config") -> float:
     except (OSError, ValueError):
         pass
     return cfg.wake_threshold
+
+
+def _wake_words_limit(cfg: "Config") -> int:
+    """How many wake words this device runs at once
+    (satellite/wake_words.py ``device_limit``): it says so in its hello, and
+    loads no more whatever it is sent."""
+    try:
+        is_pc = bool(pc_engine.is_pc(cfg))
+    except Exception:  # noqa: BLE001 - a stand-in config in a test
+        is_pc = False
+    return wake_words.device_limit(is_pc=is_pc, model=None if is_pc else wake_words.board_model())
+
+
+#: openWakeWord's own words, which it can load by name (no file here).
+_STOCK_WAKE_WORDS = frozenset({"hey_jarvis", "alexa", "hey_mycroft", "hey_rhasspy",
+                               "timer", "weather"})
+
+
+def _effective_wake_words(cfg: "Config") -> list[dict[str, Any]]:
+    """The words this room listens for, main word first, at most
+    `_wake_words_limit`: ``[{"slug", "path", "threshold"}]``. ``path`` is
+    the model file to load (None: openWakeWord's built-in of that name);
+    ``threshold`` the word's own (the main word's is always the effective
+    [wake] threshold, as before; an extra word without one of its own uses
+    the [wake] threshold too). An extra word whose model isn't in the cache
+    is left out (logged): loading it by name would fail the whole load."""
+    first = _effective_wake_word(cfg)
+    main_threshold = _effective_wake_threshold(cfg)
+    words = [{"slug": first, "path": _effective_wake_model_path(cfg), "threshold": main_threshold}]
+    stored = wake_words.read_list(WAKE_WORDS_SIDECAR, first) or []
+    if len(stored) < 2:
+        return words
+    limit = _wake_words_limit(cfg)
+    for extra in stored[1:]:
+        if len(words) >= limit:
+            log.info("wake words: this device runs %d; %r and any after it are not loaded",
+                     limit, extra["slug"])
+            break
+        model = WAKE_MODELS_DIR / f"{extra['slug']}.onnx"
+        if model.is_file():
+            path: str | None = str(model)
+        elif extra["slug"] in _STOCK_WAKE_WORDS:
+            path = None
+        else:
+            log.warning("wake words: no model for %r in %s yet; not listening for it",
+                        extra["slug"], WAKE_MODELS_DIR)
+            continue
+        words.append({"slug": extra["slug"], "path": path,
+                      "threshold": extra["threshold"] if extra["threshold"] is not None
+                      else main_threshold})
+    return words
+
+
+def _hello_wake_words(cfg: "Config") -> list[str]:
+    """The words this room listens for, for its hello (main word first).
+    Never fails the hello: the main word alone when the list can't be read."""
+    try:
+        return [w["slug"] for w in _effective_wake_words(cfg)]
+    except Exception as e:  # noqa: BLE001 - a hello always goes out
+        log.debug("wake words for the hello: %s", e)
+        return [_effective_wake_word(cfg)]
 
 
 def _clear_wake_threshold_sidecar(why: str) -> None:
@@ -697,6 +855,29 @@ def _resolve_sound(relpath: str) -> Path:
     if cached.is_file():
         return cached
     return Path(__file__).resolve().parent / "sounds" / relpath
+
+
+def _server_changed_say_due(now: float, path: Path | None = None) -> bool:
+    """Whether "my server changed" is due: never said, or said at least
+    SERVER_CHANGED_SAY_EVERY_SEC ago by the wall clock (a time in the
+    future, a clock set back, counts as due)."""
+    try:
+        last = float((path or SERVER_CHANGED_SAID_SIDECAR).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return True
+    return not (0 <= now - last < SERVER_CHANGED_SAY_EVERY_SEC)
+
+
+def _server_changed_said(now: float, path: Path | None = None) -> None:
+    target = path or SERVER_CHANGED_SAID_SIDECAR
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Whole seconds, rounded DOWN: rounded to nearest, a time up to half a
+        # second ahead of the clock read back as "in the future" (so due),
+        # and the room said it again on the next reconnect attempt.
+        target.write_text(f"{int(now)}\n", encoding="utf-8")
+    except OSError as e:
+        log.debug("could not record when the server change was said: %s", e)
 
 
 def _greetings_dir() -> Path:
@@ -846,6 +1027,11 @@ class Config:
     # 30 ms frames, SPEECH_PAUSE_FRAMES_MIN..MAX of them. Defaulted, like
     # early_commit, to what it has always been.
     speech_pause_ms: int = SPEECH_PAUSE_FRAMES * FRAME_MS
+    # [listen] adaptive_gate: each capture's own speech gate (noisy rooms,
+    # 1.5.0; satellite/adaptive_gate.py): the room's level just before the
+    # wake word + 6 dB, then the speaker's own level - 15 dB. Off: the
+    # fixed [noise_gate] dbfs alone, as before.
+    adaptive_gate: bool = True
     # [listen] response_deadline_sec: see RESPONSE_DEADLINE_SEC_DEFAULT.
     response_deadline_sec: float = RESPONSE_DEADLINE_SEC_DEFAULT
     # [listen] response_backstop_sec: see RESPONSE_BACKSTOP_SEC_DEFAULT.
@@ -880,6 +1066,12 @@ class Config:
     # [satellite] room_name: the name it was enrolled with (the tray shows
     # it; room_id is what it connects as).
     room_name: str = ""
+    # [satellite] requested_room (1.5.0): the existing room it was enrolled
+    # into ("Add a satellite to the Kitchen", the payload's `in=`); sent in
+    # the hello so the approval card pre-selects that room, until the first
+    # `ready` (the core accepted it: the room is the server's to say from
+    # then on). Cleared here and in config.toml then.
+    requested_room: str = ""
     # [pc] permissions: "automatic" (updates and restarts from the core run
     # on arrival, like a Pi) or "ask" (they wait for the person's OK).
     permissions: str = "automatic"
@@ -1059,7 +1251,7 @@ class Config:
             sat_type=sat_type,
             mic_enabled=bool(mic.get("enabled", profile.voice_capable)),
             wake_word=str(wake.get("wake_word", "hey_jarvis")),
-            wake_threshold=float(wake.get("threshold", 0.5)),
+            wake_threshold=float(wake.get("threshold", wake_gate.THRESHOLD_DEFAULT)),
             wake_word_model_path=Path(wake_model).expanduser() if wake_model else None,
             wake_ack_mode=ack_mode,
             input_device=input_device,
@@ -1198,6 +1390,7 @@ class Config:
             # turn off in a room where people pause mid-command.
             early_commit=bool(listen.get("early_commit", True)),
             speech_pause_ms=speech_pause_ms,
+            adaptive_gate=bool(listen.get("adaptive_gate", True)),
             response_deadline_sec=_response_deadline_sec(listen.get("response_deadline_sec")),
             response_backstop_sec=_seconds_setting(
                 listen.get("response_backstop_sec"), "response_backstop_sec",
@@ -1223,6 +1416,7 @@ class Config:
             health_heartbeat_stale_sec=float(healthc.get("heartbeat_stale_sec", 60.0)),
             health_wake_stall_sec=max(30.0, float(healthc.get("wake_stall_sec", 120.0))),
             room_name=str(sat.get("room_name", "") or ""),
+            requested_room=str(sat.get("requested_room", "") or ""),
             permissions=permissions,
             settings_ignored=tuple(ignored),
             volume_backend=volume_backend,
@@ -1496,6 +1690,15 @@ class _MusicRun:
     rc: int | None = None
     stderr_tail: str = ""
     supervised: bool = True
+    # Set by the watcher once the player says it decoded the stream's first
+    # frame (`_MUSIC_AUDIO_RE`): audio arrived, not just a connection.
+    audio: threading.Event = field(default_factory=threading.Event)
+
+
+# The line a stream player prints once audio has actually arrived: mpg123's
+# header for the first decoded frame ("MPEG 1.0 L III cbr192 44100 j-s"),
+# and the same word from the Windows player (satellite/win_player.py).
+_MUSIC_AUDIO_RE = re.compile(r"^MPEG\b")
 
 
 # What mpg123 prints when the stream is not up YET: the port refused (MPD's
@@ -1590,6 +1793,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
 
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
+        # The XVF3800's DSP presets (satellite/mic_dsp.py): None unless this
+        # is an XVF3800 with xvf_host installed; then the hello says
+        # `"mic_dsp": false` and the core never sends a preset.
+        self._mic_dsp = mic_dsp.XvfDsp.create(cfg)
 
         # Sanity-check the loaded threshold. If the user has 0.0 (or
         # anything tighter than ~-28 dBFS) in their config, no realistic
@@ -1720,6 +1927,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # Cached like _wake_word; refreshed in _load_wake_model. Every
         # pred.get(...) compares against this, not the raw cfg value.
         self._wake_threshold = _effective_wake_threshold(cfg)
+        # The room's extra wake words (1.4.0) and each one's threshold: more
+        # openWakeWord prediction keys beside `_wake_word`. Set by
+        # `_load_wake_model`; none until then.
+        self._wake_thresholds: dict[str, float] = {}
         # Self-upgrade (Feature 10) rollback latch. Set True by the `ready`
         # frame handler once the freshly-upgraded code connects successfully;
         # the post-restart watchdog reads it to decide whether the upgrade
@@ -1875,6 +2086,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # cleared when each capture starts. See `_capture_utt`.
         self._end_capture = threading.Event()
         self._capture_lock = threading.Lock()
+        # One turn per wake word (1.5.0, satellite/wake_claim.py): the
+        # claims this device sends, shared by the mic thread and the
+        # receiver.
+        self._claims = wake_claim.ClaimBook()
 
         # State-indicator LEDs. Backend depends on the device profile:
         # APA102 over SPI on the ReSpeaker HAT, or the WS2812 ring driven
@@ -1888,6 +2103,20 @@ class Satellite(pc_engine.SpareDeviceEngine):
             backend=cfg.device.led_backend,
             xvf_host_path=cfg.leds_xvf_host_path,
         ))
+
+        # Support sessions (1.5.0, satellite/support_shell.py): an admin's
+        # shell as this account, declared only by a Pi on a prepared card
+        # whose account can't use sudo. Decided once, at start. Every open,
+        # input and allow frame must carry the server's signature for this
+        # satellite id and this connection.
+        self._support = support_shell.SupportShell(
+            declared=support_shell.should_declare(is_pc=pc_engine.is_pc(cfg)),
+            emit=self._emit_text,
+            on_open=self._support_opened,
+            on_end=self._support_ended,
+            busy=self._support_busy,
+            satellite_id=lambda: self.cfg.room_id,
+        )
 
         # WiFi self-heal state. The watcher thread polls
         # `iw dev wlan0 link` every `wifi_poll_interval_sec` and, ONLY
@@ -2193,6 +2422,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 data = bytes(indata)
             else:
                 data = devices.select_channel_int16(indata, dev.capture_dtype, channels, select)
+            # Speaker calibration listens on this stream (a no-op unless a
+            # calibration step armed its window): the block as captured,
+            # with its capture time, before the rate corrector touches it.
+            rp = self._room_player
+            if rp is not None:
+                rp.calibrator.on_mic(data, time_info, len(data) // 2, SAMPLE_RATE)
             # Everything the consumer sees goes through the corrector, which
             # is a pass-through on a healthy stream and the only thing that
             # makes an 8x-fast one usable.
@@ -2324,8 +2559,19 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # a later one.
         woke, self._woke_at = self._woke_at, None
         score, self._wake_score = self._wake_score, None
+        fired, self._wake_fired = self._wake_fired, None
+        # The claim this device owns the turn by (1.5.0, `_claim_wake`):
+        # the core ties this capture to it. Taken once, like the wake time.
+        claim, self._owner_claim = getattr(self, "_owner_claim", None), None
+        self._capture_claim = claim if trigger in ("wake_word", "barge_in") else None
+        if self._capture_claim is not None:
+            msg["claim"] = claim
         if trigger == "wake_word" and woke is not None:
             msg["wake_ms"] = max(0, int(round((self._utt_started - woke) * 1000)))
+            # Which of the room's words fired (1.4.0), so the room's history
+            # says what woke it. An older core ignores the field.
+            if fired:
+                msg["wake_word"] = fired
             # The wake's peak score (satellite/wake_gate.py), kept with the
             # turn on the core. An older core ignores the field.
             if score is not None:
@@ -2393,6 +2639,90 @@ class Satellite(pc_engine.SpareDeviceEngine):
             )
             self._offline_drop_last_log = now
 
+    def _support_busy(self) -> str | None:
+        """Why a support session can't open now, or None."""
+        if self.dropin_active.is_set():
+            return "the room is in a drop-in call"
+        if self.wake_recording.is_set():
+            return "the room is recording wake-word clips"
+        return None
+
+    def _screen_support_leds(self, changes: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """A device that offers support sessions keeps its light: a remote
+        set_config can't turn it off or down to nothing
+        (support_shell.screen_led_changes)."""
+        support = getattr(self, "_support", None)
+        return support_shell.screen_led_changes(changes, bool(support and support.declared))
+
+    def _support_opened(self) -> None:
+        """A support session opened: the light, then the process is made
+        non-dumpable (the shell runs as this account and must not attach to
+        it) and the systemd watchdog is armed and fed from the event loop,
+        so a client stopped or frozen from inside the shell is killed with
+        its whole unit (satellite/support_shell.py)."""
+        self._leds.set_support(True)
+        support_shell.make_undumpable()
+        support_shell.sd_notify(
+            f"WATCHDOG_USEC={support_shell.WATCHDOG_SEC * 1_000_000}\nWATCHDOG=1")
+        loop = getattr(self, "loop", None)
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._feed_support_watchdog(), loop)
+
+    async def _feed_support_watchdog(self) -> None:
+        """While a session is open, tell systemd the event loop is alive.
+        After the session it stops: the restart that follows replaces the
+        process, and if it doesn't come the watchdog restarts the unit."""
+        while self._support.active:
+            support_shell.sd_notify("WATCHDOG=1")
+            await asyncio.sleep(support_shell.WATCHDOG_FEED_SEC)
+
+    def _support_ended(self, reason: str, by_server: bool) -> None:
+        """A support session ended: the light goes back, then the service
+        restarts so nothing the shell started lives on (the unit's cgroup
+        kill takes every child). It waits up to 15 s for the room's end
+        line to be said first. If the restart can't be asked for, the
+        process exits non-zero, so systemd restarts the unit and clears
+        every process in it."""
+        self._leds.set_support(False)
+
+        def _restart() -> None:
+            time.sleep(2.0)
+            until = time.monotonic() + 15.0
+            while time.monotonic() < until and (
+                self.playback_active.is_set() or self._leds.state in ("speaking", "thinking")
+            ):
+                time.sleep(0.25)
+            log.info("support session ended (%s): restarting the service", reason)
+            if not self._restart_service():
+                log.error("support session ended: the restart could not be asked for; "
+                          "exiting so systemd restarts the unit")
+                os._exit(1)
+
+        threading.Thread(target=_restart, daemon=True, name="support-restart").start()
+
+    async def _answer_diag(self, probe: Any) -> None:
+        """Answer a `diag_request`: run the named probe on a worker thread
+        and send its `diag_result` (capped and scrubbed in
+        satellite/diagnostics.py). One probe at a time on this device."""
+        lock = getattr(self, "_diag_lock", None)
+        if lock is None:
+            lock = self._diag_lock = asyncio.Lock()
+        async with lock:
+            token = _effective_pairing_token()
+            ctx = diagnostics.Context(
+                server_url=self.cfg.domovoi_url,
+                log_tail=LOG_RING.tail,
+                synced_sha=_read_synced_sha(),
+                board=pc_engine.board_for(self.cfg) if pc_engine.is_pc(self.cfg) else "",
+                audio_devices=sd.query_devices,
+                started_at=_PROCESS_STARTED_WALL,
+                known_secrets=tuple(v for v in (token,) if v),
+                mic_dsp=getattr(self, "_mic_dsp", None),
+                hash_salt=_pinned_fingerprint(self.cfg)[0] or "",
+            )
+            result = await asyncio.to_thread(diagnostics.run_probe, probe, ctx)
+        self._emit_text({"type": "diag_result", **result})
+
     async def _send_logs(self, request_id: str, max_bytes: int | None) -> None:
         """Answer a `get_logs` frame: stream the log ring back in chunks.
 
@@ -2445,6 +2775,14 @@ class Satellite(pc_engine.SpareDeviceEngine):
     # newer start bumps it too, so two starts in a row would cancel each
     # other.
     _music_stop_gen: int = 0
+    # `_music_stop_gen` as the core's last music_stop left it: a start
+    # dropped by that stop was dropped because the core asked, and is not
+    # reported back to it (`_report_dropped_start`).
+    _music_core_stop_gen: int = 0
+    # Bumped by every music_start frame the receiver hands on. A dropped
+    # start is reported only while it is the newest one: a newer start has
+    # taken over, and its own music_ready or report is what the core needs.
+    _music_start_seq: int = 0
     # The run `_music_proc` belongs to (exit status, who reports its exit).
     _music_run: _MusicRun | None = None
 
@@ -2469,6 +2807,13 @@ class Satellite(pc_engine.SpareDeviceEngine):
     # with the wake-word model starts mpg123 slower, and a longer grace
     # costs nothing (a refusal inside it is retried, not reported).
     MUSIC_CONNECT_GRACE_SEC = 1.0
+    # How long a new player may take to decode the stream's first frame.
+    # Up for `music_prime_sec` used to count as playing, so a stream that
+    # connected and sent nothing got its music_ready, MPD resumed, and the
+    # room stayed silent (2026-11-22). Under the core's 5 s music_ready
+    # fallback, so the failure report cancels it. MPD's always-on stream
+    # sends silence frames while paused, so a working stream decodes at once.
+    MUSIC_AUDIO_TIMEOUT_SEC = 4.0
     # How long a music_start waits for the speaker once no turn holds it
     # (`_music_hold_reason`): the last sentence of an announcement still
     # playing. Past it the playback thread is taken to be stuck and the
@@ -2476,6 +2821,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
     MUSIC_SPEAKER_WAIT_SEC = 10.0
     # How often a waiting music_start looks again.
     MUSIC_HOLD_POLL_SEC = 0.05
+    # A reply whose audio has run out while its response is still open
+    # (no response_end) for this long shows the "thinking" ring instead of
+    # "speaking": the core said a line ahead of its answer (a cold model
+    # load's "Just a moment, …") and is still working it out. Well past the
+    # gap between two sentences of one answer.
+    REPLY_QUIET_RING_SEC = 3.0
 
     # From the wake word until the mic thread is back listening for the
     # next one: the acknowledgement, the capture, the wait for the reply,
@@ -2519,7 +2870,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 return what
         return None
 
-    def _start_music_when_idle(self, url: str, stop_gen: int | None = None) -> None:
+    def _start_music_when_idle(
+        self, url: str, stop_gen: int | None = None, start_seq: int | None = None,
+    ) -> None:
         """Wait until the turn is over and the playback thread releases the
         ALSA device, then spawn mpg123.
 
@@ -2557,6 +2910,14 @@ class Satellite(pc_engine.SpareDeviceEngine):
         gets a reply (the core decides the music again at its end) and plays
         when it gets none — a follow-up nobody answered. A newer music_start
         does not count; it takes over instead.
+
+        A start dropped here is reported to the core (`music_failed`, see
+        `_report_dropped_start`) unless the core's own music_stop dropped
+        it: the core arms a fallback that resumes the room's MPD 5 s after
+        every music_start, and a start that never played, unreported, left
+        MPD playing to a silent room with the dashboard reading "playing"
+        (office, 2026-11-22). ``start_seq`` is `_music_start_seq` as the
+        receiver set it for this frame (None: not checked).
         """
         if stop_gen is None:
             stop_gen = self._music_stop_gen
@@ -2568,6 +2929,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 return
             if stop_gen != self._music_stop_gen:
                 log.info("music: not starting %s; it was stopped while it waited", url)
+                self._report_dropped_start(url, stop_gen, start_seq, "stopped_while_waiting")
                 return
             reason = self._music_hold_reason()
             if reason is not None:
@@ -2582,6 +2944,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
                         "playback thread didn't release output stream in %.0fs; "
                         "skipping music", self.MUSIC_SPEAKER_WAIT_SEC,
                     )
+                    self._report_dropped_start(url, stop_gen, start_seq, "speaker_busy")
                     return
                 t0 = time.monotonic()
                 self._playback_idle.wait(timeout=self.MUSIC_HOLD_POLL_SEC)
@@ -2600,13 +2963,42 @@ class Satellite(pc_engine.SpareDeviceEngine):
             break
         # None: nothing was spawned — the music was stopped while this
         # start waited, or the subprocess could not be spawned at all
-        # (mpg123 not installed). Nothing to supervise, and no point
-        # unpausing MPD; after a spawn failure the server's fallback timer
-        # resumes it eventually anyway and the failure logged out of
-        # `_start_music` is the diagnostic signal.
+        # (mpg123 not installed). Nothing to supervise; the core is told,
+        # so its fallback does not resume MPD into a silent room.
         if gen is None:
+            self._report_dropped_start(
+                url, stop_gen, start_seq,
+                "stopped_while_waiting" if stop_gen != self._music_stop_gen
+                else "player could not be started",
+            )
             return
         self._supervise_music(url, gen)
+
+    def _report_dropped_start(
+        self, url: str, stop_gen: int, start_seq: int | None, reason: str,
+    ) -> None:
+        """Tell the core a music_start it sent will not play (``music_failed``,
+        attempts 0), when its `ready.features` lists the frame. Not when the
+        core's own music_stop dropped it (it knows), not when a newer
+        music_start has arrived since (that one is the room's music now),
+        and not at shutdown. Under `_music_lock`, as every music frame is
+        sent, so no newer request's frames can precede it."""
+        with self._music_lock:
+            if self.shutdown_event.is_set():
+                return
+            if self._music_core_stop_gen > stop_gen:
+                return
+            if start_seq is not None and start_seq != self._music_start_seq:
+                return
+            if "music_failed" not in getattr(self, "_core_features", frozenset()):
+                return
+            log.info("music: telling the server %s will not play (%s)", url, reason)
+            self._emit_text({
+                "type": "music_failed",
+                "stream_url": url,
+                "reason": reason,
+                "attempts": 0,
+            })
 
     def _start_music(self, url: str, stop_gen: int | None = None) -> int | None:
         """Spawn mpg123 to consume MPD's HTTP stream and play through the HAT.
@@ -2642,6 +3034,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 # request sees the new generation and steps aside.
                 self._music_gen += 1
                 run.supervised = True
+                # The music look again: whatever took the ring off it
+                # while this stream played on (a dropped session) is over.
+                self._leds.set_state("music")
                 return self._music_gen
             self._stop_music_locked()
         self._music_gen += 1
@@ -2665,6 +3060,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._music_url = None
             self._music_run = None
             return False
+        self._room_yield()
         if attempt == 1:
             log.info("starting music: %s (alsa=%s)", url, self.cfg.music_alsa_device)
         else:
@@ -2758,7 +3154,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
 
         Two windows per mpg123 run, both counted from when this request
         starts watching it: `music_prime_sec`, at the end of which a run
-        still up gets the request's one `music_ready`; and the connect
+        still up gets the request's one `music_ready` — once its first
+        frame has decoded (`run.audio`); a run with no audio within
+        `MUSIC_AUDIO_TIMEOUT_SEC` is stopped and given up on; and the connect
         grace, the longer of the prime and `MUSIC_CONNECT_GRACE_SEC`, for
         which an exit still means the stream was not up yet (retry) rather
         than a stream that played and dropped (the watcher's report). With
@@ -2784,9 +3182,26 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 return
             watched_from = time.monotonic()
             if ready_due:
-                # Wait out the prime window — or less, if mpg123 exits
-                # inside it.
-                run.exited.wait(timeout=prime)
+                # Ready means audio arrived: wait for the player to decode the
+                # first frame (or exit), then out the rest of the prime window.
+                deadline = watched_from + self.MUSIC_AUDIO_TIMEOUT_SEC
+                while not (run.audio.is_set() or run.exited.is_set()):
+                    left = deadline - time.monotonic()
+                    if left <= 0 or self.shutdown_event.is_set():
+                        break
+                    run.audio.wait(timeout=min(left, 0.05))
+                if not (run.audio.is_set() or run.exited.is_set()):
+                    if self.shutdown_event.is_set():
+                        return
+                    with self._music_lock:
+                        if self._music_gen == gen and self._music_run is run:
+                            _signal_player(run.proc, kill=True)
+                            self._give_up_music_locked(
+                                run, f"no audio from the stream within "
+                                f"{self.MUSIC_AUDIO_TIMEOUT_SEC:g}s", attempts,
+                            )
+                    return
+                run.exited.wait(timeout=max(0.0, watched_from + prime - time.monotonic()))
                 if self.shutdown_event.is_set():
                     return
                 with self._music_lock:
@@ -2859,7 +3274,11 @@ class Satellite(pc_engine.SpareDeviceEngine):
         log.error(
             "music: giving up on %s after %d attempt(s): %s", run.url, attempts, reason,
         )
-        self._leds.set_state_if("music", "idle")
+        # With no session the ring is the outage's (the no-server colour,
+        # drawn straight onto the ring): a stream that ends then must not
+        # turn it off. The hand-back (`_repaint_ring`) drops the music look.
+        if self.send_q is not None:
+            self._leds.set_state_if("music", "idle")
         if "music_failed" in self._core_features:
             self._emit_text({
                 "type": "music_failed",
@@ -2874,12 +3293,20 @@ class Satellite(pc_engine.SpareDeviceEngine):
         watching the connection (it retries or gives up), else — the stream
         had been playing and nothing asked it to stop — report it here."""
         proc = run.proc
+        lines: collections.deque[str] = collections.deque(maxlen=10)
         try:
-            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            # Line by line, as it comes: the first decoded frame's header
+            # line marks audio arriving (`run.audio`, `_supervise_music`).
+            for raw in iter(proc.stderr.readline, b"") if proc.stderr is not None else ():
+                line = raw.decode(errors="replace").rstrip()
+                if not run.audio.is_set() and _MUSIC_AUDIO_RE.match(line):
+                    run.audio.set()
+                if line.strip():
+                    lines.append(line)
         except Exception:
-            stderr_bytes = b""
+            pass
         rc = proc.wait()
-        tail = stderr_bytes.decode(errors="replace").strip().splitlines()[-10:]
+        tail = list(lines)
         if rc != 0:
             log.warning("mpg123 exited rc=%s; stderr tail:\n%s", rc, "\n".join(tail))
         with self._music_lock:
@@ -2891,6 +3318,36 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     run, _music_exit_reason(rc, run.stderr_tail), run.attempt,
                 )
 
+    def _music_holds_ring(self) -> bool:
+        """Whether the ring at rest should show music: a stream playing, or
+        one this satellite is still trying to play (`_music_run` lives
+        through `_supervise_music`'s retry gap, when no mpg123 runs). The
+        room player counts while its output is open — which, briefly, also
+        covers a spoken answer; the next hand-back settles it. False when
+        it can't tell."""
+        try:
+            with self._music_lock:
+                if self._music_run is not None:
+                    return True
+            return self._is_music_playing()
+        except Exception:  # noqa: BLE001 — a ring decision, never fatal
+            return False
+
+    def _repaint_ring(self) -> None:
+        """Repaint the ring when it is handed back (a session accepted, the
+        wake word armed), with its resting state matched to the player
+        first. The room's player runs on through an outage (the server's
+        music players outlive a core restart) and nothing from the core
+        redraws the ring until the next turn: 2026-11-28, a group's dining
+        room stayed dark while its music played. Only the resting states
+        (idle, music) are judged; anything else (a call, a turn) is left to
+        its owner."""
+        if self._music_holds_ring():
+            self._leds.set_state_if("idle", "music")
+        else:
+            self._leds.set_state_if("music", "idle")
+        self._leds.resync()
+
     def _is_music_playing(self) -> bool:
         """True if a music mpg123 subprocess is currently running. Checked at
         wake time (before _stop_music) so a spoken wake greeting can be
@@ -2898,14 +3355,91 @@ class Satellite(pc_engine.SpareDeviceEngine):
         abruptly following the music with a greeting clip (see
         `_acknowledge_wake`)."""
         with self._music_lock:
-            return self._music_proc is not None and self._music_proc.poll() is None
+            if self._music_proc is not None and self._music_proc.poll() is None:
+                return True
+        rp = getattr(self, "_room_player", None)
+        return rp is not None and rp.playing
 
-    def _stop_music(self) -> None:
+    # ── Room audio: the timed room player (1.5.0) ─────────────────────────
+
+    #: The room player (satellite/room_player.py) once a core accepted the
+    #: session; it keeps its own socket to /v1/room-audio and reconnects.
+    _room_player: Any = None
+
+    def _room_audio_enabled(self) -> bool:
+        """Whether this device plays room audio: everything but a test run
+        (``DOMOVOI_ROOM_AUDIO=0``, set by the satellite tests' conftest)."""
+        return os.environ.get("DOMOVOI_ROOM_AUDIO", "1") != "0"
+
+    def _room_device_free(self) -> bool:
+        """The speaker is not held by a reply, an acknowledgement or the
+        plain music stream. A Pi's ALSA card takes one stream at a time; a
+        PC's sound server (or WASAPI's shared mode) mixes, so it always is."""
+        if pc_engine.is_pc(self.cfg):
+            return True
+        if not self._playback_idle.is_set() or self._ack_proc is not None:
+            return False
+        with self._music_lock:
+            return self._music_proc is None or self._music_proc.poll() is not None
+
+    def _room_yield(self) -> None:
+        """A local sound is about to open the speaker: on a Pi the room
+        player gives it up first (it comes back once the speaker is free;
+        the server ducks the room for a turn, so little is lost)."""
+        rp = self._room_player
+        if rp is not None and not pc_engine.is_pc(self.cfg):
+            rp.release_output()
+
+    def _room_control_delay(self, at_us: Any) -> float:
+        """Seconds until the server time ``at_us`` of a timed room control
+        (0 when absent, or before the room player's clock has converged).
+        Capped at one second: a bad stamp never holds a change back long."""
+        if isinstance(at_us, bool) or not isinstance(at_us, (int, float)):
+            return 0.0
+        rp = self._room_player
+        try:
+            wait = rp.seconds_until(float(at_us)) if rp is not None else None
+        except Exception:  # noqa: BLE001 — a timing hint, never a failure
+            wait = None
+        return 0.0 if wait is None else max(0.0, min(1.0, wait))
+
+    def _apply_output_volume_at(self, level: int, delay: float) -> None:
+        if delay > 0:
+            time.sleep(delay)
+        self._apply_output_volume(level)
+
+    def _start_room_player(self) -> None:
+        """Once per process, after the first `ready`: the room player
+        connects to /v1/room-audio/{id} with the pairing token and plays the
+        room's synced sound. Imported here so an interrupted code sync that
+        lacks the module costs room audio, never the satellite."""
+        if self._room_player is not None or not self._room_audio_enabled():
+            return
+        url = self.cfg.domovoi_url.rstrip("/")
+        if not url.startswith(("ws://", "wss://")):
+            return
+        try:
+            from satellite import room_player
+        except Exception:  # noqa: BLE001
+            log.exception("room audio: player unavailable")
+            return
+        self._room_player = room_player.RoomPlayer(
+            f"{url}/v1/room-audio/{self.cfg.room_id}", self.cfg.room_id,
+            _effective_pairing_token, device=self.cfg.output_device,
+            device_free=self._room_device_free, stop_event=self.shutdown_event,
+            has_mic=lambda: bool(self.cfg.mic_enabled),
+        )
+        self._room_player.start()
+
+    def _stop_music(self, *, by_core: bool = False) -> None:
         with self._music_lock:
             # A stop, not a replacement (`_start_music` calls the locked
             # half directly): a music_start still waiting for the speaker
             # is cancelled by this too (see `_music_stop_gen`).
             self._music_stop_gen += 1
+            if by_core:
+                # The core's music_stop: a start it drops is not reported.
+                self._music_core_stop_gen = self._music_stop_gen
             self._stop_music_locked()
 
     def _stop_music_locked(self) -> None:
@@ -3016,7 +3550,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     log.warning(
                         "wake ack: %s is not installed, so the spoken greetings "
                         "cannot play; acknowledging with the chime (aplay) until "
-                        "it is - a reboot runs the boot step that installs it",
+                        "it is (the 'system packages' lines in this log say why "
+                        "it is missing)",
                         argv[0],
                     )
                 clip = None
@@ -3111,6 +3646,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
         frames with a "wake-word predict is falling behind" warning that
         would be false here."""
         self._stop_ack()  # never two at once
+        self._room_yield()
         t0 = time.monotonic()
         # A platform whose player is slow to start plays the acknowledgement
         # in-process instead (Windows: engine_platform.WindowsAudioOut).
@@ -3309,6 +3845,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # latency=0.4 once made TTS chop worse). Server-side
             # sentence pipelining handles the inter-sentence gap.
             rate = src_sr if device_rate is None else device_rate
+            self._room_yield()
             try:
                 out_stream = debug_audio.output_stream(
                     sd,
@@ -3370,6 +3907,14 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # warning, rate-limited so a continuous starvation event
             # doesn't spam the journal at 10 Hz.
             last_starvation_log = 0.0
+            # A reply gone quiet mid-response (`REPLY_QUIET_RING_SEC`):
+            # when its audio ran out, and whether the ring was handed to
+            # "thinking" for it.
+            starved_since: float | None = None
+            quiet_ring = False
+            # The response the stall is counted for (`_response_starts`):
+            # a new response_start starts the count again.
+            starved_for = getattr(self, "_response_starts", 0)
             while not self.shutdown_event.is_set():
                 try:
                     sr, data = self.playback_q.get(timeout=0.1)
@@ -3395,6 +3940,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
                         not self.playback_active.is_set()
                         and not self.dropin_active.is_set()
                     ):
+                        starved_since, quiet_ring = None, False
                         if self.playback_q.empty() and (
                             out_stream is not None
                             or self._post_playback_state is not None
@@ -3408,6 +3954,33 @@ class Satellite(pc_engine.SpareDeviceEngine):
                         # any moment. Rate-limit at 1/sec because while
                         # we're starved this branch fires every 100ms.
                         now = time.monotonic()
+                        starts = getattr(self, "_response_starts", 0)
+                        if starts != starved_for:
+                            # A new response: its own stall, from now.
+                            starved_for, starved_since, quiet_ring = starts, None, False
+                        if starved_since is None:
+                            starved_since = now
+                        if quiet_ring:
+                            continue
+                        if (
+                            now - starved_since >= self.REPLY_QUIET_RING_SEC
+                            and not self.dropin_active.is_set()
+                        ):
+                            # Not a glitch: the core said a line ahead of
+                            # its answer ("Just a moment, I'm waking up my
+                            # language model.") and is still working it
+                            # out. The ring stops showing speech nobody
+                            # hears (a blue pulse for minutes, 2026-11-28)
+                            # and shows the core thinking until the answer
+                            # speaks or the turn ends.
+                            quiet_ring = True
+                            self._leds.set_state_if("speaking", "thinking")
+                            log.info(
+                                "reply paused mid-response for %.1fs; the server "
+                                "is still working on it (thinking ring)",
+                                now - starved_since,
+                            )
+                            continue
                         if now - last_starvation_log > 1.0:
                             log.warning(
                                 "playback queue drained mid-response — TTS bytes "
@@ -3416,6 +3989,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
                             )
                             last_starvation_log = now
                     continue
+
+                starved_since = None
+                if quiet_ring:
+                    # The answer is here: the ring speaks again.
+                    quiet_ring = False
+                    self._leds.set_state_if("thinking", "speaking")
 
                 if self.stop_playback.is_set():
                     self._drain_playback_q()
@@ -3716,21 +4295,70 @@ class Satellite(pc_engine.SpareDeviceEngine):
         connect`. Under NM, wpa_supplicant is driven over D-Bus and wpa_cli
         usually cannot reach its control socket at all, so the reassociate
         below is a no-op on exactly the devices the portal creates.
+
+        Why it said no is kept in ``_nm_probe_note`` (nmcli missing, timed
+        out, NetworkManager not running, wlan0 unmanaged or not listed), for
+        :meth:`_wifi_stack` and the log.
         """
+        self._nm_probe_note = None
         try:
             r = subprocess.run(
                 ["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"],
-                capture_output=True, text=True, timeout=5.0,
+                capture_output=True, text=True, timeout=NMCLI_STATUS_TIMEOUT_SEC,
             )
-        except (OSError, subprocess.SubprocessError):
+        except FileNotFoundError:
+            self._nm_probe_note = "no nmcli"
+            return False
+        except subprocess.TimeoutExpired:
+            self._nm_probe_note = f"nmcli did not answer within {NMCLI_STATUS_TIMEOUT_SEC:.0f} s"
+            return False
+        except (OSError, subprocess.SubprocessError) as e:
+            self._nm_probe_note = f"nmcli: {e}"
             return False
         if r.returncode != 0:
+            err = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
+            self._nm_probe_note = f"nmcli rc={r.returncode}" + (f": {err[-1][:160]}" if err else "")
             return False
         for line in (r.stdout or "").splitlines():
             device, _, state = line.partition(":")
             if device.strip() == "wlan0":
-                return state.strip() != "unmanaged"
+                if state.strip() == "unmanaged":
+                    self._nm_probe_note = "NetworkManager lists wlan0 as unmanaged"
+                    return False
+                return True
+        self._nm_probe_note = "NetworkManager does not list wlan0"
         return False
+
+    _nm_probe_note: str | None = None
+    _wifi_stack_said: str | None = None
+
+    def _wifi_stack(self) -> str:
+        """Which network stack owns wlan0, for the link recovery (S2-15).
+
+        * ``"nm"``: NetworkManager answers and manages wlan0.
+        * ``"wpa_supplicant"``: a wpa_supplicant with its own control socket
+          for wlan0 (``/run/wpa_supplicant/wlan0``), the one thing
+          ``wpa_cli -i wlan0`` can talk to. NetworkManager's supplicant has
+          no such socket (it is driven over D-Bus): wpa_cli then fails with
+          "Failed to connect to non-global ctrl_ifname: wlan0", which is
+          what the Mac test sitting's Pi logged on every recovery.
+        * ``"nm_unreachable"``: no such socket, but NetworkManager is on this
+          image and did not answer (or called wlan0 unmanaged).
+        * ``"other"``: neither (systemd-networkd, iwd, ...): nothing here
+          can reconnect it; the self-check's restart is what brings it back.
+        * ``"unknown"``: the socket folder can't be read by this account:
+          wpa_cli is tried as before.
+        """
+        if self._nm_manages_wifi():
+            return "nm"
+        sock = _wpa_ctrl_socket("wlan0")
+        if sock is True:
+            return "wpa_supplicant"
+        if sock is None:
+            return "unknown"
+        if _nm_installed():
+            return "nm_unreachable"
+        return "other"
 
     def _reconnect_wifi_nm(self) -> bool:
         """Bring the HOUSE network back, through NetworkManager.
@@ -3951,8 +4579,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # voice request): each loop honours the other's last recovery, so
         # they never take turns tearing the link down seconds apart.
         self._last_reassociate_at = time.monotonic()
-        if self._nm_manages_wifi():
+        # Which stack owns wlan0 (NetworkManager first, via _nm_manages_wifi).
+        stack = self._wifi_stack()
+        if stack == "nm":
             return self._reconnect_wifi_nm()
+        if stack in ("nm_unreachable", "other"):
+            return self._recover_wifi_without_wpa_cli(stack)
         try:
             result = subprocess.run(
                 ["sudo", "-n", "/usr/sbin/wpa_cli", "-i", "wlan0", "reassociate"],
@@ -3975,6 +4607,31 @@ class Satellite(pc_engine.SpareDeviceEngine):
             result.returncode, result.stdout.strip(), result.stderr.strip(),
         )
         return False
+
+    def _recover_wifi_without_wpa_cli(self, stack: str) -> bool:
+        """The link recovery where ``wpa_cli`` can't work (S2-15): never
+        run it there, say once why, and on NetworkManager's image try the
+        radio reset (it goes through nmcli, so it helps only once
+        NetworkManager answers again, and it never touches a link that is
+        associated). False otherwise: the self-check counts the failure and
+        brings its restart forward, which is what restores a stack nobody
+        here can drive."""
+        why = self._nm_probe_note or "unknown"
+        if stack == "nm_unreachable":
+            words = (f"NetworkManager runs this room's network but did not answer ({why}); "
+                     "wpa_cli can't reach its supplicant")
+        else:
+            words = (f"this room's network is run by neither NetworkManager ({why}) nor a "
+                     "wpa_supplicant with its own control socket; nothing here can reconnect it")
+        if self._wifi_stack_said != words:
+            self._wifi_stack_said = words
+            log.warning("wifi recovery: %s", words)
+        if stack != "nm_unreachable":
+            return False
+        link = self._check_wifi_link() if self.cfg.wifi_enabled else None
+        associated = bool(link and link.get("rx_mbits") is not None) or bool(link and link.get("ssid"))
+        ap_active = bool(link and link.get("mode") == "ap")
+        return self._wifi_reset_radio("NetworkManager did not answer", associated, ap_active)
 
     @property
     def _platform(self) -> "engine_platform.Platform":
@@ -4207,6 +4864,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
             return
         self._base_checked_at = now
         report = base_packages.read_report()
+        if (report is not None and report.get("state") == "failed"
+                and not report.get("detail") and report.get("errors")):
+            # A run recorded by an older boot step: no reason on "failed",
+            # only apt's errors. Make one, for the log and the card (S2-13).
+            report = dict(report, detail=base_packages.failure_reason(
+                [str(e) for e in report.get("errors") or []]))
         if report is not None:
             run_id = f"{report.get('boot_id')}:{report.get('ts')}"
             if run_id != self._base_report_logged:
@@ -4221,6 +4884,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
                         state, ", ".join(map(str, report.get("still_missing") or [])),
                         f" ({report.get('detail')})" if report.get("detail") else "",
                     )
+                    errors = [str(e) for e in (report.get("errors") or [])]
+                    if errors:
+                        log.warning("base packages: apt said: %s", " | ".join(errors)[-600:])
         gone = base_packages.missing()
         offline = base_packages.internet_off()
         self._base_missing = gone
@@ -4396,19 +5062,26 @@ class Satellite(pc_engine.SpareDeviceEngine):
 
     def _health_wake_facts(self) -> dict[str, Any]:
         """`wake_threshold` (in effect: what the running detector loaded, or
-        what it would load) and `wake_threshold_setting` ([wake] threshold).
-        Empty when they can't be read."""
+        what it would load) and `wake_threshold_setting` ([wake] threshold),
+        and `wake_word`: the wake model the detector actually loaded (its
+        slug, the stem of the model file, or the built-in's name, e.g.
+        "domovoi_v1", "hey_jarvis"), so the dashboard can say which word the
+        room answers to. `wake_word` is absent until a model has loaded; the
+        thresholds are absent when they can't be read."""
+        out: dict[str, Any] = {}
         try:
             setting = float(self.cfg.wake_threshold)
             in_effect = getattr(self, "_wake_threshold", None)
             if in_effect is None:
                 in_effect = _effective_wake_threshold(self.cfg)
-            return {
-                "wake_threshold": round(float(in_effect), 3),
-                "wake_threshold_setting": round(setting, 3),
-            }
+            out["wake_threshold"] = round(float(in_effect), 3)
+            out["wake_threshold_setting"] = round(setting, 3)
         except Exception:  # noqa: BLE001 — a health sample never fails on this
-            return {}
+            out = {}
+        loaded = getattr(self, "_wake_model_loaded", None)
+        if isinstance(loaded, str) and loaded:
+            out["wake_word"] = loaded[:64]
+        return out
 
     def _health_link_facts(self) -> dict[str, Any]:
         """The last sample's view of the network, for an offline_diag entry
@@ -4438,6 +5111,49 @@ class Satellite(pc_engine.SpareDeviceEngine):
             log.debug("health: last-health write failed: %s", e)
 
     _last_relocate_at: float | None = None
+
+    # -- "my server changed" (1.5.0, S3-4) ----------------------------------
+
+    _server_changed_fp: str | None = None
+
+    def _server_changed(self, fingerprint: str) -> None:
+        """The server at this room's address proved a different identity.
+        Show it (teal, satellite/leds.py) for as long as it lasts, and say
+        it: once now, then at most every SERVER_CHANGED_SAY_EVERY_SEC.
+        Trust is untouched: the caller has already refused the server."""
+        first = self._server_changed_fp is None
+        self._server_changed_fp = fingerprint
+        if first:
+            log.warning(
+                "this room's server changed (now %s): showing it on the ring and "
+                "telling the room; set this room up again to use the new server",
+                fingerprint,
+            )
+        self._leds.set_state("server_changed")
+        if _server_changed_say_due(time.time()):
+            self._say_server_changed()
+
+    def _say_server_changed(self) -> bool:
+        """Play the "my server changed" clip, when this device has it.
+        Returns True when it was played (and records when)."""
+        clip = _resolve_sound(SERVER_CHANGED_CLIP)
+        if not clip.is_file():
+            log.info("no %s synced yet: the server change is shown on the ring only",
+                     SERVER_CHANGED_CLIP)
+            return False
+        _server_changed_said(time.time())
+        self._play_canned_mp3(clip, "server-changed")
+        if self._server_changed_fp:
+            self._leds.set_state("server_changed")
+        return True
+
+    def _server_changed_cleared(self) -> None:
+        """A session is up: whatever this room's server is, it is not a
+        different one any more."""
+        if self._server_changed_fp is None:
+            return
+        self._server_changed_fp = None
+        self._leds.set_state_if("server_changed", "idle")
 
     def _relocate_server(self) -> None:
         """The core has been unreachable for a while: look for it again, in
@@ -4798,6 +5514,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._health_exit(f"could not reopen the capture stream: {failed}")
             return
         log.warning("self-check: capture stream reopened (%s)", reason)
+        # The array may have been unplugged and come back with its firmware
+        # values: put the chosen preset back on it.
+        self._mic_dsp_reapply("mic reopened", only_active=True)
 
     def _health_reboot(self, reason: str) -> None:
         if not _reboot_helper_installed(self.cfg):
@@ -4947,6 +5666,43 @@ class Satellite(pc_engine.SpareDeviceEngine):
             "wifi.min_healthy_mbits": c.wifi_min_healthy_mbits,
         }
 
+    def _mic_dsp_run(self, fn, *args) -> None:
+        """Run a preset change on a worker thread and report the state
+        (``mic_dsp_state``) when it is done."""
+        def work() -> None:
+            try:
+                state = fn(*args)
+            except ValueError as e:
+                log.warning("mic_dsp: refused: %s", e)
+                return
+            except Exception:  # noqa: BLE001 — never take the client down
+                log.exception("mic_dsp: preset change failed")
+                return
+            if state is None:
+                return  # skipped: another change held the array
+            # Only to a core that knows the frame (an older one answers
+            # an unknown frame with `error`).
+            if "mic_dsp" in getattr(self, "_core_features", frozenset()):
+                self._emit_text(state)
+        threading.Thread(target=work, daemon=True, name="mic-dsp").start()
+
+    def _mic_dsp_set(self, preset: object) -> None:
+        if getattr(self, "_mic_dsp", None) is None:
+            log.warning("set_mic_dsp: this satellite has no XVF3800 DSP control; ignoring")
+            return
+        if not isinstance(preset, str) or preset not in mic_dsp.PRESETS:
+            log.warning("set_mic_dsp: refusing unknown preset %r", str(preset)[:40])
+            return
+        self._mic_dsp_run(self._mic_dsp.apply, preset)
+
+    def _mic_dsp_reapply(self, reason: str, *, only_active: bool = False) -> None:
+        """Put the preset back (and report it). ``only_active``: only when
+        a preset of ours is on the chip (a replug at factory needs nothing)."""
+        dsp = getattr(self, "_mic_dsp", None)
+        if dsp is None or (only_active and not dsp.active):
+            return
+        self._mic_dsp_run(dsp.reapply, reason)
+
     def _emit_config_status(self) -> None:
         """Report current config to the server so the web dashboard's
         per-satellite Settings tab can render real values. Sent on connect
@@ -5020,6 +5776,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
         changes, refused = remote_config.screen(
             changes, pc=pc_engine.is_pc(getattr(self, "cfg", None)),
             windows=engine_platform.is_windows_pc(getattr(self, "cfg", None)))
+        changes, dark = self._screen_support_leds(changes)
+        refused = refused + dark
         if refused:
             log.warning("set_config: refusing %s (not a setting the dashboard may change here)",
                         ", ".join(sorted(refused)))
@@ -5713,36 +6471,41 @@ class Satellite(pc_engine.SpareDeviceEngine):
     def _load_wake_model(self):  # -> openwakeword.model.Model
         from openwakeword.model import Model as WakeWordModel
 
-        # Resolve the EFFECTIVE wake word + model, honoring the runtime
-        # sidecar (a model pushed from the dashboard) over the [wake] config.
-        # The openWakeWord prediction dict is keyed by the loaded model's
-        # STEM, which the effective wake word MUST match — they derive from
-        # the same sidecar slug (or both from cfg) so they can't disagree.
-        # Cache the effective wake word once at load: every `pred.get(...)`
-        # site reads `self._wake_word`, not the raw cfg value, so a sidecar
-        # override is honored without re-reading the file per chunk.
-        self._wake_word = _effective_wake_word(self.cfg)
-        self._wake_threshold = _effective_wake_threshold(self.cfg)
-        model_path = _effective_wake_model_path(self.cfg)
+        # Resolve the EFFECTIVE wake words + models, honoring the runtime
+        # sidecars (words pushed from the dashboard) over the [wake] config.
+        # The openWakeWord prediction dict is keyed by each loaded model's
+        # STEM, which each slug MUST match — they derive from the same
+        # sidecar slug (or both from cfg) so they can't disagree. Cached
+        # once at load: every `pred.get(...)` site reads
+        # `self._wake_thresholds`, not the raw cfg value. The words share
+        # one audio front end (satellite/wake_words.py); each extra one is a
+        # small classifier with its own threshold.
+        words = _effective_wake_words(self.cfg)
+        self._wake_word = words[0]["slug"]
+        self._wake_threshold = words[0]["threshold"]
+        self._wake_thresholds = {w["slug"]: float(w["threshold"]) for w in words[1:]}
+        model_path = words[0]["path"]
 
         # Custom-trained model (e.g. "Hey Domovoi") if a path resolved — the
-        # openWakeWord prediction key is the model file's stem, which
-        # `self._wake_word` must match. Otherwise use the named pre-bundled
-        # model and auto-download on first use.
+        # openWakeWord prediction key is the model file's stem, which the
+        # slug must match. Otherwise the named pre-bundled model, downloaded
+        # on first use.
         if model_path:
             log.info(
                 "loading custom wake model from %s (wake word %r)",
                 model_path, self._wake_word,
             )
-            oww = WakeWordModel(
-                wakeword_models=[model_path],
-                inference_framework="onnx",
-            )
-        else:
-            oww = WakeWordModel(
-                wakeword_models=[self._wake_word],
-                inference_framework="onnx",
-            )
+        if len(words) > 1:
+            log.info("loading %d wake words: %s", len(words),
+                     ", ".join(f"{w['slug']} (threshold {w['threshold']:.2f})" for w in words))
+        oww = WakeWordModel(
+            wakeword_models=[w["path"] or w["slug"] for w in words],
+            inference_framework="onnx",
+        )
+        # What the health sample reports as this room's wake word: the model
+        # that loaded, by the name openWakeWord keys it on (the file's stem,
+        # or the built-in's name). Set only once the load succeeded.
+        self._wake_model_loaded = Path(model_path).stem if model_path else self._wake_word
         # Every reset from here on reuses the noise features this load just
         # computed (see _WAKE_RESET_NOISE_SAMPLES) — one of them runs
         # between the wake acknowledgement and the capture.
@@ -5788,22 +6551,38 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # and after a turn that went wrong (ignored as background talk, cut
         # off at the recording cap, an error or no reply) nothing wakes the
         # room for `cooldown_sec`. After an ordinary turn, no cooldown.
-        gate = wake_gate.WakeGate(
-            self._wake_threshold,
-            getattr(self.cfg, "wake_patience_frames", wake_gate.PATIENCE_DEFAULT),
-            getattr(self.cfg, "wake_cooldown_sec", wake_gate.COOLDOWN_SEC_DEFAULT),
-        )
-        # The last few chunk scores and the near-miss tracker, for the log:
-        # what a real wake word looks like around its peak (one chunk or
-        # several), and how often a real attempt falls just short of the
-        # threshold, are what the threshold and the patience are tuned with
-        # (2026-11-10: a real far-field wake scored 0.90 on ONE chunk).
-        recent_scores: deque[float] = deque(maxlen=wake_gate.SCORE_WINDOW)
-        near = wake_gate.NearMiss(gate.threshold)
+        # One gate per word, each at its own threshold (1.4.0: a room may
+        # have several words; satellite/wake_words.py). The patience and the
+        # cooldown are the room's, the same for every word.
+        thresholds = self._wake_word_thresholds()
+        many = len(thresholds) > 1
+        gates = {
+            slug: wake_gate.WakeGate(
+                threshold,
+                getattr(self.cfg, "wake_patience_frames", wake_gate.PATIENCE_DEFAULT),
+                getattr(self.cfg, "wake_cooldown_sec", wake_gate.COOLDOWN_SEC_DEFAULT),
+            )
+            for slug, threshold in thresholds.items()
+        }
+        gate = next(iter(gates.values()))
+        # The last few chunk scores and the near-miss tracker, per word, for
+        # the log: what a real wake word looks like around its peak (one
+        # chunk or several), and how often a real attempt falls just short
+        # of the threshold, are what the threshold and the patience are
+        # tuned with (2026-11-10: a real far-field wake scored 0.90 on ONE
+        # chunk).
+        recents: dict[str, deque[float]] = {
+            slug: deque(maxlen=wake_gate.SCORE_WINDOW) for slug in gates}
+        nears = {slug: wake_gate.NearMiss(g.threshold) for slug, g in gates.items()}
         quiet, self._quiet_next_wake = self._quiet_next_wake, False
-        gate.quiet_for(time.monotonic(), None if quiet else 0.0)
+        for g in gates.values():
+            g.quiet_for(time.monotonic(), None if quiet else 0.0)
         cooldown_logged = not quiet or gate.cooldown_sec <= 0
-        log.info("listening for wake word %r in room %r", self._wake_word, self.cfg.room_id)
+        if many:
+            log.info("listening for wake words %s in room %r",
+                     ", ".join(repr(w) for w in gates), self.cfg.room_id)
+        else:
+            log.info("listening for wake word %r in room %r", self._wake_word, self.cfg.room_id)
         # openwakeword's predict() requires chunks that are multiples of 80 ms
         # (1280 samples at 16 kHz). Mic frames are 30 ms (480 samples), so we
         # batch them into a remainder buffer and call predict() once per
@@ -5866,45 +6645,61 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 except Exception as e:
                     log.warning("wake-word predict failed: %s", e)
                     # A gap in the scores: a run across it is not "in a row".
-                    gate.reset()
+                    for g in gates.values():
+                        g.reset()
                     continue
                 chunk_at = time.monotonic()
-                score = pred.get(self._wake_word, 0.0)
-                try:
-                    recent_scores.append(float(score))
-                except (TypeError, ValueError):
-                    recent_scores.append(0.0)
-                fired = gate.feed(score, chunk_at)
-                missed = near.feed(recent_scores[-1], chunk_at)
-                if missed is not None and not fired:
-                    log.info(
-                        "wake score peaked %.3f, under the threshold %.2f: not a wake "
-                        "(scores %s)",
-                        missed, gate.threshold, wake_gate.format_scores(recent_scores),
-                    )
-                if not cooldown_logged and not gate.in_cooldown(chunk_at):
-                    cooldown_logged = True
-                    swallowed = gate.take_cooldown_peak()
-                    if swallowed is not None:
+                fired = False
+                fired_slug = self._wake_word
+                recent_scores = recents[fired_slug] if fired_slug in recents else deque()
+                for slug, word_gate in gates.items():
+                    scores = recents[slug]
+                    score = pred.get(slug, 0.0)
+                    try:
+                        scores.append(float(score))
+                    except (TypeError, ValueError):
+                        scores.append(0.0)
+                    which = f" {slug!r}" if many else ""
+                    if word_gate.feed(score, chunk_at) and not fired:
+                        fired, fired_slug = True, slug
+                        gate, recent_scores = word_gate, scores
+                    missed = nears[slug].feed(scores[-1], chunk_at)
+                    if missed is not None and not fired:
                         log.info(
-                            "wake word ignored in the %.1fs after the last turn "
-                            "(peak score %.3f, threshold %.2f)",
-                            gate.cooldown_sec, swallowed, gate.threshold,
+                            "wake%s score peaked %.3f, under the threshold %.2f: not a wake "
+                            "(scores %s)",
+                            which, missed, word_gate.threshold, wake_gate.format_scores(scores),
                         )
-                short = gate.take_short_run()
-                if short is not None:
-                    log.info(
-                        "wake score %.3f for %d chunk(s), %d needed in a row: not a wake "
-                        "(scores %s)",
-                        short[0], short[1], gate.patience,
-                        wake_gate.format_scores(recent_scores),
-                    )
+                    short = word_gate.take_short_run()
+                    if short is not None:
+                        log.info(
+                            "wake%s score %.3f for %d chunk(s), %d needed in a row: not a wake "
+                            "(scores %s)",
+                            which, short[0], short[1], word_gate.patience,
+                            wake_gate.format_scores(scores),
+                        )
+                if not cooldown_logged and not any(g.in_cooldown(chunk_at) for g in gates.values()):
+                    cooldown_logged = True
+                    for slug, word_gate in gates.items():
+                        swallowed = word_gate.take_cooldown_peak()
+                        if swallowed is not None:
+                            log.info(
+                                "wake word%s ignored in the %.1fs after the last turn "
+                                "(peak score %.3f, threshold %.2f)",
+                                f" {slug!r}" if many else "",
+                                word_gate.cooldown_sec, swallowed, word_gate.threshold,
+                            )
                 if fired:
                     woke_at = chunk_at
                     # For the capture's `utterance_start` (`wake_ms`,
-                    # `wake_score`).
+                    # `wake_score`, `wake_word`).
                     self._woke_at = woke_at
                     self._wake_score = gate.last_peak
+                    self._wake_fired = fired_slug
+                    # The other words' runs don't carry into the next listen.
+                    for g in gates.values():
+                        if g is not gate:
+                            g.reset()
                     # A turn is open from here until this thread is back at
                     # the top of this method: no music starts in it. Marked
                     # BEFORE the `_stop_music` below, which is what makes the
@@ -5913,12 +6708,13 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     # The peak score, in the log ring: what a false wake from
                     # the TV scored is the number a threshold is tuned with.
                     log.info(
-                        "wake word detected (peak score %.3f over %d chunk(s); "
+                        "wake word%s detected (peak score %.3f over %d chunk(s); "
                         "threshold %.2f, %d in a row needed; scores %s)",
-                        gate.last_peak or 0.0, gate.last_run, gate.threshold, gate.patience,
-                        wake_gate.format_scores(recent_scores),
+                        f" {fired_slug!r}" if many else "", gate.last_peak or 0.0, gate.last_run, gate.threshold,
+                        gate.patience, wake_gate.format_scores(recent_scores),
                     )
-                    near.reset()
+                    for n in nears.values():
+                        n.reset()
                     # Network-degraded short-circuit — when the WS is
                     # genuinely down OR the watcher gave up on a
                     # reassociate, the server round-trip will
@@ -5952,9 +6748,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
                             )
                             self._stop_music()
                             self._drain_mic()
-                            self._play_canned_mp3(
-                                _resolve_sound("network_issues.mp3"), "network-issues"
-                            )
+                            # A room whose server changed says THAT (no
+                            # network advice), every time it is asked.
+                            if not (self._server_changed_fp and self._say_server_changed()):
+                                self._play_canned_mp3(
+                                    _resolve_sound("network_issues.mp3"), "network-issues"
+                                )
                             # Reset the wake model so its internal state
                             # doesn't carry forward the canned playback's
                             # echo as primed wake context.
@@ -5962,9 +6761,38 @@ class Satellite(pc_engine.SpareDeviceEngine):
                             self._drain_mic()
                             self._turn_open = False
                             # No server: a turn that went wrong.
-                            gate.quiet_for(time.monotonic())
+                            for g in gates.values():
+                                g.quiet_for(time.monotonic())
                             cooldown_logged = gate.cooldown_sec <= 0
                             continue  # back to listening
+                    # The room just before the wake phrase (and the phrase):
+                    # the claim's floor and this capture's gate.
+                    pre_wake = list(ambient_samples[-_PRE_WAKE_FRAMES:])
+                    self._pre_wake_dbfs = pre_wake
+                    # A room with several satellites (1.5.0): one turn per
+                    # wake word. Claim it and wait for the core's answer
+                    # (at most 150 ms), holding the chime and the music
+                    # stop. Only the owner goes on to the acknowledgement
+                    # and the capture.
+                    if self._claims_active():
+                        claim, decision = self._claim_wake(
+                            fired_slug, gate.last_peak, pre_wake,
+                            barge_in=self._reply_playing_here(),
+                        )
+                        if decision.role != wake_claim.OWNER:
+                            self._pre_wake_dbfs = None
+                            self._woke_at = self._wake_score = self._wake_fired = None
+                            self._quiet_listen(claim, decision, pre_wake)
+                            if self.shutdown_event.is_set():
+                                return False
+                            # Back to listening after a second (owner Q5).
+                            self._turn_open = False
+                            _reset_wake_model(oww)
+                            pending = np.empty(0, dtype=np.int16)
+                            for g in gates.values():
+                                g.quiet_for(time.monotonic(), wake_claim.COOLDOWN_SEC)
+                            cooldown_logged = True
+                            continue
                     # Flip the LED to "listening" immediately so the
                     # user gets feedback the moment we detect them —
                     # before the housekeeping below, which can take
@@ -6009,6 +6837,135 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     _reset_wake_model(oww)
                     return True
         return False
+
+    # ── One turn per wake word (1.5.0, satellite/wake_claim.py) ────────
+
+    def _claim_book(self) -> "wake_claim.ClaimBook":
+        book = getattr(self, "_claims", None)
+        if book is None:
+            book = self._claims = wake_claim.ClaimBook()
+        return book
+
+    def _claims_active(self) -> bool:
+        """This wake is claimed: the core lists `wake_claim` in `ready` and
+        the room says `claim: true`. Otherwise the wake goes exactly as it
+        always did, with no added delay."""
+        return bool(getattr(self, "_room_claim", False)) and (
+            wake_claim.ABILITY in getattr(self, "_core_features", frozenset())
+        )
+
+    def _reply_playing_here(self) -> bool:
+        """This device's speaker is playing (or draining) a reply, or the
+        room's synced playout is speaking (1.5.0: an answer, a timer or an
+        announcement from every speaker): a wake word now is a barge-in."""
+        return (self.playback_active.is_set() or not self._playback_idle.is_set()
+                or self._room_speech_playing())
+
+    def _room_speech_playing(self) -> bool:
+        """The room player has a spoken sound playing or queued
+        (`speech` spans on /v1/room-audio)."""
+        rp = getattr(self, "_room_player", None)
+        if rp is None:
+            return False
+        try:
+            return bool(rp.speech_playing())
+        except Exception:  # noqa: BLE001 — a hint for the barge-in flag only
+            return False
+
+    def _claim_wake(
+        self, word: str, score: float | None, pre_wake: list[float], *, barge_in: bool = False,
+    ) -> "tuple[int, wake_claim.Decision]":
+        """Send `wake_claim` and wait for its `wake_grant`, at most
+        `wake_claim.FAIL_OPEN_SEC`; no answer is owning the turn (fail
+        open). The mic keeps filling `raw_q` meanwhile, so nothing said is
+        lost. An owner's claim goes on its `utterance_start`."""
+        book = self._claim_book()
+        claim = book.open()
+        floor = adaptive_gate.pre_wake_floor(pre_wake)
+        sent = self._emit_text(
+            wake_claim.claim_frame(claim, word, score, floor, barge_in=barge_in)
+        )
+        decision = wake_claim.decide(book.wait(claim) if sent else None)
+        if decision.role == wake_claim.OWNER:
+            book.own(claim)
+            self._owner_claim = claim
+        log.info(
+            "wake claim %d%s: %s%s (floor %s dBFS)",
+            claim, " (barge-in)" if barge_in else "", decision.role,
+            " — no answer in time, failing open" if decision.failed_open and sent else "",
+            "-" if floor is None else f"{floor:.1f}",
+        )
+        return claim, decision
+
+    def _capture_gate(self, pre_wake: list[float] | None) -> "adaptive_gate.CaptureGate | None":
+        """This capture's speech gate (noisy rooms, stage 1): the pre-wake
+        floor + 6 dB, then the speaker's own level - 15 dB
+        (satellite/adaptive_gate.py). None when `[listen] adaptive_gate`
+        is off: the fixed `[noise_gate] dbfs`, as before. A capture with no
+        pre-wake window (a follow-up, a barge-in) has no floor: only the
+        speaker's level applies."""
+        if not getattr(self.cfg, "adaptive_gate", False):
+            return None
+        return adaptive_gate.CaptureGate.from_pre_wake(pre_wake or [], self.cfg.noise_gate_dbfs)
+
+    def _quiet_listen(self, claim: int, decision: "wake_claim.Decision",
+                      pre_wake: list[float] | None) -> None:
+        """A claim answered `quiet`: no chime, no greeting, no music stop;
+        the LED only fades. Stream the command as heard, at most
+        `stream_ms` of it, or on to this device's own end of speech once
+        the core keeps it (`capture_keep`); `end_capture {claim}` stops it.
+        Then `quiet_end`. `stream_ms: 0` is a stand-down: nothing streamed,
+        nothing sent. The caller holds the wake word off for
+        `wake_claim.COOLDOWN_SEC` afterwards."""
+        self._leds.set_state("quiet")
+        if decision.role != wake_claim.QUIET:
+            return
+        book = self._claim_book()
+        book.start_quiet(claim)
+        gate = self._capture_gate(pre_wake)
+        vad = webrtcvad.Vad(self.cfg.vad_aggressiveness)
+        limit = decision.stream_frames
+        max_frames = int(self.cfg.max_record_seconds * 1000 / FRAME_MS)
+        silence_limit = int(self.cfg.silence_timeout * 1000 / FRAME_MS)
+        frames = silent = 0
+        speaking = False
+        reason = wake_claim.LIMIT
+        try:
+            while True:
+                if self.shutdown_event.is_set() or book.stopped:
+                    reason = wake_claim.STOPPED
+                    break
+                kept = book.kept
+                if not kept and frames >= limit:
+                    reason = wake_claim.LIMIT
+                    break
+                if kept and frames >= max_frames:
+                    reason = "max_record_seconds"
+                    break
+                try:
+                    frame = self.raw_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if not self._emit_audio(frame):
+                    reason = wake_claim.STOPPED
+                    break
+                frames += 1
+                d = _frame_dbfs(frame)
+                threshold = gate.threshold() if gate is not None else self.cfg.noise_gate_dbfs
+                is_speech = d >= threshold and vad.is_speech(frame, SAMPLE_RATE)
+                if gate is not None and is_speech:
+                    gate.observe(d, True)
+                if is_speech:
+                    speaking, silent = True, 0
+                elif speaking:
+                    silent += 1
+                    if kept and silent >= silence_limit:
+                        reason = "vad_silence_after_speech"
+                        break
+        finally:
+            book.end_quiet()
+        self._emit_text({"type": "quiet_end", "claim": claim, "frames": frames, "reason": reason})
+        log.info("quiet stream %d ended (%s) after %d frames", claim, reason, frames)
 
     def _stream_capture(
         self,
@@ -6194,6 +7151,15 @@ class Satellite(pc_engine.SpareDeviceEngine):
             sent += 1
             capture_dbfs.append(_frame_dbfs(f))
 
+        # Noisy rooms, stage 1 (satellite/adaptive_gate.py): this capture's
+        # own gate, from the room's level just before the wake word and
+        # then the speaker's own level. None: the fixed gate, as before.
+        pre_wake, self._pre_wake_dbfs = getattr(self, "_pre_wake_dbfs", None), None
+        gate = self._capture_gate(pre_wake)
+        # The first frame the detector called speech: where a capped
+        # capture's command began (the log, and `utterance_end`).
+        first_voiced: int | None = 0 if prefix_frames else None
+
         # Tracks why the capture loop ended; surfaced in the stats log.
         # Default carries through if we exit via the `while` condition
         # going false (max_frames or shutdown_event without speech).
@@ -6210,10 +7176,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._stop_own_music_under_capture(utt)
             d = _frame_dbfs(frame)
             capture_dbfs.append(d)
-            loud = d >= self.cfg.noise_gate_dbfs
+            loud = d >= (gate.threshold() if gate is not None else self.cfg.noise_gate_dbfs)
             if loud:
                 gate_pass_count += 1
             is_speech = loud and vad.is_speech(frame, SAMPLE_RATE)
+            if is_speech and gate is not None:
+                gate.observe(d, True)
             if is_speech and pause_reported:
                 # BEFORE this frame's audio: the core counts every frame
                 # that reaches it while a reported pause stands as silence
@@ -6234,6 +7202,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 pre_speech_silent = 0
                 voiced_count += 1
                 last_voiced = sent - 1
+                if first_voiced is None:
+                    first_voiced = last_voiced
             elif speaking:
                 silent_frames += 1
                 if (
@@ -6303,6 +7273,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
             sent, gate_pass_count, voiced_count,
             capture_dbfs, self.cfg.noise_gate_dbfs,
         )
+        if gate is not None:
+            g = gate.report()
+            stats += (
+                f"; capture gate {g['gate_dbfs']} dBFS (floor {g['floor_dbfs']}, "
+                f"speech {g['speech_dbfs']}), first voiced frame {first_voiced}"
+            )
 
         # Hit max without VAD ever finding silence — the most common
         # symptom of a misconfigured noise gate or wrong VAD level.
@@ -6380,6 +7356,11 @@ class Satellite(pc_engine.SpareDeviceEngine):
             "utt": utt,
             "frames": sent,
             "last_voiced_frame": last_voiced if last_voiced >= 0 else None,
+            # 1.5.0, noisy rooms: where speech began (0-based, null when the
+            # detector never heard any). For a capture cut off at its cap the
+            # core transcribes a few seconds from here: the command is said
+            # first, the room's chatter follows (domovoi/loud_room.py).
+            "first_voiced_frame": first_voiced,
             "exit_reason": exit_reason,
             "voiced_frames": voiced_count,
             "trailing_silent_frames": silent_frames,
@@ -6624,6 +7605,28 @@ class Satellite(pc_engine.SpareDeviceEngine):
 
         return "shutdown"
 
+    def _wake_word_thresholds(self) -> dict[str, float]:
+        """Every word this room listens for and its threshold, main word
+        first: the main word at ``self._wake_threshold`` (what the room's
+        Wake sensitivity is), the extras `_load_wake_model` loaded
+        (``self._wake_thresholds``) at their own."""
+        out = {self._wake_word: self._wake_threshold}
+        for slug, threshold in (getattr(self, "_wake_thresholds", None) or {}).items():
+            out.setdefault(slug, threshold)
+        return out
+
+    def _wake_hit(self, pred: dict[str, Any]) -> str | None:
+        """The first of the room's words whose score in ``pred`` is over its
+        own threshold (one chunk: barge-in and the drop-in watch don't use
+        the patience), else None."""
+        for slug, threshold in self._wake_word_thresholds().items():
+            try:
+                if float(pred.get(slug, 0.0)) > threshold:
+                    return slug
+            except (TypeError, ValueError):
+                continue
+        return None
+
     def _await_response_with_wake_barge(self, oww) -> str:
         """Wake-word-gated barge: only the wake word interrupts playback.
 
@@ -6634,6 +7637,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
         OWW_CHUNK = 1280  # 80 ms @ 16 kHz — see _wait_for_wake
         pending = np.empty(0, dtype=np.int16)
         primed = False
+        # What the mic heard under the reply: a barge-in claim's floor.
+        levels: deque[float] = deque(maxlen=_PRE_WAKE_FRAMES)
 
         while not self.shutdown_event.is_set():
             if self.response_done.is_set():
@@ -6650,8 +7655,13 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # Stay armed through the deferred-drain tail (see the VAD-barge
             # monitor above) — short replies finish playing after response_end
             # clears playback_active, so also accept "audio still draining".
+            # 1.5.0: armed too while the answer plays on the room's synced
+            # playout (no PCM comes down this socket for it). Only the wake
+            # word barges in over it: the other speakers' sound is not in
+            # this device's echo reference, so the VAD barge stays off.
             if not self.cfg.barge_in or (
                 not self.playback_active.is_set() and self._playback_idle.is_set()
+                and not self._room_speech_playing()
             ):
                 pending = np.empty(0, dtype=np.int16)
                 primed = False
@@ -6664,6 +7674,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 _reset_wake_model(oww)
                 primed = True
 
+            levels.append(_frame_dbfs(frame))
             pending = np.concatenate([pending, np.frombuffer(frame, dtype=np.int16)])
             while pending.size >= OWW_CHUNK:
                 chunk, pending = pending[:OWW_CHUNK], pending[OWW_CHUNK:]
@@ -6672,8 +7683,14 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 except Exception as e:
                     log.warning("wake-barge predict failed: %s", e)
                     continue
-                if pred.get(self._wake_word, 0.0) > self._wake_threshold:
+                hit = self._wake_hit(pred)
+                if hit is not None:
                     log.info("barge-in detected (wake word)")
+                    if self._claims_active():
+                        # A room with several satellites (1.5.0): the barge-in
+                        # is a claim (`barge_in: true`), never a `barge_in`
+                        # frame; the core stops the answer on every speaker.
+                        return self._claim_barge(hit, pred, list(levels))
                     self._emit_text({"type": "barge_in"})
                     self.stop_playback.set()
                     self._drain_playback_q()
@@ -6685,6 +7702,30 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     return "barge"
 
         return "shutdown"
+
+    def _claim_barge(self, word: str, pred: dict[str, Any], levels: list[float]) -> str:
+        """A wake word over the room's answer, in a room that claims: send
+        `wake_claim {barge_in: true}`. As owner (or failing open) stop the
+        reply here and capture the new command (`trigger: "barge_in"`, with
+        the claim); answered quiet, stream as a quiet listener and go back
+        to listening. Returns what `_await_response_with_barge` returns."""
+        try:
+            score: float | None = float(pred.get(word, 0.0))
+        except (TypeError, ValueError):
+            score = None
+        claim, decision = self._claim_wake(word, score, levels, barge_in=True)
+        self.stop_playback.set()
+        self._drain_playback_q()
+        self._stop_music()
+        if decision.role != wake_claim.OWNER:
+            self._owner_claim = None
+            # The answer this wake cut is not this device's to follow up.
+            self.expect_followup.clear()
+            self._quiet_listen(claim, decision, None)
+            return "shutdown" if self.shutdown_event.is_set() else "done"
+        self._begin_utterance("barge_in")
+        self._barge_prefix = []
+        return "barge"
 
     # ── Two-way drop-in / open-mic (Feature 4) ────────────────────────────
     # NOTE: this whole path is UNTESTED on the dev host — it needs real
@@ -7085,6 +8126,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     # doesn't immediately re-trigger.
                     self.audio_sample_rate = self._dropin_rate
                     self._prebuffer_active = False
+                    # And the call's solid red again: the command's reply
+                    # moved the ring through "speaking" (and its end, from
+                    # an older core, to idle).
+                    self._leds.set_state("dropin")
                     self._drain_mic()
                     try:
                         while True:
@@ -7128,8 +8173,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 except Exception as e:
                     log.warning("drop-in wake predict failed: %s", e)
                     continue
-                if pred.get(self._wake_word, 0.0) > self._wake_threshold:
+                hit = self._wake_hit(pred)
+                if hit is not None:
                     self._woke_at = time.monotonic()   # the capture's wake_ms
+                    self._wake_fired = hit
                     detected.set()
                     return
 
@@ -7243,7 +8290,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._leds.set_state("idle")
         log.info("exiting wake-recording loop: %d/%d clips sent", recorded, target)
 
-    def _apply_wake_switch(self, slug: str | None, threshold: float | None = None) -> None:
+    def _apply_wake_switch(self, slug: str | None, threshold: float | None = None,
+                           words: list[dict[str, Any]] | None = None) -> None:
         """Persist a wake-model switch (a model pushed from the dashboard) so
         it survives restarts, mirror the model into the local cache, then
         restart the service to load it. ``threshold`` (the registry word's
@@ -7252,6 +8300,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
         sensitivity the device uses (one number; the old separate threshold
         file overrode the setting unseen, 2026-11-11). No threshold → the
         [wake] setting stays as it is.
+
+        ``words`` (1.4.0): the room's whole list, ``slug`` first, each with
+        its own threshold; kept in WAKE_WORDS_SIDECAR. Without it (an older
+        core, or one word) the room runs ``slug`` alone.
 
         Writing the slug to WAKE_SIDECAR makes `_effective_wake_word` /
         `_effective_wake_model_path` resolve to ``<slug>`` + ``<slug>.onnx`` on
@@ -7278,6 +8330,17 @@ class Satellite(pc_engine.SpareDeviceEngine):
         except (OSError, ValueError) as e:
             log.warning("set_wake_word: could not persist %r: %s", slug, e)
             return
+        listed = [w for w in (words or []) if isinstance(w, dict) and w.get("slug")]
+        if not listed or listed[0]["slug"] != slug.strip():
+            listed = [{"slug": slug.strip(), "threshold": None}]
+        try:
+            wake_words.write_list(WAKE_WORDS_SIDECAR, listed)
+            if len(listed) > 1:
+                log.info("set_wake_word: also listening for %s (restart to apply)",
+                         ", ".join(repr(w["slug"]) for w in listed[1:]))
+        except (OSError, ValueError) as e:
+            # The main word still switches; the extras wait for the next push.
+            log.warning("set_wake_word: could not keep the extra wake words: %s", e)
         if value is None:
             # A word pushed without a threshold of its own uses the [wake]
             # setting, not one an earlier word left behind.
@@ -7389,7 +8452,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
         log.info("wake word armed (listening for %r)", self._wake_word)
         if self._ring_handoff_pending:
             self._ring_handoff_pending = False
-            self._leds.resync()
+            self._repaint_ring()
 
         while not self.shutdown_event.is_set():
             self._wake_heartbeat = time.monotonic()
@@ -7434,6 +8497,15 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 continue
             if not woke:
                 return
+            if self._claim_book().revoked(getattr(self, "_owner_claim", None)):
+                # Failed open, then the core's answer came after all: quiet.
+                # Another device owns the turn; this one goes idle.
+                log.info("wake claim %s answered quiet after failing open; not capturing",
+                         self._owner_claim)
+                self._owner_claim = None
+                self._pre_wake_dbfs = None
+                self._leds.set_state("idle")
+                continue
             self._begin_utterance("wake_word")
             prefix: list[bytes] = []
             # Set when this iteration is following up on the bot's own
@@ -7550,34 +8622,40 @@ class Satellite(pc_engine.SpareDeviceEngine):
                             else type(payload).__name__,
                         )
                 else:
-                    # Binary — TTS audio chunk at the rate from response_start.
-                    self._note_reply_frame("audio")
-                    if not self.stop_playback.is_set():
-                        self._response_audio_received.set()
-                        if self._prebuffer_active:
-                            # Hold this chunk in the prebuffer until the
-                            # target accumulates (or response_end forces a
-                            # flush). Releases all queued chunks at once
-                            # when the target is met, so the playback
-                            # thread starts with N seconds of cushion.
-                            self._prebuffer_buffer.append(msg)
-                            self._prebuffer_accumulated += len(msg)
-                            if self._prebuffer_accumulated >= self._prebuffer_target_bytes:
-                                self._flush_prebuffer()
-                        else:
-                            # During a drop-in, BOUND the playback backlog so
-                            # call latency can't grow: if the consumer is
-                            # behind, drop oldest queued audio to catch up
-                            # (live audio prefers low latency to completeness).
-                            if self.dropin_active.is_set():
-                                while self.playback_q.qsize() > self._DROPIN_MAX_PLAYBACK_FRAMES:
-                                    try:
-                                        self.playback_q.get_nowait()
-                                    except queue.Empty:
-                                        break
-                            self.playback_q.put((self.audio_sample_rate, msg))
+                    self._handle_binary_frame(msg)
         except ConnectionClosed:
             return
+
+    def _handle_binary_frame(self, msg: bytes) -> None:
+        """Receiver side: one binary frame — a reply's audio at the rate
+        from response_start, or a call's relayed audio during a drop-in.
+        Either counts as the current response's audio (a response_end then
+        waits for the drain before it releases the mic thread)."""
+        self._note_reply_frame("audio")
+        if not self.stop_playback.is_set():
+            self._response_audio_received.set()
+            if self._prebuffer_active:
+                # Hold this chunk in the prebuffer until the
+                # target accumulates (or response_end forces a
+                # flush). Releases all queued chunks at once
+                # when the target is met, so the playback
+                # thread starts with N seconds of cushion.
+                self._prebuffer_buffer.append(msg)
+                self._prebuffer_accumulated += len(msg)
+                if self._prebuffer_accumulated >= self._prebuffer_target_bytes:
+                    self._flush_prebuffer()
+            else:
+                # During a drop-in, BOUND the playback backlog so
+                # call latency can't grow: if the consumer is
+                # behind, drop oldest queued audio to catch up
+                # (live audio prefers low latency to completeness).
+                if self.dropin_active.is_set():
+                    while self.playback_q.qsize() > self._DROPIN_MAX_PLAYBACK_FRAMES:
+                        try:
+                            self.playback_q.get_nowait()
+                        except queue.Empty:
+                            break
+                self.playback_q.put((self.audio_sample_rate, msg))
 
     # Once per this many seconds per process: a reconnect storm must not
     # become a sudo storm, and a clock does not drift that fast.
@@ -7591,6 +8669,24 @@ class Satellite(pc_engine.SpareDeviceEngine):
     # This connection's capture counter: each utterance_start carries the
     # next number (`utt`), and so does everything about that capture.
     _utt_seq: int = 0
+    # One turn per wake word (1.5.0, satellite/wake_claim.py). Whether this
+    # device's room says `claim` (`ready.room`, the `room` frame); false
+    # between sessions.
+    _room_claim: bool = False
+    # The room this device is in, as the core last said (`ready.room`, the
+    # `room` frame; satellite/wake_claim.py `room_place`): {room_id, name,
+    # shared, claim}, name None when the core sent none. Kept between
+    # sessions (the tray shows it); None until a 1.5.0 core says.
+    _room_place: dict[str, Any] | None = None
+    # The claim this device owns the coming capture by, for its
+    # `utterance_start` (taken once), and the claim the running capture was
+    # opened by (a late `quiet` grant for it ends the capture).
+    _owner_claim: int | None = None
+    _capture_claim: int | None = None
+    # The room's frame levels (dBFS) over the ~2 s before the latest wake
+    # word and the phrase itself, for the claim's floor and the wake
+    # capture's gate (satellite/adaptive_gate.py). Taken once.
+    _pre_wake_dbfs: list[float] | None = None
     # When the latest utterance_start went out, on this satellite's
     # monotonic clock (the capture's `sat_ms` counts from it), and when the
     # wake word that opened the latest wake capture fired (its `wake_ms`).
@@ -7598,6 +8694,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
     _woke_at: float | None = None
     # Its peak wake score (`wake_score`, satellite/wake_gate.py).
     _wake_score: float | None = None
+    # Which of the room's words fired it (`wake_word` in utterance_start).
+    _wake_fired: str | None = None
     # The last turn went wrong (ignored as background talk, cut off at the
     # recording cap, an error, no reply): the next wake waits out
     # [wake] cooldown_sec (satellite/wake_gate.py). Read once.
@@ -7690,6 +8788,28 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     else frozenset()
                 )
                 self._session_ready_seen = True
+                # Whether this room claims its wakes (1.5.0): `ready.room`,
+                # updated later by the `room` frame. False on an older core.
+                self._room_claim = wake_claim.room_says_claim(payload.get("room"))
+                # Which room this device is in and its name (1.5.0; an older
+                # core sends none and the last one known stays).
+                self._room_place = wake_claim.room_place(
+                    payload.get("room"), getattr(self, "_room_place", None))
+                # Accepted: the room code's `in=` is asked for no more.
+                try:
+                    self._forget_requested_room()
+                except Exception:  # noqa: BLE001 — never keeps the mic shut
+                    log.exception("rooms: could not forget the requested room")
+                try:
+                    self._start_room_player()
+                except Exception:  # noqa: BLE001 — never keeps the mic shut
+                    log.exception("room audio: could not start the player")
+                # The mic DSP preset again (a reconnect may follow a USB
+                # replug or a restart), and its read-back for the dashboard.
+                try:
+                    self._mic_dsp_reapply("reconnect")
+                except Exception:  # noqa: BLE001 — nothing here may keep the mic shut
+                    log.exception("mic_dsp: re-apply on ready failed")
                 # The last-breath record is delivered, the offline spool
                 # goes to a core that lists `log_push`, and live log pushes
                 # start. Guarded: nothing here may keep the mic shut.
@@ -7896,7 +9016,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 # along with the LED transition once the stream drains.
             else:
                 self.playback_active.clear()
-                if next_state == "listening":
+                if self.dropin_active.is_set():
+                    # A reply said during a call (a command after the wake
+                    # word): the ring goes back to the call's solid red,
+                    # never to idle while the call is still up.
+                    self._leds.set_state("dropin")
+                elif next_state == "listening":
                     self._leds.set_state("listening")
                 else:
                     # If the mic thread already moved us to "listening" via
@@ -7958,16 +9083,17 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 # lands during that wait cancels the start. Read without the
                 # lock (a plain int read) so a stop busy terminating mpg123
                 # never stalls the receiver.
+                self._music_start_seq += 1
                 threading.Thread(
                     target=self._start_music_when_idle,
-                    args=(str(stream_url), self._music_stop_gen),
+                    args=(str(stream_url), self._music_stop_gen, self._music_start_seq),
                     daemon=True,
                     name="music-defer",
                 ).start()
             else:
                 log.warning("music_start missing stream_url")
         elif t == "music_stop":
-            self._stop_music()
+            self._stop_music(by_core=True)
             # Music ended → drop the ring back to idle, unless a capture is
             # already in progress (don't clobber a "listening" the mic
             # thread just set).
@@ -7979,9 +9105,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # spoken confirmation, which then plays at the new level.
             level = payload.get("level")
             if level is not None:
+                # 1.5.0: `at_us` (server playout clock) on a room's volume
+                # change, so every speaker of the room changes together.
+                delay = self._room_control_delay(payload.get("at_us"))
                 threading.Thread(
-                    target=self._apply_output_volume,
-                    args=(int(level),),
+                    target=self._apply_output_volume_at,
+                    args=(int(level), delay),
                     daemon=True,
                     name="set-volume",
                 ).start()
@@ -8014,6 +9143,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
             if isinstance(changes, dict) and changes:
                 changes, refused = remote_config.screen(
                     changes, pc=pc_engine.is_pc(self.cfg), windows=engine_platform.is_windows_pc(self.cfg))
+                changes, dark = self._screen_support_leds(changes)
+                refused = refused + dark
                 if refused:
                     log.warning("set_config: refusing %s (not a setting the dashboard may "
                                 "change here)", ", ".join(sorted(refused)))
@@ -8125,7 +9256,15 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     "".join("*" for _ in code) if code else "unknown",
                 )
                 return
-            if payload.get("reason") in pc_engine.REFUSALS:
+            if payload.get("reason") == "satellite_id_mismatch":
+                # 1.5.0: the core read another device's name in this hello
+                # than in the address it dialled. This device names itself
+                # by the same id it connects as, so something between the
+                # two rewrote one of them. Retried like any refusal.
+                self._approval_pending = False
+                self._set_conn("refused", MISMATCH_TEXT)
+                log.error("server refused this device: %s", MISMATCH_TEXT)
+            elif payload.get("reason") in pc_engine.REFUSALS:
                 self._approval_pending = False
                 self._set_conn("refused", str(payload.get("message") or payload.get("reason")))
             self._leds.set_state("error")
@@ -8218,15 +9357,26 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # mirror the model, and restart to load it. Run on a worker thread:
             # it does blocking HTTP + a service restart and must not stall the
             # asyncio receiver loop.
-            slug = payload.get("slug")
+            raw_slug = payload.get("slug")
+            slug = _safe_wake_slug(raw_slug)
+            if raw_slug and slug is None:
+                log.warning("set_wake_word: ignoring %r: not a wake-word slug", raw_slug)
+                return
+            # `words` (1.4.0): the room's whole list, main word first, sent
+            # only to a device whose hello gave `wake_words_max`.
+            words = wake_words.parse_words(payload.get("words")) or None
+            what = (f"the wake words {', '.join(repr(w['slug']) for w in words)} pushed to this room"
+                    if words and len(words) > 1 else f"the wake word {slug!r} pushed to this room")
             if self._held(
-                "wake_word", f"the wake word {slug!r} pushed to this room",
-                lambda s_=slug, t_=payload.get("threshold"): self._apply_wake_switch(s_, t_),
+                "wake_word", what,
+                lambda s_=slug, t_=payload.get("threshold"), w_=words:
+                    self._apply_wake_switch(s_, t_, words=w_),
             ):
                 return
             threading.Thread(
                 target=self._apply_wake_switch,
                 args=(slug, payload.get("threshold")),
+                kwargs={"words": words},
                 daemon=True,
                 name="set-wake-word",
             ).start()
@@ -8247,6 +9397,29 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 daemon=True,
                 name="set-display",
             ).start()
+        elif t == "diag_request":
+            # The dashboard runs one read-only probe by NAME
+            # (satellite/diagnostics.py): an unknown name is refused there
+            # and nothing runs. Off the receiver loop: a probe may wait on
+            # a subprocess or a TCP connect.
+            # The device's own limit too: a forged or runaway server can't
+            # queue probes without end.
+            bucket = getattr(self, "_diag_bucket", None)
+            if bucket is None:
+                bucket = self._diag_bucket = diagnostics.RequestBucket()
+            if bucket.take():
+                asyncio.create_task(self._answer_diag(payload.get("probe")))
+            else:
+                log.warning("diagnostics: too many probe requests; dropped one")
+        elif t == "set_mic_dsp":
+            # An admin picked a mic DSP preset: a NAME from the fixed table
+            # in satellite/mic_dsp.py, never parameters. Off the loop:
+            # each xvf_host call is a sudo subprocess.
+            self._mic_dsp_set(payload.get("preset"))
+        elif t == "mic_dsp_mark":
+            dsp = getattr(self, "_mic_dsp", None)
+            if dsp is not None:
+                dsp.mark(payload.get("text"))
         elif t == "get_logs":
             # The dashboard is asking for this satellite's recent log output.
             # Answered on a task, not inline: a multi-MB transfer would
@@ -8261,6 +9434,41 @@ class Satellite(pc_engine.SpareDeviceEngine):
                 asyncio.create_task(self._send_logs(rid, want))
             else:
                 log.warning("get_logs: no request_id in payload; ignoring")
+        elif t == "room":
+            # This device's room changed (1.5.0): an admin moved it to
+            # another room (it carries on, connected: the core sends that
+            # room's wake words, voice and sounds as for any room), or
+            # another satellite joined or left its group (`claim`). Only a
+            # hello that named `satellite_id` gets this frame.
+            before = getattr(self, "_room_place", None)
+            place = wake_claim.room_place(payload.get("room"), before)
+            if place is not None and (before or {}).get("room_id") != place["room_id"]:
+                log.info("room: this device is now in %s",
+                         f"the {place['name']}" if place["name"] else "another room")
+            self._room_place = place
+            claim = wake_claim.room_says_claim(payload.get("room"))
+            if claim != self._room_claim:
+                log.info("room: wake claims %s", "on" if claim else "off")
+            self._room_claim = claim
+        elif t == "wake_grant":
+            # The answer to a wake_claim (1.5.0). The mic thread is waiting
+            # for it; one that comes after the device failed open and says
+            # `quiet` ends that capture (the core drops it anyway).
+            late = self._claim_book().on_grant(payload)
+            if late is not None:
+                log.info("wake claim %d answered quiet after failing open: ending its capture", late)
+                with self._capture_lock:
+                    if self._capture_utt is not None and getattr(self, "_capture_claim", None) == late:
+                        self._end_capture.set()
+        elif t == "capture_keep":
+            # Our quiet stream was picked: go on to this device's own end of
+            # speech (`_quiet_listen`).
+            if not self._claim_book().on_keep(payload):
+                log.debug("ignoring capture_keep for claim %r", payload.get("claim"))
+        elif t == "end_capture" and "claim" in payload and "utt" not in payload:
+            # A quiet stream not picked (or its turn ended): stop it now.
+            if not self._claim_book().on_end_capture(payload):
+                log.debug("ignoring end_capture for claim %r", payload.get("claim"))
         elif t == "end_capture":
             # The core has heard a whole command and is answering: stop
             # the capture it names — but only that one. A late end_capture
@@ -8276,10 +9484,38 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     self._end_capture.set()
                     return
             log.debug("ignoring end_capture for utt=%r (capturing %r)", utt, self._capture_utt)
+        elif t == "support_open" or t == "support_input" or t == "support_resize":
+            # A support session (satellite/support_shell.py): refused unless
+            # this device declared it and the server signed it for this
+            # satellite and this connection; its own limits hold whatever is
+            # asked. Input is only queued here: a worker checks and writes it.
+            self._support.handle(payload)
+        elif t == "support_close" or t == "support_allow":
+            # Hanging up the shell waits for its process group: off the loop.
+            threading.Thread(target=self._support.handle, args=(payload,), daemon=True,
+                             name="support-close").start()
         elif t == "pong":
             pass
         else:
             log.debug("unknown text frame type=%r", t)
+
+    def _forget_requested_room(self) -> None:
+        """The first `ready` (1.5.0): the core accepted this device, so the
+        room its enrolment asked to join (`[satellite] requested_room`, the
+        payload's `in=`) is sent no more. Cleared in memory at once and in
+        config.toml (the same merge + backup as a dashboard set_config). A
+        failed write is logged; the next start then sends it once more and
+        tries again (harmless: the core reads it only for a device it
+        parks)."""
+        if not getattr(self.cfg, "requested_room", ""):
+            return
+        self.cfg.requested_room = ""
+        log.info("rooms: approved; the room from the enrolment is no longer asked for")
+        threading.Thread(
+            target=_merge_into_config,
+            args=(CONFIG_PATH, {"satellite.requested_room": ""}, self.cfg, "requested room"),
+            daemon=True, name="forget-requested-room",
+        ).start()
 
     def _hello_frame(self) -> dict[str, Any]:
         """The `hello` this device opens every session with."""
@@ -8290,6 +9526,11 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # push installed, else the [wake] config — so the
             # server's per-room view matches what we listen for.
             "wake_word": _effective_wake_word(self.cfg),
+            # Every word it listens for (main word first) and how many it
+            # can run at once (satellite/wake_words.py): the core never
+            # pushes more. An older core ignores both.
+            "wake_words": _hello_wake_words(self.cfg),
+            "wake_words_max": _wake_words_limit(self.cfg),
             # Version LABEL of the last applied self-upgrade (Feature
             # 10), so the dashboard can show which code this room runs.
             # None until the first upgrade lands. Supersedes the old
@@ -8304,7 +9545,11 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # mismatch. None only if the sidecar couldn't be read/written
             # (degrades to a tokenless older-style hello).
             "pairing_token": _effective_pairing_token(),
-            "approval_code": _effective_approval_code(),
+            # Never to a server this device has seen prove approvals
+            # (SAT-16): that one is asked with the proof, or not at all.
+            "approval_code": (
+                _legacy_approval_code(self.cfg) if self._legacy_allowed else None
+            ),
             # Satellite kind ("voice" | "video") — drives which
             # per-type controls the dashboard offers, and is
             # persisted server-side for offline display.
@@ -8337,21 +9582,64 @@ class Satellite(pc_engine.SpareDeviceEngine):
             # knows it holds the call's audio until then and marks the
             # dropin_start `await_ready`. An older core ignores the field.
             "dropin_ready": True,
+            # It answers `diag_request` (read-only named probes,
+            # satellite/diagnostics.py). An older core ignores the field.
+            "diagnostics": True,
+            # An XVF3800 whose DSP presets can be switched from the
+            # dashboard (`set_mic_dsp`). An older core ignores the field.
+            "mic_dsp": getattr(self, "_mic_dsp", None) is not None,
+            # Support sessions (1.5.0): only a Pi on a prepared card whose
+            # account can't use sudo says so. An older core ignores it.
+            "support_shell": bool(getattr(self, "_support", None) and self._support.declared),
         }
         # The previous life's last-health record, carried until a
         # core acknowledges it with `ready` (an older core ignores
         # the field: it is a new key on an existing message).
         if self._prev_health is not None:
             hello["prev_health"] = self._prev_health
+        # A fresh nonce per connection: the core signs it into every
+        # support frame, so none can be replayed onto another connection.
+        support = getattr(self, "_support", None)
+        if support is not None and support.declared:
+            hello["support_nonce"] = support.new_connection()
+            # The public half of this device's support key: the core pins it
+            # when an admin approves this device's pairing (a proof run binds
+            # it into the exchange, satellite/house_pairing.py) and checks
+            # every support frame this device sends against it.
+            hello["support_key"] = support.support_key
         # A spare computer says what it is and what it can do (its board and
         # its `supports` list), so the core never sends it a Pi-only frame.
-        # A Pi sends neither key: that is what keeps it exactly as before.
+        # A Pi sends no board. Since 1.5.0 it does send a list: `wake_claim`
+        # (one turn per wake word) can only be declared in one, so the Pi
+        # names everything a hello without a list was always taken to have
+        # (PI_SUPPORTS) and adds it.
         if pc_engine.is_pc(self.cfg):
             hello.update(pc_engine.hello_fields(self.cfg))
+        else:
+            hello["supports"] = list(PI_SUPPORTS)
+        hello["supports"].append(wake_claim.ABILITY)
+        # It plays the room's synced sound from /v1/room-audio (1.5.0): a
+        # boolean for a Pi (whose hello has no `supports`), the name in a
+        # spare computer's list.
+        if self._room_audio_enabled():
+            hello["room_audio"] = True
+            if isinstance(hello.get("supports"), list):
+                hello["supports"].append("room_audio")
         # A stored setting a Pi could not use (it runs on its profile's
         # default instead): the dashboard's row says so from the hello on.
         if getattr(self.cfg, "settings_ignored", ()):
             hello["settings_ignored"] = list(self.cfg.settings_ignored)
+        # Rooms (1.5.0): the device names itself, the path's id, as the
+        # phones do. A core that knows rooms then moves it with a `room`
+        # frame instead of closing it (1001), and re-sends that frame when
+        # its room's wake claims change. An older core ignores the key.
+        hello["satellite_id"] = self.cfg.room_id
+        # The room it was enrolled into (`in=`), until its first `ready`
+        # (`_forget_requested_room`): an older core ignores the key. Only a
+        # room id the core accepts (satellite/enrolment.py `is_in_room`).
+        requested = getattr(self.cfg, "requested_room", "")
+        if requested and enrolment.is_in_room(requested):
+            hello["requested_room"] = requested
         return hello
 
     async def _run_session(self) -> None:
@@ -8367,6 +9655,9 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._set_conn(
                 "offline" if failure.startswith("could not reach") else "unpinned", failure
             )
+            changed = _LAST_IDENTITY_CHANGED
+            if changed:
+                await asyncio.to_thread(self._server_changed, changed)
             raise ConnectionError(
                 f"{url} did not prove it is this device's Domovoi server"
             )
@@ -8483,6 +9774,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
         self._approval_code = None
         self._approval_pending = False
         self._set_conn("connected")
+        self._server_changed_cleared()
         # Before the opener, because this is the frame that says the core
         # accepts this device: if an earlier `awaiting_approval` tore
         # capture down because the refusal could not be recorded, this is
@@ -8512,7 +9804,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
             return      # a mic thread is still loading; the ring is its job
         self._ring_handoff_pending = False
         if self.fatal_error is None and not self._voice_gate_closed:
-            self._leds.resync()
+            self._repaint_ring()
 
     def _on_session_ended(self) -> None:
         """Wake any thread waiting on a response that's not coming.
@@ -8536,7 +9828,8 @@ class Satellite(pc_engine.SpareDeviceEngine):
         in `__init__`) rather than piling into a queue nothing drains.
         """
         log.info("session ended; signaling mic thread to drop back to wake-word listen")
-        if getattr(self, "_conn_state", None) == "connected":
+        was_connected = getattr(self, "_conn_state", None) == "connected"
+        if was_connected:
             self._set_conn("offline", "the session with the core ended")
         # First, so a frame the mic thread emits while the rest of this
         # runs is dropped rather than queued. Idempotent: on a failed
@@ -8545,6 +9838,10 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # The next core may be an older one; it says what it understands
         # in its own `ready`.
         self._core_features = frozenset()
+        # And whether this room claims its wakes. A claim waiting for its
+        # grant fails open now; a quiet stream stops.
+        self._room_claim = False
+        self._claim_book().abort()
         # Disconnected: every log line from here on also goes to the spool
         # file, for the next core that lists `log_push`.
         LOG_SPOOL_HANDLER.set_mode("offline")
@@ -8571,6 +9868,12 @@ class Satellite(pc_engine.SpareDeviceEngine):
         if self.wake_recording.is_set():
             self.wake_recording.clear()
             self._wake_rec_params = None
+        # A support session ends with its socket and never resumes; the
+        # service restarts (satellite/support_shell.py).
+        support = getattr(self, "_support", None)
+        if support is not None and support.active:
+            threading.Thread(target=support.connection_lost, daemon=True,
+                             name="support-close").start()
         # A dropped WS ends any open-mic sub-mode. The server re-derives mode on
         # reconnect (a fresh session has no conversational_mode), so a Pi that
         # kept chat_active / dropin_active would be stuck streaming a
@@ -8583,7 +9886,7 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # A call still waiting for its announcement to finish is gone too.
         self._dropin_pending = None
         # Squash any deferred post-response LED state — we're forcing
-        # idle here, and don't want close_stream to overwrite it back to
+        # idle (or music) here, and don't want close_stream to overwrite it back to
         # "listening" once the (now-drained) stream closes.
         self._post_playback_state = None
         # Mark the disconnect for the wifi watcher's degraded-mode
@@ -8593,10 +9896,166 @@ class Satellite(pc_engine.SpareDeviceEngine):
         # window measures the whole outage, not just the latest leg.
         if self._ws_disconnected_since is None:
             self._ws_disconnected_since = time.monotonic()
+        # The room's player plays on through a dropped session (its stream
+        # comes from the server's music player, which a core restart leaves
+        # running), so the ring goes back to the music look, not idle. On
+        # the XVF3800 idle is OFF: a group playing through a core restart
+        # came back with a dark ring while the music played (2026-11-28).
+        # The reconnect repaints this state (`_leds.resync`) once the
+        # no-server indicator lets go of the ring.
+        # Only when a session the core accepted ended (it held the ring): a
+        # failed attempt (a handshake timeout while the core boots) runs
+        # this again, and by then the ring shows the no-server colour,
+        # which a repaint here would cover.
+        if was_connected:
+            try:
+                self._leds.set_state("music" if self._music_holds_ring() else "idle")
+            except Exception:
+                pass
+
+    _house_pairing: Any = None
+    _house_status: str | None = None
+    _code_said_at: float | None = None
+    _legacy_reported: frozenset = frozenset()
+    _budget_reported: bool = False
+    # SAT-16: the one-server flow is re-decided before EVERY session that
+    # would ask the old way, not once per boot.
+    _house_mode: str | None = None
+    _legacy_allowed: bool = True
+    _house_probe_stale: bool = False
+    _one_house_said: str | None = None
+
+    async def _start_house_pairing(self) -> None:
+        """Decide whether this device asks houses (``_house_pairing_mode``)
+        and build the coordinator. A pinned or typed server that PROVED,
+        just now, that it cannot prove approvals gets the old way — the
+        code in the hello. Anything else that leaves the single-server flow
+        in charge (no answer, an answer that did not verify, a server this
+        device has seen prove approvals before) gets the session WITHOUT
+        the code (``_legacy_allowed`` False): it still connects, so a
+        server that moved is found again and an older one hands out its
+        own code, but nothing in the hello is worth stripping an advert
+        for."""
+        mode = _house_pairing_mode(self.cfg)
+        self._house_mode = mode
+        self._legacy_allowed = True
+        self._house_probe_stale = False
+        if mode is None:
+            return
+        anchor = None
+        if mode == "one-house":
+            status, anchor = await asyncio.to_thread(_probe_one_house, self.cfg)
+            if status != "proof":
+                self._legacy_allowed = status == "legacy"
+                if status != self._one_house_said:
+                    if status == "legacy":
+                        log.info("the server this device was set up for cannot prove an "
+                                 "approval (it signed so): asking it the way older "
+                                 "servers are asked")
+                    else:
+                        log.info("the server this device was set up for did not answer "
+                                 "in a way that can be checked: connecting without "
+                                 "this device's code, and asking again next time")
+                self._one_house_said = status
+                return
         try:
-            self._leds.set_state("idle")
-        except Exception:
-            pass
+            self._house_pairing = _new_house_pairing(self.cfg, mode, anchor,
+                                                     hello=self._hello_frame)
+        except ValueError as e:
+            log.warning("cannot ask for a provable approval: %s", e)
+            self._house_pairing = None
+
+    async def _before_legacy_session(self) -> str:
+        """SAT-16: before every session of a device that is not approved yet
+        and whose ONE server was chosen for it (a typed address, a pinned
+        key), ask that server again whether it can prove an approval — not
+        once per boot. ``"proof"`` (a coordinator is ready: ask it that
+        way) or ``"legacy"``: the session the device always opened, with
+        its code in the hello only when the server signed just now that
+        it cannot prove an approval (``_legacy_allowed``)."""
+        if self._house_mode != "one-house":
+            return "legacy"
+        if self._house_probe_stale:
+            await self._start_house_pairing()
+            if self._house_pairing is not None:
+                return "proof"
+        self._house_probe_stale = True
+        return "legacy"
+
+    async def _house_pairing_round(self) -> bool:
+        """One round of asking. True once a house has proved this device's
+        code and is now this device's server (the caller connects at once)."""
+        coord = self._house_pairing
+        try:
+            rnd = await coord.round()
+        except Exception as e:  # noqa: BLE001 — never take the run loop down
+            log.warning("asking for approval failed this round: %s", e)
+            return False
+        if rnd.approved is not None:
+            house = rnd.approved
+            await asyncio.to_thread(_adopt_approved_house, self.cfg, CONFIG_PATH,
+                                    house, coord.token_for(house))
+            gone = await coord.withdraw_others(house)
+            if coord.asked:
+                log.info("withdrew this device's request from %d other server(s)", gone)
+            self._house_pairing = None
+            self._house_status = None
+            return True
+        legacy = frozenset(h.url for h in rnd.legacy)
+        if legacy and legacy != self._legacy_reported:
+            # Only a server that proved an identity bound to its address is
+            # named with the "set its address" advice: anything else could
+            # be a host answering in its name.
+            named = sorted(h.url for h in rnd.legacy if h.identity == "proved")
+            if named:
+                log.warning(
+                    "found Domovoi server(s) at %s that cannot prove an approval (older "
+                    "than 1.4.0). This device does not ask them: update that server, "
+                    "or set its address in the setup portal to use it as it is",
+                    ", ".join(named),
+                )
+            if len(legacy) > len(named):
+                log.warning(
+                    "%d other host(s) answer as a Domovoi server without an identity "
+                    "for their address; this device does not ask them",
+                    len(legacy) - len(named),
+                )
+        self._legacy_reported = legacy
+        if rnd.budget_spent:
+            if not self._budget_reported:
+                wait = coord.budget.retry_after()
+                log.warning(
+                    "this device has checked as many typed codes as it may for now "
+                    "(%d per %d minutes, %d a day); it keeps its requests alive and "
+                    "declines to check another %s — a code typed meanwhile waits",
+                    coord.budget.max_attempts, int(coord.budget.window_sec // 60),
+                    coord.budget.daily_max,
+                    "until it restarts with a working budget file" if wait == float("inf")
+                    else f"for {int(wait)} s",
+                )
+            self._budget_reported = True
+        else:
+            self._budget_reported = False
+        for url, result in rnd.visits.items():
+            if result.kind == "mismatch":
+                log.warning("a code typed on the dashboard of %s is not this "
+                            "device's code — still waiting", url)
+        status = "parked" if rnd.parked else "none"
+        if status == "parked":
+            if self._house_status != "parked":
+                await asyncio.to_thread(_setup_status, "awaiting-approval")
+                log.info("waiting for approval on %d server(s): %s", len(rnd.parked),
+                         ", ".join(f"{h.url} ({h.name})" for h in rnd.parked))
+            now = time.monotonic()
+            if self._code_said_at is None or now - self._code_said_at >= _SAY_CODE_EVERY_SEC:
+                self._code_said_at = now
+                await asyncio.to_thread(_setup_status, "say-code", coord.code)
+        elif self._house_status != "none" and not rnd.budget_spent:
+            await asyncio.to_thread(_setup_status, "no-server")
+            log.warning("no Domovoi server that can prove an approval answered "
+                        "on this network; looking again")
+        self._house_status = status
+        return False
 
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
@@ -8756,12 +10215,29 @@ class Satellite(pc_engine.SpareDeviceEngine):
             self._health_thread.start()
 
         try:
+            # Not approved yet, and no server chosen (or one that can prove
+            # an approval): ask the houses first (satellite/house_pairing.py)
+            # and only open a session once one has proved this device's code.
+            await self._start_house_pairing()
             backoff = 1.0
             # Consecutive CONNECTION failures. A session that ends normally -
             # including one the core rejects, which has its own colour - means
             # the server was reachable, so it resets this.
             unreachable = 0
             while not self.shutdown_event.is_set():
+                if self._house_pairing is not None:
+                    if await self._house_pairing_round():
+                        continue        # approved: connect to it now
+                    try:
+                        await asyncio.wait_for(self._async_shutdown.wait(),
+                                               timeout=_HOUSE_ASK_EVERY_SEC)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                    except asyncio.CancelledError:
+                        break
+                if await self._before_legacy_session() == "proof":
+                    continue            # it proves approvals now: ask it that way
                 try:
                     await self._run_session()
                     unreachable = 0
@@ -8791,7 +10267,11 @@ class Satellite(pc_engine.SpareDeviceEngine):
                     # Exactly at the threshold, not past it: the ring holds
                     # the colour on its own, and every call here is a sudo +
                     # process spawn this board cannot spare during an outage.
-                    if unreachable == _UNREACHABLE_AFTER:
+                    if unreachable == _UNREACHABLE_AFTER and self._server_changed_fp:
+                        # Not "no server": a different one, already shown
+                        # (teal) and said by _server_changed.
+                        pass
+                    elif unreachable == _UNREACHABLE_AFTER:
                         log.error(
                             "cannot reach %s after %d attempts - showing it on "
                             "the ring, which is the only surface left when the "
@@ -8856,6 +10336,26 @@ class Satellite(pc_engine.SpareDeviceEngine):
 
 # ─── CLI ──────────────────────────────────────────────────────────────────
 
+#: What a Pi's hello lists in `supports` (1.5.0): everything the core has
+#: always assumed for a hello without the key (domovoi/satellite_abilities.py,
+#: ASSUMED_WITHOUT_SUPPORTS), so declaring `wake_claim` takes nothing away.
+#: The behaviours negotiated by their own boolean keys (speech_pause,
+#: capture_control, full_duplex, dropin_ready, room_audio, diagnostics,
+#: mic_dsp) stay booleans. satellite/tests/test_wake_claim.py holds the two
+#: lists together.
+PI_SUPPORTS: tuple[str, ...] = (
+    "restart", "code_sync", "plugin_payloads", "config", "wifi", "mic_gain",
+    "leds", "display", "logs", "wake_clips", "wake_models", "sounds", "voice",
+    "time_sync", "chat_mode", "announce_after_session_end", "turn_progress",
+)
+
+#: Frame levels the wake loop hands a wake's claim and capture: the floor
+#: window and the wake phrase itself (satellite/adaptive_gate.py).
+_PRE_WAKE_FRAMES = (
+    adaptive_gate.GateSettings().floor_window_frames + adaptive_gate.GateSettings().wake_skip_frames
+)
+
+
 def _ensure_config(path: Path) -> bool:
     """If config doesn't exist, write the example next to it. Returns True if the
     config exists (was already there or freshly written; in the latter case we
@@ -8894,6 +10394,9 @@ _RELOCATE_EVERY_SEC = 600.0
 # the core closed before `ready` (refused, parked), which used to reset
 # the backoff to 1 s and redial at about 1 Hz for as long as it lasted.
 _BACKOFF_MAX_SEC = 60.0
+# Every-house approval (satellite/house_pairing.py): how often each house
+# is asked again while the device waits.
+_HOUSE_ASK_EVERY_SEC = 10.0
 
 
 def _mb(kb: Any) -> str | None:
@@ -9122,7 +10625,7 @@ def _log_capture_environment(input_device: object) -> None:
                 continue
             def _r(name: str) -> str:
                 try:
-                    return (dev / name).read_text(encoding="utf-8").strip()
+                    return (dev / name).read_text(encoding="utf-8").strip()  # noqa: B023 - called inside the iteration, never kept
                 except OSError:
                     return "?"
             log.info(
@@ -9594,6 +11097,10 @@ _SERVER_HAS_NO_IDENTITY = False
 # Why the last identity check refused (for a spare computer's status), or
 # None after one that passed.
 _LAST_IDENTITY_FAILURE: str | None = None
+# The fingerprint of a DIFFERENT server that proved itself at this room's
+# own address in the last check (server_identity.DifferentServer), or None.
+# Only ever used to tell the room; never to trust anything.
+_LAST_IDENTITY_CHANGED: str | None = None
 
 
 class _SkipPayloads(Exception):
@@ -9621,10 +11128,11 @@ def _verify_server_identity(cfg: "Config", *, opener=None) -> bool:
     identity it meets and returns True, so a device prepared before
     identities keeps connecting exactly as it did. From then on the
     recorded fingerprint is the pin, and a different one is refused."""
-    global _SERVER_HAS_NO_IDENTITY, _LAST_IDENTITY_FAILURE
+    global _SERVER_HAS_NO_IDENTITY, _LAST_IDENTITY_FAILURE, _LAST_IDENTITY_CHANGED
     from satellite import server_identity, sound_sync
 
     _LAST_IDENTITY_FAILURE = None
+    _LAST_IDENTITY_CHANGED = None
 
     expected, source = _pinned_fingerprint(cfg)
     if not expected and _SERVER_HAS_NO_IDENTITY:
@@ -9650,6 +11158,23 @@ def _verify_server_identity(cfg: "Config", *, opener=None) -> bool:
         log.info("server identity not available at %s (%s)", http_base, e)
         _SERVER_HAS_NO_IDENTITY = True
         return True
+    except server_identity.DifferentServer as e:
+        # A complete, valid proof, over our nonce and this very address,
+        # for another key. Refused exactly like any other mismatch, nothing
+        # recorded and nothing re-pinned; the only difference is that the
+        # room can say so.
+        log.error(
+            "refusing to connect to %s: the server there is a different Domovoi "
+            "(%s; this room was set up for %s, pinned from %s). Set this room up "
+            "again for the new server; it will not trust it on its own",
+            http_base, e.fingerprint, expected, source,
+        )
+        _LAST_IDENTITY_FAILURE = (
+            f"the server changed: {http_base} is a different Domovoi ({e.fingerprint}). "
+            "Set this room up again for it"
+        )
+        _LAST_IDENTITY_CHANGED = e.fingerprint
+        return False
     except server_identity.IdentityError as e:
         if expected:
             log.error(
@@ -9801,6 +11326,271 @@ def _adopt_located(cfg: "Config", config_path: Path, found: Any, is_auto: bool) 
                         "it shows the old one until it is restarted")
 
 
+# ─── asking every house (1.4.0, satellite/house_pairing.py) ───────────────
+
+# What the device remembers of the challenges it answered (its budget).
+APPROVAL_BUDGET_PATH = CONFIG_DIR / "approval-proof-budget.json"
+# How often the code is said again while the device waits (the single-server
+# flow says it on every retry, which backs off to a minute).
+_SAY_CODE_EVERY_SEC = 60.0
+
+
+def _house_pairing_mode(cfg: "Config") -> str | None:
+    """How a device that is not approved yet looks for approval:
+
+    * ``"every-house"`` — no server address (``auto``) and no server key
+      from the card or config.toml: ask EVERY Domovoi server it finds,
+      and join the one that proves this device's code;
+    * ``"one-house"`` — an address typed in the portal, or a pinned key:
+      that one server only; the proof is used when the server offers it,
+      the old way otherwise (the person or the card already chose it);
+    * None — approved already, a spare computer (pinned by its enrolment
+      code, its own flow), or no pairing token to derive from: the
+      single-server flow, exactly as before."""
+    from satellite import discovery
+
+    if pc_engine.is_pc(cfg):
+        return None
+    try:
+        opened, _why = _approval_decision()
+    except Exception:  # noqa: BLE001 — undecidable: the flow that always ran
+        return None
+    if opened:
+        return None
+    configured = (cfg.domovoi_url or "").strip()
+    is_auto = not configured or configured.lower() == discovery.AUTO
+    _expected, source = _pinned_fingerprint(cfg)
+    # A fingerprint "recorded" on first contact is not a choice anyone
+    # made: it is exactly the first-server-wins this replaces.
+    if is_auto and source in ("none", "recorded"):
+        return "every-house"
+    return "one-house"
+
+
+def _proof_code() -> str:
+    """The six-digit code this device proves approvals with: the setup
+    portal's, or — on a device that has none, or an older four-digit one —
+    a fresh one, kept in the same sidecar and said the same way."""
+    from satellite import pairing_proof
+
+    code = _effective_approval_code()
+    if pairing_proof.valid_code(code):
+        return code
+    fresh = f"{secrets.randbelow(10 ** pairing_proof.CODE_DIGITS):0{pairing_proof.CODE_DIGITS}d}"
+    return _remember_approval_code(fresh) or fresh
+
+
+# The servers this device has seen SIGN that they prove approvals (by
+# fingerprint). One of them is never asked the old way again, whatever a
+# later answer says — an answer can be changed on the way (SAT-16).
+APPROVAL_PROOF_SERVERS_PATH = CONFIG_DIR / "approval-proof-servers.json"
+
+
+def _proof_servers() -> set[str]:
+    try:
+        doc = json.loads(APPROVAL_PROOF_SERVERS_PATH.read_text(encoding="utf-8"))
+        return {str(f) for f in doc.get("fingerprints", []) if isinstance(f, str)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def _remember_proof_server(fingerprint: str | None) -> None:
+    if not fingerprint:
+        return
+    known = _proof_servers()
+    if fingerprint in known:
+        return
+    known.add(fingerprint)
+    tmp = APPROVAL_PROOF_SERVERS_PATH.with_name(APPROVAL_PROOF_SERVERS_PATH.name + ".tmp")
+    try:
+        APPROVAL_PROOF_SERVERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"fingerprints": sorted(known)}), encoding="utf-8")
+        os.replace(tmp, APPROVAL_PROOF_SERVERS_PATH)
+    except OSError as e:
+        log.warning("could not remember that %s proves approvals: %s", fingerprint, e)
+
+
+def _proof_server_remembered(*fingerprints: str | None) -> bool:
+    known = _proof_servers()
+    return any(f and f in known for f in fingerprints)
+
+
+def _legacy_approval_code(cfg: "Config") -> str | None:
+    """The code the old flow puts in the hello — None for a server this
+    device has seen prove approvals (its pinned key is remembered)."""
+    try:
+        expected, _source = _pinned_fingerprint(cfg)
+    except Exception:  # noqa: BLE001 — undecidable: the hello it always sent
+        expected = None
+    if expected and _proof_server_remembered(expected):
+        return None
+    return _effective_approval_code()
+
+
+def _probe_one_house(cfg: "Config") -> tuple[str, Any]:
+    """Ask the single server a typed address or a pinned key names whether
+    it proves approvals, and how far to trust the answer:
+
+    * ``("proof", House)`` — it SIGNED ``pairing_proof >= 1`` for the
+      address dialled (and the pinned key, if any): use the proof. It is
+      remembered on disk, so it is never asked the old way again;
+    * ``("legacy", None)`` — it proved its identity (or, on a device with
+      no pin, offered none at all: a server from before identities) and
+      signed that it does NOT prove approvals: an older server, which the
+      person or the card chose — the old flow, as before;
+    * ``("unknown", None)`` — no answer, an answer that did not verify (a
+      stripped or changed advert, a relay, another key), or a "no" from a
+      server this device has seen say yes: nothing is sent the old way;
+      the caller asks again shortly."""
+    from satellite import discovery
+
+    expected, _source = _pinned_fingerprint(cfg)
+    configured = (cfg.domovoi_url or "").strip()
+    url = configured if configured and configured.lower() != discovery.AUTO else None
+    if url is None:
+        found, _is_auto, _last = _locate_server(cfg)
+        url = found.url if found is not None else None
+    if not url:
+        return "unknown", None
+    host, port = discovery.host_port_of(url)
+    if not host:
+        return "unknown", None
+    scheme = "https" if url.lower().startswith("wss://") else "http"
+    house = discovery.probe_house(host, port=port, timeout=2.0, scheme=scheme,
+                                  expected_fingerprint=expected)
+    if house is None:
+        return "unknown", None
+    if house.proof and house.fingerprint and (not expected or house.fingerprint == expected):
+        _remember_proof_server(house.fingerprint)
+        return "proof", discovery.House(url=url, fingerprint=house.fingerprint, proof=True,
+                                        name=house.name, via="address", identity="proved",
+                                        proof_version=house.proof_version)
+    if _proof_server_remembered(expected, house.fingerprint):
+        log.error(
+            "%s has proved before that it can prove an approval, and now says it "
+            "cannot (or its answer was changed on the way): not asking it the old way",
+            url,
+        )
+        return "unknown", None
+    if house.identity == "proved" or (house.identity in ("absent", "unbound") and not expected):
+        return "legacy", None
+    return "unknown", None
+
+
+def _one_house(cfg: "Config") -> Any:
+    """The single server a typed address or a pinned key names, as a
+    ``discovery.House`` when it proves approvals right now, else None."""
+    status, house = _probe_one_house(cfg)
+    return house if status == "proof" else None
+
+
+def _verify_house(house: Any) -> bool:
+    """Before each visit: the server at this address still proves the key
+    the exchange will be bound to (a signature over a fresh nonce AND the
+    address dialled)."""
+    from satellite import discovery, server_identity
+
+    try:
+        server_identity.verify_server(
+            discovery.http_base_of(house.url), expected_fingerprint=house.fingerprint,
+        )
+    except server_identity.IdentityError as e:
+        log.info("%s did not prove its identity this time: %s", house.url, e)
+        return False
+    return True
+
+
+def _discover_houses() -> list[Any]:
+    from satellite import discovery, server_identity
+
+    pending, _fp = server_identity.read_pending_server()
+    # Everything found: the coordinator chooses who is asked
+    # (discovery.choose_houses), not the order hosts answered in.
+    return discovery.locate_all(names=discovery.server_names(), last_known=pending, cap=None)
+
+
+def _new_house_pairing(cfg: "Config", mode: str, anchor: Any,
+                       hello: Any) -> Any:
+    """The coordinator for ``mode`` (every house, or the one ``anchor``).
+    ``hello`` builds the hello every visit starts from (the session's, so a
+    house sees the same board and kind it always did)."""
+    from satellite import house_pairing
+
+    master = _effective_pairing_token()
+    if not master:
+        return None
+    if mode == "one-house":
+        if anchor is None:
+            return None
+
+        def discover() -> list[Any]:
+            again = _one_house(cfg)
+            return [again] if again is not None else []
+    else:
+        discover = _discover_houses
+    return house_pairing.Coordinator(
+        room_id=cfg.room_id,
+        code=_proof_code(),
+        master_token=master,
+        hello=hello,
+        discover=discover,
+        connect=lambda url: websockets.connect(url, max_size=2**20, open_timeout=10),
+        budget=house_pairing.ProofBudget(APPROVAL_BUDGET_PATH),
+        verify=_verify_house,
+    )
+
+
+def _adopt_approved_house(cfg: "Config", config_path: Path, house: Any, token: str) -> None:
+    """A house proved this device's code: make it THE server. Its own
+    pairing token replaces the device's (the one it was approved with),
+    and its address and key go into config.toml — from here on the device
+    talks to that key-checked server only, exactly like one approved the
+    old way."""
+    global _PAIRING_TOKEN_OVERRIDE
+    from satellite import config_writer, server_identity
+
+    _PAIRING_TOKEN_OVERRIDE = token
+    tmp = PAIRING_TOKEN_SIDECAR.with_name(PAIRING_TOKEN_SIDECAR.name + ".tmp")
+    try:
+        PAIRING_TOKEN_SIDECAR.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(token + "\n", encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
+        os.replace(tmp, PAIRING_TOKEN_SIDECAR)
+    except OSError as e:
+        log.error("approved, but could not save this server's pairing key (%s); it is "
+                  "used from memory until the next restart", e)
+    cfg.domovoi_url = house.url
+    cfg.server_fingerprint = house.fingerprint or ""
+    changes: dict[str, object] = {"satellite.domovoi_url": house.url}
+    if house.fingerprint:
+        changes["satellite.server_fingerprint"] = house.fingerprint
+    ctmp = config_path.with_name(config_path.name + ".tmp")
+    try:
+        original = config_path.read_text(encoding="utf-8")
+        ctmp.write_text(config_writer.apply_changes(original, changes),
+                        encoding="utf-8", newline="\n")
+        os.replace(ctmp, config_path)
+    except OSError as e:
+        log.warning("approved, but could not save %s to %s: %s", house.url, config_path, e)
+    # The proof IS the approval: record it now, not at the first `ready`.
+    # A restart in between used to come back asking that one server for a
+    # proof the core no longer runs (the room is bound), ignore its plain
+    # `ready` as unproven, and stay half-paired until Reset pairing.
+    _remember_approved()
+    # It just proved an approval, so it is a server that proves them: its
+    # hello never carries this device's code from here on (SAT-16).
+    _remember_proof_server(house.fingerprint)
+    server_identity.clear_pending_server()
+    log.info(
+        "approved by the Domovoi server at %s (%s%s): it proved it knows this "
+        "device's code. Saved; this device talks to that server only from now on",
+        house.url, house.fingerprint, f", {house.name}" if house.name else "",
+    )
+
+
 def _resolve_server_url(cfg: "Config", config_path: Path) -> bool:
     """Find this boot's server address.
 
@@ -9821,6 +11611,16 @@ def _resolve_server_url(cfg: "Config", config_path: Path) -> bool:
     A device with no pinned fingerprint and an address someone typed keeps
     that address untouched: there is no identity to hold a name to.
     """
+    if _house_pairing_mode(cfg) == "every-house":
+        # Not one server: every one it can find, asked by the run loop
+        # (satellite/house_pairing.py). Nothing to pick here, and nothing to
+        # write down until one of them proves the code.
+        log.info(
+            "no server address and no server key: this device asks every "
+            "Domovoi server it finds for approval, and joins the one that "
+            "proves it knows this device's code"
+        )
+        return True
     found, is_auto, last_known = _locate_server(cfg)
     if found is not None:
         _adopt_located(cfg, config_path, found, is_auto)

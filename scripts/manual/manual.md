@@ -45,9 +45,11 @@ network.
 - **Talk to a room.** Say {wake}, then what you want: "set a timer for 10
   minutes." Your household can also train a word of its own: see [Wake
   word and greeting](#node:wake-word).
-- **The dashboard.** Open it in any browser on your Wi-Fi, at the address
-  whoever set up Domovoi gave you (it ends in `:6369`). You can manage
-  music, files, chat, people and settings there.
+- **The dashboard.** Open it in any browser on your Wi-Fi: type
+  `domovoi.local`. If that doesn't open, use the address whoever set up
+  Domovoi gave you (it ends in `:6369`). The top of the dashboard shows
+  the easiest address to give someone else: click it to copy it. You can
+  manage music, files, chat, people and settings there.
 - **The Domovoi app** on Android phones. It has the everyday pages, a
   music player and Chat. With no server in reach it still plays the
   phone's own music, and a chat on the phone can run on the phone itself.
@@ -67,15 +69,18 @@ network.
    Domovoi's dashboard asks for it (or [Settings → System → Advanced](#settings/advanced),
    **set up admin**). Type the 8-word setup code and choose a password.
    Where the code is: the Windows installer shows it on its last page; on
-   a Mac the Domovoi Setup window shows it; on Linux it is in a file on
-   the server. Then keep the household token it shows: every phone and
+   a Mac the Domovoi Setup window shows it (closed it? click the Domovoi
+   cat in the menu bar, **Repair or Uninstall Domovoi...**, then **Show
+   Setup Code...**); on Linux it is in a file on the server. Then keep the household token it shows: every phone and
    browser asks for it once. [More detail](README.md#2-claim-the-admin-account)
 2. **Answer the internet question**: Yes, Sometimes or No. You can change
    it later in [Settings → Privacy → Internet](#settings/internet).
-3. **Add your first room**: [Settings → Household → Rooms](#settings/rooms).
+3. **Set up your first room** and its satellite, the device that listens
+   there: [Settings → Household → Rooms](#settings/rooms).
    See [A Raspberry Pi room](#node:pi-room).
 4. **Say the wake word** in that room: {wake}, then "what time is it?"
-5. **Introduce yourself** in that room: "my name is …", then "yes".
+5. **Introduce yourself** in that room: "my name is …", then spell it and
+   count to ten when asked.
 6. **Add your music**: [Music](#music), **Upload**, or copy files into the
    server's music folder.
 7. **Put the app on your phones**: [Settings → Household → Phones &
@@ -85,14 +90,14 @@ network.
 
 ## How it works
 
-**Intro:** A room hears you and the server thinks. The answer plays in the
+**Intro:** The satellite in a room hears you and the server thinks. The answer plays in the
 room you're in. Everything runs on machines in your home.
 
 ### Hears
 
-The wake word is heard by the room itself: a Raspberry Pi, a spare
+The wake word is heard by the room's satellite: a Raspberry Pi, a spare
 computer, or a phone in room mode. Nothing is sent until it hears it.
-Then the room streams what you say to the server over your home network.
+Then the satellite streams what you say to the server over your home network.
 There, **Whisper** turns it into text.
 
 - On a server set up by the installer (Linux script or Windows), Whisper
@@ -161,7 +166,7 @@ server.
 One computer that stays on. Either:
 
 - **Linux** (Ubuntu 26.04: one script installs everything), or
-- **a Windows 11 PC** with the Windows installer *(Preview)*, which puts
+- **a Windows 11 PC** with the Windows installer, which puts
   the same Linux server inside Windows, out of sight.
 
 On a Windows PC:
@@ -180,19 +185,21 @@ A graphics card is optional everywhere. [More detail](docs/WINDOWS_HOST.md#which
   player and Chat. Chat holds your chats on the home server and chats
   that run on the phone itself, with no server.
 - The dashboard's sidebar: **Chat**, then **Media** (Music, Podcasts,
-  Audiobooks, Videos, and pages plugins add there, like Stations) and
-  **Tools** (News, Calendar, Lists, Files), each opening in place, then
-  **Plugins**. On a phone, Home's "everything" grid has the same groups.
+  Audiobooks, Videos) and **Tools** (News, Calendar, Lists, Files), each
+  opening in place, then **Plugins**. A plugin's page joins Media or
+  Tools, or gets a row of its own. On a phone, Home's "everything" grid
+  has the same groups, with the app's own screens.
 - That menu is the same in every browser, and an admin can change it in
-  [Settings → System → App layout](route:settings/app-layout) → **Menu**:
+  [Settings → System → App layout](#settings/app-layout) → **Menu**:
   rename the groups, add or delete one, move any page into a group or to
   the top, and put things in another order. **Reset to default** brings
   the usual menu back. Nothing needs changing there; the phone app keeps
   its own layout.
 - **Settings** is in groups: Household (Rooms, People, Phones &
-  browsers, Printers & scanners), Voice, Chat & AI, Privacy, and System
-  (with App layout). The search box at the top finds a setting by name:
-  try "wake", "voice history" or "token".
+  browsers, Calendars, Media folders, Music mix, Queue history, Printers
+  & scanners), Voice, Chat & AI, Privacy, Documents (Fonts) and System
+  (About & updates, Health, App layout, Advanced). The search box at the
+  top finds a setting by name: try "wake", "voice history" or "token".
 
 [More detail](README.md#what-each-interface-can-do)
 
@@ -213,17 +220,21 @@ time it comes; add morning, evening, am or pm to be sure.
 - "set a timer for 10 minutes"
 - "set a timer for 8 minutes for the pasta"
 - "how much time is left on the timer"
+- "what timers do I have"
 - "cancel the timer"
 - "remind me to call Mom in 20 minutes"
 - "remind me in 2 hours to take the bins out"
 - "remind me at 6 pm to take the bins out"
 - "wake me up at 7"
 - "set an alarm for 6:30"
+- "is my alarm set"
 - "cancel the 7 am alarm"
 - "what reminders do I have"
 
 **Also:** your timers show on [Home](#home) and in each room's **Timers**
-tab ([Settings → Household → Rooms](#settings/rooms)).
+tab ([Settings → Household → Rooms](#settings/rooms)). Saying "stop" while
+a timer or an alarm is going off in the room stops it and leaves the music
+playing; say "stop" again to stop the music.
 
 **App:** if Home's timers card says "Timers may ring a few minutes late on
 this phone", tap **allow alarms**.
@@ -285,6 +296,16 @@ it.
 - "in the garage, stop the music" (say the room first to stop, pause or
   skip somewhere else)
 - "what's playing in the office"
+- "play some music everywhere" · "play this in the office too" (the rooms
+  play the same music together)
+- "play jazz upstairs" (a group of rooms you named in Settings →
+  Household → Rooms)
+- "join the kitchen" · "leave the group" · "which rooms are playing this"
+- "stop the music" · "stop here" (in a room of a group, stop stops the
+  whole group, as pause pauses it; stop here, or leave the group, stops
+  only that room and the others play on)
+- "stop the music in the office only" (just the office, even when it plays
+  with other rooms)
 - "play the song that goes …" (needs lyrics; see [Lyrics](#node:lyrics))
 - "when I say Gramps I mean Hearth Ensemble" (a nickname for an artist in
   your library)
@@ -303,9 +324,27 @@ two-way call into a room.
 **Try saying**
 
 - "tell everyone dinner's ready"
+- "let everyone know I'm on my way" (typed in a chat, it is read back first)
+- "make an announcement" (Domovoi asks what to say)
 - "tell the kitchen dinner's ready"
 - "drop in on the kitchen"
 - "hang up"
+- "any messages"
+- "read my messages"
+
+**Friend Houses** (message and share lists with friends’ houses, house
+to house, with no company server in between): friends are other Domovoi houses. On the dashboard,
+[Settings → Household → Friend Houses](#settings/friend-houses) shows the messages and shared lists to
+everyone in the household; making and managing friends is under **Friends and connections** *(admin)*.
+Both houses then show the same 6-digit code: call them and check it
+matches, if you like. Adding a friend needs Domovoi 1.5.0 or later on both
+houses; friends you already have keep working either way.
+To send one a message, say "message" and its name with the message, like
+"message the Smiths dinner's at six" (or "tell the Smiths …" when AI
+features are on): Domovoi reads it back and sends it when you say yes. It says "Sent" once
+their house has it; when their house can't be reached, it says the message is queued and will go when
+it can. Ask "did my message send?" to hear where it is. Messages are read aloud only when you ask, and anyone in the
+room will hear them.
 
 **App:** on a room's page, tap **drop in from this phone** to talk to that
 room.
@@ -332,6 +371,7 @@ voices](#node:people)).
 - "jot down buy milk and eggs"
 - "read my notes" · "what was my last note"
 - "remember that I parked on level 3"
+- "remember to call the dentist"
 - "my favorite band is Weezer"
 - "what do you remember about me"
 - "forget that I parked on level 3"
@@ -370,10 +410,12 @@ over the greeting aren't heard.
 
 **If something's wrong**
 
-- It doesn't wake: speak closer, or check the room is online in [Your
-  rooms](#node:rooms). An admin can make it more sensitive in the room's
-  **Settings** tab.
-- It wakes on the TV: the same setting, the other way.
+- It doesn't wake: speak closer, or check the room's satellite is online in [Your
+  rooms](#node:rooms). An admin can lower **Wake sensitivity** (0.7 by
+  default), or set **Wake confirmation** to 1, in the room's **Settings**
+  tab.
+- It wakes on the TV: raise **Wake sensitivity**, or set **Wake
+  confirmation** to 3.
 - It misheard a name: introduce yourself again ("my name is …"), or fix
   how it *says* a word in [Domovoi's voice](#node:voice).
 
@@ -394,11 +436,30 @@ Your music library, on the server, played in any room or in the browser.
 - **Dashboard:** the room cards are folded away on [Music](#music); press
   **Show rooms** to see them (it remembers your choice in that browser).
 - Each room has one shared queue, and anyone in the house can add to it.
-- **Dashboard:** [Music → Room queue](#music/queue): drag to reorder. A
-  room card's **queue** button goes straight there.
-- **App:** [Music](#music/queue) → **room queue**: **move up**, **move
-  down** and **remove from queue** on each song. **play next** on a song
-  in the library puts it next in the room's queue.
+- **Dashboard:** [Music → Room queue](#music/queue): drag to reorder, tap
+  a song to play it now. The search box at the top adds songs from the
+  library (Enter adds, Shift+Enter plays next). A room card's **queue** button
+  goes straight there. **Save as playlist** keeps the room's queue as a new playlist;
+  radio streams, podcasts and files that aren't in your library are left
+  out, and it says how many.
+- **Dashboard:** every song in a list (Library, an artist's, album's or
+  genre's songs, a playlist, a room's **Recently played**) has a **⋯**
+  menu with **play next** and **add to queue**. It goes where the music
+  plays: this browser ("play next here", "add to queue here") or the room
+  you're playing in ("play next in kitchen", "add to kitchen's queue"); on
+  a room's page it goes to that room.
+- **Dashboard:** the **Queue** panel (the bar's queue button, or the
+  player's **Queue** tab) shows this browser's queue; the menu at its top
+  switches it to any room's queue, with everything Room queue does. Songs
+  are grouped under **now playing**, **next** and **up next**. Drag a
+  song by its grip, or focus the grip and press the up and down arrow
+  keys; the arrow button plays a song next. On Home, a playing room's
+  **queue** button, and **open queue** on a room's page in
+  [Settings → Household → Rooms](#settings/rooms), open that room's queue.
+- **App:** [Music](#music/queue) → **room queue**: tap a song to play it
+  now, hold its handle and drag to move it, and **×** takes it out. **play
+  next** on a song in the library puts it next in this phone's queue, or
+  in the room's queue while the phone plays to a room.
 - Playlists and favorites: [Music → Playlists](#music/playlists).
 - **Dashboard:** browse by genre: [Music → Genres](#music/genres). Each
   genre opens its songs, with **play**, **shuffle** and **add to queue**
@@ -409,11 +470,13 @@ Your music library, on the server, played in any room or in the browser.
   its artist's). A genre in the file always wins. "Rock; Indie" counts
   under both; "Hip-Hop" and "Rap" are one. Songs with no genre are the
   **no genre** row at the end; while some of them are still waiting for
-  MusicBrainz, the row says how many. Right after an update the server
-  reads the genres of the songs already in your library in the
-  background; until it is done the tab says "reading genres from your
-  files… N of M".
+  MusicBrainz, the row says how many. While the server is still reading
+  the genres of songs in the background, the tab says "reading genres
+  from your files… N of M". A "genre" that is only a video site's
+  category (like "People & Blogs") is ignored.
 - Each queued song says which device added it.
+- When the songs you asked for run out, [Up next](#node:up-next) keeps
+  the music going with songs like them, in the browser and in a room.
 - **Dashboard:** the [player](#music/player) opens from the player bar at
   the bottom of any page: click the song's cover or title, the up chevron,
   or **open player** on a phone. The down chevron, Esc, Back or a swipe
@@ -426,9 +489,104 @@ Your music library, on the server, played in any room or in the browser.
   search box finds songs by title, artist, album or genre. **Enter** adds
   the highlighted result, **Shift+Enter** plays it next, the arrow keys
   move, **Esc** clears. A genre result adds up to 25 of its songs,
-  shuffled. While playing in a room, an add goes to the room's queue too
-  (and **play next** is not offered). **Save as playlist** is the
-  smaller button below: it asks for a name and keeps the queue's songs.
+  shuffled. While playing in a room, an add goes to the room's queue too:
+  **play next** right after the song playing there, an add after the
+  songs somebody asked for and before the room's up next. **Save as
+  playlist** is the smaller button below: it asks for a name and keeps the
+  queue's songs (while playing in a room, the room's queue).
+- **A playlist in a room.** Play or shuffle a playlist (or your
+  favorites) in a room, or say "play the road trip playlist" there, and
+  the whole playlist goes into the room's queue, from its first song. Edit
+  it like any room queue: jump to a song, move, remove, add, play next.
+  Songs like it join when it is nearly over (none with **autoplay** off).
+  The queue is a copy: changing it never changes the playlist; **save as
+  playlist** keeps it as a new one. Songs the music player can't find are
+  skipped. "Add <song> after this" puts a song right after the one
+  playing.
+- **Dashboard:** a MilkDrop visualizer: in the player, switch on
+  **milkdrop visualizer**. It draws what this browser is playing (not a
+  room), behind the panel. Its bar has previous and next preset, random,
+  lock, the preset list, **panel** (how much the panel covers the
+  picture, 30 to 100 %) and full screen (the picture alone; Esc leaves).
+  The arrow keys change preset while the picture has the focus. Full
+  screen and playing, the screen stays on.
+- **Dashboard:** add presets for the whole house *(admin)*: the preset
+  list → **add presets**, a classic `.milk` file or a Butterchurn 3
+  `.json`. A `.milk` file's custom shaders aren't converted, so it may
+  look plainer than in MilkDrop.
+
+- **Library tools** *(admin)*: [Music → Tools](#music/tools) (shown when
+  you're signed in as admin) has four parts: **Duplicates**, **Needs review**, **Cover
+  art** and **Trash**. Every change asks once before it happens.
+- **Duplicates** lists songs the library has more than once: the same
+  MusicBrainz recording, or the same artist and title (a download's
+  "Artist - Title (Official Video)" counts as the title). Each group says
+  whether it is likely the same recording (lengths within 3 seconds), the
+  same identified recording with different lengths, or the same song at a
+  different length (a live take, a radio edit). The best copy is picked for
+  you: the highest bitrate, then identified, then tagged, then the one with
+  cover art. Pick another if you like, then **Move N other copies to
+  trash**: the other files move to a `.domovoi-trash` folder inside your
+  music folder (nothing is deleted), and the copy you keep takes over
+  their places in playlists, their favourite and their listening history.
+  A room playing a copy that moves to the trash goes on to the next song,
+  and queued copies of it are taken out. **Keep both** (**Keep all** for
+  three or more) hides the group until a copy joins or leaves it.
+- **Trash** lists what was moved; **Restore** puts a copy back where it
+  was (not back into playlists). Empty the trash folder with a file
+  manager when you're sure.
+- **Needs review** lists songs song recognition found an answer for but
+  didn't use: the answer's names didn't match the file's, its length was
+  more than 45 seconds off, or it wasn't sure enough. Each shows the
+  file's names and length and up to five answers (title, artist, album,
+  length, score, how many people submitted it). **Apply** renames the song
+  like an edit by hand (song recognition won't change it again) and looks
+  up its year and genre; **Skip** keeps the file's names and is
+  remembered.
+- **Cover art** comes from the Cover Art Archive for songs Domovoi has
+  identified: song recognition's checked match, a **Needs review** choice,
+  or a MusicBrainz id the file already carries. MP3 and FLAC files get the
+  album's front cover written in; other files (M4A, Ogg, Opus, WMA) show
+  Domovoi's own copy instead. [Settings → System →
+  Advanced](#settings/advanced) → Library → **Cover art from the Cover Art Archive** turns it on or off (it follows
+  your internet answer until you set it), and **Cover art: which files**
+  picks **Replace existing art** (the default) or **Only add missing
+  art**. Folder images like `cover.jpg` are never changed. **Undo** on a
+  song puts the file's own pictures back exactly as they were (or takes
+  the added one out); Domovoi then leaves that song alone. A song the
+  archive has no cover for is asked again after 30 days, or after
+  **Rescan library**. A new cover, an Undo, or a picture you changed in
+  the file or its folder (noticed at the next **Rescan library**) shows on
+  every open page and phone right away, without reloading.
+- Files tagged by another app (MusicBrainz Picard, a phone app) are read
+  as they are: a MusicBrainz id in the file means song recognition never
+  has to listen to it; every artist the file credits (its `ARTISTS` tag)
+  finds the song, so "play songs by" a featured artist works, and the
+  library shows them quietly next to the artist ("with B, C"); and
+  `.m3u` playlist files in the music folder, and the songs' own
+  `PLAYLIST` tags, become playlists. A playlist made from files follows
+  the files and can't be edited in Domovoi, nor added to by a download
+  or a plugin: **Copy to a new playlist** in it makes one you can change. One with the same name as a playlist you
+  made is called "<name> (from files)".
+
+[More detail](docs/FAQ.md#who-added-that-song-and-can-i-stop-someone-adding-more)
+
+**Try saying**
+
+- "how many songs do I have"
+- "what did I add this week"
+
+**Also:** guests on your Wi-Fi can change the queue of a room that's
+playing. See [Guests, household, admin](#node:guests).
+
+### Up next
+
+When the songs you asked for run out, Up next keeps the music going with
+songs from your library like the ones you've been playing: in this
+browser, and in a room.
+
+**How to**
+
 - **Dashboard:** **Up next** keeps the music going in this browser. Play
   a song from a list (a playlist, an artist, an album, a genre, search
   results) and the rest of that list follows it, shuffled toward songs
@@ -447,27 +605,73 @@ Your music library, on the server, played in any room or in the browser.
   or more in the household, **for** picks whose taste the mix follows
   (**household** for everyone); it starts at the person this browser is
   ("this is me" on People) and is **household** on a shared screen.
-- **Dashboard:** a MilkDrop visualizer: in the player, switch on
-  **milkdrop visualizer**. It draws what this browser is playing (not a
-  room), behind the panel. Its bar has previous and next preset, random,
-  lock, the preset list, **panel** (how much the panel covers the
-  picture, 30 to 100 %) and full screen (the picture alone; Esc leaves).
-  The arrow keys change preset while the picture has the focus. Full
-  screen and playing, the screen stays on.
-- **Dashboard:** add presets for the whole house *(admin)*: the preset
-  list → **add presets**, a classic `.milk` file or a Butterchurn 3
-  `.json`. A `.milk` file's custom shaders aren't converted, so it may
-  look plainer than in MilkDrop.
+- **Up next in a room.** A song played in a room — **play in** a room
+  from a song's details, an artist's or a genre's room **play**, a cast
+  from the browser or the app, or saying "play" a song or "play
+  something" there — is followed by songs like it; the server adds them
+  to the room's queue as it plays. A whole list played in a room plays as
+  it is, and similar songs join when it is nearly over. Casting from the
+  browser takes its up next along, and casting back brings it home. A
+  radio stream, a podcast or a book ends it, and so does stopping or
+  clearing the room, or two hours paused.
+- **Dashboard:** the room's picks show in [Music → Room queue](#music/queue)
+  under **up next**, each with why it was picked, with the room's
+  **autoplay** switch and **less like this**; while you play in a room
+  the player's **Queue** shows the room's up next; and a room's page in
+  [Settings → Household → Rooms](#settings/rooms) shows its next three under now
+  playing, with **open queue**. Guests can play a song now, move and
+  remove, but not switch autoplay or use less like this.
+- **Up next leans a little toward songs you haven't heard in a while.**
+  Songs you play a lot still come up, just not every time.
+- **Why this song?** Tap the reason beside an Up next song (in the
+  **Queue** panel or [Music → Room queue](#music/queue)) to see why it was
+  picked, in plain words: "same artist as the last song · not played in 4
+  months". In a room, ask "why is this playing".
+- **The Music mix:** [Settings → Household → Music mix](#settings/music-mix)
+  sets how Up next picks for the whole house: **Discovery** or
+  **Favorites**, **Stay close** or **Wander** (the middle of each is the
+  default), **Autoplay when a playlist ends**, and **No repeats within**
+  so many songs. Each person can have their own mix: open them in
+  [Settings → Household → People](#settings/people), **Profile** → **music
+  mix**.
+- **Similar artists and popularity from the internet** (optional, in the
+  Music mix): with them on, Up next can add songs you have by artists like
+  the one playing, and lean a little toward an artist's best-known songs.
+  Only your songs' and artists' MusicBrainz ids go to ListenBrainz, in the
+  background; Up next never waits for the internet, and without them it
+  works from your library alone.
+- **Listening history** is what Up next learns from: a song heard to its
+  end counts toward more like it, one skipped early counts against it
+  (only time actually heard counts, not pauses or skipping ahead). Each
+  person's listening is kept apart once their phone or browser says
+  **this is me**; clearing it, or not keeping it at all, is under
+  [What's kept, and forgetting](#node:kept).
+- *(admin)* **Look back at what Up next picked:**
+  [Settings → Household → Queue history](#settings/queue-history) lists
+  every Up next still kept, in each room, browser and phone. Open one to
+  see its songs in order: why each was picked, the song it followed, and
+  whether it played or was skipped (and for how long). A summary on top
+  counts the picks, the artists and how close two songs by one artist
+  came, the reasons and the decades; **download CSV** or **download JSON**
+  saves the whole session. A finished one is kept 30 days.
+- **Up next by voice.** In a room, the commands below act on that room's
+  queue; most also take the room's name after them ("what's next in the
+  kitchen"). "Next" and "play the next song" still skip. A command that
+  changes the mix from a voice Domovoi knows makes it that person's mix.
 
 **Try saying**
 
-- "how many songs do I have"
-- "what did I add this week"
+- "what's next" · "what's up next" (the next two songs)
+- "play … next" (right after the song playing now)
+- "add … to the queue" · "queue up …" (after the songs you asked for, before Up next's picks; with nothing playing, it plays the song)
+- "clear the queue" (everything after the song playing now; Up next carries on while autoplay is on)
+- "skip this artist" · "no more …" (skips them, and leaves them out of this mix)
+- "turn autoplay off" · "turn autoplay on" · "stop after this list"
+- "why is this playing" (why Up next picked it: the same artist, the same decade, a playlist they share)
+- "play something like this" · "more like this" (Up next starts again from the song playing now)
 
-**Also:** guests on your Wi-Fi can change the queue of a room that's
-playing. See [Guests, household, admin](#node:guests).
-
-[More detail](docs/FAQ.md#who-added-that-song-and-can-i-stop-someone-adding-more)
+[Music and room queues](#node:music) has the queue itself: adding,
+moving and saving songs.
 
 ### Lyrics
 
@@ -517,28 +721,22 @@ to the server.
 Every video in your libraries, played in the browser or the app, resuming
 where you stopped. [Videos](#videos)
 
-### News
-
-A spoken briefing from the feeds your household picks, plus each person's
-own topics.
-
-**How to:** [News](#news) → **add topic**, or add a feed.
-
-**Try saying**
-
-- "what's the news"
-- "read me the headlines"
-- "any news about the city council"
-
 ### Radio *(plugin)*
 
 Shown when the radio plugin is installed. Find stations on the
-**Stations** page and star the ones you like. Domovoi plays favorites by
-name.
+**Stations** page and star the ones you like. Ask for a station by name and
+Domovoi looks in your favorites first, then the other stations it has
+saved (ones you've played, and FM stations you imported), then, if the
+internet is allowed, online, and offers what it finds there. It goes by
+how a name sounds: "lo-fi 24 slash 7" finds "Lofi 24/7". If it isn't sure it heard the name right, it asks "Did you mean …?":
+answer yes, no, or the name. To hear a station in a room from the page,
+pick the room next to it, or send it to a room from the player.
 
 **Try saying**
 
-- "stream the jazz station" (a station you starred)
+- "stream the jazz station"
+- "tune to lofi 24/7"
+- "add this to my favorites" (while a station plays)
 - "stop the radio"
 
 [More detail](plugins/radio/README.md)
@@ -548,16 +746,18 @@ name.
 ## Chat and help
 
 **Intro:** Type to Domovoi on the dashboard or in the app. A chat on your
-home server is shared with the household; a chat on the phone stays on
-the phone. Domovoi asks before anything goes online, and it answers
-questions about itself.
+home server is private to the phone or browser that started it, unless
+you share it with the household; a chat on the phone stays on the phone.
+Domovoi asks before anything goes online, and it answers questions about
+itself.
 
 ### Chat
 
 Type to Domovoi in [Chat](#chat). A chat on the dashboard runs on your
-home server, with its models, and everyone in the household can see it.
-The app also has chats that run on the phone itself: see [Chat on the
-phone](#node:phone-chat).
+home server, with its models. It is private to the phone or browser that
+started it: only that device and the house's admins can see it. The app
+also has chats that run on the phone itself, which never leave the phone:
+see [Chat on the phone](#node:phone-chat).
 
 **How to**
 
@@ -566,26 +766,56 @@ phone](#node:phone-chat).
   give it stays.
 - Beside each chat: **rename**, **archive** and **delete** (the bin).
   **search chats** is above the list, and **archived** is at its end.
+- **Share with household** (the chat's header) lets every phone and
+  browser in the house read it and add to it. Turn it off and the other
+  devices don't see it any more, including anything they wrote in it. Only
+  the device that started a chat, or an admin, can share it, stop sharing
+  it or delete it. On a shared screen (the kitchen tablet) every chat is
+  shared.
+- **Admins** can read every chat in the house (**All chats in the house**
+  above the list), and share or delete any of them, but can't write in
+  another device's private chat.
+- **Save to Documents** from a private chat saves a copy to Documents,
+  where the household can see it.
 - **Pictures:** the paperclip adds up to 4 to a message (PNG, JPEG, GIF,
   WebP or BMP, 20 MB each). You can paste a screenshot too. The vision
   model reads them on your server.
 - **Documents:** the paperclip takes those too, up to 4 a message. See
   [Ask about a document](#node:ask-document).
+- **Videos:** the paperclip takes one short video a message (up to 3
+  minutes). See [Ask about a video](#node:ask-video).
 - **Drafts and letters:** Chat can write drafts for you. Read them before
   you send them; it can get details wrong. See [Write a draft](#node:drafts)
   and [Letters](#node:letters).
 - **Online:** Domovoi can look things up, after asking. See [Look things
   up](#node:lookups).
+- **House commands:** type what you would say to a room, like "announce
+  dinner is ready", "set a timer for 10 minutes" or "add milk to the
+  shopping list", and Domovoi does it, as the app's chat mic does. Timers
+  and reminders set from chat are for the whole house. Chat has no music
+  player of its own, so name a room: "play jazz in the kitchen". "announce
+  that" makes your last announcement again.
 - **App:** a home-server chat's paperclip offers **a picture** and **a
   document (PDF, Word, sheet, text)**. The app turns HEIC phone photos
   into JPEG first.
+- **App: from away:** with **Chat from away** set up (the app offers it
+  after pairing, or in its Settings, on the home network), the app's
+  home-server chats work over mobile data too, text and pictures, through
+  the house's own private connection. *(admin)* [Settings → System → Chat
+  from away](#settings/away-chat) turns it off for the house and removes a
+  phone. See
+  [Chat from away](docs/FAQ.md#can-i-chat-with-domovoi-when-im-away-from-home).
 
 **If something's wrong**
 
 - "Pictures need the vision model": an admin can install it in [Settings
   → Chat & AI → Models](#settings/models).
-- Chat isn't there, or says "chat is off": AI chat and questions are off
-  for your home. See [When AI is off](#node:ai-off).
+- Chat says "AI is off on this house", or the app says "chat is off": AI
+  chat and questions are off for your home, and typed house commands still
+  work on the dashboard. See [When AI is off](#node:ai-off).
+- "I can't do that from chat yet": that command works only in a room (a
+  room speaker's own settings), or the house's service wasn't answering,
+  so nothing was done. Say it to a room, or try again in a moment.
 - The dashboard refuses a HEIC phone photo: send it from the app, which
   converts it.
 
@@ -595,6 +825,49 @@ experiment. It is off unless whoever set up Domovoi turned it on.
 **Try saying:** "let's chat" (in a room, while voice chat mode is on)
 
 [More detail](docs/FAQ.md#can-i-send-pictures-in-chat)
+
+### Ask about a video
+
+Attach a short video to a chat and ask about it. Domovoi watches it on
+your home server, keeps what it heard and saw as text, and deletes the
+video.
+
+**How to**
+
+- **Dashboard:** in [Chat](#chat), the paperclip takes one video a
+  message: MP4, MOV or WebM, up to 3 minutes and 2 GB. Add a question if
+  you like.
+- **App:** videos are attached from the dashboard. What Domovoi found is
+  in the chat on the phone too.
+- While Domovoi watches, the video says "Watching your video… about 4
+  minutes left", with **stop**. You can keep chatting meanwhile, or leave
+  the page.
+- When it's done, Domovoi writes a short summary in the chat, and answers
+  the question you sent with the video. Then ask anything about it.
+- What was said comes from a transcript, with times. What the pictures
+  show is a small model's guess, so Domovoi says what a frame "might
+  show", not what is there.
+- Only the text stays, with the chat. The video and every picture taken
+  from it are deleted once it has been watched, or stopped. Deleting the
+  chat deletes the text.
+- A question asked in a room goes first: watching pauses from the wake
+  word until the answer has been spoken, then carries on.
+- One video is watched at a time in the house; another waits its turn.
+
+**In a chat, type**
+
+- "what's this video about?"
+- "what did they say about the cake?"
+- "is there a dog in it?"
+
+**If something's wrong**
+
+- "Videos up to 3 minutes can be attached": trim it on the phone first,
+  or send the part you want to ask about.
+- The paperclip doesn't offer videos: AI chat is off for your home (see
+  [When AI is off](#node:ai-off)), or the server has no ffmpeg.
+- "I couldn't finish watching it": the message says why. Attach the video
+  again to try once more.
 
 ### Look things up
 
@@ -653,16 +926,18 @@ anything leaves your home.
   been measured to be weak at. It names the weakness and offers what
   works there:
   - rewriting, translating or proofreading a document over about two
-    pages: **try anyway**, or ask for one part at a time;
+    pages: **section by section** or **try anyway**;
   - a sum, an average, a difference, or the days between two dates, from
     numbers spread through a document: **calculate exactly** or **try
     anyway**;
-  - a summary that will take more than 3 minutes here: **go ahead**;
+  - a summary that will take more than 3 minutes here: **go ahead**, or
+    **use home server** in a phone chat when the server would be faster;
   - a summary of a document with scanned pages: **go ahead**;
   - a document in a language other than English or Spanish: **try
     anyway**;
   - a blurry photo in a home-server chat: **choose another** or **send
-    anyway**.
+    anyway**;
+  - a handwritten letter: **try anyway**.
 - Each kind shows once per chat. **don't warn me about this again**
   silences that kind on this browser or phone.
 - [Settings → Chat & AI → Chat](#settings/chat), **heads-up before shaky
@@ -700,8 +975,11 @@ the whole home. Off, nothing in Domovoi asks a language model.
   headlines, the Wi-Fi check, printing and scanning.
 - Hearing you, the voices, the wake word, and knowing who's speaking.
 - The calculator, for the phrasings it knows ("what's 15 percent of 80").
-- Every page of the dashboard and the app except home-server Chat: music,
-  files, documents, the calendar, people, settings.
+- Every page of the dashboard and the app except the app's home-server
+  chats: music, files, documents, the calendar, people, settings.
+- Chat on the dashboard, for house commands typed the usual way ("set a
+  timer for 5 minutes", "announce dinner is ready"). A notice at the top of
+  every chat says so.
 - Help: the **?** panel and "how do I …?" answer from this manual, with
   no model.
 - Chats on a phone that can run its own model: they don't use the
@@ -719,9 +997,10 @@ the whole home. Off, nothing in Domovoi asks a language model.
   AI turned off."
 - A command said an unusual way ("could you start a five minute countdown
   for me"). Say it the usual way: "set a timer for 5 minutes".
-- Chat on the dashboard, and home-server chats in the app. No pictures,
-  screenshots, documents or letters are read there. A long summary stops
-  at its next part, keeping what it read.
+- Questions in the dashboard's Chat (the answer says AI is off), and
+  home-server chats in the app. No pictures, screenshots, documents or
+  letters are read, so the paperclip isn't there. A long summary stops at
+  its next part, keeping what it read.
 - The news briefing's summary (the headlines are still read), memory
   suggestions, titles for new chats, heads-ups, and voice chat mode.
 - New drafts. "take a letter" says it needs the AI features, before you
@@ -772,12 +1051,10 @@ says "The manual doesn't cover that." rather than guessing.
 - "how do I change the wake word"
 - "how do I add a printer"
 
-After the short answer, Domovoi asks "Want me to send the steps to your
-phone?" Say yes, and they arrive as a chat called "Help: …" on the phones
-marked as yours ([Settings → Household → Phones &
-browsers](#app/connection), **This phone belongs to**, in the app). If
-Domovoi doesn't know your voice, it asks who to send them to. It never
-sends them to every phone.
+Domovoi says the short answer and where it came from, then "The full
+answer is in the manual." Open the page with **?** on the dashboard, or
+in the app's manual. A plugin's own help ends "The full answer is in that
+plugin's help."
 
 **If something's wrong**
 
@@ -816,8 +1093,8 @@ the document, and shows you where.
   the document." It doesn't guess.
 - **Dashboard:** in [Files](#files) → Documents, **Ask** on a document
   starts a chat about it.
-- **App:** in [Files](#files), the speech-bubble button on a document
-  (**ask about this document**) does the same. A file on this phone opens
+- **App:** in [Files](#files), **Ask in chat** in a document's **⋮** menu
+  does the same. A file on this phone opens
   a phone chat; a file in the home server's Documents opens a home-server
   chat.
 - A very large file: about the first 4 million characters (roughly 1,000
@@ -840,7 +1117,10 @@ the document, and shows you where.
 - "pictures of text (scanned)": some pages are scans, and Domovoi can't
   read those yet. The answer names the pages it skipped. A PDF that is all
   scan is refused ("pictures of text (a scan)"). Save the document from
-  its own program as a PDF with text, or type the part you need.
+  its own program as a PDF with text, or type the part you need. Scans
+  from your own scanner are different: Domovoi reads them itself (see
+  [What does this scan say?](#node:scan-reader)), and then you can ask
+  about them like any document.
 - A file that isn't what its name says, or is built to overwhelm a
   reader, is refused, with a sentence saying why.
 - Documents can't be added while AI chat and questions are off.
@@ -961,8 +1241,8 @@ say out loud in a room.
 - If a letter has text aimed at an AI assistant ("ignore previous
   instructions…"), Domovoi doesn't follow it and says so: genuine letters
   don't do this.
-- Everyone in the house can see a home-server chat, so a phone chat is the
-  private place for personal mail. On a home server without a graphics
+- The house's admins can read every home-server chat, so a phone chat is
+  the private place for personal mail. On a home server without a graphics
   card a letter takes about 2 minutes.
 - **App:** in a phone chat, **+** → **take a photo** or **choose a photo**
   on phones that read photos themselves. The photo isn't kept; the text
@@ -1013,8 +1293,8 @@ Any room can read a document from your household's Documents out loud.
 - If two fit, it asks which one; if it only heard something close, it
   asks "Did you mean …?".
 - Over about a page, it says how long first ("It's 2 pages, about 3
-  minutes") and asks "The whole thing, or just the start?". Then it reads
-  about a page at a time and asks "Shall I go on?".
+  minutes") and asks "Do you want the whole thing, or just the start?". Then it reads
+  about a page at a time and asks "Should I go on?".
 - Say **stop**, **pause**, **start again** or **read that again**. Later,
   "continue reading" picks up where it stopped.
 - It reads only what's in the household's Documents, never a phone's own
@@ -1043,7 +1323,8 @@ Podcasts, Audiobooks, and plugged-in drives.
 - [Files](#files) → **Upload**.
 - **Dashboard:** drag files in from your computer to upload them. Move a
   file by dragging it onto a folder.
-- **App:** **move to another folder** on a file.
+- **App:** **Move** in a file's **⋮** menu, then pick the folder and
+  press **move here**.
 - **Import** copies from a plugged-in drive.
 - Deleting needs the admin password *(admin)*.
 - Something changed on disk and isn't showing? Press **Rescan**.
@@ -1062,8 +1343,36 @@ Podcasts, Audiobooks, and plugged-in drives.
   from Chat.
 - **App:** **Chat documents** holds drafts saved in a phone chat. Files
   shows it once it holds one.
+- **Dashboard:** [Photos](#photos) shows every photo and video, newest
+  first, and finds them by what is in them and when: "dog at the beach",
+  "christmas 2023", "snow last winter". A video found by a moment opens
+  there. A description reads "Might show: …": it's a computer's guess,
+  sometimes wrong. Domovoi looks at your photos on this server, at night,
+  once **Understand photos and videos** is on in
+  [Settings → Chat & AI → Photos and videos](#settings/photos-and-videos);
+  until it has looked at some, Photos says so.
+- **Dashboard:** Tap a photo, or a video's **Info** button (on its tile
+  or in the player), for everything Domovoi knows about it: the file's
+  name, folder and size, when it was taken, the place (with **Use photo
+  locations** on), the people in it (with **Recognize faces** on, not on
+  a shared screen), whether it has been looked at yet and with which
+  model, and for a video what its frames might show, what is said in it
+  and a summary. Tap a time to play the video from there.
+- With **Understand photos and videos** on
+  ([Settings → Chat & AI → Photos and videos](#settings/photos-and-videos)), ask for them by voice or in a chat. The answer says
+  how many it found and that they're on the Photos page; a chat also
+  shows them. By voice, when it knows your voice and a phone is marked as
+  yours, it asks "Do you want them on your phone?" and a yes sends them there as
+  a chat. With **Recognize faces** on, a name finds that person's
+  photos, for a voice Domovoi recognizes, never a guest's.
 
 [More detail](docs/FAQ.md#can-i-move-files-around-without-the-command-line)
+· [Photos and videos](docs/PHOTOS_AND_VIDEOS.md)
+
+**Try saying**
+
+- "show me photos of the beach from last summer"
+- "find the video where we sang happy birthday"
 
 ### Documents and spreadsheets
 
@@ -1139,15 +1448,18 @@ too (often called AirScan or eSCL).
 - **Two-sided by default** and **Colour by default** follow the printer's
   own settings unless you set them per printer.
 - **Print** sits on files in [Files](#files) and Documents when a printer
-  is set up. It prints PDFs, pictures, text and markdown files, and
-  spreadsheets (as a plain table). You pick the pages, copies, two-sided,
+  is set up. It prints PDFs, pictures, text and markdown files,
+  spreadsheets (as a plain table), and documents written in Domovoi (as
+  their text, headings and lists; their own **Download** → **PDF** keeps
+  fonts and photos). You pick the pages, copies, two-sided,
   colour and paper size, and see a preview first.
 - Word and OpenDocument files don't print here. Save them as PDF in Word
   or Docs first, then print the PDF.
 - **A draft from Chat:** **print** on the draft, or type "print it". You
   see the preview first.
 - **Scan** sits at the top of Documents when a scanner is set up. Scans
-  are saved as one PDF in **Documents → Scans**, named by date.
+  are saved as one PDF in **Documents → Scans**, named by date. Domovoi
+  then reads them: see [What does this scan say?](#node:scan-reader).
 - Renaming or removing a printer needs the admin password *(admin)*.
 
 **Try saying**
@@ -1175,6 +1487,50 @@ too (often called AirScan or eSCL).
   sheets a day; an admin can change the limits. The list of recent jobs
   is kept 90 days, and an admin can clear it.
 
+### What does this scan say?
+
+Scan a letter, and Domovoi reads it for you on your home server: a short
+plain summary of what it says, and the whole text if you want it.
+
+**How to**
+
+- After a scan, press **What does it say?** on the Scan sheet (on the
+  dashboard, or in the app's Files → Documents). While Domovoi is still
+  reading, the button says how far it has got ("reading page 2 of 3");
+  press it and the answer appears when it's ready. Older scans have the same button in [Settings → Household →
+  Printers & scanners](#settings/printers), under **recent jobs**.
+- **By voice:** "scan this letter". When it's saved, Domovoi asks
+  "Want me to tell you what it says?". Say yes for the short summary, then
+  yes again to hear all of it.
+- **Show the full text** shows every page's words.
+- Once a scan is read, [Ask about a document](#node:ask-document) works
+  on it, and "read me" reads it aloud, like any document.
+- Domovoi reads the printed words itself (OCR). A page it can't read
+  well, such as handwriting or a photo, goes to the picture model, and
+  Domovoi says what the page "might say": a guess, not the page's words.
+  Check names, dates and amounts against the paper.
+- Dates and amounts in the summary are the letter's own sentences,
+  quoted.
+- Everything happens on your server; nothing about the letter leaves the
+  house.
+- A question asked in a room goes first: reading pauses from the wake
+  word until the answer has been spoken.
+
+**Try saying**
+
+- "scan this letter"
+
+**If something's wrong**
+
+- **No button:** the server can't read scans yet. Domovoi installs the
+  reader (Tesseract) with its next update or Restart.
+- **"couldn't read this page":** the page was too faint, handwritten, or
+  a photo, and the picture model wasn't asked: AI features are off, or
+  there's no picture model. Rescan it in better light, or read the paper.
+- **AI features off:** Domovoi still reads printed pages, but there's no
+  summary: you get the start of the text, and the full text.
+- English only for now.
+
 ### Calendar
 
 The household's events. [Calendar](#calendar) → **new event**; switch
@@ -1188,6 +1544,37 @@ change events here: by voice it only reads.
 - "what's on my calendar today"
 - "what's next on my calendar"
 - "do I have anything on Friday"
+
+**Other calendars on it**
+
+The calendar can also show a Google, Outlook or iCloud calendar, and the
+calendars on people's phones. They show in their own colour with their
+name, read-only: Domovoi never changes them and never signs in to them.
+Change an event where it lives (the event says where).
+
+- **By link** (an admin): [Settings → Household →
+  Calendars](#settings/calendars) → **add a calendar**, and paste the calendar's private link. Google Calendar: on
+  a computer, the calendar's settings → **Secret address in iCal format**.
+  Outlook: its calendar settings, **Shared calendars**, **Publish a
+  calendar**, then the ICS link. iCloud: share the calendar as a **Public Calendar** and
+  copy its link. Keep the link private: anyone with it can see that
+  calendar. Domovoi reads it every half hour (every two hours when
+  [Settings → Privacy → Internet](#settings/internet) says
+  **Sometimes**); with the internet answer **No**
+  it keeps the last copy and says how old it is. **refresh now** reads it
+  at once.
+- **From a phone**: in the Domovoi app on Android, [Settings → Household →
+  Phone calendars](#app/phone-calendars), turn on **Share this phone's calendars with the
+  house** and pick the calendars. The phone sends them to your Domovoi
+  over your home network (no internet needed) and keeps them up to date;
+  turn it off and they leave the house. A phone that stops sending (the
+  app uninstalled, the phone lost) shows as not heard from after a day,
+  and its calendars leave the house after 7 days; an admin can remove
+  them sooner in [Settings → Household →
+  Calendars](#settings/calendars). A private event shows as **Busy**.
+
+Home's **today / next** card shows what's still on today and the next few
+events of the week, from every calendar.
 
 ### Lists
 
@@ -1219,6 +1606,21 @@ dashboard and in the app, and a change shows everywhere at once.
 - "clear the shopping list" (asks first)
 - "what lists do I have"
 
+### News
+
+A spoken briefing from the feeds your household picks, plus each person's
+own topics. The stories are numbered and read with a pause between them.
+Right after, ask about one of them: "tell me more about the second one",
+"the last one", or "the one about the bridge".
+
+**How to:** [News](#news) → **add topic**, or add a feed.
+
+**Try saying**
+
+- "what's the news"
+- "read me the headlines"
+- "any news about the city council"
+
 ---
 
 ## Your phone
@@ -1231,9 +1633,11 @@ included. It comes from your own server; no store is needed.
 **How to**
 
 1. On the dashboard, [Settings → Household → Phones & browsers →
-   Get the Domovoi app](#settings/phones-and-browsers) shows a QR code. If
-   it says the app isn't on the server yet, ask whoever set up Domovoi to
-   press **Download the app to this server**.
+   Get the Domovoi app](#settings/phones-and-browsers) shows a QR code.
+   The installer puts the app on the server. If the card says the phone
+   app isn't on this server, the server needs the internet once to
+   download it: ask whoever set up Domovoi to press **Download the app to
+   this server**, or, with no internet, to **upload an APK** there.
 2. Scan the code with the phone's camera and install. Android asks you to
    allow installs from your browser once.
 3. Open Domovoi. Tap **connect** at the top, pick your server (it scans
@@ -1272,8 +1676,9 @@ the 32-bit app from the same page. [More detail](docs/ANDROID_COMPATIBILITY.md)
 **Chat** holds all your chats with Domovoi in one list. Each one is marked
 with where it runs:
 
-- **on home server**: answered by your home server, and shared with the
-  household. See [Chat](#node:chat).
+- **on home server**: answered by your home server, and private to this
+  phone (and the house's admins) unless you share it with the household.
+  See [Chat](#node:chat).
 - **on this phone**: answered by the phone itself, with no server, and
   kept only on this phone. See [Domovoi on this phone](#node:assistant).
 
@@ -1312,7 +1717,7 @@ chats only ("home server chats show when you're home").
 
 [More detail](docs/FAQ.md#can-i-send-pictures-in-chat)
 
-### Domovoi on this phone *(Preview)*
+### Domovoi on this phone
 
 A chat **on this phone** runs on the phone itself: type or talk, in
 airplane mode too. It needs a 64-bit phone with 8 GB of memory or more.
@@ -1473,9 +1878,11 @@ chat can answer about a photo, in airplane mode too.
 
 [live slot: rooms]
 
-Each room is one listening device: a Raspberry Pi, a spare laptop, or a
-phone. [Settings → Household → Rooms](#settings/rooms) lists them.
-Each card shows:
+A room is a place in the house: its name, voice, music queue, wake
+words, timers and quiet hours. A room has one or more satellites, the
+devices that listen and play there: a Raspberry Pi, a spare laptop, or a
+phone in room mode. [Settings → Household → Rooms](#settings/rooms) lists the
+rooms. Each card shows:
 
 - online or offline;
 - what's playing;
@@ -1488,14 +1895,44 @@ played**, **Notes**, **Timers**, **Logs**, and **Settings** (the gear).
 
 **How to** *(admin)*
 
-- Make a room hear the wake word more or less easily, swap its greeting
+- Make a room's satellite hear the wake word more or less easily, swap its greeting
   for a chime, or make its voice louder: its **Settings** tab, **Wake
-  sensitivity**, **Wake acknowledgement**, **Voice loudness boost**.
+  sensitivity** (0.7 by default; lower hears more easily), **Wake
+  confirmation** (2: the word has to be heard a moment longer, which
+  ignores short blips from the TV), **Wake acknowledgement**, **Voice
+  loudness boost**. A Pi or PC satellite set up before November 2026 keeps
+  0.5 until you change it.
+- Changes on the **Settings** tab are saved with **Save & restart**: the
+  satellite restarts to apply them and drops offline for a few seconds.
+- A room can wake on up to five words: see [Wake word and
+  greeting](#node:wake-word).
 - A Pi or spare computer acting up: its **Overview** tab, under
   **maintenance**, **Restart room**. Updating it: **Upgrade
   room**, in the same place.
-- A room moved to new hardware: **Reset pairing** (also under
-  **maintenance**), then approve the new device.
+- A room's satellite replaced with new hardware: **Reset pairing** (also
+  under **maintenance**), then approve the new device.
+- A second satellite in a room: open the room and press **Add a
+  satellite to the Kitchen** for its setup code; its approval then has
+  the room picked already. A device set up any other way: answer **Which
+  room is it in?** with that room when you approve it. Later, open the
+  room and use the satellite's **Move to another room**.
+
+**Several satellites in one room**
+
+- One wake word is one turn: the first satellite to hear it answers, the
+  others stay quiet, and Domovoi transcribes the microphone that heard you
+  best.
+- Music, answers, timers, alarms and announcements play from every
+  speaker in the room at the same moment. The speakers tune themselves
+  with a short chirp when a satellite joins the room (never in quiet
+  hours). If they sound slightly apart, open the room and press **Tune
+  the speakers** (nothing may be playing).
+- Two rooms that hear each other's wake word: open one and add the other
+  under **Rooms that can hear this one**, so it is one answer, not two.
+  The Rooms page suggests this when it notices.
+- A satellite or app from before 1.5.0 can't join in: it plays only when
+  it is the room's only satellite, and its room says **Update the app on
+  this phone.**
 
 **Quiet hours**
 
@@ -1503,9 +1940,10 @@ Quiet hours: Domovoi won't speak announcements in a room, like low
 battery or printer problems. Alarms, timers and reminders still ring, and
 it still answers when you ask it something.
 
-- The house's hours: [Settings → Advanced](#settings/advanced) → **Voice & speech** →
-  **Quiet hours** (on, 10 pm to 7 am), **Quiet hours start** and **Quiet
-  hours end**. They use the server's clock.
+- The house's hours: [Settings → System → Advanced](#settings/advanced)
+  → **show the settings** → **Voice & speech** → **Quiet hours** (on, 10
+  pm to 7 am), **Quiet hours start** and **Quiet hours end**. They use the
+  server's clock.
 - One room: its **Settings** tab → **quiet hours**: **Same as the
   house**, **Custom hours** (pick the times, then **Save**), or **Off for
   this room**.
@@ -1523,20 +1961,20 @@ same rooms.
 
 **If something's wrong**
 
-- *offline*: power and Wi-Fi first. If **every** room says *can't
+- *offline*: power and Wi-Fi first. If **every** satellite says *can't
   connect*, see [Restarting](#node:restart).
-- The Wi-Fi bar is amber or red: move the room device or the router
+- The Wi-Fi bar is amber or red: move the satellite or the router
   closer.
-- A room says "having trouble reaching the network": it has lost the
+- A satellite says "having trouble reaching the network": it has lost the
   server.
-- [Health](#node:health) lists rooms that are offline, or were set up but
+- [Health](#node:health) lists satellites that are offline, or were set up but
   never connected.
 
 [More detail](docs/TROUBLESHOOTING.md#satellite-wont-connect)
 
 ### A Raspberry Pi room
 
-The usual room: a Raspberry Pi with a microphone board and a speaker.
+The usual satellite: a Raspberry Pi with a microphone board and a speaker.
 About the price of a smart speaker. [Parts list](docs/SATELLITE_HARDWARE.md)
 
 **How to** *(admin)*
@@ -1555,14 +1993,28 @@ About the price of a smart speaker. [Parts list](docs/SATELLITE_HARDWARE.md)
    `Domovoi-Setup-<id>`. Join it from your phone, pick your home Wi-Fi and
    name the room.
 5. The Pi says a six-digit code. Under **waiting for approval**, type it
-   and press **approve**.
+   and press **approve**. If the server's address was left blank in the
+   setup page, the card says **Code sent**, and the room appears within
+   about ten seconds; if the Pi doesn't accept the code, the card says so:
+   type it again.
 
 **If something's wrong:** **show setup details** on the card lists the
 setup network and its page. [More detail](README.md#3-add-your-first-satellite)
 
-### A spare laptop or PC *(Preview)*
+**A support session** *(admin)*: for a fault the room's **Diagnostics**
+tab can't explain, turn on **Allow support sessions** in the room's
+**Settings** tab, then **Open support session** and type the admin
+password: a shell on the Pi, as its own account, for up to 30 minutes.
+The room says it started, its light breathes magenta, and every dashboard
+shows a banner with **End**. Anyone can end it.
 
-A Windows 10 or 11, or Linux, laptop or PC can be a room. Use one that
+**Try saying**
+
+- "end support session"
+
+### A spare laptop or PC
+
+A Windows 10 or 11, or Linux, laptop or PC can be a room's satellite. Use one that
 stays plugged in, with sleep turned off, and not the computer that runs
 Domovoi.
 
@@ -1598,46 +2050,52 @@ A tray icon on Windows shows when the microphone is live, and mutes it.
 
 [More detail](docs/SPARE_DEVICE_SATELLITES.md#windows-laptops-and-pcs)
 
-### An old phone or tablet as a room *(Preview)*
+### An old phone or tablet as a room
 
-An Android 8 or newer phone on its charger becomes a room ("room mode").
-It hears the wake word, answers, plays the room's music, and takes
-announcements.
+Room mode turns an Android 8 or newer phone, on its charger, into a
+satellite for a room (voice, plus the room screen). It hears the wake
+word, answers, plays the room's music, and takes announcements.
 
 **How to**
 
 1. *(admin, once)* [Settings → Household → Rooms](#settings/rooms) →
-   **prepare a room's SD card** → **Refresh caches**. This gives phones the
-   wake word.
+   **prepare a room's SD card** → **details: what is kept for building
+   cards** → **Refresh caches**. This gives phones the wake word.
 2. *(admin)* **add a spare device**, name the room, then **make the
    code**. A QR code appears. If the card says the app isn't on the server
    yet, press **Download the app to this server** on that card first.
 3. Scan the QR code with the phone's camera. The page installs the
-   Domovoi app and opens it as that room.
+   Domovoi app and opens it as that room's satellite.
 4. Read the explainer, press **Start room mode**, allow the microphone,
    then press **Become this room**.
 5. Approve the six-digit code on the dashboard.
 
 **App:** a phone that already has the app can do this from [Settings →
-Household → Rooms](#settings/rooms) → **Use this device as a room**,
+Household → Rooms](#settings/rooms) → **Use this phone in a room**,
 or from the **Domovoi Room** icon. A phone you also use every day needs a
-screen lock, and while it's a room, the rest of the app is locked.
+screen lock, and while it's in room mode, the rest of the app is locked.
+
+In room mode, its screen (the room screen) shows what the room is playing, with
+pause, skip and back, and the room's timers and alarms counting down,
+with **stop** when one goes off. Reminders never show: anyone in the room
+can read the screen. The app and the server both need to be up to date
+for this.
 
 To leave, hold **exit room mode**, unlock, then choose **Keep this room**
 or **Forget this room**.
 
 **Battery**
 
-Keep the phone on its charger: rooms are always on. The room's card shows
+Keep the phone on its charger: satellites are always on. The room's card shows
 its battery and whether it's charging. Off its charger, at 20% and again
 at 10%:
 
-- Home shows a notice, and the Domovoi app on your phones says "Pako is
+- Home shows a notice, and the Domovoi app on your phones says "Den is
   at 15%. Plug it in."
-- The room itself says "This is Pako. My battery is low. Please plug me
+- The phone itself says "This is Den. My battery is low. Please plug me
   in." Not during the room's quiet hours.
 
-Each warning comes once per charge. A room that went offline nearly empty
+Each warning comes once per charge. A phone that went offline nearly empty
 says **probably out of battery**. The room's **Settings** tab has **Say
 when the battery is low** and **Notify when the battery is low**, both on.
 
@@ -1652,7 +2110,7 @@ when the battery is low** and **Notify when the battery is low**, both on.
 ### An old computer, from a USB stick *(Preview)*
 
 The server makes a USB stick. An old 64-bit PC, laptop or 2012–2017 Intel
-Mac starts from it and becomes a room that does nothing else. **This erases
+Mac starts from it and becomes a satellite that does nothing else. **This erases
 that computer's disk.** It needs a network cable while it sets up.
 
 **How to** *(admin)*
@@ -1662,7 +2120,7 @@ that computer's disk.** It needs a network cable while it sets up.
 2. **Open in Raspberry Pi Imager** to write it to a USB stick (2 GB or
    more).
 3. Start the old computer from the stick (its boot-menu key, often F12),
-   type **ERASE** when asked, and wait about half an hour.
+   type **ERASE** when asked, and wait 10 to 30 minutes.
 4. Approve the code it shows.
 
 [More detail](docs/SPARE_DEVICE_SATELLITES.md#old-computers-usb-stick)
@@ -1674,6 +2132,17 @@ listens.
 
 [live slot: wake-word]
 
+**More than one word** *(admin)*
+
+- A room can wake on up to five words. With its satellite online, open
+  the room's **Overview** tab, then **wake word** → **Add another wake
+  word**, put the words in order (the main word first) and press **Save**;
+  the satellite restarts.
+- A Raspberry Pi Zero 2 W runs three. A satellite on older software runs one
+  until you upgrade it.
+- Most homes need only one: each extra word makes waking by mistake a
+  little more likely.
+
 **Train your own wake word** *(admin)*
 
 - Where: [Settings → Voice → Wake words](#settings/wake-words). The admin
@@ -1682,7 +2151,9 @@ listens.
   and about 32 GB of disk. A word takes about 20 minutes to train with an
   NVIDIA graphics card, and over an hour on the processor.
 - The steps: **Create** the word, **Record** 15 or more clips on the
-  room device itself, press **Train**, then **Push to room**. The button
+  room's satellite itself (or create it with **synthetic voices only**, which
+  needs no recordings; you can hear those voices first), press **Train**,
+  then **Push to room**. The button
   shows the wake sensitivity the room gets with the word; the room's
   Settings tab shows it after the push, and you can change it there.
 - Each **Record** adds to the clips already there, from any room, until
@@ -1690,7 +2161,7 @@ listens.
   starts over.
 - A trained word can record more: its row counts the new clips, and
   **Train again** uses them. The rooms keep the current model until then.
-- A wake word trained at home is for your household only ([why](docs/LICENSES.md#the-wake-word-trainer)).
+- **Download** (on a ready word) gives a zip with the model, `SHA256SUMS`, `MODEL_CARD.md` and `LICENSE-NOTICE.md`. You may share it non-commercially, under CC BY-NC-SA 4.0 with that notice ([why](docs/LICENSES.md#the-wake-word-trainer)). A word trained on your household's voices is your call to share: the model card says whether they went in.
 
 **Greetings** *(admin)*
 
@@ -1734,7 +2205,7 @@ are personal.
 
 **Try saying**
 
-- "my name is Sarah", then "yes"
+- "my name is Sarah", then "S, A, R, A, H"
 - "who am I"
 - "forget me" (deletes your voice, your memories and what you said; it
   must be your own voice)
@@ -1742,8 +2213,16 @@ are personal.
 
 **How to**
 
+- Introduce yourself in a room: "my name is …". Domovoi asks how to spell
+  it (the spelling you give is the one it saves), then, until it has heard
+  about eight seconds of your voice, asks you to count from one to ten
+  and maybe say one more sentence. "Stop" ends it early and keeps what it
+  heard.
 - Teach a new room your voice: say "my name is …" there. It asks "Is that
-  you?"; say yes.
+  you?"; say yes, then count when asked.
+- A room that nearly recognized you may ask once, after answering, "By
+  the way, was that you, Sarah?". Say yes and that room learns your
+  voice; say no and it won't ask again that day.
 - [Settings → Household → People](#settings/people) shows everyone, when they were last heard, and their
   memories.
 - *(admin)* **rename**, **forget person**, or delete one wrong voice
@@ -1755,9 +2234,39 @@ are personal.
   can't be anyone's.
 
 **If something's wrong:** two people with the same name: an admin renames
-one on [Settings → Household → People](#settings/people).
+one on [Settings → Household → People](#settings/people). "That was too
+short for me to tell who's talking": a very short request ("who am I?")
+can be too little voice to tell; ask with a few more words ("who am I,
+Domovoi?"). It doesn't mean Domovoi has forgotten you.
 
 [More detail](docs/FAQ.md#does-it-support-multiple-people)
+
+### Faces in photos
+
+With **Recognize faces** on *(admin)*, Domovoi groups the same face across
+your photos and videos, on this server, so you can name the people you
+know. It's off until an admin turns it on in
+[Settings → Chat & AI → Photos and videos](#settings/photos-and-videos);
+turning it off deletes every face.
+
+**How to**
+
+- **Dashboard:** open [Faces](#faces). It's only there while faces are
+  on, and never for a guest or on a shared screen.
+- Name a group: open it, type a name (someone from People, or a new name)
+  and press **add name**.
+- Check a person's faces: on their page, **yes, Sarah** or **not this
+  person** on each face Domovoi suggested.
+- **hide this group** for a stranger. Groups of only a face or two stay
+  under **show more**, and Domovoi never asks who someone is.
+- *(admin)* merge two groups, split faces into a new group, move a
+  person's faces to someone else, and show a hidden group again.
+- **Forget my face**: on your own page, from the phone or browser that's
+  yours (**this is me**), or by an admin. It deletes every saved face of
+  you and keeps a pattern tied to nobody, so new photos of you aren't
+  grouped again. Your photos stay, and so do your voice and memories.
+
+[More detail](docs/PHOTOS_AND_VIDEOS.md#faces)
 
 ### Guests, household and admin
 
@@ -1771,10 +2280,10 @@ one on [Settings → Household → People](#settings/people).
 **How to** *(admin)*
 
 - Sign in: [Settings → System → Advanced](#settings/advanced), the
-  **Admin** card at the top, **sign in**. A reload in that browser keeps
-  you signed in for 60 minutes after you signed in; **sign out** ends it
-  at once.
-- Change those minutes: on the same page, **show the settings**, then
+  **Admin** card at the top, **sign in**. Admin signs out after 1 hour
+  idle: an hour with no change made as admin. A reload in that browser
+  keeps you signed in until then; **sign out** ends it at once.
+- Shorten the reload part: on the same page, **show the settings**, then
   **Security** → **Stay signed in after a reload**.
 - Turn guest music control off: same group, **Guests can change the
   music in a playing room**.
@@ -1810,7 +2319,7 @@ Everything stays on your server, or on your phone.
 
 | What | Kept |
 |---|---|
-| What you said to Domovoi by voice, and its replies | 90 days, or what **Keep voice history** says |
+| What you said to Domovoi by voice, and its replies | 90 days, or what [Settings → Privacy → Keep voice history](#settings/keep-voice-history) says |
 | Chats on the home server, with the pictures, documents and letter photos attached | until you delete the chat |
 | Every version of a draft in a chat | until you delete the chat |
 | A draft or a letter you saved | a file in Documents → From Chat, until you delete it |
@@ -1821,6 +2330,7 @@ Everything stays on your server, or on your phone.
 | Command recordings (off unless an admin turns them on for a room) | 14 days |
 | Play history | 90 days |
 | The songs each room, phone and browser played, and who for | 1 year, or what **Keep listening history** says |
+| The songs Up next picked, and why (Queue history) | 30 days after that Up next ends |
 | The list of recent print jobs | 90 days (an admin can clear it) |
 | News stories | 90 days (saved ones always) |
 | The server's own log | no words, only how many |
@@ -1828,16 +2338,25 @@ Everything stays on your server, or on your phone.
 Paired phones and browsers in the house can read the voice history, in
 each room's **Conversations** tab.
 
+Ask Domovoi itself: it answers from this house's own settings.
+
+**Try saying**
+
+- "are you recording me"
+- "do you keep what I say"
+- "does anything leave the house"
+
 **How to**
 
 - "forget me", in your own voice: deletes your profile, voice samples,
   memories and everything you said to Domovoi.
-- *(admin)* [Settings → Household → People](#settings/people) → **Voice history** → **Keep voice
-  history**: 30 days, 90 days (the default), 1 year or Forever. Older
-  turns are deleted every day. It's also in [Settings → System →
-  Advanced](#settings/advanced) → **show the settings** → **Privacy**.
-- *(admin)* **Delete all voice history**, on the same page, deletes it all
-  at once. People, voice samples, memories, notes, timers and chats stay.
+- How long what you say is kept: [Settings → Privacy → Keep voice
+  history](#settings/keep-voice-history). *(admin)* choose 30 days,
+  90 days (the default), 1 year or Forever. Older turns are deleted every
+  day, and at once when you save. Everyone else sees what it is set to.
+- *(admin)* **Delete all voice history**, on [Settings → Household →
+  People](#settings/people) → **Voice history**, deletes it all at once.
+  People, voice samples, memories, notes, timers and chats stay.
 - Clear your own listening history: your name on
   [Settings → Household → People](#settings/people) → **listening history**
   → **clear**, from your own phone or browser, from 10 minutes after you
@@ -1851,13 +2370,13 @@ each room's **Conversations** tab.
 - "never save my voice": Domovoi stops learning it.
 - Delete a chat: the bin icon in [Chat](#chat). Its pictures, documents,
   letters and draft versions go with it.
-- *(admin)* turn recordings off in a room's **Overview** (**Stop and
-  delete**); the commands kept so far are in [Settings → Privacy → Voice
-  history](#settings/voice-history).
+- *(admin)* turn recordings off in a room's **Settings** tab (**Stop and
+  delete**); the commands kept so far are in [Settings → Privacy → Command
+  recordings](#settings/command-recordings).
 - *(admin)* listen to a room's command recordings, mark whether each one
-  ended at the right moment, and delete them: [Settings → Privacy → Voice
-  history](#settings/voice-history). A room keeps them only while an admin
-  has turned them on for it.
+  ended at the right moment, and delete them: [Settings → Privacy → Command
+  recordings](#settings/command-recordings). A room keeps them only while
+  an admin has turned them on for it.
 
 An admin can change play history, news and timer history in [Settings →
 System → Advanced](#settings/advanced). [More detail](docs/SECURITY_PRIVACY.md#data-at-rest)
@@ -1869,7 +2388,8 @@ decides the online extras.
 
 - **Yes, always**: web answers, lyrics lookups, artists' other names,
   podcast downloads, and Chat lookups when you allow them.
-- **Sometimes**: the same, without automatic podcast downloads.
+- **Sometimes**: the same, without automatic podcast downloads or
+  similar artists for Up next.
 - **No, keep everything in the house**: nothing goes out. Online buttons
   show "needs internet", and Chat can't look anything up online. The
   manual and an offline library still answer.
@@ -1893,11 +2413,17 @@ answer doesn't reach it there.
 ### Updates
 
 [Settings → System → About & updates](#settings/about) shows the release
-you run.
+you run. An admin also sees the **database schema** it is on (for
+example V086), which is handy when asking for help.
+
+With the internet setting **Yes**, Domovoi looks by itself once a day and
+Home says *Domovoi 1.5.0 is available*. Untick **Check for updates by
+itself** to look only when you ask. Only a signed release makes this
+notice, with its three highlights; nothing installs by itself.
 
 **How to** *(admin)*
 
-1. **Check for updates**.
+1. **Check for updates** (or **Update** on Home).
 2. **Update Domovoi**. It pulls the update, then restarts with it.
 3. On a server that can't restart itself, **Restart to apply changes**
    comes next.
@@ -1912,10 +2438,13 @@ both in one go: it updates and restarts the Linux side, then the Windows
 side when a newer release is out.
 
 - On the PC itself, Windows asks an administrator for permission next.
-- From another device, the card says **Finish on your PC**. Click the
-  Domovoi notification on the PC, then allow it.
-- Nobody signed in on the PC? The card says **sign in on the PC to
-  finish**.
+- From another device, the card says **Waiting for someone at the PC**.
+  On the PC, the Domovoi icon beside the clock wears a blue **!** and
+  shows its notification again until someone clicks it (or **Finish
+  updating Domovoi...** in its menu). Then Windows asks for permission.
+  **Cancel request** on the card withdraws it.
+- Nobody signed in on the PC? The card says the icon isn't running: sign
+  in on the PC to finish.
 - Pressed twice, or from two devices? The PC is asked once. Windows asks
   for permission once.
 - From the PC's tray icon: **Update Domovoi...** does it all, after one
@@ -1979,7 +2508,7 @@ among them, and each opens its part of Health.
 Some settings apply only after a restart: [Settings → System → About &
 updates](#settings/about) → **Restart Domovoi** *(admin)*.
 
-**If every room is offline but the dashboard opens**, the server's core
+**If every satellite is offline but the dashboard opens**, the server's core
 has stopped answering. It restarts itself within about a minute. If it
 doesn't, an admin presses **Restart the core**. It's on [Home](#home), on
 [Settings → Household → Rooms](#settings/rooms), on [Settings →
@@ -2001,7 +2530,7 @@ There's no backup button yet. What to keep safe:
   words;
 - your media folders.
 
-Keep the identity and the rooms won't need setting up again. A server set
+Keep the identity and the satellites won't need setting up again. A server set
 up by the installers also saves the database before every update.
 
 The Windows installer can't keep your data through an uninstall yet.
@@ -2009,7 +2538,9 @@ Ask whoever set up Domovoi. [More detail](docs/FAQ.md#how-do-i-back-up-and-resto
 
 ### Plugins
 
-Plugins add features: voice commands, pages, app screens.
+Plugins add features to the server: voice commands, dashboard pages and
+work in the background. They add nothing to the phone apps; use a
+plugin's pages from the phone's browser.
 
 **How to** *(admin)*: [Plugins](#plugins) → **Install from zip**, or
 **install from GitHub** → **fetch & preview**. Read the trust screen.
@@ -2044,7 +2575,7 @@ off](#node:ai-off).
 
 - **Something needs attention on Home**: it opens [Health](#node:health).
 - **A room doesn't answer**: see [Your rooms](#node:rooms).
-- **Every room is offline**: see [Restarting](#node:restart).
+- **Every satellite is offline**: see [Restarting](#node:restart).
 - **"Just a moment, I'm waking up my language model"**: normal once after
   a restart.
 - **"I'm set up for home commands"**: AI chat and questions are off. See

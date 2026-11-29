@@ -64,11 +64,28 @@ HOME_PROBLEMS_VISIBILITY_ALIASES = {
 # something in .env meant to change it, and the likely change is quieter.
 HOME_PROBLEMS_VISIBILITY_UNKNOWN = "summary"
 
+# The admin idle timeout (2026-11-16): an admin session ends this many
+# minutes after its last admin ACTION — a change made as admin. Pages that
+# poll, sockets and reloads never count (domovoi/admin_auth.py,
+# is_admin_activity). A constant, not a setting: the dashboard says it in
+# words ("signs out after 1 hour idle").
+ADMIN_IDLE_TIMEOUT_MIN = 60
+
 # `admin_reload_window_min`: the default (the owner's 60 minutes) and the
 # cap, which domovoi/admin_auth.py also applies to the value the web reads
-# off the core's snapshot.
+# off the core's snapshot. The cap is the idle timeout: a reload can't keep
+# a session the idle rule has already ended.
 ADMIN_RELOAD_WINDOW_DEFAULT_MIN = 60
-ADMIN_RELOAD_WINDOW_MAX_MIN = 1440
+ADMIN_RELOAD_WINDOW_MAX_MIN = ADMIN_IDLE_TIMEOUT_MIN
+
+# The noise-cleanup experiment's modes (``stt_denoise``, domovoi/stt_denoise.py).
+# Anything else stored (``rnnoise``, offered before the A/B dropped it)
+# reads as "off".
+STT_DENOISE_MODES = ("off", "spectral")
+STT_DENOISE_LABELS = {
+    "off": "Off (as captured)",
+    "spectral": "Spectral filter",
+}
 
 # `voice_history_keep` (owner, 2026-10-17): how long what people say to
 # Domovoi is kept. The values are days, or "forever"; second = default.
@@ -236,7 +253,7 @@ class ProfileDefault:
     """One setting whose default follows the internet answer."""
 
     name: str                                   # Settings field
-    label: str                                  # how Settings → Internet names it
+    label: str                                  # how Settings → Privacy → Internet names it
     always: object
     sometimes: object
     never: object
@@ -255,11 +272,18 @@ PROFILE_DEFAULTS: tuple[ProfileDefault, ...] = (
     ProfileDefault("seed_voice_catalog", "Extra voices at startup", False, False, False, "restart"),
     ProfileDefault("lyrics_lrclib_enabled", "Synced lyrics (LRCLIB)", True, True, False, "live"),
     ProfileDefault("lyrics_write_lrc", "Save lyrics as .lrc files", True, True, False, "live"),
+    # Up next P7 (2026-11-14). Similar artists: the owner's decision of
+    # 2026-11-12, on under Yes only. Song popularity: its own switch, and
+    # Sometimes behaves like the other small catalogue lookups (alias
+    # fetch, LRCLIB): on, because it is a few dozen tiny requests a month.
+    ProfileDefault("music_similar_artists_enabled", "Similar artists (ListenBrainz)", True, False, False, "live"),
+    ProfileDefault("music_popularity_enabled", "Song popularity (ListenBrainz)", True, True, False, "live"),
+    ProfileDefault("library_cover_art_enabled", "Cover art from the Cover Art Archive", True, True, False, "live"),
 )
 PROFILE_FIELD_NAMES: frozenset[str] = frozenset(pd.name for pd in PROFILE_DEFAULTS)
 PROFILE_BY_NAME: dict[str, ProfileDefault] = {pd.name: pd for pd in PROFILE_DEFAULTS}
 
-# What Settings → Internet says a `requires` condition needs (never the key).
+# What Settings → Privacy → Internet says a `requires` condition needs (never the key).
 PROFILE_CONDITIONS: dict[str, str] = {
     "enricher_provider": "needs an AcoustID key or the Shazam add-on",
 }
@@ -442,7 +466,7 @@ class Settings(BaseSettings):
     # screenshots, receipts and charts well at the 1280 px the chat sends.
     # The exact -instruct tag, never a bare one: the bare qwen3-vl tags are
     # the thinking builds. On a box with an NVIDIA GPU, pick qwen2.5vl:7b
-    # (Settings → Models, the Vision row; minutes per picture on a CPU).
+    # (Settings → Chat & AI → Models, the Vision row; minutes per picture on a CPU).
     # scripts/linux/provision.sh writes its tier's pin here and pulls it.
     ollama_vision_model: str = "qwen3-vl:2b-instruct-q4_K_M"
     # Per-request read timeout (seconds) for Ollama. A stalled Ollama (model
@@ -484,7 +508,13 @@ class Settings(BaseSettings):
     # satellite when a voice turn needs a model that isn't loaded, rather
     # than leaving the room silent through the load.
     ollama_cold_start_notice: bool = True
-    # The household's "AI features" switch (Settings → Models; both
+    # 1.5.0, noisy rooms (owner answer Q8): the XVF3800 DSP preset a
+    # satellite is put on when it reports the array's own settings
+    # ("factory"). EMPTY on purpose: whether a preset helps, and which,
+    # waits for the hour-long room test; until then nothing changes. A
+    # name from domovoi/mic_dsp.PRESETS; anything else counts as unset.
+    mic_dsp_default_preset: str = ""
+    # The household's "AI features" switch (Settings → Chat & AI → Models; both
     # installers ask "Include AI chat and questions?"). Off: nothing asks
     # a language model — no questions, no Chat, no news summary, no
     # warm-up — while voice commands keep running on their fixed phrases,
@@ -529,6 +559,14 @@ class Settings(BaseSettings):
     # Internet; docs/INTERNET.md explains the answers. Aliases (yes/no/
     # offline/metered…) are accepted; anything else reads as unanswered.
     internet_access: str = ""
+
+    @field_validator("stt_denoise", mode="before")
+    @classmethod
+    def _stt_denoise_known(cls, v: object) -> str:
+        """An unknown mode, such as ``rnnoise`` saved before it was
+        dropped, reads as off."""
+        mode = str(v or "").strip().lower()
+        return mode if mode in STT_DENOISE_MODES else "off"
 
     @field_validator("internet_access", mode="before")
     @classmethod
@@ -592,17 +630,19 @@ class Settings(BaseSettings):
     # (Security).
     guest_queue_editing: bool = True
 
-    # How long, in minutes after the admin password was entered in a
-    # browser, a reload of the dashboard (or a new tab in that browser)
-    # stays signed in as the admin — owner decision 2026-10-14. Counted
-    # from the sign-in itself, not from the last use. Within it the page
-    # takes its sign-in back from the HttpOnly session cookie that browser
-    # holds (POST /api/auth/resume) with no password prompt; after it, a
-    # reload is view only and "sign in again" asks for the password, as it
-    # always did. 0 = every reload is view only (the behaviour before this
-    # setting). 0..1440 (a day); anything else in .env reads as 0, closed,
-    # and the log says so. Read by the web process, live, through the
-    # core's snapshot. Editable in Settings -> Advanced (Security).
+    # How long, in minutes after the admin's last change in a browser, a
+    # reload of the dashboard (or a new tab in that browser) stays signed
+    # in as the admin — owner decision 2026-10-14, counted from the last
+    # admin action since the idle timeout (2026-11-16; it used to count
+    # from the sign-in). Within it the page takes its sign-in back from the
+    # HttpOnly session cookie that browser holds (POST /api/auth/resume)
+    # with no password prompt; after it, a reload is view only and "sign
+    # in again" asks for the password. 0 = every reload is view only (the
+    # behaviour before this setting). 0..ADMIN_IDLE_TIMEOUT_MIN (the
+    # session itself ends then); anything else in .env reads as 0, closed,
+    # or as the cap, and the log says so. Read by the web process, live,
+    # through the core's snapshot. Editable in Settings -> Advanced
+    # (Security).
     admin_reload_window_min: int = ADMIN_RELOAD_WINDOW_DEFAULT_MIN
 
     @field_validator("admin_reload_window_min", mode="before")
@@ -831,6 +871,55 @@ class Settings(BaseSettings):
     # 191 for 10 s alone), at a second decode for 16-34% of command
     # captures. false = route the short-window text as it is.
     whisper_short_window_recheck: bool = True
+    # 1.5.0, noisy rooms (owner answer Q9): noise cleanup on a command's
+    # audio before Whisper hears it, an A/B experiment
+    # (domovoi/stt_denoise.py). "off" (the default) | "spectral" (a
+    # built-in Wiener filter). Never wake detection or voice ID. Any other
+    # value (an old "rnnoise") reads as off. OFF until the XVF3800 room
+    # test shows spectral helps (the synthetic A/B found it neutral).
+    # Applies on the next transcription.
+    stt_denoise: str = "off"
+    # A speech-to-text service on another machine in the house, used
+    # before this machine's own Whisper (domovoi/clients/whisper_remote.py):
+    # on a Mac the core's VM has no GPU, and the Mac runs Whisper on its
+    # graphics chip as a service of its own (mac-installer Phase 8a). The
+    # base URL of a whisper.cpp server, e.g. http://host.lima.internal:6371.
+    # Empty (the default) = off: every transcript is this machine's, exactly
+    # as before. The local Whisper above still loads at boot and takes over
+    # whenever the service doesn't answer; the Models page and the turn
+    # records say which one heard each turn. Only an address on this
+    # network is accepted, whatever the internet answer: household audio
+    # never leaves the house. Takes effect after a restart.
+    whisper_remote_url: str = ""
+    # The model that service runs, as a label for the records (and the
+    # short window: only an English-only .en model gets it, as locally).
+    whisper_remote_model: str = "small.en"
+    # The language the service decodes in ("en"; "auto" detects it).
+    whisper_remote_language: str = "en"
+    # How long one request may take before this machine's Whisper hears
+    # the turn instead: this many seconds plus a quarter of the audio's
+    # length. A connection that can't be opened fails after half a second.
+    whisper_remote_timeout_sec: float = 2.0
+    # After the service fails a request, every transcript stays local for
+    # this many seconds before the service is tried again, so a stopped
+    # service costs one wait, not one per turn.
+    whisper_remote_retry_sec: float = 30.0
+    # The household's switch for that service (Settings > Models, shown only
+    # on a Mac that has it): false = this machine's own Whisper hears every
+    # turn, the service is left alone. Applies on the next transcription.
+    whisper_remote_enabled: bool = True
+    # How often the core asks the service's /health in the background, so
+    # the Health page follows it without waiting for a turn.
+    whisper_remote_probe_sec: float = 30.0
+    # The speech service shares its graphics chip with the household's
+    # language models (a Mac: whisper.cpp and Ollama both on Metal; the Mac
+    # install writes true, never blank). true = a turn that starts while
+    # this core is waiting on a language-model answer is heard by this
+    # machine's own Whisper instead, so speech never queues behind the
+    # model on the shared chip; the choice is made once per turn
+    # (domovoi/clients/whisper_remote.py, domovoi/llm_activity.py). false
+    # (the default) = the service hears every turn it can, as before.
+    whisper_remote_shares_gpu: bool = False
     # Speculative transcription (early endpointing, part A): start Whisper
     # at the first ~240 ms pause in a satellite's capture instead of after
     # its whole silence timeout, and use that transcript when no speech
@@ -925,6 +1014,9 @@ class Settings(BaseSettings):
     # not a clock time reads as the default, with a log line. Live: read at
     # each announcement.
     quiet_hours_enabled: bool = True
+    # A short chime before an announcement or a broadcast speaks in a room
+    # (domovoi/announce_chime.py), so people catch the first words.
+    announce_chime_enabled: bool = True
     quiet_hours_start: str = "22:00"
     quiet_hours_end: str = "07:00"
 
@@ -972,11 +1064,13 @@ class Settings(BaseSettings):
     # GET /v1/admin/version serves it as `last_update`. A host without the
     # unit simply has no file, and the field is null.
     update_result_file: str = "/var/lib/domovoi-update/last-result.json"
-    # What kind of machine this is: auto | linux | wsl | windows | darwin.
-    # "auto" reads the kernel (domovoi/host_kind.py) and is right on every
-    # normal install. Inside WSL the dashboard explains that USB satellite
-    # adoption and writing a card aren't available, because WSL sees no
-    # removable drives. Set it only if detection gets your host wrong.
+    # What kind of machine this is: auto | linux | wsl | windows | darwin |
+    # mac. "auto" reads the kernel (domovoi/host_kind.py), and inside the
+    # Mac installer's VM the Mac helper's root-written record; it is right
+    # on every normal install. Inside WSL and the Mac VM the dashboard
+    # explains that USB satellite adoption and writing a card aren't
+    # available, because neither sees removable drives. Set it only if
+    # detection gets your host wrong.
     domovoi_host_kind: str = "auto"
     # The server's name on the home network (domovoi/lan_name/): the label
     # without ".local". The default "domovoi" moves to domovoi2, domovoi3 ...
@@ -1075,6 +1169,13 @@ class Settings(BaseSettings):
     # trains nothing; a wake word queued for training sits in 'training'
     # until this is on.
     wake_word_trainer_enabled: bool = False
+    # Friend Houses ("serverless messaging and friend system between
+    # households", domovoi/friend_houses/): OFF by default. While off,
+    # nothing runs and nothing connects: no keys, no Tor image, no daemon.
+    # On, the core runs a Tor daemon in its own container whenever there's
+    # a friend to reach (domovoi/friend_houses/service.py); the internet
+    # answer "never" stops it.
+    friend_houses_enabled: bool = False
     # Trainer outer-loop cadence (seconds). Training itself is a long shell-
     # out, so polling the queue head infrequently is fine.
     wake_word_trainer_loop_sec: float = 30.0
@@ -1189,6 +1290,21 @@ class Settings(BaseSettings):
     # How often the core deletes guests (V023 guests_seen: a guest's
     # self-asserted id, address and user agent) not seen for 30 days.
     guests_seen_pruner_interval_sec: float = 3600.0
+    # How often the core deletes support-session transcripts past 30 days
+    # and over 200 MB in all (domovoi/support_sessions.py).
+    support_session_pruner_interval_sec: float = 3600.0
+    # How often the media catalogue (domovoi/media_understanding/catalog.py)
+    # looks whether a walk is due: a full stat()-only walk of Pictures and
+    # Videos once an hour, sooner after "Rescan" or an upload.
+    media_catalog_interval_sec: float = 60.0
+    # Where the two face models (YuNet, SFace; domovoi/media_understanding/
+    # face_models.py) are fetched, pinned by SHA-256, when an admin turns
+    # faces on. Never shipped; server-private, never served.
+    face_models_dir: str = str(Path.home() / ".domovoi" / "face_models")
+    # Where the GeoNames town list (domovoi/media_understanding/geocode.py)
+    # is fetched, pinned by SHA-256, when an admin turns photo locations on.
+    # Read on this server only: no coordinate is ever sent anywhere.
+    place_names_dir: str = str(Path.home() / ".domovoi" / "place_names")
 
     # ─── MPD (lazy per-room provisioning) ──────────────────────────────
     # An MPD daemon per voice-satellite room keeps playback queues / current
@@ -1343,6 +1459,23 @@ class Settings(BaseSettings):
     # per-feed last_polled_at isn't separately throttled (the whole set is
     # cheap: one HTTP GET + parse each).
     podcast_feed_poller_interval_sec: float = 1800.0
+    # Calendars by link (V055, domovoi/calendar_feeds.py): how often the
+    # refresher looks for a calendar that is due. Each calendar is read
+    # every 30 min (every 2 h when the internet answer is "sometimes"),
+    # backing off after failures; never under "never".
+    calendar_feed_tick_sec: float = 300.0
+    # Plugin update checks (domovoi/plugins_runtime/update_check.py): how
+    # often the checker looks for a plugin that is due. Each GitHub-installed
+    # plugin's repo is asked once a day; never under "never".
+    plugin_update_check_tick_sec: float = 3600.0
+    # Update notices (domovoi/update_notice.py, 1.5.0): look for a new
+    # signed Domovoi release once a day and at start, only when this is on
+    # AND the internet answer is Yes (always). Nothing is ever installed by
+    # itself. The About & updates card owns the checkbox.
+    update_auto_check: bool = True
+    # How often the update-notice worker wakes to see whether a check is
+    # due (the check itself runs once a day). Read at start.
+    update_check_tick_sec: float = 3600.0
     # Default newest-N episodes to keep downloaded per show. Per-subscription
     # keep_n overrides this; used only as the default when a subscription
     # doesn't set its own. LRU eviction removes downloaded episodes beyond
@@ -1394,8 +1527,21 @@ class Settings(BaseSettings):
     # flips the row to 'failed' once attempts reaches this. Fulfiller poll
     # cadence is each provider plugin's own setting, not core's.
     acquisition_max_attempts: int = 3
+    # Every acquisition's budget, whatever the fulfilling plugin's own
+    # limits are: a claimed row still running after acquisition_max_seconds
+    # is failed for good (swept every acquisition_budget_sweep_interval_sec),
+    # and a completion past that time, or whose file is bigger than
+    # acquisition_max_bytes, is refused and its file removed. 0 turns that
+    # limit off.
+    acquisition_max_seconds: float = 3600.0
+    acquisition_max_bytes: int = 1024 * 1024 * 1024
+    acquisition_budget_sweep_interval_sec: float = 60.0
+    # Add-by-URL without an admin session: at most this many link adds may
+    # wait in the queue at once (an admin's adds count; only the callers
+    # without an admin session are turned away).
+    acquisition_open_url_pending_cap: int = 10
     # Cadence of the core playback-state sweeper (stale now-playing stamps,
-    # current_playlist hygiene, natural-end music_stop pushes to the Pi).
+    # natural-end music_stop pushes to the Pi).
     playback_sweeper_interval_sec: float = 5.0
 
     # ─── Two-way drop-in (live room-to-room audio) ─────────────────────
@@ -1426,6 +1572,15 @@ class Settings(BaseSettings):
     # editable via the web gear.
     dropin_relay_gate_dbfs: float = -55.0
 
+    # Speaker tuning (domovoi/room_calibration.py): measure a satellite's
+    # real output delay on its own when it joins or moves into a room with
+    # other speakers, once (debounced), only while the room is idle (nothing
+    # playing, no turn) and never in its quiet hours (it waits for them to
+    # end). On by default (owner decision 2026-11-22): the run plays a short
+    # chirp from every speaker in the room. Off: only the room drawer's
+    # "Tune the speakers" runs it.
+    room_calibration_auto: bool = True
+
     # ─── Media-play history ─────────────────────────
     # The Satellites "Recently played" tab records one row per play.
     # The pruner deletes rows older than this many days so the table
@@ -1439,8 +1594,10 @@ class Settings(BaseSettings):
     # core deletes everything older from intents_log and conversation_log,
     # the rooms' short-term conversations (sessions idle that long; older
     # exchanges in a room still talking) and the satellites' logs kept on
-    # this server. "Keep voice history" on People → Voice history and in
-    # Settings → Advanced (Privacy); a save prunes at once.
+    # this server. "Keep voice history" is edited in Settings → Privacy
+    # (People → Voice history and System → Advanced → Privacy link there); a
+    # save prunes at once. (Settings → Privacy → Command recordings is the
+    # opt-in recordings, not this.)
     # Never fatal and never shorter than asked: see the validator.
     voice_history_keep: str = VOICE_HISTORY_KEEP_DEFAULT
     # How often the pruner looks (workers/voice_history_pruner.py): it
@@ -1555,6 +1712,42 @@ class Settings(BaseSettings):
     lyrics_scan_interval_sec: float = 300.0
     # The LRCLIB worker's cadence (a small batch per tick, ~1 request/s).
     lyrics_fetch_interval_sec: float = 5.0
+    # ─── ListenBrainz for Up next (V056; workers/listenbrainz_fetch.py) ──
+    # Two switches, each off while the internet question is unanswered;
+    # otherwise their defaults follow the answer (PROFILE_DEFAULTS) and a
+    # hand-set value wins. Both send only MusicBrainz ids (public catalogue
+    # ids) of the library's artists or songs to listenbrainz.org, about a
+    # request a second, only while the server is online, from the
+    # background worker alone: building a queue never asks the network.
+    # Switching one off stops its requests and deletes what it stored, so
+    # the mix is the library's own again.
+    #   similar artists: one request per library artist with an id, asked
+    #     again after 90 days ("similar to <artist>" picks).
+    #   popularity: listen counts for songs with a recording id, 100 songs
+    #     a request, asked again after 30 days (an artist's well-known
+    #     songs come up a little more often).
+    music_similar_artists_enabled: bool = False
+    music_popularity_enabled: bool = False
+    listenbrainz_fetch_interval_sec: float = 60.0
+
+    # â”€â”€â”€ Cover art from the Cover Art Archive (V058; workers/library_cover_art.py) â”€â”€
+    # For a track whose identity is confirmed (song recognition's match, a
+    # "Needs review" choice, or the file's own MusicBrainz id), fetch its
+    # album's front cover from coverartarchive.org and write it into the
+    # file (MP3 and FLAC; other formats keep it in Domovoi's own copy).
+    # OPT-IN, off while the internet question is unanswered; otherwise its
+    # default follows the answer (on for always and sometimes, off for
+    # never), and a hand-set value wins. Sends the album's MusicBrainz id.
+    library_cover_art_enabled: bool = False
+    # "replace": the archive's cover replaces the art a file has (the
+    # file's own pictures are kept for Undo); "add_missing": only files with
+    # no art of their own (embedded or a cover image in the folder) get one.
+    library_cover_art_mode: str = "replace"
+    # The worker's cadence (a small batch per tick, ~1 request/s).
+    library_cover_art_interval_sec: float = 20.0
+    # Where the original pictures (for Undo) and the covers of files Domovoi
+    # doesn't write are kept. Never inside the music folder.
+    cover_art_dir: str = os.path.expanduser("~/.domovoi/cover_art")
 
     # ─── Session context ───────────────────────────────────────────────
     session_recent_turns_cap: int = 20
@@ -1563,24 +1756,82 @@ class Settings(BaseSettings):
     voice_profile_soft_tier_sec: int = 3600       # below → LOW urgency
     voice_profile_hard_tier_sec: int = 14400      # above → HIGH urgency
 
+    # Every cosine setting below is on the scale of voice ID's speaker
+    # model (3D-Speaker's ERes2Net since 1.3.0; Resemblyzer's scores sat
+    # around 0.6-0.85, this model's around 0.1-0.75, so the old values
+    # don't carry over). Each was chosen with scripts/eval_voice_id.py
+    # --tune (48 synthetic speakers, 16 two-person households enrolled with
+    # one introduction, 16 guests, 7 simulated rooms: near, far, music, a
+    # TV; 2026-11-14), by the house rule that a wrong name is worse than
+    # none: no room may name the wrong person more than 1 % of the time.
+    #
     # Cosine-similarity threshold for "this embedding matches a known
-    # person." Resemblyzer's authors recommend ~0.75 for same-speaker
-    # acceptance — lower lets cousins / siblings collide, higher rejects
-    # the same person on a cold or distant mic. Tunable per-household.
-    voice_profile_match_threshold: float = 0.75
+    # person": the lowest at which no room named the wrong person more
+    # than 1 % of the time (0.58; the TV room, another voice talking under
+    # the command, is the one that sets it). There it names the speaker in
+    # 66 % of office commands, 51 % kitchen, 34 % dining, 19 % garage.
+    # Lower lets similar voices collide, higher rejects the same person on a
+    # distant mic. Tunable per household.
+    voice_profile_match_threshold: float = 0.58
+
+    # Added to the threshold for a person scored against samples from the
+    # turn's own room (domovoi/voice_identifier.py, ``room_person_scores``).
+    # A room's mic and echo are in every sample it keeps, so anyone heard
+    # there scores a little closer to them. With Resemblyzer that named the
+    # wrong person up to 9 % of the time (hence 0.03 then). With ERes2Net
+    # the quiet rooms named nobody wrongly at any margin from 0 to 0.08
+    # (eval --tune, step 3), and only the TV room moved: 1.00 % wrong at
+    # +0, exactly on the ceiling, 0.87 % at +0.01. So 0.01, the least that
+    # keeps a little room under the ceiling (each 0.01 costs about 1.5
+    # points of commands named).
+    voice_profile_same_room_margin: float = 0.01
+
+    # A turn whose speech stands less than this far (dB) above the rest of
+    # the recording — music, a TV, a running machine under the command — is
+    # scored but nobody is named from it, and no room learns from it
+    # (outcome ``noisy``). The voice under music is coloured by it: in the
+    # simulated garage the right person and the wrong one score alike.
+    # Kept at 10 for ERes2Net (eval --tune, step 4): below it the simulated
+    # music rooms named nobody wrongly at any gate, and a gate of 8 or less
+    # let 3 % of commands under moderate music be named, but that music
+    # has no singing, and a voice under the command (the TV room, scored at
+    # ~22 dB, which no gate reaches) is the hardest case there is, so the
+    # gain isn't worth trusting songs with vocals to the threshold.
+    voice_profile_noisy_snr_db: float = 10.0
 
     # How far ahead of the next-closest person the best one must score
     # when both clear the threshold. Inside this gap the voice is
     # "ambiguous" and nobody is named — two similar voices (same-sex
     # adults on a far-field mic, single short enrollment clips) otherwise
     # get a coin flip that can land on the wrong person every time.
+    # Kept at 0.05: on the eval corpus any margin from 0 to 0.10 gave the
+    # same results at 0.58 (eval --tune, step 2: two members both clearing
+    # the threshold never happened there), so the guard stays as it was.
     voice_profile_match_margin: float = 0.05
 
     # Minimum utterance length (in seconds of int16 PCM @ 16 kHz) before
-    # we even attempt embedding. Resemblyzer needs ~1 s of voiced audio
-    # to produce a stable vector; sub-second clips are mostly noise and
+    # we even attempt embedding — and of the speech left once the silence
+    # around it is trimmed (domovoi/voice_prep.py). A speaker embedding needs
+    # about a second of voice to be stable (kept at 1.0 for the ERes2Net
+    # model in 1.3.0: the eval corpus's commands are 1.5-3 s, so it can't
+    # say a shorter floor is safe); sub-second clips are mostly noise and
     # produce embeddings that match nobody, polluting the audit trail.
     voice_profile_min_utterance_sec: float = 1.0
+
+    # A satellite's introduction collects a few clips of the new voice
+    # (handlers/voice_profile.py: the spelling, counting to ten, one
+    # sentence). A reply clip joins the voiceprint only when its cosine to
+    # the mean of the clips collected so far is at least this, so somebody
+    # else in the room answering ("one, two, three …") isn't mixed into the
+    # person's voice; a clip below it counts as if it were too short.
+    # Below the match threshold on purpose: one person's short clips score
+    # lower against each other than against a voiceprint built from several.
+    voice_profile_intro_clip_min_similarity: float = 0.45
+
+    # ONNX Runtime threads for one voice embedding (the speaker model,
+    # domovoi/clients/speaker_encoder.py), on the speech executor beside
+    # Whisper.
+    voice_profile_encoder_threads: int = 2
 
     # ─── Learning a voice room by room ─────────────────────────────
     # Each satellite's mic and room colour a voice differently, and a
@@ -1596,6 +1847,14 @@ class Settings(BaseSettings):
     # mix-up saved one voice into another person's profile and made the
     # mix-up permanent. The setting names are kept so existing .env
     # overrides still apply.
+    #
+    # For ERes2Net (eval --tune, step 5): from +0.04 up, no confident match
+    # in any room but the TV one named the wrong person (2 in the office at
+    # +0, none at +0.04); 0.05 keeps that with a little headroom, while
+    # still counting about 45 % of office and 15 % of dining commands
+    # towards learning. In the TV room, a voice under the command, some
+    # confident wrong names remain at any band short of +0.20; three in a
+    # row of one person in one room is what it takes to learn there.
     voice_profile_drift_near_threshold_margin: float = 0.05
     voice_profile_drift_reenroll_after: int = 3
 
@@ -1618,14 +1877,18 @@ class Settings(BaseSettings):
     third_party_intro_ttl_sec: int = 600  # 10 minutes
     # Cosine similarity above which two unknown-voice samples merge
     # into the same cluster. Looser than the match threshold because
-    # we'd rather pool same-speaker samples than split them.
-    third_party_cluster_merge_threshold: float = 0.7
+    # we'd rather pool same-speaker samples than split them. For ERes2Net
+    # (eval --tune, step 6, one utterance against another in the quiet
+    # rooms): at 0.50 two commands of one voice merge 65 % of the time and
+    # two different voices 0.26 % (0.45: 78 % / 0.88 %; 0.70, near
+    # Resemblyzer's old value: 7 % / 0 %, which would split nearly everyone).
+    third_party_cluster_merge_threshold: float = 0.5
     # Minimum classifier confidence to surface a "was that Alex?" ask.
     # Below this, the cluster stays buffered for the next introducer
     # turn; the TTL eventually drops it if nothing materializes.
     third_party_classifier_threshold: float = 0.6
     # Minimum total audio across a cluster before we even bother running
-    # the classifier — Resemblyzer-grade enrollment needs ~1.5 s.
+    # the classifier: about one and a half commands' worth of voice.
     third_party_min_cluster_audio_sec: float = 1.2
 
     # ─── Implicit memory extraction ────────────────────────
@@ -1653,10 +1916,10 @@ class Settings(BaseSettings):
     # we DO write is awaiting user confirmation, so this is a quality
     # filter, not a safety boundary.
     memory_extractor_min_confidence: float = 0.6
-    # Cooldown before re-offering a pending memory whose previous
-    # offer the user didn't answer. 24h means a "Should I remember
-    # X?" that fell into background noise gets one fresh shot the
-    # next day instead of pestering the user every turn.
+    # At most one memory offer ("Should I remember X?") per person per
+    # this many seconds, whichever pending fact it is; also the wait
+    # before an unanswered offer gets one fresh shot. 24h: several
+    # pending facts don't take turns riding on every answer.
     memory_extractor_offer_cooldown_sec: int = 86400
     # Per-extraction transcript budget. Pull at most N turns of
     # conversation_log for each pass — keeps the Ollama prompt under
@@ -1689,9 +1952,11 @@ class Settings(BaseSettings):
     # briefing, and per topics/subject query). Editable by voice ("give me
     # 5 stories") and in web settings.
     news_items_per_ask: int = 3
-    # Locale for LOCAL news (city / region). Needed to make "local"
-    # meaningful — used to build or SearxNG-discover the local-scope feed.
-    # Empty = no local scope (the general briefing drops the local block).
+    # Before 1.4.1, the household's place (city / region) for local news and
+    # weather. Read once, at the first 1.4.1 boot, to fill the Home location
+    # (Settings → Household; domovoi/home_location.py), which replaces it.
+    # No longer editable or read after that; plugins' core_config.news_location
+    # is the Home location's name.
     news_location: str = ""
     # Feed-discovery caps. When a free-form topic is added we query SearxNG,
     # probe the top result URLs for RSS autodiscovery, validate by parsing,
@@ -1750,6 +2015,14 @@ class Settings(BaseSettings):
     # POST /v1/admin/chat-tool endpoint. From inside the Letta container the host
     # is reached at host.docker.internal (same as OLLAMA_BASE_URL), NOT localhost.
     letta_tool_callback_url: str = "http://host.docker.internal:6370"
+    # The Ollama Letta's container uses (OLLAMA_BASE_URL in its compose
+    # service, which reads this key from domovoi/.env; the core never does).
+    # Blank = compose's own default, http://host.docker.internal:11434/v1,
+    # the Ollama on the Docker host. provision.sh --ollama-url writes the
+    # outside Ollama here by IP address: containers inside a Mac host's Lima
+    # VM can't resolve host.lima.internal, and host.docker.internal there is
+    # the VM, not the Mac (mac-installer Phase 0).
+    letta_ollama_base_url: str = ""
 
     @model_validator(mode="after")
     def _apply_internet_profile(self) -> "Settings":
@@ -1775,6 +2048,6 @@ class Settings(BaseSettings):
 settings = Settings()
 # Under INTERNET_ACCESS=never, HF_HUB_OFFLINE=1 for this process (unless set
 # by hand), before anything imports huggingface_hub (it reads it at import).
-# Remembered so Settings → Internet can tell a profile-set value from a
+# Remembered so Settings → Privacy → Internet can tell a profile-set value from a
 # hand-set one when it works out whether a restart is due.
 HF_HUB_OFFLINE_SET_BY_PROFILE: bool = egress.apply_process_env()

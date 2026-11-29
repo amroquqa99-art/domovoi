@@ -13,7 +13,9 @@ Allowed:
   (:func:`home_networks`): on Linux the subnets routed out of the
   interface that holds the default route (``/proc/net/route``), which
   leaves Docker's bridges out by construction; elsewhere the /24 around the
-  server's LAN address (:func:`domovoi.lan_address.lan_ipv4`);
+  server's LAN address (:func:`domovoi.lan_address.lan_ipv4`); in a Mac
+  install's VM only the /24 around the Mac's address in ``lan.json``, and
+  the VM's default gateways (the Mac) count as the server's own addresses;
 * nothing else. Refused: public addresses, loopback, the server's own
   addresses, the subnet's network and broadcast addresses, link-local
   (169.254/16, which includes cloud metadata), CGNAT, multicast, other
@@ -38,11 +40,27 @@ The one escape hatch is the existing operator setting
 ``OUTBOUND_ALLOW_HOSTS`` (empty by default, :mod:`domovoi.net_safety`):
 an entry naming an exact ``host:port`` lets that endpoint through even
 though it sits in a refused range, and ONLY for an address an admin typed
-(``operator_ok``; the saved row keeps ``operator_allowed``). An address
-discovered by mDNS or the sweep, or typed by a household device, never
-uses it. The functional-test harness uses it to reach an ``ippeveprinter``
-on loopback; a real install's ``.env`` never has it. An entry without a
-port does NOT count.
+(``operator_ok``; the saved row keeps ``operator_allowed``): a printer on
+another private subnet, say. An address discovered by mDNS or the sweep,
+or typed by a household device, never uses it. An entry without a port
+does NOT count.
+
+**Loopback and the server's own addresses are refused whatever the
+allowlist says** (owner, 2026-11-16: network printers only, so no local
+CUPS or ipp-usb queue, ever): 127.0.0.0/8, ``::1`` (and its IPv4-mapped
+spellings), and every address this server holds. :func:`_never` runs
+before the allowlist is consulted, on every check, including each later
+connection to a saved row, so a row saved before this rule stops working.
+
+The test fakes live on 127.0.0.x. They get in through
+:data:`ALLOW_LOOPBACK_UNDER_STUBS`, the repo's usual shape for a test-only
+switch (``room_music.RESTORE_AT_STARTUP_IN_STUBS``,
+``wake_default.ALLOW_DOWNLOAD_UNDER_STUBS``): a module constant, not a
+setting, so neither ``.env`` nor Settings can reach it, and honoured only
+while ``USE_STUBS`` is on, which a real install never runs with. A test
+sets it with ``monkeypatch``. The bash harness (``test-printing.sh``)
+drives the IPP and eSCL clients directly and never passes through this
+check.
 """
 
 from __future__ import annotations
@@ -119,8 +137,8 @@ class Target:
 # ─── The home network ────────────────────────────────────────────────────
 
 
-def _linux_routes() -> list[ipaddress.IPv4Network]:
-    """Subnets routed out of the interface holding the default route."""
+def _route_rows() -> list[tuple[str, str, str, str]]:
+    """``(iface, destination, gateway, mask)`` of each IPv4 route."""
     try:
         lines = PROC_ROUTE.read_text().splitlines()[1:]
     except OSError:
@@ -132,10 +150,34 @@ def _linux_routes() -> list[ipaddress.IPv4Network]:
             continue
         try:
             dest = struct.pack("<I", int(f[1], 16))
+            gw = struct.pack("<I", int(f[2], 16))
             mask = struct.pack("<I", int(f[7], 16))
-        except ValueError:
+        except (ValueError, struct.error):
             continue
-        rows.append((f[0], socket.inet_ntoa(dest), socket.inet_ntoa(mask)))
+        rows.append((f[0], socket.inet_ntoa(dest), socket.inet_ntoa(gw), socket.inet_ntoa(mask)))
+    return rows
+
+
+def _default_gateways() -> set[str]:
+    """The gateway of every default route (Linux; empty elsewhere)."""
+    return {gw for _i, dest, gw, mask in _route_rows()
+            if dest == "0.0.0.0" and mask == "0.0.0.0" and gw != "0.0.0.0"}
+
+
+def _host_side_lan() -> str | None:
+    """The host's LAN address from a Mac install's ``lan.json``
+    (:func:`domovoi.lan_address.host_lan_ipv4`), or None: not a VM install."""
+    try:
+        from domovoi.lan_address import host_lan_ipv4
+
+        return host_lan_ipv4()
+    except Exception:  # noqa: BLE001 — never decides by accident
+        return None
+
+
+def _linux_routes() -> list[ipaddress.IPv4Network]:
+    """Subnets routed out of the interface holding the default route."""
+    rows = [(iface, dest, mask) for iface, dest, _gw, mask in _route_rows()]
     default_ifaces = {iface for iface, dest, mask in rows if dest == "0.0.0.0" and mask == "0.0.0.0"}
     nets = []
     for iface, dest, mask in rows:
@@ -160,7 +202,13 @@ def server_lan_ipv4() -> str | None:
 
 def home_networks() -> list[ipaddress.IPv4Network]:
     """The server's home subnets (see the module note). Empty when the
-    server has no LAN address at all."""
+    server has no LAN address at all. In a Mac install's VM only the /24
+    around the host's address in ``lan.json``: the VM's own interfaces
+    are the Mac's private networks, not the home's."""
+    host_ip = _host_side_lan()
+    if host_ip:
+        addr = ipaddress.IPv4Address(host_ip)
+        return [ipaddress.IPv4Network("%s/24" % host_ip, strict=False)] if any(addr in p for p in _PRIVATE_V4) else []
     nets: list[ipaddress.IPv4Network] = []
     if sys.platform.startswith("linux"):
         nets = _linux_routes()
@@ -172,9 +220,26 @@ def home_networks() -> list[ipaddress.IPv4Network]:
     return nets
 
 
+class OwnAddressesUnknown(NotOnLan):
+    """The server's own addresses could not be listed, so no address can be
+    shown not to be one of them (CORE-45: fail closed)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Domovoi couldn't check this server's own addresses just now, so it won't "
+            "dial that. Try again in a moment."
+        )
+
+
 def own_addresses() -> set[str]:
     """Every IPv4 address this server holds, on every interface (the LAN
-    one, Docker bridges, a VPN), plus what its host name resolves to."""
+    one, Docker bridges, a VPN), plus what its host name resolves to.
+
+    Raises :class:`OwnAddressesUnknown` when the interfaces can't be read
+    (CORE-45, round 6): a short list used to pass the server's other
+    addresses as if they were someone else's. IPv6 addresses are not
+    listed: :func:`_never` refuses every IPv6 address that isn't an
+    IPv4-mapped one, whoever typed it."""
     out: set[str] = set()
     ip = server_lan_ipv4()
     if ip:
@@ -186,13 +251,17 @@ def own_addresses() -> set[str]:
             for a in addrs:
                 if a.family == socket.AF_INET and a.address:
                     out.add(a.address)
-    except Exception:  # noqa: BLE001 — psutil missing or refused: the rest still counts
-        pass
+    except Exception as e:  # noqa: BLE001 — psutil missing or refused: fail closed
+        log.warning("printing: couldn't list this server's addresses: %s", e)
+        raise OwnAddressesUnknown() from e
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             out.add(info[4][0])
     except OSError:
         pass
+    if _host_side_lan():
+        # In a Mac install's VM each default gateway is the Mac itself.
+        out |= _default_gateways()
     return out
 
 
@@ -203,24 +272,69 @@ def _allowlisted(host: str, port: int) -> bool:
     return False
 
 
+#: Test-only: let the fakes on 127.0.0.x past :func:`_never`. Honoured only
+#: under ``USE_STUBS`` (the test suite); not a setting, so no ``.env`` or
+#: Settings value reaches it. Tests set it with ``monkeypatch``.
+ALLOW_LOOPBACK_UNDER_STUBS = False
+
+LOOPBACK_REFUSED = "That's this server itself. Domovoi only prints to printers on your network, not USB or local ones."
+
+
+def _loopback_for_tests() -> bool:
+    if not ALLOW_LOOPBACK_UNDER_STUBS:
+        return False
+    from domovoi.config import settings
+
+    return bool(settings.use_stubs)
+
+
+IPV6_REFUSED = "Use the printer's IPv4 address (like 192.168.1.50)."
+
+
+def _never(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """Refused whatever the operator allowlist says: loopback, the
+    server's own addresses (owner, 2026-11-16), and every IPv6 address
+    that is not an IPv4-mapped one (CORE-45, round 6).
+
+    The IPv6 rule is the whole of the fix for the server's own IPv6
+    addresses: ``fd00::20`` or ``fe80::20`` could be this server, and so
+    could ``::127.0.0.1`` (IPv4-compatible), ``64:ff9b::7f00:1`` (NAT64)
+    or a 6to4/Teredo form, and the own-address list held IPv4 only, so an
+    admin's allowlisted entry let them through. Printers on a home network
+    are reached by IPv4; refusing the rest is simpler than proving each
+    IPv6 form isn't the server."""
+    if ip.version == 6:
+        if ip.ipv4_mapped is None:
+            if ip.is_unspecified or ip.is_loopback:
+                raise NotOnLan(LOOPBACK_REFUSED)
+            raise NotOnLan(IPV6_REFUSED)
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified or (ip.is_loopback and not _loopback_for_tests()):
+        raise NotOnLan(LOOPBACK_REFUSED)
+    if str(ip) in own_addresses():
+        raise NotOnLan("That's this server's own address, not a printer.")
+
+
 def check_address(address: str, port: int, *, host: str | None = None, operator_ok: bool = False) -> None:
     """Raise :class:`NotOnLan` unless ``address`` may be dialled.
 
-    ``operator_ok`` lets the operator's ``OUTBOUND_ALLOW_HOSTS`` exact
-    ``host:port`` entries through. Only an address an ADMIN typed (and the
-    row saved from it) passes it: anything discovered, swept or typed by a
-    household device is held to the home-network rules, loopback refused
-    (owner rule Q20)."""
-    if operator_ok and (_allowlisted(host or address, port) or _allowlisted(address, port)):
-        return
+    Loopback and the server's own addresses are refused first, always
+    (:func:`_never`). After that, ``operator_ok`` lets the operator's
+    ``OUTBOUND_ALLOW_HOSTS`` exact ``host:port`` entries through. Only an
+    address an ADMIN typed (and the row saved from it) passes it: anything
+    discovered, swept or typed by a household device is held to the
+    home-network rules."""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError as e:
         raise NotOnLan("That isn't an address.") from e
+    _never(ip)
+    if operator_ok and (_allowlisted(host or address, port) or _allowlisted(address, port)):
+        return
     if ip.version == 6:
         mapped = ip.ipv4_mapped
-        if mapped is None:
-            raise NotOnLan("Use the printer's IPv4 address (like 192.168.1.50).")
+        if mapped is None:   # _never refused it already; kept for clarity
+            raise NotOnLan(IPV6_REFUSED)
         ip = mapped
     if any(ip in n for n in _REFUSED_V4) or not any(ip in p for p in _PRIVATE_V4):
         raise NotOnLan("That address isn't on your home network.")

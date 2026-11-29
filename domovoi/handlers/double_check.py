@@ -39,7 +39,8 @@ import re
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from domovoi import egress
-from domovoi import ai_features
+from domovoi import ai_features, weather
+from domovoi.uncertainty import CATEGORY_WEATHER, categorize_question
 from domovoi.clients.ollama import get_ollama_client
 from domovoi.clients.searxng import SearchOutcome, SearchResult, get_searxng_client
 from domovoi.config import settings
@@ -78,19 +79,20 @@ _OFFLINE_REPLY = "I can't check that right now — I don't have internet."
 _UNREACHABLE_LOGGED = False
 
 
-def _offline_reply() -> str:
+def _offline_reply(*, admin: bool = False) -> str:
     """The can't-check reply while there's no internet: today's wording,
-    or the turned-off one when the box is set to stay off the internet."""
+    or the turned-off one when the box is set to stay off the internet
+    (``admin``: the turn's ``Context.proven_admin``, words only)."""
     if egress.internet_turned_off():
-        return f"{egress.spoken_offline_phrase()}, so I can't check that."
+        return egress.spoken_offline_reply("check that", admin=admin)
     return _OFFLINE_REPLY
 
 
-def _unsearched_reply(status: str) -> str | None:
+def _unsearched_reply(status: str, *, admin: bool = False) -> str | None:
     """The reply for a search that never ran, or None when it did run
     (``ok`` / ``no_results``: the caller's own wording applies)."""
     if status == "internet_off":
-        return f"{egress.spoken_offline_phrase()}, so I can't check that."
+        return egress.spoken_offline_reply("check that", admin=admin)
     if status == "unreachable":
         return _UNREACHABLE_REPLY
     if status == "error":
@@ -200,7 +202,7 @@ def _log_unreachable_once(client: object) -> None:
     log.warning(
         "SearXNG isn't answering at %s; start it with "
         "`docker compose up -d searxng` (from domovoi/), or answer Yes or "
-        "Sometimes in Settings → Internet and Domovoi starts it",
+        "Sometimes in Settings → Privacy → Internet and Domovoi starts it",
         url,
     )
 
@@ -447,6 +449,8 @@ class DoubleCheckHandler(Handler):
     #   nothing else does, but this band is the right place if media
     #   handlers ever grow such phrasings.
     priority_band = 190
+    # Reads only (a loud room answers it without asking first: loud_room).
+    read_only = True
     display = HandlerDisplay(label="Double-Check", tone="info")
     @property
     def example_phrases(self) -> tuple[str, ...]:  # type: ignore[override]
@@ -523,7 +527,7 @@ class DoubleCheckHandler(Handler):
         self, intent: Intent, ctx: Context, session: AsyncSession
     ) -> Response:
         return Response(
-            text=_offline_reply(),
+            text=_offline_reply(admin=ctx.proven_admin),
             session_id=ctx.session_id,
             matched_handler=self.name,
             matched_path="fast_offline",
@@ -622,7 +626,7 @@ class DoubleCheckHandler(Handler):
             # fall back to the standard offline message rather than
             # claiming to have searched.
             return Response(
-                text=_offline_reply(),
+                text=_offline_reply(admin=ctx.proven_admin),
                 session_id=ctx.session_id,
                 matched_handler=self.name,
             )
@@ -676,7 +680,7 @@ class DoubleCheckHandler(Handler):
             response.text
             + " By the way, you've had me check a few "
             + category_phrase
-            + " questions — want me to do that automatically from now on?"
+            + " questions. Want me to do that automatically from now on?"
         )
         try:
             await prefs_repo.mark_prefs_offered(ctx.person_id or 0, category)
@@ -733,7 +737,8 @@ class DoubleCheckHandler(Handler):
 
     # ─── Question-mode answer-from-web (proactive offer + auto-search) ─
     async def answer_question_from_web(
-        self, question: str, ctx: Context, session: AsyncSession
+        self, question: str, ctx: Context, session: AsyncSession,
+        *, weather_plugin_failed: bool = False,
     ) -> Response:
         """Public entry for the router's auto-search short-circuit.
 
@@ -741,9 +746,13 @@ class DoubleCheckHandler(Handler):
         public name. The router calls this when ``web_search_prefs.
         auto_search = TRUE`` for the matched category; the
         ``self_doubt_offer`` confirmation path calls the underscore
-        version internally.
+        version internally. ``weather_plugin_failed``: the weather plugin
+        already failed this turn, so a weather question goes straight to
+        core's lookup (domovoi/weather.py, ``answer_for``).
         """
-        return await self._answer_question_from_web(question, ctx, session)
+        return await self._answer_question_from_web(
+            question, ctx, session, weather_plugin_failed=weather_plugin_failed
+        )
 
     def _ai_off(self, ctx: Context) -> Response | None:
         """The fixed reply while AI features are off: a fact-check or a
@@ -752,22 +761,36 @@ class DoubleCheckHandler(Handler):
         if ai_features.enabled():
             return None
         return Response(
-            text=ai_features.OFF_LOOKUP_LINE,
+            text=ai_features.off_lookup_line(admin=ctx.proven_admin),
             session_id=ctx.session_id,
             matched_handler=self.name,
         )
 
     async def _answer_question_from_web(
-        self, question: str, ctx: Context, session: AsyncSession
+        self, question: str, ctx: Context, session: AsyncSession,
+        *, weather_plugin_failed: bool = False,
     ) -> Response:
         off = self._ai_off(ctx)
         if off is not None:
             return off
+        if categorize_question(question) == CATEGORY_WEATHER:
+            # The same source the voice turn uses: a weather plugin first,
+            # core's lookup only when it fails (domovoi/weather.py).
+            spoken = await weather.answer_for(
+                question, ctx, session, plugin_failed=weather_plugin_failed
+            )
+            if spoken:
+                return Response(
+                    text=spoken,
+                    session_id=ctx.session_id,
+                    matched_handler=self.name,
+                    data={"question": question, "source": "weather"},
+                )
         outcome = await self._search(question)
         results = outcome.results
         if not results:
             return Response(
-                text=_unsearched_reply(outcome.status) or (
+                text=_unsearched_reply(outcome.status, admin=ctx.proven_admin) or (
                     "I checked online but couldn't find a clear answer to that."
                 ),
                 session_id=ctx.session_id,
@@ -817,6 +840,13 @@ class DoubleCheckHandler(Handler):
         off = self._ai_off(ctx)
         if off is not None:
             return off
+        if await self._last_response_kept_out(ctx, session):
+            return Response(
+                text=("I can't double-check that one: it was read out from a friend "
+                      "house or a shared list, not something I said."),
+                session_id=ctx.session_id,
+                matched_handler=self.name,
+            )
         last = await self._read_last_assistant_response(ctx, session)
         if not last:
             return Response(
@@ -854,7 +884,7 @@ class DoubleCheckHandler(Handler):
         results = outcome.results
         if not results:
             return Response(
-                text=_unsearched_reply(outcome.status) or (
+                text=_unsearched_reply(outcome.status, admin=ctx.proven_admin) or (
                     "I couldn't find anything about that to confirm or "
                     "deny it."
                 ),
@@ -880,6 +910,18 @@ class DoubleCheckHandler(Handler):
         )
 
     # ─── Helpers ──────────────────────────────────────────────────────
+    async def _last_response_kept_out(self, ctx: Context, session: AsyncSession) -> bool:
+        """Whether the last reply's text is kept out of the model (a friend
+        house's message or a shared list's items: Response.history_text)."""
+        if ctx.session_id is None:
+            return False
+        try:
+            ctx_data = await SessionRepository(session).get_context(ctx.session_id)
+        except Exception as e:
+            log.warning("DoubleCheck: get_context failed: %s", e)
+            return True  # can't tell: don't send it
+        return isinstance(ctx_data, dict) and bool(ctx_data.get("last_response_kept_out"))
+
     async def _read_last_assistant_response(
         self, ctx: Context, session: AsyncSession
     ) -> str | None:

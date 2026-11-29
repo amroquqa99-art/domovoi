@@ -81,7 +81,8 @@ def test_no_file_is_a_linux_only_install(tmp_path) -> None:
 
 def test_a_root_owned_report_is_read(tmp_path, monkeypatch) -> None:
     _side(tmp_path, GOOD_SIDE, monkeypatch=monkeypatch)
-    assert windows_side.read_side() == {"version": "1.0.0", "build_commit": C, "written_at": "2026-10-22T21:30:00Z"}
+    assert windows_side.read_side() == {"version": "1.0.0", "build_commit": C, "written_at": "2026-10-22T21:30:00Z",
+                                        "setup": None}
 
 
 def test_a_report_anyone_but_root_could_write_is_not_believed(tmp_path, monkeypatch) -> None:
@@ -117,6 +118,48 @@ def test_a_report_that_is_not_one_is_ignored(tmp_path, monkeypatch, doc) -> None
 def test_a_bad_build_commit_is_dropped_not_shown(tmp_path, monkeypatch) -> None:
     _side(tmp_path, {**GOOD_SIDE, "build_commit": "HEAD; echo"}, monkeypatch=monkeypatch)
     assert windows_side.read_side()["build_commit"] is None
+
+
+FAILED_SETUP = {"result": "failed", "version": "1.2.1", "step": "checkout",
+                "error": "provision-manifest.conf line 54: unknown key docker_debian_key_url",
+                "at": "2026-11-15T22:32:00Z", "generation": 13}
+
+
+def test_the_last_setups_outcome_rides_along(tmp_path, monkeypatch) -> None:
+    """2026-11-16: a failed Setup showed only in host.log. DomovoiHost now
+    puts its outcome in side.json (windows/common/WindowsSide.cs
+    SetupOutcome), for the card."""
+    _side(tmp_path, {**GOOD_SIDE, "version": "1.2.1", "setup": FAILED_SETUP}, monkeypatch=monkeypatch)
+    side = windows_side.read_side()
+    assert side["version"] == "1.2.1"
+    assert side["setup"] == FAILED_SETUP
+    ok = {"result": "ok", "version": "1.3.0", "step": None, "error": None, "at": "2026-11-16T08:00:00Z", "generation": 14}
+    _side(tmp_path, {**GOOD_SIDE, "setup": ok}, monkeypatch=monkeypatch)
+    assert windows_side.read_side()["setup"] == ok
+
+
+@pytest.mark.parametrize("setup,expect", [
+    ({"result": "maybe", "at": "2026-11-15T22:32:00Z"}, None),
+    ({"result": "failed", "at": "yesterday"}, None),
+    ("failed", None),
+    ({"result": "failed", "at": "2026-11-15T22:32:00Z", "step": "../x", "version": "1 2",
+      "error": "a\x00b" + "x" * 500, "generation": True},
+     {"result": "failed", "version": None, "step": None, "at": "2026-11-15T22:32:00Z", "generation": 0}),
+    ({"result": "failed", "at": "2026-11-15T22:32:00Z", "error": 7, "generation": -1},
+     {"result": "failed", "version": None, "step": None, "error": "no reason was given",
+      "at": "2026-11-15T22:32:00Z", "generation": 0}),
+])
+def test_a_setup_outcome_is_checked_again(tmp_path, monkeypatch, setup, expect) -> None:
+    _side(tmp_path, {**GOOD_SIDE, "setup": setup}, monkeypatch=monkeypatch)
+    side = windows_side.read_side()
+    assert side is not None and side["version"] == "1.0.0", "a bad outcome never costs the version"
+    got = side["setup"]
+    if expect is None:
+        assert got is None
+        return
+    for k, v in expect.items():
+        assert got[k] == v, k
+    assert isinstance(got["error"], str) and 0 < len(got["error"]) <= 300 and got["error"].isprintable()
 
 
 # ─── the target ─────────────────────────────────────────────────────────
@@ -176,7 +219,7 @@ def server(tmp_path, monkeypatch):
     def side():
         d = s["side"]
         return None if d is None else {"version": d["version"], "build_commit": d.get("build_commit"),
-                                       "written_at": d.get("written_at")}
+                                       "written_at": d.get("written_at"), "setup": d.get("setup")}
 
     monkeypatch.setattr(windows_side, "read_side", side)
     monkeypatch.setattr(windows_side, "target_release", lambda sha, ch: s["target"])
@@ -212,6 +255,32 @@ async def test_why_there_is_no_step(server, change, why) -> None:
     assert st["step_needed"] is False and st["why_not"] == why
     card = await windows_side.card_state()
     assert card == {"present": False} if why == "no_windows_side" else card["why_not"] == why
+
+
+@pytest.mark.asyncio
+async def test_the_card_says_a_setup_didnt_finish(server) -> None:
+    assert (await windows_side.card_state())["setup"] is None
+    server["side"]["setup"] = FAILED_SETUP
+    card = await windows_side.card_state()
+    assert card["setup"]["result"] == "failed" and card["setup"]["step"] == "checkout"
+    assert "setup" not in (await windows_side.tray_state()), "the tray reads its own copy from DomovoiHost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tray", ["9.9.9", "0.0.1", "1.0.1", None])
+async def test_the_trays_word_never_decides_the_step(server, tray) -> None:
+    """side.json (root's) is authoritative. Any process on the PC can say
+    ?tray= over loopback: believed, a higher version would hide a needed
+    step, a lower one would ask for one that isn't needed. A lagging
+    side.json is the tray's to see through (Updater.cs AlreadyCurrent)."""
+    windows_side.note_tray(tray)
+    st = await windows_side.tray_state()
+    assert st["step_needed"] is True and st["windows"]["version"] == "1.0.0"
+    server["target"] = {"tag": "v1.0.0", "version": "1.0.0", "commit": C}
+    windows_side._TARGET_CACHE.clear()
+    assert (await windows_side.tray_state())["why_not"] == "up_to_date"
+    card = await windows_side.card_state()
+    assert card["version"] == "1.0.0" and card["tray"]["version"] == tray
 
 
 @pytest.mark.asyncio
@@ -259,6 +328,65 @@ def test_a_result_keeps_known_outcomes_and_plain_text_only() -> None:
     assert doc["log"] is None and doc["version"] is None
     with pytest.raises(ValueError):
         windows_side.record_result({"outcome": "run_this"}, None)
+
+
+def test_the_tray_menus_linux_part_is_no_windows_result() -> None:
+    """2026-11-14: the 1.1.0 tray's "Update Domovoi" ran the Linux part only
+    and reported a bare "ok" (no request, no version); the core stamped the
+    release the Linux side then included (v1.2.0) on it, and the card read
+    it as the Windows side updating while it stayed at 1.1.0."""
+    doc = windows_side.record_result({"outcome": "ok", "detail": None, "log": None, "version": None}, "v1.2.0")
+    assert doc["kind"] == "linux" and doc["tag"] is None
+    assert windows_side.read_result()["kind"] == "linux"
+    doc = windows_side.record_result({"outcome": "nothing_new"}, "v1.2.0")
+    assert doc["kind"] == "linux"
+    # A Setup run's "ok" always names the release it installed.
+    doc = windows_side.record_result({"outcome": "ok", "version": "1.2.0"}, "v1.2.0")
+    assert doc["kind"] == "windows" and doc["tag"] == "v1.2.0"
+    # Failures stay the Windows step's unless the tray says otherwise.
+    assert windows_side.record_result({"outcome": "declined"}, "v1.2.0")["kind"] == "windows"
+    doc = windows_side.record_result({"outcome": "linux_failed", "kind": "linux"}, "v1.2.0")
+    assert doc["kind"] == "linux" and doc["tag"] is None
+    assert windows_side.record_result({"outcome": "ok", "kind": "bogus"}, None)["kind"] == "linux"
+    req, _ = windows_side.make_request(False)
+    token = windows_side.claim_request(req["id"])
+    doc = windows_side.record_result({"outcome": "nothing_new", "request_id": req["id"], "claim": token}, "v1.2.0")
+    assert doc["kind"] == "windows", "an answer to the dashboard's request is the Windows step's"
+
+
+def test_a_result_file_from_an_earlier_core_is_read_by_what_ran() -> None:
+    """The live result.json of 2026-11-14, written before ``kind``."""
+    d = windows_side.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "result.json").write_text(json.dumps({
+        "outcome": "ok", "detail": None, "log": None, "version": None, "at": "2026-11-14T05:53:23Z",
+        "request_id": None, "tag": "v1.2.0", "after_linux": False}), encoding="utf-8")
+    r = windows_side.read_result()
+    assert r["kind"] == "linux" and r["tag"] is None and r["outcome"] == "ok"
+
+
+def test_after_linux_from_the_tray_only_for_its_own_run() -> None:
+    doc = windows_side.record_result({"outcome": "declined", "after_linux": True}, "v1.2.0")
+    assert doc["after_linux"] is True, "the menu run's Windows part after its Linux part"
+    req, _ = windows_side.make_request(False, after_linux=False)
+    token = windows_side.claim_request(req["id"])
+    doc = windows_side.record_result({"outcome": "declined", "request_id": req["id"], "claim": token,
+                                      "after_linux": True}, "v1.2.0")
+    assert doc["after_linux"] is False, "a request's own flag wins"
+
+
+def test_a_release_tagged_on_running_code_is_seen_without_a_restart(monkeypatch) -> None:
+    """2026-11-14: v1.2.0 was tagged on a commit already on main. Cached
+    until the restart, a core running that commit would never have offered
+    the Windows side its release."""
+    t = [1000.0]
+    monkeypatch.setattr(windows_side, "_now", lambda: t[0])
+    _fake_git(monkeypatch, {"any": "v1.1.0\n"})
+    assert windows_side.target_release("788c2a9", "main")["tag"] == "v1.1.0"
+    _fake_git(monkeypatch, {"any": "v1.2.0\n"})
+    assert windows_side.target_release("788c2a9", "main")["tag"] == "v1.1.0", "cached for a while"
+    t[0] += windows_side.TARGET_CACHE_SEC + 1
+    assert windows_side.target_release("788c2a9", "main")["tag"] == "v1.2.0"
 
 
 def test_a_result_for_another_request_leaves_the_current_one() -> None:
@@ -393,6 +521,46 @@ def _gates(method: str, path: str) -> list:
         if getattr(rc, "path", None) == path and method in (getattr(rc, "methods", None) or set()):
             return list(calls(getattr(rc, "dependant", None)))
     raise AssertionError(f"{method} {path} is not a core route")
+
+
+def test_the_tray_says_it_has_seen_a_request(server, monkeypatch) -> None:
+    """2026-11-14: a request from a phone reached the tray, whose only sign
+    was a 30-second notification; the card couldn't tell "the PC has it"
+    from "nothing happened". The tray's poll now says it noticed the
+    request (``seen``), once, and the card shows when."""
+    t = [1000.0]
+    monkeypatch.setattr(windows_side, "_now", lambda: t[0])
+    req, _ = windows_side.make_request(False)
+    assert req["seen_at"] is None and windows_side.read_request()["seen_at"] is None
+    r = _core().get("/v1/windows/update", params={"tray": "1.2.1", "seen": "f" * 16})
+    assert r.status_code == 200 and r.json()["request"]["seen_at"] is None, "not this request: nothing"
+    t[0] = 1060.0
+    r = _core().get("/v1/windows/update", params={"tray": "1.2.1", "seen": req["id"]})
+    assert r.json()["request"]["seen_at"] == "1970-01-01T00:17:40Z"
+    t[0] = 2000.0
+    assert windows_side.note_seen(req["id"]) is False, "kept once: the first time"
+    assert windows_side.read_request()["seen_at"] == "1970-01-01T00:17:40Z"
+    assert _core(LAN).get("/v1/windows/update", params={"seen": req["id"]}).status_code == 403
+    for bad in (None, 5, "../x", "F" * 16, "a" * 17):
+        assert windows_side.note_seen(bad) is False
+    # A new request starts unseen; a withdrawn one takes its mark along.
+    windows_side.clear_request()
+    assert not (windows_side.state_dir() / "seen.json").exists()
+    req2, _ = windows_side.make_request(False)
+    assert req2["seen_at"] is None
+    assert windows_side.note_seen(req2["id"]) is True
+    token = windows_side.claim_request(req2["id"])
+    windows_side.record_result({"outcome": "declined", "request_id": req2["id"], "claim": token}, "v1.0.1")
+    req3, _ = windows_side.make_request(False)
+    assert windows_side.read_request()["seen_at"] is None and req3["id"] != req2["id"]
+
+
+@pytest.mark.asyncio
+async def test_the_card_gets_the_requests_seen_time(server) -> None:
+    req, _ = windows_side.make_request(False)
+    windows_side.note_seen(req["id"])
+    card = await windows_side.card_state()
+    assert card["request"]["seen_at"] and card["request"]["claimed"] is False
 
 
 def test_the_admin_request_is_the_security_tier() -> None:

@@ -16,7 +16,9 @@ import java.util.Base64
  * Everything a room phone keeps, apart from the household app's own store:
  *
  * - the enrolment (the core's address, the PINNED server fingerprint, the
- *   room), the approval code it shows, the wake word the core pushed;
+ *   phone's own id, and the room it asked to join until it is approved),
+ *   the approval code it shows, the wake word the core pushed, and the
+ *   name of the room it is in as the server last said it;
  * - the room's pairing key: 32 random bytes minted here, sealed under its
  *   own Android Keystore key (`domovoi-room-key`, AES-GCM, the household
  *   vault's format) in its own file. Only its sha256 ever reaches the core.
@@ -44,8 +46,46 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
             val core = prefs.getString(K_CORE, null) ?: return null
             val fp = prefs.getString(K_FP, null) ?: return null
             val room = prefs.getString(K_ROOM, null) ?: return null
-            return Enrolment(core, fp, room, prefs.getString(K_LABEL, null) ?: room)
+            return Enrolment(core, fp, room, prefs.getString(K_LABEL, null) ?: room, requestedRoom)
         }
+
+    /**
+     * The room this phone asked to join (the room code's `in=`, 1.5.0),
+     * sent in every hello as `requested_room` until the server accepts the
+     * phone (its first `ready`, [clearRequestedRoom]); null: none asked for,
+     * or already approved. It only pre-selects the approval card's room.
+     */
+    val requestedRoom: String?
+        get() = prefs.getString(K_REQUESTED, null)?.takeIf { RoomEnrolment.isRoomId(it) }
+
+    /** Approved: the server decides the room from here on. */
+    fun clearRequestedRoom() {
+        if (prefs.contains(K_REQUESTED)) prefs.edit().remove(K_REQUESTED).apply()
+    }
+
+    /**
+     * The name of the room this phone is in, as the server last said it
+     * (`ready.room` / the `room` frame), or before that the room the room
+     * code said it joins or makes; null: none known. Kept so the screen and
+     * the notification say the room's name before the next connect, and
+     * kept WITH the room it names ([roomNameRoom]): a name is only ever
+     * shown for that room.
+     */
+    val roomName: String? get() = prefs.getString(K_ROOM_NAME, null)?.takeIf { it.isNotBlank() }
+
+    /** The room id [roomName] belongs to; null for a name kept before 1.5.0
+     *  (which then names no room the server places this phone in). */
+    val roomNameRoom: String? get() = prefs.getString(K_ROOM_NAME_ID, null)?.takeIf { RoomEnrolment.isRoomId(it) }
+
+    /**
+     * The server said where this phone is. A name is kept with its room;
+     * no name (the core could not read the room's row) overwrites nothing,
+     * so the last name stays for the same room and names no other.
+     */
+    fun noteRoom(place: RoomProtocol.RoomPlace) {
+        val (id, name) = nameToKeep(place, roomName, roomNameRoom) ?: return
+        prefs.edit().putString(K_ROOM_NAME, name).putString(K_ROOM_NAME_ID, id).apply()
+    }
 
     /** Room mode is on: the normal app is locked (MainActivity sends the
      *  person here) and the household token is never put on a request. */
@@ -61,6 +101,12 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
 
     val wakeThreshold: Float get() = prefs.getFloat(K_THRESHOLD, DEFAULT_THRESHOLD)
 
+    /** Every word the room was told to listen for, main word ([wakeWord])
+     *  first (1.4.0, [WakeWords]): the kept list when it starts with the
+     *  main word, else the main word alone. */
+    val wakeWords: List<WakeWords.Word>
+        get() = keptWords(wakeWord, prefs.getString(K_WAKE_WORDS, null))
+
     val muted: Boolean get() = prefs.getBoolean(K_MUTED, false)
 
     /**
@@ -73,14 +119,25 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
         val same = enrolment?.let { it.coreUrl == e.coreUrl && it.roomId == e.roomId && it.fingerprint == e.fingerprint } == true
         if (!same || pairingToken() == null) {
             if (!vault.write(mapOf(TOKEN_KEY to newToken()))) return false
-            prefs.edit().putString(K_CODE, newApprovalCode()).remove(K_SERIALS).remove(K_WAKE).remove(K_THRESHOLD)
-                .remove(K_APPROVED).commit()
+            prefs.edit().putString(K_CODE, newApprovalCode()).remove(K_SERIALS).remove(K_WAKE).remove(K_WAKE_WORDS).remove(K_THRESHOLD)
+                .remove(K_APPROVED).remove(K_ROOM_NAME).remove(K_ROOM_NAME_ID).commit()
         }
         prefs.edit()
             .putString(K_CORE, e.coreUrl)
             .putString(K_FP, e.fingerprint)
             .putString(K_ROOM, e.roomId)
             .putString(K_LABEL, e.roomLabel)
+            .apply {
+                // The room the code says this phone joins (`in=`): asked for
+                // in each hello until the server accepts the phone.
+                val asked = e.inRoom?.takeIf { RoomEnrolment.isRoomId(it) }
+                if (asked != null) putString(K_REQUESTED, asked) else remove(K_REQUESTED)
+                // The room's name, kept with the room it names: the room
+                // `in=` joins, else the room this code makes (its own name).
+                val known = if (asked != null) e.inRoomName?.takeIf { it.isNotBlank() }?.let { asked to it }
+                else e.roomLabel.takeIf { it.isNotBlank() }?.let { e.roomId to it }
+                known?.let { (id, name) -> putString(K_ROOM_NAME, name); putString(K_ROOM_NAME_ID, id) }
+            }
             .commit()
         return true
     }
@@ -121,9 +178,21 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
         prefs.edit().putString(K_CODE, newApprovalCode()).apply()
     }
 
-    fun setWakeWord(slug: String, threshold: Double?) {
+    /**
+     * A pushed wake word (`set_wake_word`). Its [threshold], when it is a
+     * 0-1 value ([thresholdValue]), becomes the room's one threshold
+     * ([wakeThreshold], reported as `wake.threshold`): the Pi writes it into
+     * its `[wake] threshold` setting the same way. Pushed without one (or
+     * with an unusable one) the threshold stays as it is, as on a Pi.
+     *
+     * [words] (1.4.0): the words the room now runs, [slug] first
+     * ([WakeWords.plan], already cut to this phone's limit); one word keeps
+     * no list (an older core's push drops any extras kept before).
+     */
+    fun setWakeWord(slug: String, threshold: Double?, words: List<WakeWords.Word> = listOf(WakeWords.Word(slug))) {
         prefs.edit().putString(K_WAKE, slug).apply {
-            if (threshold != null && threshold > 0.0 && threshold < 1.0) putFloat(K_THRESHOLD, threshold.toFloat()) else remove(K_THRESHOLD)
+            thresholdValue(threshold)?.let { putFloat(K_THRESHOLD, it) }
+            if (words.size > 1 && words[0].slug == slug) putString(K_WAKE_WORDS, WakeWords.encode(words)) else remove(K_WAKE_WORDS)
         }.apply()
     }
 
@@ -167,7 +236,7 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
         const val KEY_ALIAS = "domovoi-room-key"
         val KEY_AAD: ByteArray = "domovoi-room-key-v1".toByteArray(Charsets.UTF_8)
         const val DEFAULT_WAKE_WORD = "hey_jarvis"
-        const val DEFAULT_THRESHOLD = 0.5f
+        const val DEFAULT_THRESHOLD = 0.7f
         private const val TOKEN_KEY = "room"
         private const val K_CORE = "core_url"
         private const val K_FP = "fingerprint"
@@ -178,11 +247,27 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
         private const val K_CODE = "approval_code"
         private const val K_WAKE = "wake_word"
         private const val K_THRESHOLD = "wake_threshold"
+        private const val K_WAKE_WORDS = "wake_words"
         private const val K_MUTED = "muted"
         private const val K_SERIALS = "manifest_serials"
         private const val K_APPROVED = "approved_once"
         private const val K_TRAINED = "trained_sha:"
+        private const val K_REQUESTED = "requested_room"
+        private const val K_ROOM_NAME = "room_name"
+        private const val K_ROOM_NAME_ID = "room_name_room_id"
         private val SERIALS = MapSerializer(String.serializer(), String.serializer())
+
+        /**
+         * What [noteRoom] writes for [place]: its (room id, name) when it has
+         * a name that is not already the one kept for that room; null (write
+         * nothing) for no name, so a room the core could not read never
+         * overwrites the last name.
+         */
+        internal fun nameToKeep(place: RoomProtocol.RoomPlace, keptName: String?, keptFor: String?): Pair<String, String>? {
+            val name = place.name?.takeIf { it.isNotBlank() } ?: return null
+            if (name == keptName && place.roomId == keptFor) return null
+            return place.roomId to name
+        }
 
         /** 32 random bytes, URL-safe base64 (as `secrets.token_urlsafe(32)`). */
         fun newToken(random: SecureRandom = SecureRandom()): String =
@@ -191,6 +276,19 @@ class RoomStore(context: Context) : RoomModels.ModelBook {
         /** Six digits, what the dashboard's approval card takes. */
         fun newApprovalCode(random: SecureRandom = SecureRandom()): String =
             (random.nextInt(900_000) + 100_000).toString()
+
+        /** A wake threshold as the room keeps it: 0-1 (the dashboard's Wake
+         *  sensitivity range, the Pi's `_wake_threshold_value`), else null. */
+        fun thresholdValue(raw: Double?): Float? =
+            raw?.takeIf { it in 0.0..1.0 }?.toFloat()
+
+        /** The kept word list ([WakeWords.encode]) for the main word
+         *  [main]: used when it starts with [main], else [main] alone (a
+         *  list left from before a later push changed the main word). */
+        fun keptWords(main: String, kept: String?): List<WakeWords.Word> {
+            val words = WakeWords.decode(kept)
+            return if (words != null && words[0].slug == main) words else listOf(WakeWords.Word(main))
+        }
 
         /** Whether room mode is on, without building a store (MainActivity). */
         fun isActive(context: Context): Boolean =

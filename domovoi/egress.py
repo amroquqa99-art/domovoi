@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 from urllib.parse import urlsplit
 
-from domovoi import config_env_writer, net_safety
+from domovoi import config_env_writer, net_safety, off_answers
 
 if TYPE_CHECKING:  # pragma: no cover
     import fastapi
@@ -77,7 +77,7 @@ POLICIES: tuple[str, ...] = ("always", "sometimes", "never")
 # The one sentence every refusal carries — HTTP detail, exception text,
 # dashboard toast (web/static/components.jsx INTERNET_OFF_MESSAGE is the
 # same string; a test keeps them equal).
-TURNED_OFF_REASON: str = "internet access is turned off for this box (Settings → Internet)"
+TURNED_OFF_REASON: str = "internet access is turned off for this box (Settings → Privacy → Internet)"
 
 # Name suffixes that mean "a machine on this network". Keep in step with
 # domovoi/transport_guard.LOCAL_SUFFIXES (a test asserts the overlap).
@@ -409,13 +409,13 @@ def _with_hook(kwargs: dict[str, Any], hook: Any) -> dict[str, Any]:
     return kwargs
 
 
-def async_client(**kwargs: Any) -> "httpx.AsyncClient":
-    """An ``httpx.AsyncClient`` that refuses non-local URLs under
-    ``never``: :func:`async_request_hook` runs FIRST; the caller's own
-    request hooks are kept after it."""
+def async_client(*, client_class: Any = None, **kwargs: Any) -> "httpx.AsyncClient":
+    """An ``httpx.AsyncClient`` (or ``client_class``, a subclass) that
+    refuses non-local URLs under ``never``: :func:`async_request_hook` runs
+    FIRST; the caller's own request hooks are kept after it."""
     import httpx
 
-    return httpx.AsyncClient(**_with_hook(kwargs, async_request_hook))
+    return (client_class or httpx.AsyncClient)(**_with_hook(kwargs, async_request_hook))
 
 
 def sync_client(**kwargs: Any) -> "httpx.Client":
@@ -449,6 +449,19 @@ def spoken_offline_phrase() -> str:
     if internet_turned_off():
         return "I'm set to stay off the internet"
     return "I don't have internet right now"
+
+
+def spoken_offline_reply(cant: str, *, admin: bool = False) -> str:
+    """The whole spoken "no internet" reply: "<phrase>, so I can't
+    <cant>." and, when the household set the internet answer to never,
+    who can change that and where (owner, Q2: domovoi/off_answers.py);
+    the steps themselves when ``admin`` (the turn's
+    ``Context.proven_admin``). A dropped connection gets no such line:
+    nothing was switched off."""
+    line = f"{spoken_offline_phrase()}, so I can't {cant}."
+    if internet_turned_off():
+        line = off_answers.with_turn_on(line, off_answers.INTERNET, admin=admin)
+    return line
 
 
 def apply_process_env() -> bool:

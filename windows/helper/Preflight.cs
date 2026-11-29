@@ -34,7 +34,7 @@ namespace Domovoi.Windows.Helper
         {
             "github.com", "raw.githubusercontent.com", "releases.ubuntu.com", "archive.ubuntu.com",
             "security.ubuntu.com", "download.docker.com", "registry-1.docker.io", "pypi.org",
-            "files.pythonhosted.org", "download.pytorch.org", "huggingface.co", "registry.ollama.ai",
+            "files.pythonhosted.org", "huggingface.co", "registry.ollama.ai",
         };
 
         // The pinned Ubuntu image's only source. An update over an install
@@ -56,6 +56,9 @@ namespace Domovoi.Windows.Helper
             Disk(o);
             WslState(o);
             Network(o);
+            // From an offline kit the internet isn't checked: Setup passes
+            // --skip-internet with --offline, and anything else is a fault.
+            if (!skipInternet && NetGuard.Offline) throw new InvalidOperationException("the internet check" + NetGuard.Fault);
             if (!skipInternet) Internet(o, haveImage);
         }
 
@@ -101,9 +104,41 @@ namespace Domovoi.Windows.Helper
                     }
                 }
             }
-            var owners = PortCheck.Owners(PortScan.Listeners(), installing ? null : ExcludedRanges());
+            var listeners = PortScan.Listeners();
+            var owners = PortCheck.Owners(listeners, installing ? null : ExcludedRanges());
             o.Kv("ports_taken", owners.Count > 0 ? "1" : "0");
             foreach (var w in owners) o.Kv("port_owner", w.Kind + "|" + w.Title + "|" + w.Advice);
+            ShortAddress(o, listeners);
+        }
+
+        // The short address's port 80 (Ports.cs, ShortAddressCheck): for the
+        // log only, never a pop-up. Taken, the dashboard leaves it alone and
+        // says so in Settings.
+        static void ShortAddress(Output o, List<Listener> listeners)
+        {
+            o.Kv("short_address", ShortAddressCheck.State(listeners));
+            var reserved = ShortAddressCheck.ParseUrlAcl(UrlAcl());
+            if (reserved.Count > 0) o.Kv("short_address_urlacl", string.Join(" ", reserved.ToArray()));
+        }
+
+        // `netsh http show urlacl`: a read. Never `add` or `delete` here.
+        static string UrlAcl()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), "http show urlacl");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                using (var p = Process.Start(psi))
+                {
+                    string text = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(15000);
+                    return text;
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return ""; }
+            catch (InvalidOperationException) { return ""; }
         }
 
         // -- an uninstall Windows finishes at the next restart -----------
@@ -211,7 +246,7 @@ namespace Domovoi.Windows.Helper
         }
 
         // Smart App Control (Windows 11) blocks programs that have no
-        // signature and no reputation. This preview is unsigned (code
+        // signature and no reputation. This build is unsigned (code
         // signing is on hold, PLAN 10), so with it on, Windows blocks
         // DomovoiSetupHelper.exe and DomovoiHost.exe, and Setup itself. The
         // state is VerifiedAndReputablePolicyState: 0 off, 1 on, 2 evaluation
@@ -240,7 +275,7 @@ namespace Domovoi.Windows.Helper
             string s = SmartAppControlState();
             o.Kv("smart_app_control", s);
             if (s == "on")
-                o.Kv("fatal", "Smart App Control is on. It blocks programs without a signature, and this preview of Domovoi is unsigned: Windows would block Setup's helper now and the Domovoi service at every start. " + SmartAppControlHelp);
+                o.Kv("fatal", "Smart App Control is on. It blocks programs without a signature, and this version of Domovoi is not code-signed yet: Windows would block Setup's helper now and the Domovoi service at every start. " + SmartAppControlHelp);
             else if (s == "evaluation")
                 o.Kv("warn", "Smart App Control is in evaluation mode. If Windows turns it on later, it blocks Domovoi's unsigned service, and Domovoi stops starting. " + SmartAppControlHelp);
         }
@@ -470,8 +505,9 @@ namespace Domovoi.Windows.Helper
             o.Kv("probe_target", probe ?? "");
         }
 
-        static bool Reachable(string url)
+        internal static bool Reachable(string url)
         {
+            NetGuard.Check(url);
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create(url);
@@ -489,8 +525,9 @@ namespace Domovoi.Windows.Helper
             }
         }
 
-        static bool Dial(string ip, int port)
+        internal static bool Dial(string ip, int port)
         {
+            NetGuard.CheckHost(ip);
             try
             {
                 using (var c = new TcpClient())

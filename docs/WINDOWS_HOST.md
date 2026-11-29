@@ -1,4 +1,4 @@
-# Running the Domovoi server on Windows with the installer (preview)
+# Running the Domovoi server on Windows with the installer
 
 `DomovoiSetup.exe` puts the whole Linux server from
 [LINUX_HOST.md](LINUX_HOST.md) on a Windows 11 PC: the same systemd units,
@@ -10,14 +10,15 @@ Domovoi's icon in the notification area. After setup the dashboard at
 Domovoi is running, and prepares satellite cards
 ([The tray icon](#the-tray-icon)).
 
-**This is a preview.** It ships with Domovoi 1.0, but the promise the finished product will make (a PC that comes back by itself after every restart, signed programs, your data kept through an uninstall) isn't kept yet. It is not code-signed (see [Unsigned](#unsigned)),
-it installs a pinned commit and then follows a release channel (see
-[Updates and the release channel](#updates-and-the-release-channel)), and
-some of the finished product is not in it yet (see
-[Not in this build](#not-in-this-build)). The native
-Windows install in the
-[README](../README.md) and [SETUP_RUNBOOK.md](SETUP_RUNBOOK.md) is a
-different thing and is unchanged.
+**Its programs are not code-signed yet, so Windows
+asks before it runs them ([Unsigned](#unsigned)), and a few things the
+finished installer will do are not in it yet
+([Not in this build](#not-in-this-build)). It
+installs a release and then follows a release channel
+([Updates and the release channel](#updates-and-the-release-channel)).
+Installing the server by hand on Windows, as in the
+[README](../README.md) and [SETUP_RUNBOOK.md](SETUP_RUNBOOK.md), is a
+separate way to run it.
 
 Read alongside: [Running the server on Linux](LINUX_HOST.md) (what runs
 inside the distro) · [Internet or not](INTERNET.md) (the question Setup
@@ -25,12 +26,10 @@ asks) · [Security & privacy](SECURITY_PRIVACY.md)
 
 **A Windows laptop as a room** (a satellite, not the server) is a different
 thing: [Satellites on spare devices → Windows](SPARE_DEVICE_SATELLITES.md#windows-laptops-and-pcs).
-Its installer refuses to run on the PC where this server is installed;
-using the server PC as a room is planned for the server's tray icon (it
-doesn't do that yet). This Setup carries that room installer
-(`DomovoiSatelliteSetup.exe`) and, each time Domovoi starts, the service
-copies it into the server's own cache inside the distro, so **Settings >
-Household > Rooms > add a spare device** hands it to the
+Its installer refuses to run on the PC where this server is installed:
+the server PC can't be a room yet. This Setup carries that room installer
+(`DomovoiSatelliteSetup.exe`) and hands it to the server at every start,
+so **Settings > Household > Rooms > add a spare device** offers it to the
 house's other PCs with no internet needed.
 
 ---
@@ -40,11 +39,11 @@ house's other PCs with no internet needed.
 | | Supported | Notes |
 |---|---|---|
 | Windows | 11 22H2 or later (build 22621+), Home or Pro, x64 | Not Windows 10, not Arm64: mirrored networking and the Hyper-V firewall need 22H2. |
-| Memory | 16 GB or more | Below 24 GB the distro is capped at 10 GB and gets the smaller models. From about 32 GB it gets the standard models (as on a Linux box with that much memory), and can train wake words ([Training wake words](#training-wake-words)). Above 24 GB the cap is half the PC's memory, between 24 and 32 GB, and never more than the PC's memory minus 8 GB (since 2026-11-10; before, the memory minus 8 GB up to 64 GB). You can change it, and cap the processor cores too: [How much of this PC Domovoi may use](#how-much-of-this-pc-domovoi-may-use). File cache inside counts as used to Windows; Domovoi hands what is over a few GB back every 2 minutes. Settings → System → Health → **memory** shows what uses it ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-servers-memory-looks-full)). |
+| Memory | 16 GB or more | Below 24 GB Domovoi gets 10 GB and the smaller AI models. From about 32 GB it gets the standard models and can train wake words ([Training wake words](#training-wake-words)). How much it gets, and how to change it: [How much of this PC Domovoi may use](#how-much-of-this-pc-domovoi-may-use). Settings → System → Health → **memory** shows what uses it ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-servers-memory-looks-full)). |
 | Processor | Firmware virtualization on (Intel VT-x / AMD-V) | AVX2 is checked and only warned about. |
 | Disk | 40 GB free on the system drive | An SSD is strongly recommended; Setup warns on a spinning disk. Wake-word training, if you turn it on, takes about 32 GB more. |
 | GPU | Optional | Ollama uses an NVIDIA GPU that WSL passes through; without one it runs on the CPU. Wake-word training uses it too, through the NVIDIA Container Toolkit Setup adds to the distro. Whisper always runs on the CPU. |
-| Internet | Needed during setup (about 10.5-13.5 GB, most of it the AI models; about 4.5 GB if you leave out AI chat and questions) | Afterwards Domovoi works with or without it, as you answer in Setup. |
+| Internet | Needed during setup (about 10.5-13.5 GB, most of it the AI models; about 4.5 GB if you leave out AI chat and questions), or an offline kit instead ([Installing without internet](#installing-without-internet)) | Afterwards Domovoi works with or without it, as you answer in Setup. |
 | Docker Desktop, Ollama for Windows, your own WSL distros | Fine alongside | Setup checks the ports Domovoi needs, not which programs you run. A program holding one of them gets a pop-up naming it, with Retry and Cancel. |
 | Smart App Control | Must be off | It blocks unsigned programs, and this build is unsigned. See [Unsigned](#unsigned). |
 
@@ -85,6 +84,11 @@ signature, before it runs it.
    Domovoi needs (6369, 6370, 6432, 6650-6699, 8050-8099, 8096, 7676, 9467,
    11434). A taken port gets one pop-up per program holding ports (Docker
    Desktop, Ollama, or the program's name), with **Retry** and **Cancel**.
+   Port 80 (the short address, see [The network name](#the-network-name))
+   is checked too, for Setup's log only: IIS or another program on it is
+   no clash, Setup goes on and the short address stays off. Setup also
+   reads `netsh http show urlacl` for reservations on port 80 (it never
+   adds or deletes one).
    If an earlier Domovoi left its account's profile folder behind
    (`C:\Users\domovoi-svc` with no account), Setup stops and gives the
    one line that removes it (after a restart, from an administrator
@@ -108,23 +112,10 @@ signature, before it runs it.
    sizes on the pages after this one follow the answer.
    **Run again on an install** (a repair or an upgrade), the page starts at
    the answer the home has now, never at a Yes that would download the
-   models into a home that turned AI off: the household's own
-   `AI_FEATURES` (what **Settings > Chat & AI > Models** saved in `domovoi/.env`),
-   which `DomovoiHost` reads for Setup while Domovoi is running, else the
-   answer Setup recorded last time. A Yes that comes from that record
-   alone and is left as it is (a `DomovoiHost` from an older Setup can't
-   read the file) is passed as neither option, so `provision.sh` keeps
-   what `domovoi/.env` says; any other answer is passed as `--ai-models`
-   or `--no-ai-models`, so a later Setup's Yes is heard over an earlier
-   No. The last page and Setup's install record say what `provision.sh`
-   reported (`"ai"` in its final line), not what was clicked.
-   `DomovoiSetup.exe /ai=no` (or `/ai=yes`) starts the page there, over
-   the saved answer (the answer also rides along when Setup carries on
-   after a restart). The page appears only when the pinned
-   `provision.sh` takes the answer (`ProvisionAiChoice` in `pins.iss`,
-   which `windows\build.ps1 -Pin` sets from the script): a build pinned
-   to one from before the question asks nothing, installs the AI models
-   as before, and refuses `/ai=no` at once, before it changes anything.
+   models into a home that turned AI off. The last page says what was
+   actually installed. `DomovoiSetup.exe /ai=no` (or `/ai=yes`) starts the
+   page at that answer, over the saved one (how Setup reads the home's
+   answer: [Building it](#building-it)).
 3. **Lists every change it will make** (the table below) before it makes
    any.
 4. **Asks whether this PC will have internet after setup** (Yes, always /
@@ -141,21 +132,17 @@ signature, before it runs it.
    its AppData isn't), anything holding one of those, and links (junctions)
    are refused, because Domovoi's account and its Linux system can write
    there.
-6. **Downloads** Ubuntu 26.04.1's official WSL image, and `provision.sh`
-   from the pinned commit (GitHub's raw file at `DomovoiCommit`; a release
-   build pins its release tag's commit), each checked against a pinned
-   SHA-256 (`windows/installer/pins.iss`). A build whose `provision.sh` is
-   ahead of the pinned commit (`ProvisionBundled` in `pins.iss`) carries
-   the script inside `DomovoiSetup.exe` instead; it is checked against its
-   pin the same way, it still installs the pinned commit's code, and every
-   file it reads from that checkout must exist at the pinned commit (the
-   installer's tests check both). The commit, its `provision.sh` pin, the
-   channel, the dashboard's tab addresses and the AI question move together:
-   `windows\build.ps1 -Pin` sets all of them from one commit
-   ([Building it](#building-it)).
+6. **Downloads** Ubuntu 26.04.1's official WSL image, and Domovoi's
+   install script, `provision.sh`, from the release's commit, each checked
+   against a pinned SHA-256 (`windows/installer/pins.iss`; see
+   [Building it](#building-it)).
 7. **Turns on Virtual Machine Platform** and installs WSL 2.7.14 only if
    they are missing. If Windows needs a restart, Setup asks, and starts
-   again by itself after you sign in.
+   again by itself after you sign in, from a copy of itself in
+   `C:\Program Files\Domovoi\resume` (administrators only). If Windows
+   refuses that copy (an antivirus, or a copy from an earlier try still
+   open), Setup says why with Windows' error and its log's path, and
+   offers **Try again** ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#on-the-windows-installer)).
 8. **Makes the hidden account and the service**, sets the folders' access,
    adds the firewall rules, and hands the rest to the service:
    `DomovoiHost`, running as the hidden account, writes that account's
@@ -176,10 +163,7 @@ signature, before it runs it.
    Domovoi, the service stops it there (`provision.sh --stop-before
    start`) and waits while a port Domovoi needs is taken, and Setup shows
    the same pop-up per program as its first check; once the port is free
-   Domovoi starts by itself. (That needs a pinned `provision.sh` with
-   `--stop-before`, as the current pin's has; with an older one the start
-   fails instead, and Setup then shows the same pop-ups and carries on by
-   itself after **Retry**.)
+   Domovoi starts by itself.
    Domovoi's own Linux services never show up in Windows' port table, so
    only Windows programs are ever named.
 
@@ -187,43 +171,127 @@ signature, before it runs it.
    `C:\ProgramData\Domovoi\logs`, which only administrators can open, so
    **Copy logs** (on Setup's error pop-ups, its last page after a failure,
    and the uninstaller's messages) copies them to a new folder in
-   `Documents\Domovoi logs`. Setup opens that folder for you; the
-   uninstaller, which runs as administrator, only names it (opening it from
-   there would run as administrator too). Every line is filtered on the
+   `Documents\Domovoi logs` (`install-<date>-<time>`, or `uninstall-...`).
+   Setup opens that new folder for you; the uninstaller, which runs as
+   administrator, only names it (opening it from there would run as
+   administrator too). Every line is filtered on the
    way: passwords, tokens and setup codes are blanked as far as Setup can
    recognise them.
 9. **Shows your setup code** once, with a **Copy** button, **Open
-   Domovoi**, and the steps to the admin account in the dashboard's own
+   Domovoi**, **Set up from a phone** (1.5.0: a QR code of the dashboard's
+   address on your network with the code in its `#` part, which a phone's
+   camera opens with the code filled in; shown when Setup knows this PC's
+   network address), and the steps to the admin account in the dashboard's own
    words. The code works for 24 hours (a restart of the service writes a
-   fresh one). **Open Domovoi** copies the code too, then opens
-   `http://localhost:6369/?installed=<commit>-<build time>#settings/configuration/setup`:
-   Settings > System > Advanced (the address still says `configuration`,
-   that section's old name; it still lands there), where the
-   **first-run admin setup** opens by itself on a box nobody has claimed yet (if it doesn't, **set up admin**
-   in the Admin box opens it). Paste the code into **setup code**, choose
-   an admin password of at least 10 characters, type it again in
-   **confirm password**, and click **set password**. A build whose pinned
-   dashboard has the first-run welcome (`DashboardWelcome` in `pins.iss`,
-   set by `-Pin` from the commit) says instead that the same address
-   greets you with **Welcome to Domovoi!**, which holds those three
-   fields, and that **You're all set!** then shows the household token
-   (not the admin password): copy it, and click **Keep this one** or
-   **Want an easier one?**. A build whose pinned
-   commit predates the dashboard's tab addresses opens `#settings` instead
-   (`DashboardTabRoutes` in `pins.iss`), and its steps say to click the
-   Configuration tab first. The `?installed=` part is there because a
-   browser that ran an earlier Domovoi on this PC may still have that
-   dashboard's service worker, and the old ones answered from their cache
-   first, by exact address, so an address no earlier build opened always
-   reaches today's dashboard (whose worker then takes over at once). The
-   page also says where the AI models run, from what Setup found: the
-   chat and voice-command models on the NVIDIA cards it lists (or on the
-   processor when there is none), speech recognition always on the
-   processor; with AI chat and questions left out (as `provision.sh`
-   reported it), it says so and where to
-   turn them on (**Settings > Chat & AI > Models**). Domovoi's icon appears beside the clock for the account that
-   ran Setup, and starts at every account's sign-in from then on
-   ([The tray icon](#the-tray-icon)).
+   fresh one). **Open Domovoi** copies the code too and opens the
+   dashboard, which greets you with **Welcome to Domovoi!**, its
+   first-run admin setup (if it doesn't, **set up admin** in Settings →
+   System → Advanced → Admin opens it): paste the code into **setup
+   code**, choose an admin password of at least 10 characters, type it
+   again in **confirm password**, and click **set password**. **You're all set!** then shows the household token (not
+   the admin password): copy it, and click **Keep this one** or **Want an
+   easier one?**. (The address it opens,
+   `http://localhost:6369/?installed=<commit>-<build time>#settings/configuration/setup`,
+   gets past an older dashboard a browser on this PC may have cached.)
+
+   The page also says where the AI models run: the chat and voice-command
+   models on the NVIDIA cards Setup found (or on the processor when there
+   is none), speech recognition always on the processor; with AI chat and
+   questions left out, it says so and where to turn them on. Setup also
+   puts the Android app (about 100 MB) on the server for phones that have
+   no internet; if it couldn't download it (no internet then), the install
+   still finishes and the page says the server needs the internet once to
+   fetch it, or that you can upload it in Settings. Domovoi's icon appears
+   beside the clock for the account that ran Setup, and starts at every
+   account's sign-in from then on ([The tray icon](#the-tray-icon)).
+
+## Installing without internet
+
+A PC with no internet installs from an **offline kit**: a USB stick an
+online Domovoi server made ([OFFLINE_KIT.md](OFFLINE_KIT.md)). Nothing is
+downloaded.
+
+1. Plug in the stick and open it in Explorer.
+2. Double-click `release\DomovoiSetup.exe`. Its first page says
+   **Installing from the offline kit. No internet needed.**
+3. Answer the pages as above. The internet question starts at **No. Keep
+   everything in the house.**; the AI question can only be **No** when
+   the kit has no AI models.
+4. Leave the stick in until the last page. If Windows restarts to turn on
+   Virtual Machine Platform or WSL, Setup starts again after you sign in
+   and uses the same stick.
+
+Setup on a PC with no internet that wasn't started from a stick stops at
+its first check with **Use an offline kit...**: choose the stick's top
+folder, the one with `kit.json` in it. `DomovoiSetup.exe /kit=E:` does the
+same from a prompt. A kit copied to a folder on this PC works too, if
+every account on the PC can read that folder (the service's own account
+opens it); a network folder doesn't.
+
+**What Setup checks before it changes anything** (the helper's
+`kit-check`, `windows/common/OfflineKit.cs`), each step before the next:
+
+1. **Checksums.** `kit.json` and the release's signed manifest against the
+   stick's `SHA256SUMS`. They only catch a bad copy or a dying stick.
+2. **The kit.** A kit format this Setup reads, made for "A Windows or
+   Linux PC". Then what is on the stick: no link of any kind (a symlink,
+   a junction or any other reparse point; none is walked into), nothing
+   `kit.json` doesn't account for, and no package folder under `apt\`
+   with a name apt doesn't use, in the kit checker's words
+   ([OFFLINE_KIT.md, What the checks prove](OFFLINE_KIT.md#what-the-checks-prove)).
+   The system's own files (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`
+   and the like) are let be in any folder as plain files, and its own
+   folders (`System Volume Information`, `$RECYCLE.BIN` and the few others
+   listed there) only at the top of the drive, when the kit is the drive
+   itself.
+3. **The release signature.** `release\DomovoiSetup.manifest.json` must be
+   signed with Domovoi's release key, the one this Setup already pins for
+   the Windows update ([The release key](#the-release-key)), name the
+   release and commit `kit.json` names, and that commit must be the one
+   this Setup installs: the kit and the Setup are the same release.
+4. **The parts.** Ubuntu's WSL image and `linux\provision.sh` (and WSL's
+   installer, when this PC needs it), each with the SHA-256 this Setup's
+   own pins name, and every part `provision.sh` needs from a kit (the
+   source, Ubuntu's and Docker's packages, the Python packages, the images,
+   Ollama, the speech models and voices).
+5. **The disk.** About twice what the kit holds for Domovoi's Linux system,
+   plus 10 GB, and never less than the 40 GB any install needs.
+6. **Every file on the stick**, against `SHA256SUMS` (a few minutes).
+
+Then the install goes as online, with the files off the stick instead of
+downloads: the helper copies Ubuntu's image and `provision.sh` into
+`C:\ProgramData\Domovoi\host\in` only when they match their pins, and
+Setup checks WSL's installer the same way before `msiexec` runs it.
+Before each `provision.sh` run DomovoiHost mounts the stick read-only in
+the distro at `/mnt/domovoi-kit` (`mount -t drvfs E: ... -o ro`; WSL's
+own mounting of Windows drives stays off), runs `provision.sh
+--offline-kit /mnt/domovoi-kit`, and unmounts it when provisioning ends.
+`provision.sh` checks every file it installs against the pins in the
+release's code, as on Linux ([LINUX_HOST.md, Installing without
+internet](LINUX_HOST.md#installing-without-internet)).
+
+**No internet, enforced.** In kit mode the helper skips its internet
+check and is run with `--offline`, DomovoiHost provisions with the same
+guard, and both refuse any connection that isn't to this PC; Setup's
+downloads refuse too. Reaching one is a fault in Setup: it stops and says
+so. Inside the distro `provision.sh --offline-kit` has its own guards.
+
+**Plain refusals.** Each says what to do, before anything changes:
+
+| Setup says | Why |
+|---|---|
+| This kit holds Domovoi 1.5.0, and this Setup installs Domovoi 1.5.1: they don't go together. | Another release's Setup. Run the `DomovoiSetup.exe` on the stick. |
+| This kit was made by a newer Domovoi (kit format 2...) | The same: the Setup on the stick reads it. |
+| This kit was made for a Mac only. | Make the kit again with "A Windows or Linux PC" ticked. |
+| This kit is missing what Setup needs: ... | A part isn't on it. Make the kit again. |
+| This stick has a damaged file: ... Make the stick again. | A checksum doesn't match. |
+| This stick holds what a kit never does, so Setup used nothing from it. ... is a link, which a kit never holds. / ... is not part of the kit (kit.json doesn't list it). ... Make the stick again. | The stick was changed (or a computer added files to it). Up to five entries are named. |
+| This kit is not a Domovoi release signed with Domovoi's release key ... | Nothing on it is used. Use a kit from a house you trust. |
+| Installing from this kit needs about N GB free on C:\ ... | Free some space, or make a kit without AI chat. |
+| Domovoi couldn't open the offline kit at E:\ (is the stick still plugged in ...) | During the install: plug it back in and **Retry**. |
+
+The kit is never needed again once Setup has finished: later updates come
+from the internet, if the house allows it, or from a newer kit.
 
 ## Every change on the PC, and how uninstall undoes it
 
@@ -235,8 +303,8 @@ signature, before it runs it.
 | Account rights through LSA: `SeServiceLogonRight`, and `SeDenyInteractiveLogonRight`, `SeDenyRemoteInteractiveLogonRight`, `SeDenyNetworkLogonRight`. Run `DomovoiSetup.exe /nodenylogon=1` to leave the three deny rights out, on a first install or over an existing one (it takes back ones granted before). | Every right of the account's SID is removed, with its entry in the policy. |
 | Its profile, made by Windows when the service first signs in: `C:\Users\domovoi-svc`, or `C:\Users\domovoi-svc.<PC name>` if a folder of that name is already there (the service writes its `.wslconfig` into whichever it is, and the uninstaller finds it by the account's SID); it holds the account's `.wslconfig` (mirrored networking, `instanceIdleTimeout=-1`, memory cap, swap in `C:\ProgramData\Domovoi\wsl`) and its WSL registration. | Deleted. Right after unregistering the distro the service ends that account's own WSL session (`wsl --shutdown` run as `domovoi-svc`, see below), then the uninstaller waits up to two minutes for Windows to let go of the profile. This comes after the account is deleted; if Windows still holds the profile then, a one-time startup task, **`DomovoiRemoveProfile`** (runs as SYSTEM), deletes it at the next restart and then deletes itself. It touches only that profile, only once its account is gone, and if it can't tell (or the profile is in use) it waits for the next boot. |
 | Service **`DomovoiHost`** (Automatic, runs as `.\domovoi-svc`, depends on no other service: it waits for WSL itself, see *Windows updated WSL* under [When something goes wrong](#when-something-goes-wrong); restarted by Windows after any failure, after 10 s, 30 s, then every 60 s), binary `C:\Program Files\Domovoi\DomovoiHost.exe`. | Stopped (it stops Domovoi's units in the distro first), then deleted. |
-| WSL distro **`domovoi`** of `domovoi-svc` (Ubuntu 26.04.1 plus everything `provision.sh` installs), disk in `C:\ProgramData\Domovoi\distro`. Once imported, the service never deletes or re-imports over that disk, even if WSL stops listing it. Your own distros and `.wslconfig` are not touched. | Unregistered by the service, as its owner, first. Until that has worked (or the disk is gone), nothing else that could strand it is touched: not the service, the account, its profile or rights, nor ProgramData. If it fails, the uninstaller stops, says why, and stays installed for another try. A disk WSL no longer lists is deleted or kept aside, see [Uninstalling](#uninstalling). |
-| Hyper-V firewall rules for WSL's VM creator (`{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`), inbound TCP from your subnet only: `Domovoi-Dashboard-6369`, `Domovoi-Core-6370`, `Domovoi-MPD-8050-8099`, `Domovoi-Jellyfin-8096`, `Domovoi-RomM-7676`, `Domovoi-Kiwix-9467`. They apply to **every WSL VM on the PC**, your own WSL distros and Docker Desktop's included: anything of yours that listens on those ports in a mirrored-mode distro becomes reachable from your home network too. None if the PC has no private (RFC 1918) address. | Every `Domovoi-` rule for WSL's VM creator is removed (and listing them again must work, or the uninstaller says so). |
+| WSL distro **`domovoi`** of `domovoi-svc` (Ubuntu 26.04.1 plus everything `provision.sh` installs), disk in `C:\ProgramData\Domovoi\distro`. Once imported, the service never deletes or re-imports over that disk, even if WSL stops listing it. Your own distros and `.wslconfig` are not touched. | **Keep my data** (the default): stopped by the service, not unregistered, and its disk moved to an administrators-only `C:\ProgramData\Domovoi-kept-<time>` for the next Setup ([Uninstalling](#uninstalling)). **Remove everything**: unregistered by the service, as its owner, first. Either way, until that has worked (or the disk is gone), nothing else that could strand it is touched: not the service, the account, its profile or rights, nor ProgramData. If it fails, the uninstaller stops, says why, and stays installed for another try. A disk WSL no longer lists is deleted or kept aside, see [Uninstalling](#uninstalling). |
+| Hyper-V firewall rules for WSL's VM creator (`{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`), inbound TCP from your subnet only: `Domovoi-ShortAddress-80` (the short address, below), `Domovoi-Dashboard-6369`, `Domovoi-Core-6370`, `Domovoi-MPD-8050-8099`, `Domovoi-Jellyfin-8096`, `Domovoi-RomM-7676`, `Domovoi-Kiwix-9467`. They apply to **every WSL VM on the PC**, your own WSL distros and Docker Desktop's included: anything of yours that listens on those ports in a mirrored-mode distro becomes reachable from your home network too. None if the PC has no private (RFC 1918) address. | Every `Domovoi-` rule for WSL's VM creator is removed (and listing them again must work, or the uninstaller says so). |
 | Windows Defender Firewall rule **`Domovoi-mDNS-5353`**: inbound UDP 5353 for `C:\Program Files\Domovoi\DomovoiHost.exe` only, from the local subnet, on **Private and Domain** networks (not Public), so other devices on your home network find this PC as `domovoi.local` ([The network name](#the-network-name)). Not added when the PC has no private address. | Removed with the Hyper-V rules (`Remove-NetFirewallRule -Name 'Domovoi-mDNS-5353'`); DomovoiHost's goodbye went out when the service stopped. |
 | `C:\ProgramData\Domovoi` (`distro`, `wsl`, `backups`, `logs`, `state`, `host`): SYSTEM and Administrators only, with `domovoi-svc` allowed where it needs it. Household accounts can't open it. Setup only uses this folder if it made it. | Made administrators-only again, then deleted, only if Setup made it (files still in use are deleted at the next restart). |
 | The media folder and its `Music`, `Pictures`, `Videos`, `Documents`, `Audiobooks`, `Podcasts`: made if missing; `domovoi-svc` may read and write them (an inherited rule); a root folder Setup makes also lets every user of the PC (Users) read and write. An existing folder keeps all its own rules. | Setup's rule for `domovoi-svc` comes off. A folder Setup made is removed **only if it is empty**. No file in a media folder is ever deleted. |
@@ -267,8 +335,9 @@ folders, the profile, the account rights, the sign-in entry, the account,
 shows each step as it happens (the status line, the bar, and a list of
 what was done). Its record goes to `%TEMP%\domovoi-uninstall-<time>.log`
 (that one file stays, on purpose); **Copy logs** on its messages copies it,
-with Domovoi's own logs while they are still there, to
-`Documents\Domovoi logs`.
+with Domovoi's own logs while they are still there, to a new
+`uninstall-<date>-<time>` folder in `Documents\Domovoi logs`, and names
+that folder.
 
 It works after a half-finished setup, and running it again is safe: it
 looks at what is on the PC as well as Setup's install record, and skips
@@ -311,12 +380,62 @@ what is already gone.
   (administrators only), the uninstall carries on, and its last message
   names that folder. Delete it when you no longer need it.
 
-This build has no "keep my data" uninstall: uninstalling deletes the
-database, history, voice profiles and the server's identity, so satellites
-must be paired again after a reinstall. Keep-data uninstall comes later.
+**Keep my data, or remove everything** (1.5.0). The uninstaller asks first:
+
+- **Keep my data (recommended)**, the default. DomovoiHost stops Domovoi's
+  Linux system without unregistering it (start parameter `release-keep`)
+  and ends its account's WSL session; the uninstaller then moves the
+  distro's disk, with the database, settings and the house's identity, to
+  `C:\ProgramData\Domovoi-kept-<date>-<time>\ext4.vhdx` (administrators
+  only), and its last message names that folder. Everything else in the
+  table goes as before; the distro's registration goes with the hidden
+  account's profile. Installing Domovoi again offers to use it
+  ([Reinstalling without losing your rooms](#reinstalling-without-losing-your-rooms)).
+  Delete the folder if you won't install Domovoi again.
+- **Remove everything** deletes the database, history, voice profiles and
+  the house's identity with the distro (`wsl --unregister`), after a second
+  confirmation; every room must then be set up again after a new install.
+  Setup's own undo of a failed first install removes everything
+  (`/KEEPDATA=0`); a silent uninstall otherwise keeps the data.
+
+To see what uninstall would do: add `--keep-data` to the dry run below for
+the default.
 
 To see what uninstall would do without doing it, from an administrator
 prompt: `"C:\Program Files\Domovoi\DomovoiSetupHelper.exe" uninstall --dry-run`.
+
+### Reinstalling without losing your rooms
+
+Every room is set up to trust this house's **identity**, a key the server
+makes on its first start and keeps inside Domovoi's Linux system. A plain
+new install makes a new one, and the rooms then refuse it: they show a
+teal light and say "my server has changed" instead of connecting. Setup's
+page **Your house's identity** (after the media folder; not shown when
+Setup repairs or updates an install) brings the old one back:
+
+- **Use the data kept from the last install (recommended)**, picked when
+  Setup finds a `C:\ProgramData\Domovoi-kept-<time>` a keep-data uninstall
+  left (administrators only, owned by Administrators, not a link; the newest
+  one). Setup moves its disk into `C:\ProgramData\Domovoi\distro` (its
+  access rules reset to that folder's, for the new hidden account), and
+  DomovoiHost imports it in place (`wsl --import-in-place`) instead of the
+  Ubuntu image; `provision.sh` then repairs and updates it like any
+  existing install. The database, settings and identity come back, and the
+  rooms reconnect by themselves. Its checkout is the earlier install's, so
+  it updates from there (Settings > System > About & updates).
+- **Restore the house identity from a backup file**: the file from Settings
+  > System > About & updates > **Download house identity backup** on the old
+  install. Setup checks its shape and shows its fingerprint; DomovoiHost
+  copies it into the distro, root-only, and `provision.sh --restore-identity`
+  checks the key pair and installs it before Domovoi first starts (a file
+  that isn't a working key stops the install). The rooms reconnect; the
+  database starts fresh. Setup keeps a copy in `C:\ProgramData\Domovoi\host\in`
+  (administrators and the hidden account only) until the install is
+  uninstalled; keep or delete your own copy as you would a private key.
+- **Start fresh**, the default when nothing was kept.
+
+After a restart in the middle of Setup the choice carries on (`/usekept=`,
+`/identity=`).
 
 ## The tray icon
 
@@ -330,20 +449,22 @@ restarts for an update). It reads only what needs no password: the
 `DomovoiHost` service's state, the dashboard's `/api/health` and the
 core's `/v1/alive`; nothing new is opened on the server for it.
 
-Right-click it for the menu; double-click opens Domovoi.
+Right-click it for the menu; double-click opens Domovoi. While an update
+asked for from another device waits, a single click finishes it.
 
 | Item | What it does |
 |---|---|
 | **Open Domovoi** | `http://localhost:6369`. |
 | **Open on this network** | The dashboard at this PC's address on your home network (the address of the adapter that leads to the router; with several, one entry each). |
+| **Open as domovoi.local** | The dashboard by this PC's [network name](#the-network-name), when DomovoiHost holds one. |
 | **Copy address** | That address, to paste into a message. |
 | **Show a code for your phone** | That address as a QR code: point the phone's camera at it. |
 | **User manual** | The dashboard's manual (`#manual`). |
 | **Prepare a room's SD card...** | The card helper, below. |
 | **Keep this PC awake** | On by default: Windows doesn't put the PC to sleep while the icon runs (the screen may still turn off). The line under it says, from the power plan (never changed), whether Windows would still sleep it when nobody is signed in. |
 | **Start with Windows** | This account's sign-in start, on by default. |
-| **Update Domovoi...** | The whole update, both halves, behind one administrator's permission prompt ([Updates and the release channel](#updates-and-the-release-channel)). It reads **Finish updating Domovoi...** while the dashboard has asked for the Windows part. |
-| **Save logs for support...** | Domovoi's logs are administrators-only: Windows asks for permission, then Setup's helper copies them to `Documents\Domovoi logs`, blanked as **Copy logs** does, with the icon's own log beside them. Without Setup's helper on the PC only the icon's log is copied, and it says so. |
+| **Update Domovoi...** | The whole update, both halves, behind one administrator's permission prompt ([Updates and the release channel](#updates-and-the-release-channel)). It reads **Finish updating Domovoi...** while the dashboard has asked for the Windows part; the icon then wears a blue **!** and a click on it does the same ([A request from another device](#a-request-from-another-device)). |
+| **Save logs for support...** | Domovoi's logs are administrators-only: Windows asks for permission, then Setup's helper copies them to a new folder in `Documents\Domovoi logs` (`install-<date>-<time>`), blanked as **Copy logs** does, the icon's own log goes in with them, and Explorer opens that new folder. Without Setup's helper on the PC (or when Windows' permission is refused or the copy fails) only the icon's log is copied, straight into `Documents\Domovoi logs`, and that folder opens. |
 | **Restart Domovoi...** | Asks first, then Windows asks for an administrator, then `Restart-Service DomovoiHost`: for when the dashboard itself can't be reached. |
 | **Hide this icon** | Hides it until the next sign-in; Domovoi keeps running, and so does **Keep this PC awake**. **Domovoi** in the Start menu brings it back. |
 
@@ -384,30 +505,21 @@ By hand instead, the zip's `README.txt` has the steps.
 
 ### On an install from before the icon
 
-An install made by a Setup without the icon (1.0.0-rc1, rc2) gets it in
-one of three ways:
+An install made by a 1.0.0-rc1 or rc2 Setup has no icon. Either:
 
-- **Run `DomovoiTray.exe` on its own** (keeps everything): download it
-  from the release page (its line is in `SHA256SUMS`) and run it. It
-  starts for your account at once, copies itself to
-  `%LOCALAPPDATA%\Programs\Domovoi` (a folder only your account can
-  change, so nobody else on the PC can swap the program your sign-in
-  starts) and starts from there at each sign-in (value `DomovoiTray`
-  under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; **Start
-  with Windows** turns it off). Each account that wants the icon runs it
-  once. Once a Setup with the icon is installed, its copy takes over and
-  the per-account start and copy are removed.
-- **Run the newer Setup over the install** (a repair): Setup stops
-  Domovoi, replaces its programs (the icon included), and runs the newer
-  `provision.sh` over the existing distro. The database, settings and
-  Domovoi's code stay as they are (an existing checkout is never moved;
-  the dashboard's updates move it). This is the same repair run as "Setup
-  stopped partway" below, with a newer `provision.sh` than the one that
-  installed the distro.
-- **Uninstall, then install the newer Setup**: this build has no
-  keep-data uninstall, so it deletes the database, history, voice
-  profiles and the server's identity, and satellites must be paired
-  again.
+- **Run the newer Setup over the install** (a repair: the database,
+  settings and Domovoi's code stay as they are), or
+- **Run `DomovoiTray.exe` on its own**, from the release page (its line
+  is in `SHA256SUMS`). It copies itself to
+  `%LOCALAPPDATA%\Programs\Domovoi`, a folder only your account can
+  change, and starts from there at each of your sign-ins (value
+  `DomovoiTray` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+  **Start with Windows** turns it off). Each account that wants the icon
+  runs it once. A later Setup with the icon takes over and removes these
+  copies.
+
+Uninstalling (keeping the data) and installing again also works: Setup
+offers the kept data, so nothing is lost.
 
 ### For developers
 
@@ -440,8 +552,19 @@ needs no multicast) still work.
 ## The network name
 
 DomovoiHost answers to **`domovoi.local`** on your home network, so a
-browser on another computer opens `http://domovoi.local:6369` instead of
-an address. Domovoi's Linux system can't do it itself (its distro isn't the
+browser on another computer opens `http://domovoi.local` (the short
+address) or `http://domovoi.local:6369` instead of an address. The short
+address works because the dashboard inside the distro also listens on
+port 80, which mirrored networking makes this PC's port 80, and sends
+every browser on to 6369; Setup's firewall rule `Domovoi-ShortAddress-80`
+lets your home subnet reach it. Setup and each update add that rule only
+while the short address is switched on and no Windows program uses port
+80, and take it away otherwise; switching it off in Settings removes the
+rule at the next update (or now, as an administrator:
+`Remove-NetFirewallHyperVRule -Name Domovoi-ShortAddress-80`). When IIS or another Windows program
+already uses port 80, the dashboard leaves it to that program and Settings
+says "Short address off: something else on this computer uses port 80.";
+`domovoi.local:6369` keeps working. Domovoi's Linux system can't do it itself (its distro isn't the
 one on the network), so DomovoiHost does, from the moment the service
 starts, also while Domovoi restarts or updates: our own small mDNS
 responder (`windows/common/MdnsResponder.cs`, the same rules and packets as
@@ -502,11 +625,8 @@ PC needs for it:
   `nvidia` runtime in Docker's configuration, and a Docker restart
   (Postgres and the rooms' players stop for a moment and come back by
   themselves). It never installs a Linux NVIDIA driver: the driver is
-  Windows'. A **new install** gets it during Setup (`provision.sh`'s
-  `gpu-runtime` step, since the installer pinned to `4d6b414`); an
-  **existing install** from an earlier Setup gets it at its first update
-  from the dashboard (**Update Domovoi**). After that every **Restart Domovoi** checks it is
-  still in place. A try that failed is not repeated at every Restart: the
+  Windows'. Setup adds it (`provision.sh`'s `gpu-runtime` step), and
+  every **Restart Domovoi** checks it is still in place. A try that failed is not repeated at every Restart: the
   next one is a day later, or at the next Restart after you press **Turn
   on wake-word training** or **Check the GPU and trainer again**. With the
   internet answer **No**, the update downloads nothing, so the toolkit
@@ -541,12 +661,10 @@ and **Push to** a room when it is ready. "Hello Domo", "Hey Domovoi" and
 "Domovoi" are three wake words, three models; a satellite listens for one
 at a time.
 
-On a PC with an NVIDIA card and an install from an earlier Setup, update
-first: until the toolkit is there the
-card says Docker can't use the card yet, and offers only the processor.
-With the toolkit in place after the update, **Check the GPU and trainer
-again** (or **Try again**) finds the GPU. Once training is set up for the
-GPU, a **Train** while Docker can't reach it (the toolkit lost, the card
+Until the toolkit is in place the card says Docker can't use the
+graphics card yet and offers only the processor; **Check the GPU and
+trainer again** (or **Try again**) looks again. Once training is set up
+for the GPU, a **Train** while Docker can't reach it (the toolkit lost, the card
 gone) fails saying so instead of running for over an hour on the
 processor. Without an NVIDIA card, training
 runs on the processor: about 75 minutes a word on 8 cores, and voice
@@ -579,15 +697,20 @@ new size. The dashboard's other
 **Restart Domovoi** restarts the services inside the VM and doesn't apply
 it.
 
-**Why 32 GB at most by default (2026-11-10).** Domovoi's programs use
-between 5 and 10 GB, the AI models up to 9 GB more, and wake-word training 24 GB
-while it runs. Before, the installer gave a big PC its memory minus 8 GB,
-up to 64 GB: on a 128 GB PC the VM held 51 GB of file cache next to 5 GB
-of programs, and Windows compressed and paged around it (WSL hands cache
-back only once the VM idles, which a house assistant rarely does). Domovoi
-now trims that cache itself ([LINUX_HOST.md, The file-cache
-trim](LINUX_HOST.md#the-file-cache-trim)), and the default share is
-smaller. A household that wants more raises it on the card.
+**Why 32 GB at most by default.** Domovoi's programs use between 5 and
+10 GB, the AI models up to 9 GB more, and wake-word training 24 GB while
+it runs. A bigger share mostly fills with file cache, which Windows counts
+as used (WSL hands cache back only once the VM idles, which a house
+assistant rarely does). Domovoi trims that cache itself, handing back what
+is over a few GB every 2 minutes ([LINUX_HOST.md, The file-cache
+trim](LINUX_HOST.md#the-file-cache-trim)). A household that wants more
+raises it on the card.
+
+**How many answers at once.** The share also sets how many requests the
+AI models answer at once, so a spoken question needn't wait behind a chat
+reply: one under 24 GB, two from 24 GB, three from 48 GB, and four when
+the PC's NVIDIA GPUs have room. Each extra one costs about 1.2 GB of the
+share ([CPU_HOST.md, "Answers at once"](CPU_HOST.md#answers-at-once)).
 
 **How it reaches the PC.** The dashboard can't write a Windows file, and
 nothing inside the distro can either. The core writes the admin's choice
@@ -599,13 +722,11 @@ whole numbers or automatic, inside this PC's bounds) and writes
 shows. [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#the-file-cache-trim-and-the-windows-ceiling)
 says why this is safe.
 
-**Which build.** The card, the request channel and the new default come
-with **DomovoiHost from a Windows Setup built on 2026-11-10 or later**: run
-the newest `DomovoiSetup.exe` to repair an older install (the tray's
-**Update Domovoi** does when a release carries it). A repair also writes
-the new default share into `.wslconfig`, unless you set your own on the
-card. Until then the card isn't shown. The file-cache trim needs no new
-Setup: it comes with the next Domovoi update.
+**Which build.** The card comes with the Windows side of 1.1.0 and
+later. An older install gets it when its Windows side updates
+([Update Domovoi: both halves](#update-domovoi-both-halves)); that also
+writes the current default share into `.wslconfig`, unless you set your
+own. Until then the card isn't shown.
 
 **A Linux server** has no such ceiling in Domovoi: its programs share the
 machine with nothing Domovoi manages, and the card isn't shown there.
@@ -625,13 +746,12 @@ folders** shows the Windows folders instead (`domovoi/media_folders.py`,
   DomovoiHost tells the Linux side the folders every 30 s
   (`/var/lib/domovoi-windows/media.json`, written as root; the core believes
   it only while root alone owns it and its folder, like `limits.json`). With
-  a DomovoiHost from before this (an install not yet updated by a newer
-  Setup), the page reads the same folders from the distro's `/etc/fstab`
-  and offers neither of the two actions below.
-- **Podcasts on an install from before them.** The first Windows installs
-  had no `Podcasts` folder: downloaded episodes stayed inside Domovoi's
+  a Windows side older than 1.2.0, the page reads the same folders from
+  the distro's `/etc/fstab` and offers neither of the two actions below.
+- **Podcasts on an install from before 1.2.0.** Those installs had no
+  `Podcasts` folder: downloaded episodes stayed inside Domovoi's
   Linux system (`~/.domovoi/podcasts`, growing its virtual disk, which
-  never shrinks). The Setup or update that brings this version makes
+  never shrinks). The Setup or update that brings 1.2.0 or later makes
   `Podcasts` beside the other folders (in the media folder Setup knows, or
   in the one chosen from the dashboard; no other folder moves), and
   `provision.sh` moves the episodes before Domovoi uses it: it copies them
@@ -724,9 +844,9 @@ folders** shows the Windows folders instead (`domovoi/media_folders.py`,
   there or that its service user can't read. The rooms' music players are
   made again on the new music folder at the next restart.
 
-These are changes to DomovoiHost and the tray: they reach a PC with a
-Setup built from this code (the tray's **Update Domovoi**, or running the
-newer `DomovoiSetup.exe`), not with the dashboard's update alone.
+All of this needs the Windows side of 1.2.0 or later: an update of the
+Linux side alone doesn't bring it
+([Update Domovoi: both halves](#update-domovoi-both-halves)).
 
 ## The trust boundary on a shared PC
 
@@ -738,9 +858,8 @@ Ollama on 11434, and each room's MPD control port from 6650 (neither
 needs a password), and the core trusts requests from `127.0.0.1` more than
 requests from the network (the login throttle).
 
-Until that is closed (planned before a Windows release: the core stops
-trusting loopback on a WSL host, and Ollama and MPD move to an address
-Windows can't reach), treat **every account on this PC as inside your
+Until that is closed (planned: the core stops trusting loopback on a WSL
+host, and Ollama and MPD move to an address Windows can't reach), treat **every account on this PC as inside your
 household's trust boundary**. Don't install this build on a PC that
 people outside the household sign in to.
 
@@ -749,8 +868,10 @@ people outside the household sign in to.
 Logs are in `C:\ProgramData\Domovoi\logs` (administrators only). The
 **Copy logs** button on Setup's error pop-ups, on its last page after a
 failure, and on the uninstaller's messages copies them to a new folder in
-`Documents\Domovoi logs` (of the account that ran Setup); Setup opens it,
-the uninstaller names it:
+`Documents\Domovoi logs` (of the account that ran Setup), named
+`install-<date>-<time>` or `uninstall-<date>-<time>`; Setup and the icon's
+**Save logs for support...** open that new folder, the uninstaller names
+it:
 
 | File | What |
 |---|---|
@@ -758,7 +879,8 @@ the uninstaller names it:
 | `host.log` | DomovoiHost: the import, the holder (`wsl.exe -d domovoi --exec sleep infinity`), restarts, requests, the ports it waited for. |
 | `provision.log` | Everything `provision.sh` printed, including its `@@DOMOVOI` progress lines. When the start fails it also holds `systemctl status` of `domovoi-db`, `domovoi-core` and `domovoi-web` and their last 200 journal lines, so it names the real cause (a port already taken, a migration that failed); when the database is the cause, also the Postgres container's state and its last 100 log lines (passwords blanked). |
 | `host-status.json` | (in the copy) What DomovoiHost last reported to Setup. |
-| `core.log` | The journal of `domovoi-core` and `domovoi-web` inside the distro: the last 24 hours, at most 5000 lines each (the newest 2 MB of each). DomovoiHost copies it out to `logs\core.log` once Domovoi is ready and every 10 minutes after; Setup's **Copy logs** and the icon's **Save logs for support...** ask it for a fresh copy first and wait up to 20 seconds. When it can't give one (Domovoi's Linux system isn't running, WSL doesn't answer within 15 seconds) the copy starts with a `NOTE:` line saying why and when the last copy was made; with no copy at all, the file is that one line. The uninstaller's copy takes the last copy as it is. |
+| `core.log` | The journal of `domovoi-core` and `domovoi-web` inside the distro: the last 72 hours, or since the core last started when that is earlier, at most 5000 lines each (the newest of them, and the newest 2 MB of each). DomovoiHost copies it out to `logs\core.log` once Domovoi is ready and every 10 minutes after; Setup's **Copy logs** and the icon's **Save logs for support...** ask it for a fresh copy first and wait up to 30 seconds. When it can't give one (Domovoi's Linux system isn't running, WSL doesn't answer within 15 seconds) the copy starts with a `NOTE:` line saying why and when the last copy was made; with no copy at all, the file is that one line. The uninstaller's copy takes the last copy as it is. |
+| `core-watchdog.log`, `core-watchdog.log.1`, `core-faulthandler.log` | The core's own record of a freeze ([LINUX_HOST.md, The loop watchdog](LINUX_HOST.md#the-loop-watchdog)): each stall's reason with every thread's stack and the event loop's tasks, and what faulthandler wrote when it ended a frozen core. They live in the service user's `~/.domovoi/logs` inside the distro, where the journal doesn't keep them whole; DomovoiHost reads them as that user (never as root) with `core.log`, at the same times, the newest 2 MB of each, every line blanked, into `logs\`, and the copy takes at most 4 MB of each. A file the distro doesn't have (no freeze yet) isn't in the copy. |
 
 Setup's own record of the changes it made is `C:\ProgramData\Domovoi\state\install.log`
 (administrators only; `domovoi-svc` can't write there).
@@ -775,7 +897,16 @@ you share them.
 
 - **Setup stopped partway:** run Setup again; it carries on, and
   `provision.sh` resumes where it stopped. Or uninstall, which undoes a
-  half-finished setup too.
+  half-finished setup too. On a Domovoi that was already running, the tray
+  icon's menu and the dashboard's Version card say a Setup didn't finish,
+  where and why, until one does.
+- **Setup run again "didn't update Linux":** by design. Setup over an
+  existing install updates the programs on Windows and repairs the Linux
+  system, but leaves the server's own code where the dashboard's updates
+  put it (`provision.sh`: "the checkout exists; left where it is"). Its last
+  page says so when that is what happened (the commit it found isn't the
+  one this Setup pins). The server's code updates with **Update Domovoi**
+  in the tray icon's menu or in Settings > About & updates.
 - **Windows updated WSL** (the icon says *Domovoi stopped: Windows updated
   WSL, starting again…*; or *WSL stopped, starting again…*): Windows
   Update installs new WSL versions by itself, and the install stops every
@@ -791,47 +922,27 @@ you share them.
   covers a start that fails for another reason (at boot, or after a restart
   for new limits): DomovoiHost keeps trying, on the same backoff, and the
   icon says *Domovoi didn't start; trying again…* (a first install that
-  fails still waits for Setup, which shows why). On 2026-11-10 at 00:25 the update to WSL 3.0.5.0 left
-  Domovoi down until someone noticed: until then DomovoiHost depended on
-  WSLService, so Windows stopped it along with WSL and never started it
-  again. Since the Windows Setup built that day it depends on no other
-  service, and Windows restarts it after any failure (10 s, 30 s, then
-  every minute, an exit with an error code included). An older install
-  gets this when you run the newer Setup over it (a repair). Until then,
-  after a WSL update: **Restart Domovoi** in the icon's menu, or
-  `Restart-Service DomovoiHost` from an administrator PowerShell.
-- **Pull says `index.lock`: File exists** (Settings > System > About & updates, on a
-  build from before the fix below): an earlier update was cut off (a
-  Windows restart or shutdown in the middle of one, say) and git left its
-  lock behind. Nobody has a shell in the distro, so run a newer Setup over
-  the install (a repair, as above). Its `provision.sh` removes a lock no
-  git holds any more and puts back any files the cut-off update had
-  already rewritten, then you **Pull** and **Restart** as usual. If the
-  repair stops, answer **No** when it offers to remove what it changed.
-  "Yes" uninstalls, and the uninstall deletes the database. Newer
-  installs clean up on their own at the next Pull: the Version card says
-  "an earlier update was interrupted; Domovoi cleaned up and is trying
-  again" ([LINUX_HOST.md, An interrupted update](LINUX_HOST.md#an-interrupted-update)).
-- **Pull says "pull failed: error: unable to unlink old
-  'domovoi/searxng/settings.yml': Permission denied"** (often after "an
-  earlier update was interrupted; Domovoi cleaned up and is trying
-  again"), on a build from before 2026-10-22: the search helper's
-  container had taken over its settings folder in Domovoi's code, so the
-  update couldn't replace a file there. The pull stopped partway, after it
-  had already written much of the update into Domovoi's code, and that
-  build can't fix it from the dashboard. Until it is repaired, don't press
-  **Restart Domovoi**, and don't restart Windows if you can avoid it:
-  Domovoi would start from that half-written code, and could apply the
-  newer version's database changes without the update's backup. Run a
-  newer Setup over the install (a repair, as above). Its `provision.sh`
-  gives the folder back to Domovoi's account, puts back the files the
-  stopped pull had written, and starts the search helper with its folder
-  read-only. Then **Pull** and **Restart** as usual, in that order. Newer
-  builds mount the folder read-only, give it back at every restart, and
-  put back what a stopped pull wrote at once. The Version card then says
-  "the search helper's settings folder isn't writable; Restart Domovoi
-  (or run Setup again on Windows) fixes it"
-  ([LINUX_HOST.md, The search helper's folder](LINUX_HOST.md#the-search-helpers-folder)).
+  fails still waits for Setup, which shows why). A Windows side older
+  than 1.1.0 doesn't come back by itself after a WSL update: update its
+  Windows side, and meanwhile use **Restart Domovoi** in the icon's menu,
+  or `Restart-Service DomovoiHost` from an administrator PowerShell.
+- **An update stuck on a release-candidate install** (before 1.0.0):
+  **Pull** says `index.lock: File exists` (an earlier update was cut off
+  and git left its lock behind), or `unable to unlink old
+  'domovoi/searxng/settings.yml': Permission denied` (the search helper's
+  container had taken over its settings folder). Those builds can't fix
+  either from the dashboard. In the second case the pull stopped after
+  writing part of the update, so until it is repaired don't press
+  **Restart Domovoi** or restart Windows if you can avoid it: Domovoi would
+  start from half-written code. Run a newer Setup over the install (a
+  repair, as above): its `provision.sh` removes the stale lock, gives the
+  folder back, and puts back the files the stopped pull had written. Then
+  **Pull** and **Restart** as usual, in that order. If the repair stops,
+  answer **No** when it offers to remove what it changed: "Yes"
+  uninstalls, and the uninstall deletes the database. From 1.0.0 on,
+  Domovoi cleans both up by itself and the Version card says so
+  ([LINUX_HOST.md, An interrupted update](LINUX_HOST.md#an-interrupted-update),
+  [The search helper's folder](LINUX_HOST.md#the-search-helpers-folder)).
 - **The uninstaller stopped:** read its message and the log it names. The
   most likely cause is WSL itself (being updated, or not answering): wait,
   or restart Windows, then uninstall again. If it says the service is
@@ -864,11 +975,8 @@ you share them.
   server ([LINUX_HOST.md, The loop watchdog](LINUX_HOST.md#the-loop-watchdog)):
   `provision.sh` installs the `Type=notify` core unit with `WatchdogSec=`,
   and keeps the distro's journal on disk, so the record of a freeze
-  survives a restart of the PC. A distro installed before 2026-10-15 gets
-  the journal setting, and `Restart=on-failure` if its core unit had no
-  restart policy at all, from the
-  next update run (Settings > System > About & updates, **Restart Domovoi**); the
-  `Type=notify` unit itself comes with the next run of Setup. By hand, from
+  survives a restart of the PC (a 1.0.0-rc1 install gets the
+  `Type=notify` unit at its next run of Setup). By hand, from
   an administrator PowerShell, `Restart-Service DomovoiHost` stops
   Domovoi's Linux system and starts it again, core included (the distro
   is the hidden account's, so your own `wsl` doesn't list it).
@@ -887,7 +995,6 @@ you share them.
 - Whether everything starts before anyone signs in after a reboot, and
   whether the GPU is used then, is still being proven.
 - Code signing (on hold): see [Unsigned](#unsigned).
-- Keep-data uninstall and reinstall onto kept data.
 - The optional details page after the internet question (town, state,
   AcoustID key); set them in the dashboard.
 
@@ -899,17 +1006,15 @@ handed to `provision.sh` as `--track-branch`; the channels are described in
 [LINUX_HOST.md, Release channels](LINUX_HOST.md#release-channels)):
 
 - **`stable`**, on a release build: Domovoi's releases only. Settings >
-  System > About & updates says when a newer release is out; nothing
-  updates until an admin pulls it there.
+  System > About & updates (and, when the house's internet answer is Yes,
+  Home) says when a newer release is out; nothing updates until an admin
+  presses **Update**.
 - **`main`**, on a build pinned to a commit that is not a release: every
   change, as it lands.
 
-The repository has a `stable` branch only from the first release (v1.0.0)
-on. A release candidate's Setup that asks for stable before then follows
-`main`, and its log says so; the Version card says when the
-first release is out, and an admin switches to stable there. Nothing
-switches by itself. An install from before the channels follows `main`, as
-it always did, until someone switches it.
+An install made by a release candidate's Setup follows `main` until an
+admin switches it to `stable` on the Version card; nothing switches by
+itself.
 
 Before it reports success, DomovoiHost checks that the commit the first
 install checked out is one Setup pinned (`provision.sh` also refuses a
@@ -932,13 +1037,22 @@ install, which keeps your data. **Update Domovoi** does both:
   roll back on failure). Then, when the release the Linux side now
   includes has a newer Windows side, it asks the tray on the PC for the
   Windows part. With the dashboard open **on the PC itself**, Windows'
-  administrator prompt appears next. From **another device**, the card
-  says **Finish on your PC**, and the tray on the PC shows a notification:
-  click it, and Windows asks for permission there. If no tray has been
-  heard from for two minutes (nobody is signed in on the PC; a core
-  restart doesn't forget it), the card says **sign in on the PC to
-  finish**. When only the Windows side is behind, the card says **Windows
-  side is behind** and **Update Domovoi** is that part alone.
+  administrator prompt appears next. From **another device** (a phone, a
+  laptop), the request waits for someone at the PC, and the tray keeps it
+  in sight until it is handled ([A request from another device](#a-request-from-another-device)):
+  click the icon or its notification, and Windows asks for permission
+  there. Meanwhile the card says **Waiting for someone at the PC**, with
+  when it was asked, and either that the Domovoi icon on the PC **has seen
+  it** (and when), that it is running but hasn't said so (a tray before
+  1.2.1), or that it **isn't running** (nobody is signed in on the PC, or
+  the icon was closed; no tray heard from for two minutes, which a core
+  restart doesn't forget): sign in on the PC to finish. **Cancel request**
+  withdraws it until someone at the PC starts it (a started step carries
+  on, so there is no button for that); once someone has, the card says so
+  and shows how it went. When only the Windows side is behind, the card says **Windows
+  side is behind** and **Update Domovoi** is the only button (no **Check
+  for updates** beside it): it checks first, and takes the Linux side along
+  when that is behind too, else asks the PC for the Windows part alone.
 - **Twice, or from two places**: a second press while the PC hasn't
   finished joins the first (the card says the PC has been asked already),
   so one Windows prompt at most, and a declined prompt leaves nothing
@@ -949,16 +1063,59 @@ install, which keeps your data. **Update Domovoi** does both:
 - **In the tray menu**: **Update Domovoi...**, one confirmation, then
   Windows' administrator prompt, then both halves: the Linux part first
   (inside the elevated program, before anything on Windows changes), then
-  the Windows part when a newer one is out. The tray has no admin
-  password: the Windows prompt is what allows it. The elevated program
+  the Windows part when a newer one is out. When the Windows part only
+  became needed because of the code the Linux part pulled (a release
+  tagged since the last update), the tray reads the state again once the
+  Linux part is done and goes on to the Windows part, with a second
+  Windows prompt (a tray older than this change stops after the Linux
+  part: finish with **Update Domovoi** in the dashboard). The card never
+  shows the Linux part alone as the Windows side updating. The tray has no
+  admin password: the Windows prompt is what allows it. The elevated program
   leaves a one-off request in `C:\ProgramData\Domovoi\host\in`, which only
   administrators can write, and DomovoiHost runs the dashboard's own update
   in the distro (the same checks, the same order).
 
+#### A request from another device
+
+Windows shows a tray notification for a few seconds and then files it
+away, and not at all while nobody is at the PC or Do not disturb is on,
+so a single notification is easy to miss. So while a request from another device waits
+(nobody has claimed it, it still has something to do, and nothing is
+updating), the tray (1.2.1 and later):
+
+- **Changes its icon**: a blue **!** badge in place of the status dot,
+  and the tooltip **Domovoi update waiting: click to finish**. A single
+  click on the icon starts the Windows part, as a click on the
+  notification does; a double-click still opens Domovoi. **Finish updating
+  Domovoi...** in the menu does the same. An icon hidden with **Hide this
+  icon** comes back.
+- **Shows the notification again**: at once, then after 5, 15, 30 and 60
+  minutes, then every hour; only while someone is at the PC (keyboard or
+  mouse input in the last 5 minutes; a locked screen counts as away), and
+  at once when someone comes back (input after 5 minutes away, or the
+  screen unlocked), never two within 2 minutes.
+- **Tells the core it has seen the request** (`?seen=` on its next poll),
+  so the card can say so.
+- **Stops** when the request is started (here or by another signed-in
+  account's icon), withdrawn from the dashboard, answered, or no longer
+  needed, and goes back to its usual icon. Each step goes into its log
+  (`%LOCALAPPDATA%\Domovoi\tray.log`): the request noticed, each
+  notification and why, and how many were shown when it stopped.
+
 The **Version card** shows both halves: the Linux side's release label and
 commit, and the Windows side's version and the commit it was built from,
 which DomovoiHost writes into the distro as root
-(`/var/lib/domovoi-windows/side.json`) every time Domovoi starts. The
+(`/var/lib/domovoi-windows/side.json`): before and after every start of
+Domovoi, whether that start worked or not, and again whenever what it last
+wrote isn't its own version, as soon as the distro is up. (A Windows side
+from 1.3.0 or earlier writes it only after a start that worked, so a
+Setup whose Linux part failed leaves the card, and the tray, on the old
+version.) The card reads that file
+only; the version the tray icon reports on its own isn't believed there,
+since any program on the PC could send it. When that file still names an
+older Windows side than the tray icon itself is, the tray sees through it:
+**Update Domovoi** says the Windows side is already up to date, downloads
+nothing, and still updates the Linux side. The
 Windows side updates on **releases** only. On the `stable` channel both
 halves follow releases; on `main` the Linux side follows every change
 while the Windows side follows the latest release that code includes, and
@@ -1003,6 +1160,7 @@ the outcome too.
 | The download fails, or the release has no signature files | Said in plain words; nothing runs. A release without them isn't offered again. |
 | A signature doesn't check out, it's another key's, another release's, not newer, or the installed version can't be read | Said in plain words; the downloaded Setup is deleted and never run (the tray checks first, the elevated helper again on its own copy). |
 | The Linux part fails first (from the tray menu) | Setup stops before it changes anything on Windows, and says why. |
+| A Setup's Linux part failed (run by hand or by the tray), while Domovoi kept running | The tray icon's menu says "Domovoi Setup 1.2.1 didn't finish. Run the newest Setup again." under "Domovoi is running", with one notification saying where it stopped and why; the dashboard's Version card says the same, with the step and the error. Both stay until a Setup finishes. DomovoiHost keeps the outcome in `host\out\host-state.json` (`setup`) and tells the tray in `host\out\setup.json`. The tray's **Update Domovoi** still updates the Linux side meanwhile. |
 | The repair fails | Everything is kept as it is: the silent repair never answers "Remove what Setup has changed" (which would uninstall), and it starts DomovoiHost again (it was stopped to replace its file), so Domovoi keeps running as it was, whatever step failed (the saved media folder on a drive that isn't plugged in, say). The card and the notification name Setup's log, `C:\ProgramData\Domovoi\updates\<run>\setup.log`, and `C:\ProgramData\Domovoi\logs` has the rest (**Save logs for support...**). Run the Setup in that folder by hand to see where it stops. |
 
 An install whose tray and DomovoiHost are from before this (1.0.0-rc3 and
@@ -1038,7 +1196,7 @@ ssh-keygen -t ed25519 -a 100 -C "Domovoi release key" -f $HOME\.domovoi-release\
 # choose a passphrase; keep the private file (domovoi-release) and a backup of it
 copy $HOME\.domovoi-release\domovoi-release.pub windows\installer\release-signing.pub
 git add windows/installer/release-signing.pub
-git commit -m "windows: pin Domovoi's release key [skip ci]"
+git commit -m "windows: pin Domovoi's release key"
 ```
 
 From the next release on, `finish-release` asks for the private file and
@@ -1060,10 +1218,8 @@ signature there once signed updates are switched on, and the update runs
 from that copy, never from the checkout the service user (`domovoi`, the
 core, the dashboard, the plugins) can write ([LINUX_HOST.md, The update
 verifier](LINUX_HOST.md#the-update-verifier)). `provision.sh` reads the
-checkout the same way on every run, a repair by Setup included. A distro
-installed before 2026-10-16 moves over by itself at its next **Restart
-Domovoi** after pulling this change; until Setup is rebuilt on a commit
-that has it, a fresh install's first update does the same.
+checkout the same way on every run, a repair by Setup included. (A
+1.0.0-rc1 install moves over by itself at its first update.)
 
 ## Building it
 
@@ -1084,8 +1240,28 @@ unless `-Channel main`; `stable` needs a commit a `v*` tag names),
 `ProvisionBundled` off, `DashboardTabRoutes`, `DashboardWelcome` (on
 when that commit's dashboard has the first-run welcome), and `ProvisionAiChoice`
 (on when that `provision.sh` takes `--ai-models` / `--no-ai-models`: only
-then does Setup ask "Include AI chat and questions?"). Commit the changed
-`pins.iss` after the tag: the tag is the commit households run.
+then does Setup ask "Include AI chat and questions?"; a build without it
+installs the AI models and refuses `/ai=no` before it changes anything).
+A release's Setup is pinned this way at release time:
+`scripts/release/finish-release` runs `build.ps1 -Pin <tag>` in a clean
+worktree of the tag and refuses any change there but `pins.iss`. The
+`pins.iss` committed on `main` is only for builds made from `main` by hand.
+
+Such a build can carry a `provision.sh` newer than the pinned commit's
+(`ProvisionBundled`): it is checked against its pin the same way, it
+still installs the pinned commit's code, and every file it reads from
+that checkout must exist at the pinned commit (the installer's tests check
+both). A release never bundles one.
+
+**The AI answer on a repair.** Setup starts the AI page at the
+household's own `AI_FEATURES` (what **Settings > Chat & AI > Models**
+saved in `domovoi/.env`), which DomovoiHost reads for Setup while Domovoi
+runs, else at the answer Setup recorded last time. A Yes that comes from
+that record alone and is left as it is goes to `provision.sh` as neither
+option, so it keeps what `domovoi/.env` says; any other answer goes as
+`--ai-models` or `--no-ai-models`. The last page and the install record
+show what `provision.sh` reported (`"ai"` in its final line), not what was
+clicked.
 
 The exes are C# for .NET Framework 4.8.1, built with the compiler that
 ships in Windows 11 (`%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`);
@@ -1096,9 +1272,9 @@ the installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)
 | Path | What |
 |---|---|
 | `windows/installer/DomovoiSetup.iss` | The wizard (Inno Setup Pascal script); the UI only. |
-| `windows/installer/DomovoiSatelliteSetup.iss`, `satellite-setup.ps1` | The Windows *satellite* Setup (2026-10-21): a per-user wizard in front of `satellite/scripts/install-windows.ps1` for a spare PC that becomes a room; its worker trades the dashboard's setup code for the enrolment payload, held to the server's identity key ([SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#windows-laptops-and-pcs)). Built first: `DomovoiSetup.exe` carries it, and DomovoiHost places it in the core's cache at every start (`windows/common/SatelliteSetup.cs`), so this server hands it out offline. Tested by `domovoi/tests/test_windows_satellite_setup.py`. |
+| `windows/installer/DomovoiSatelliteSetup.iss`, `satellite-setup.ps1` | The Windows *satellite* Setup: a per-user wizard in front of `satellite/scripts/install-windows.ps1` for a spare PC that becomes a room; its worker trades the dashboard's setup code for the enrolment payload, held to the server's identity key ([SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#windows-laptops-and-pcs)). Built first: `DomovoiSetup.exe` carries it, and DomovoiHost places it in the core's cache at every start (`windows/common/SatelliteSetup.cs`), so this server hands it out offline. Tested by `domovoi/tests/test_windows_satellite_setup.py`. |
 | `windows/installer/pins.iss` | The commit and every pinned download (URL and SHA-256). |
-| `windows/installer/art/` | Domovoi's icon (16-256 px) and the wizard's pictures at every size Inno Setup uses, made from `docs/assets/domovoi-icon.png` by `make_art.py` (Pillow 12.3.0 from `requirements.txt` in a private venv; `--check` compares them pixel for pixel). Don't edit them by hand: change the source or the script and run it again. |
+| `windows/installer/art/` | Domovoi's icon (16-256 px) and the wizard's pictures at every size Inno Setup uses, made from `docs/assets/domovoi-icon.png` by `make_art.py` (Pillow 13.0.0 from `requirements.txt` in a private venv; `--check` compares them pixel for pixel). Don't edit them by hand: change the source or the script and run it again. |
 | `windows/helper/` | `DomovoiSetupHelper.exe`: every change to the PC, one verb per call, run elevated from `C:\Program Files\Domovoi`. |
 | `windows/host/` | `DomovoiHost.exe`: the service that runs as `domovoi-svc`. |
 | `windows/tray/` | `DomovoiTray.exe`: the notification-area icon and its card helper (WinForms, the same compiler). |

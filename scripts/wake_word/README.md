@@ -1,8 +1,11 @@
 # Custom wake words ("Hey Domovoi")
 
-A satellite wakes on one openWakeWord model. The shipped default is
-`hey_jarvis`. A household can train its own ("Hello Domo", "Hey Domovoi")
-on the Domovoi server, from the dashboard, with no shell. This page covers
+A room wakes on openWakeWord models: one main word, and since 1.4.0 up to
+five per room (a Pi Zero 2 W runs three). A new install's rooms are given
+**Domovoi** (`domovoi_v1`, [section 5](#5-licence-sharing-a-model-trained-here));
+rooms from an older install keep `hey_jarvis`, which is also every room's
+word until its server gives it one. A household can train its own
+("Hello Domo", "Hey Domovoi") on the Domovoi server, from the dashboard, with no shell. This page covers
 turning training on, training a word, the settings, what a training does to
 the server while it runs, and the licence of what it makes. How the trainer
 image is built and run: [DOCKER_TRAINER.md](DOCKER_TRAINER.md).
@@ -37,7 +40,13 @@ work, when:
   40 GB free;
 - **the server has less than 24 GB of memory** (on the Windows install, the
   card says it in the PC's terms: a PC with about 32 GB or more);
-- **Docker is not installed or not running**.
+- **Docker is not installed or not running**;
+- **the server's processor isn't x86-64** (Intel or AMD): the trainer's base
+  image (PyTorch's CUDA runtime) exists for x86-64 only, so on an ARM server,
+  the Mac installer's Linux system on Apple silicon among them, the card says
+  only that, with no list of needs and no **Train** buttons. A trainer set up
+  by hand (`WAKE_WORD_TRAINER_ENABLED` and `WAKE_WORD_TRAIN_COMMAND`) is left
+  alone.
 
 On **Turn on wake-word training** a confirm dialog repeats the needs. A
 server with no GPU that training can use asks once more: **Train wake words
@@ -132,8 +141,9 @@ On a Linux server or the Windows install, an update that changes
    model and the reason on its row.
 
 Three wake words ("Hello Domo", "Hey Domovoi", "Domovoi") are three
-models. A satellite runs one at a time: each room wakes on the one pushed
-to it. The recipe trains the parts of a phrase as near misses, so a "Hey
+models. Pushing one makes it a room's main word; an admin can add more on
+the room's own Settings tab (up to five, or three on a Pi Zero 2 W), and
+each extra word makes an accidental wake-up a little more likely. The recipe trains the parts of a phrase as near misses, so a "Hey
 Domovoi" model is meant not to wake on "Domovoi" alone; train "Domovoi" as
 its own word for that.
 
@@ -152,6 +162,35 @@ synthetic clips it generated before are kept and reused. Each training
 copies the selected clips afresh into `<slug>/.training/`, so a grown set
 is a different set (new names, new contents) and its features are computed
 again; the same set trained twice reuses them.
+
+### Tune Domovoi to your household
+
+The published "Domovoi" word is trained on synthetic voices only. **Tune
+Domovoi to your household** (a card on the same page) makes the household's
+own copy of it: one wake word, "Domovoi (tuned to this home)" (slug
+`domovoi_v1_tuned`, which no other word may take), with the published
+word's phrase. Record clips of everyone saying "Domovoi" on it as above,
+then train: it trains like any word, plus the published word's own near
+misses (`domovoi/wake_tuning.py` `RECIPES`, passed as
+`WAKE_EXTRA_NEGATIVES`). Rooms on the published word keep it until the copy
+is trained, then move to it, and the household default follows. **Go back
+to the standard Domovoi word** moves them back. The copy never leaves the
+house; its Download's model card says it includes the household's
+recordings and is private.
+
+### Extra training material (the published models' recipe)
+
+A run can be given more than the cache's datasets, none of it recordings
+(the published models use these; Settings doesn't set them):
+
+| Mount / variable | What |
+|---|---|
+| `/data/synthetic` | more synthetic positives (other voices, speeds, pitches), copied into `positive_train` |
+| `/data/synthetic_negatives` | more synthetic near misses, copied into `negative_train` |
+| `/data/rirs`, `/data/background` | more room echoes and noise/music beds (WAVs) |
+| `WAKE_EXTRA_NEGATIVES` | more near-miss phrases for the generator ("domino;the movie") |
+| `WAKE_SKIP_MIT_RIRS=1` | leave out the MIT impulse responses (no licence stated) when `/data/rirs` has some |
+| `WAKE_FP_VAL_NPY` | a validation features file to use instead of the dataset's (which includes MUSDB18) |
 
 ## 3. Settings
 
@@ -241,11 +280,11 @@ systemd drop-in is no longer needed. Every knob:
   as a separate program; it pronounces only the words the core sent
   nothing for.
 
-## 5. Licence: a model trained here is for this household
+## 5. Licence: sharing a model trained here
 
-A model trained at home is for that household. It can't become one of
-Domovoi's shipped defaults, and it shouldn't be shared, because the
-training data is not licensed for that:
+You may share a model you trained, under CC BY-NC-SA 4.0 (non-commercial,
+share-alike) with the notice the **Download** below includes. The
+training data's licences are why it can't be offered on looser terms:
 
 - the negative features the training uses (ACAV100M, from
   `davidscripka/openwakeword_features`) are CC BY-NC-SA 4.0
@@ -259,14 +298,45 @@ openWakeWord's own pre-trained models are CC BY-NC-SA 4.0 for the same
 reason. Domovoi's code stays MIT, and Domovoi bundles nothing GPL or LGPL.
 The trainer image does hold some: espeak-ng (GPL-3.0), the Linux
 distribution's own ffmpeg package (Ubuntu's in the default image, Debian's
-with a `python:3.11-slim` base; both are built with their GPL parts
+with a `python:3.12-slim` base; both are built with their GPL parts
 turned on), the mutagen library (GPL-2.0-or-later) and libsndfile
 (LGPL-2.1-or-later). They live only inside that image, which your own
 server builds from the Dockerfile in `scripts/wake_word/docker`; Domovoi
 doesn't distribute the image. The NVIDIA Container Toolkit is an
 Apache-2.0 operating-system package installed from NVIDIA's repository.
-A default Domovoi could ship would need
-training data with permissive licences throughout.
+
+Nothing trained here goes into Domovoi itself, which stays MIT. Coders
+Farm publishes its own trained models, under the same CC BY-NC-SA 4.0, in
+a separate repository:
+[domovoi-wake-word-models](https://github.com/coders-farm-official/domovoi-wake-word-models).
+One of them, **Domovoi** (`domovoi_v1`, trained with this trainer on
+synthetic voices only), is the wake word a new install's rooms are given:
+each server downloads it from that repository's `domovoi-v1` release, held
+to a pinned SHA-256, the way it fetches openWakeWord's `hey_jarvis`
+(`domovoi/wake_default.py`). Its model card there lists every input and its
+licence. A default that could ship anywhere, commercially included, would
+need training data with permissive licences throughout.
+
+**Your household's voices.** A model trained on recordings of your
+household is yours to share or not. The `.onnx` file holds learned
+weights, not the recordings, but those voices shaped it. A word trained
+with **Synthetic voices only** carries nobody's voice.
+
+**Download (Settings → Voice → Wake words).** A ready word has a
+**Download** button: a zip with `<slug>.onnx` (and its `.onnx.json`
+when there is one), `SHA256SUMS`, `MODEL_CARD.md` and
+`LICENSE-NOTICE.md`. The card is filled from what the server knows: the
+phrase, the threshold, the model's size and SHA-256, when and how it was
+trained (recorded by the trainer from this version on; "not recorded" for
+an older model), how many of the household's recordings went in, the
+datasets and their pins read from `docker/`, and the last **Score clips**
+result for that model file. Its "Before sharing" section says whether the
+household's recordings shaped the model. The notice carries the
+attribution the datasets ask for and offers the model under CC BY-NC-SA
+4.0, the strongest terms its data allows; MUSDB18 (educational use only)
+and the unlicensed impulse responses still make that a judgement call for
+whoever shares it. Nothing private is in the zip: no recordings, clip
+names, rooms or paths.
 
 ## 6. When the model isn't good enough
 
@@ -279,8 +349,9 @@ training data with permissive licences throughout.
   distances, voices) and **Train again**. A trained word keeps recording:
   new clips add to the set and its model stays in use until the new one
   is trained.
-- **Quieter than `hey_jarvis`**: usually the threshold. Lower it to 0.4 for
-  that word.
+- **Quieter than `hey_jarvis`**: usually the threshold. A new word starts
+  at 0.7, the rooms' default; lower that word's toward 0.5 and push it
+  again.
 - **Works in testing, not on the satellite**: record the clips on that
   satellite's own board (HAT or XVF3800) and train again.
 - **Score the recorded clips** against the trained model:

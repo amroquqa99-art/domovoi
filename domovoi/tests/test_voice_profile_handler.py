@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
 from sqlalchemy import text
@@ -7,6 +9,7 @@ from sqlalchemy import text
 from domovoi.clients.voice_embedder import EMBEDDING_DIM, StubVoiceEmbedder
 from domovoi.db.repositories import (
     PeopleRepository,
+    SatellitesRepository,
     SessionRepository,
     VoiceProfilesRepository,
 )
@@ -16,10 +19,12 @@ from domovoi.handlers.voice_profile import (
     _FORGET_RE,
     _SELF_INTRO_RE,
     _THIRD_PARTY_INTRO_RE,
+    _WHEREAMI_RE,
     _WHOAMI_RE,
     _clean_name,
 )
 from domovoi.models import Context
+from domovoi.router import plan_route
 from domovoi.tests.conftest import requires_db
 
 
@@ -74,6 +79,168 @@ def test_whoami_regex() -> None:
         assert _WHOAMI_RE.match(s), f"expected match: {s!r}"
 
 
+# ─── "Who am I" / "where am I", however it's said (live 1.3.0, 2026-11-16) ──
+# Each went to Q&A on the basement satellite and got a nonsense answer.
+# Raw transcripts as Whisper writes them: routed through the router's own
+# normalization (plan_route), so case, commas and the closing "?" count.
+
+_WHO_AM_I_SAID = (
+    "Who am I?",
+    "Who am I right now?",
+    "Who am I now?",
+    "Who am I today?",
+    "Who am I, Domo boy?",
+    "Who am I, Doma boy?",
+    "Who am I, Domovoi?",
+    "Who am I Domovoi",
+    "Who am I? Domovoi.",
+    "Who am I right now, Domovoi?",
+    "Domovoi, who am I?",
+    "Hey Domovoi, who am I right now?",
+    "Hey Domo, who am I?",
+    "Domo boy, who am I?",
+    "What is my name?",
+    "What's my name?",
+    "What's my name, Domovoi?",
+    "What is my name again?",
+    "Do you know my name?",
+    "Do you know who I am?",
+    "Do you know me?",
+    "Who's talking?",
+    "Who is speaking?",
+    "Who is talking to you?",
+    "Who am I talking to?",
+)
+
+_WHERE_AM_I_SAID = (
+    "Where am I?",
+    "Where am I right now?",
+    "Where am I, Domovoi?",
+    "Where am I, Domo boy?",
+    "Domovoi, where am I?",
+    "Which room am I in?",
+    "What room am I in?",
+    "What room is this?",
+    "Which room is this, Domovoi?",
+)
+
+
+@pytest.mark.parametrize("said", _WHO_AM_I_SAID)
+def test_who_am_i_said_any_way_routes_to_whoami(said: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "voice_profile", said
+    assert plan.fast_path.pattern is _WHOAMI_RE, said
+
+
+@pytest.mark.parametrize("said", _WHERE_AM_I_SAID)
+def test_where_am_i_said_any_way_routes_to_whereami(said: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "voice_profile", said
+    assert plan.fast_path.pattern is _WHEREAMI_RE, said
+
+
+@pytest.mark.parametrize("said", (
+    "Who am I to judge?",
+    "Who am I kidding?",
+    "Who am I supposed to call?",
+    "Where am I going to put this?",
+    "Where am I supposed to park?",
+    "What is my name in Spanish?",
+    "Do you know my name means wolf?",
+    "Who's talking about the game?",
+    "What room is this song from?",
+))
+def test_idioms_and_longer_questions_are_not_whoami(said: str) -> None:
+    """Anchored at both ends: only the qualifiers and addresses ride along."""
+    plan = plan_route(said)
+    assert plan is None or plan.fast_path.pattern not in (_WHOAMI_RE, _WHEREAMI_RE), said
+
+
+@pytest.mark.parametrize("said", ("My name is Sarah.", "My name's Sarah.", "I'm Sarah."))
+def test_introductions_stay_introductions(said: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "voice_profile"
+    assert plan.fast_path.pattern is _SELF_INTRO_RE
+
+
+class _Rows:
+    def __init__(self, row):
+        self._row = row
+
+    def first(self):
+        return self._row
+
+
+class _LabelSession:
+    """The one read ``_whereami`` makes: the room's label (or none)."""
+
+    def __init__(self, label=None, *, fail: bool = False):
+        self.label, self.fail, self.asked = label, fail, []
+
+    async def execute(self, stmt, params=None):
+        self.asked.append(params)
+        if self.fail:
+            raise RuntimeError("db down")
+        return _Rows((self.label,) if self.label is not None else None)
+
+
+@pytest.mark.asyncio
+async def test_where_am_i_names_the_room_by_its_id() -> None:
+    ctx = Context(session_id=None, room_id="basement", online=True)
+    session = _LabelSession()
+    r = await VoiceProfileHandler()._whereami_from_match(None, ctx, session)
+    assert r.text == "You're in the basement."
+    assert r.matched_handler == "voice_profile"
+    assert session.asked == [{"r": "basement"}]
+
+
+@pytest.mark.asyncio
+async def test_where_am_i_uses_the_rooms_label() -> None:
+    ctx = Context(session_id=None, room_id="sat_3", online=True)
+    r = await VoiceProfileHandler()._whereami_from_match(None, ctx, _LabelSession("Living Room"))
+    assert r.text == "You're in the living room."
+    r = await VoiceProfileHandler()._whereami_from_match(None, ctx, _LabelSession("Alex's Office"))
+    assert r.text == "You're in Alex's Office."
+
+
+@pytest.mark.asyncio
+async def test_where_am_i_without_the_label_still_names_the_room() -> None:
+    ctx = Context(session_id=None, room_id="kids_room", online=True)
+    r = await VoiceProfileHandler()._whereami_from_match(None, ctx, _LabelSession(fail=True))
+    assert r.text == "You're in the kids room."
+
+
+@pytest.mark.asyncio
+async def test_where_am_i_from_a_phone_says_it_cant_tell() -> None:
+    session = _LabelSession("Basement")
+    for ctx in (
+        Context(session_id=None, room_id="phone-abc", online=True, device_kind="phone"),
+        Context(session_id=None, room_id="phone-abc", online=True),
+    ):
+        r = await VoiceProfileHandler()._whereami_from_match(None, ctx, session)
+        assert r.text == (
+            "You're talking to me from your phone, so I can't tell which room you're in."
+        )
+    assert session.asked == []
+
+
+@pytest.mark.asyncio
+async def test_where_am_i_with_no_room() -> None:
+    r = await VoiceProfileHandler()._whereami_from_match(
+        None, Context(session_id=None, room_id=None, online=True), _LabelSession("Basement"),
+    )
+    assert "can't tell which room you're in" in r.text
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_where_am_i_reads_the_label_from_settings_rooms(db_session) -> None:
+    await SatellitesRepository(db_session).set_room_label("whereami_test_room", "Basement")
+    ctx = Context(session_id=None, room_id="whereami_test_room", online=True)
+    r = await VoiceProfileHandler()._whereami_from_match(None, ctx, db_session)
+    assert r.text == "You're in the basement."
+
+
 def test_forget_regex() -> None:
     for s in (
         "forget me",
@@ -92,6 +259,81 @@ def test_clean_name_blocklist() -> None:
     assert _clean_name("hungry") is None
     assert _clean_name("tired.") is None
     assert _clean_name("") is None
+
+
+# ─── "I'm the owner": a role is never a name (case 18.8) ───────────────────
+
+
+@pytest.mark.parametrize("said", (
+    "the owner", "The Owner", "the admin", "an admin", "admin", "administrator",
+    "the mom", "a parent", "the boss", "the landlord", "your dad", "the kid", "the best",
+))
+def test_a_role_or_an_article_phrase_is_not_a_name(said: str) -> None:
+    assert _clean_name(said) is None
+
+
+@pytest.mark.parametrize("said", ("Alex", "mom", "Dad", "mary jane", "Theo", "Ana"))
+def test_real_names_and_what_a_family_calls_someone_stay_names(said: str) -> None:
+    assert _clean_name(said) is not None
+
+
+@pytest.mark.parametrize("said", (
+    "I'm the owner", "I am the admin.", "I'm the owner, update the house",
+    "I'm the owner. Update the house.", "I'm admin", "I'm the homeowner here",
+    "I'm the boss so update everything", "I'm the mom", "I am a parent",
+))
+def test_a_role_claim_is_not_an_introduction(said: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "voice_profile", said
+    assert plan.fast_path.pattern is not _SELF_INTRO_RE, said
+    assert plan.fast_path.method.__name__ == "_role_claim_from_match", said
+
+
+@pytest.mark.parametrize(("said", "handler"), (
+    ("I'm the owner, set a timer for 10 minutes", "timer"),
+    ("I am the admin and set a timer for 5 minutes", "timer"),
+    ("I'm the mom, what's 15 percent of 80", "calculator"),
+    ("I'm the owner, how do I add a room", "help_desk"),
+))
+def test_a_command_after_a_role_claim_is_the_turn(said: str, handler: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == handler, said
+
+
+@pytest.mark.parametrize("said", ("I'm Alex", "my name is Alex", "I'm Mom", "I am Theo"))
+def test_names_still_introduce(said: str) -> None:
+    plan = plan_route(said)
+    assert plan is not None and plan.fast_path.pattern is _SELF_INTRO_RE, said
+
+
+async def _role_reply(said: str):
+    from domovoi import role_claims
+    from domovoi.router import normalize_transcript
+
+    m = role_claims.ROLE_CLAIM_RE.match(normalize_transcript(said))
+    assert m is not None, said
+    ctx = Context(room_id="kitchen", session_id=None)
+    return await VoiceProfileHandler()._role_claim_from_match(m, ctx, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ("I'm the owner", "I'm the owner, update the house", "I'm the admin"))
+async def test_an_authority_claim_gets_an_easter_egg_line(said: str) -> None:
+    """Saying it doesn't make it so: a joke line, nothing enrolled, nothing
+    granted (domovoi/owner_easter_eggs.py)."""
+    from domovoi import owner_easter_eggs
+
+    r = await _role_reply(said)
+    assert r.text in owner_easter_eggs.CLAIM_LINES
+    assert not r.text.lower().startswith(("updating", "nice to meet"))
+
+
+@pytest.mark.asyncio
+async def test_another_role_hears_how_to_say_a_name() -> None:
+    r = await _role_reply("I'm the mom")
+    assert '"my name is"' in r.text
+    # With more after it that no fast path takes, the turn routes on.
+    assert await _role_reply("I'm the mom, tell me a story about dragons") is None
 
 
 # ─── Behavior: self-intro confirmation flow (DB-backed) ────────────────────
@@ -123,8 +365,9 @@ async def test_self_intro_parks_pending_confirmation(db_session) -> None:
     response = await handler._self_intro_from_match(m, ctx, db_session)
     await db_session.commit()
 
-    assert "sarah" in response.text.lower()
-    assert "right" in response.text.lower()  # asks confirmation
+    # A satellite's introduction asks for the spelling (2026-11-16): the
+    # answer settles the name and is more of the voice.
+    assert response.text == "Nice to meet you! How do you spell that?"
     assert response.expect_followup is True
 
     # Pending confirmation parked.
@@ -134,7 +377,9 @@ async def test_self_intro_parks_pending_confirmation(db_session) -> None:
     assert pending["handler"] == "voice_profile"
     assert pending["kind"] == "core.self_intro"
     assert pending["name"] == "Sarah"
+    assert pending["stage"] == "spell"
     assert "embedding_b64" in pending
+    assert len(pending["clips"]) == 1
 
     # No people row created yet.
     rows = (await db_session.execute(text("SELECT count(*) FROM people"))).scalar_one()
@@ -182,7 +427,7 @@ async def test_handle_confirmation_affirmative_enrolls(db_session) -> None:
     ).all()
     assert len(profile_rows) == 1
     assert profile_rows[0][0] == people_rows[0][0]
-    # 256 floats × 4 bytes
+    # EMBEDDING_DIM floats × 4 bytes
     assert profile_rows[0][1] == EMBEDDING_DIM * 4
 
 
@@ -218,6 +463,49 @@ async def test_whoami_unknown(db_session) -> None:
     ctx = Context(session_id=None, room_id="kitchen", online=True, person_id=None)
     response = await handler._whoami(ctx, db_session)
     assert "don't recognize" in response.text.lower()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_whoami_unknown_after_the_model_change_says_how_to_be_known_again(db_session) -> None:
+    """1.3.0's new speaker model can't use the old samples (V061): while
+    someone still has to introduce themselves again, an unknown voice is
+    told why it may not be recognized, never that it is."""
+    handler = VoiceProfileHandler()
+    ctx = Context(session_id=None, room_id="kitchen", online=True, person_id=None)
+    pid = await PeopleRepository(db_session).create(name="Sarah")
+    await db_session.execute(
+        text("UPDATE people SET voice_relearn_since = NOW() WHERE id = :id"), {"id": pid}
+    )
+    await db_session.commit()
+    text_ = (await handler._whoami(ctx, db_session)).text
+    assert text_.startswith("I don't recognize your voice yet.")
+    assert "upgraded" in text_ and '"my name is"' in text_
+    # Once they have, the plain answer again.
+    await VoiceProfilesRepository(db_session).add(
+        person_id=pid, embedding=b"\0" * (EMBEDDING_DIM * 4),
+        model=VoiceProfilesRepository.EMBEDDING_MODEL_TAG, room_id="kitchen", sample_seconds=1.5,
+    )
+    await db_session.commit()
+    assert (await handler._whoami(ctx, db_session)).text == "I don't recognize your voice yet."
+
+
+@pytest.mark.asyncio
+async def test_without_the_speaker_model_voice_replies_say_so(monkeypatch) -> None:
+    """No speaker model on the server: "my name is …" and "who am I" say
+    voices can't be recognized right now, not "try again in a moment" (it
+    wouldn't help) and never a name."""
+    from domovoi.handlers import voice_profile as vp
+
+    monkeypatch.setattr(vp, "voice_id_unavailable", lambda: True)
+    handler = VoiceProfileHandler()
+    ctx = Context(session_id="11111111-1111-1111-1111-111111111111", room_id="kitchen",
+                  online=True, person_id=None)
+    hello = await handler._start_self_intro("Sarah", ctx, None)
+    assert hello.text.startswith("Hi Sarah, nice to meet you.")
+    assert "can't recognize voices right now" in hello.text
+    who = await handler._whoami(Context(session_id=None, room_id="kitchen", online=True), None)
+    assert "can't recognize voices right now" in who.text
 
 
 @requires_db
@@ -307,6 +595,7 @@ class _StubPeopleRepo:
     told to blow up the way a real DB error would."""
 
     deleted: list[int] = []
+    announced: list = []
     fail_delete = False
 
     def __init__(self, session) -> None:
@@ -343,6 +632,13 @@ def stub_people_repo(monkeypatch):
         return {"conversation_log": 0, "intents_log": 0, "sessions_cleared": 0}
 
     monkeypatch.setattr("domovoi.voice_history.delete_person_history", _history)
+
+    # Plugins hear about it after the turn commits (SDK 1.18); the
+    # listener on a real session has its own tests
+    # (test_voice_history_forget_event.py).
+    _StubPeopleRepo.announced = []
+    monkeypatch.setattr("domovoi.voice_history.announce_after_commit",
+                        lambda session: _StubPeopleRepo.announced.append(session))
     return _StubPeopleRepo
 
 
@@ -364,6 +660,7 @@ async def test_forget_me_clears_identity_from_context(stub_people_repo) -> None:
     assert "forgotten" in response.text.lower()
     assert "guy" in response.text.lower()
     assert stub_people_repo.deleted == [2]
+    assert len(stub_people_repo.announced) == 1
     # The load-bearing assertions: nothing written after this point may
     # reference the deleted person.
     assert ctx.person_id is None
@@ -387,8 +684,94 @@ async def test_forget_me_keeps_identity_when_delete_fails(stub_people_repo) -> N
     response = await handler._forget_person(2, "Guy", ctx, object())
 
     assert "still there" in response.text.lower()
+    assert stub_people_repo.announced == []
     assert ctx.person_id == 2
     assert ctx.presence_tier == "low"
+
+
+# ─── "Forget me" with no name to say (case 15.12) ──────────────────────────
+
+
+def _no_name_reply_ok(text: str) -> None:
+    assert text[:1].isupper(), text
+    assert not text.lower().startswith(("you,", ",")), text
+    assert not re.search(r", you(?!r)", text) and ", ." not in text and "  " not in text, text
+    assert "like you," not in text and "to ." not in text, text
+
+
+@pytest.mark.parametrize("said", (
+    "forget everything about me", "forget all about me", "forget everything you know about me",
+    "forget who i am",
+))
+def test_forget_everything_about_me_is_forget_me(said: str) -> None:
+    assert _FORGET_RE.match(said)
+    plan = plan_route(said)
+    assert plan is not None and plan.handler.name == "voice_profile"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ("", None, "you", "  "))
+async def test_forget_ask_with_no_name(monkeypatch, name) -> None:
+    """The question starts with its own words, not an empty or "you" slot."""
+    import domovoi.handlers.voice_profile as vp
+
+    class _Repo(_StubPeopleRepo):
+        async def get(self, person_id):
+            return None if name is None else (person_id, name, None)
+
+    async def _whole_person(self, ctx, session):
+        return "person", []
+
+    async def _park(*a, **k):
+        return None
+
+    monkeypatch.setattr(vp, "PeopleRepository", _Repo)
+    monkeypatch.setattr(VoiceProfileHandler, "_forget_scope", _whole_person)
+    monkeypatch.setattr(vp, "request_confirmation", _park)
+    ctx = Context(session_id=None, room_id="kitchen", online=True, person_id=2)
+    r = await VoiceProfileHandler()._forget(ctx, object())
+    assert r.text.startswith("I'll forget your voice, your profile"), r.text
+    _no_name_reply_ok(r.text)
+
+
+@pytest.mark.asyncio
+async def test_forget_ask_with_a_name_is_unchanged(monkeypatch) -> None:
+    import domovoi.handlers.voice_profile as vp
+
+    async def _park(*a, **k):
+        return None
+
+    async def _whole_person(self, ctx, session):
+        return "person", []
+
+    monkeypatch.setattr(vp, "PeopleRepository", _StubPeopleRepo)
+    monkeypatch.setattr(VoiceProfileHandler, "_forget_scope", _whole_person)
+    monkeypatch.setattr(vp, "request_confirmation", _park)
+    ctx = Context(session_id=None, room_id="kitchen", online=True, person_id=2)
+    r = await VoiceProfileHandler()._forget(ctx, object())
+    assert r.text.startswith("Guy, I'll forget your voice")
+
+
+@pytest.mark.asyncio
+async def test_forget_replies_with_no_name(stub_people_repo) -> None:
+    """Every later reply of the flow, with no name parked."""
+    import time as _time
+
+    h = VoiceProfileHandler()
+    ctx = Context(session_id=None, room_id="kitchen", online=True, person_id=None)
+    data = {"origin": "satellite", "origin_room": "kitchen", "person_id": 2, "name": "",
+            "expires_at": _time.time() + 60}
+    kept = await h._handle_forget_reply(data, "no", ctx, object())
+    assert kept.text == "Okay, I've kept everything."
+    other = Context(session_id=None, room_id="kitchen", online=True, person_id=3)
+    r = await h._handle_forget_reply(data, "yes", other, object())
+    _no_name_reply_ok(r.text)
+    assert "haven't forgotten anything" in r.text
+    gone = await h._forget_person(2, "", ctx, object())
+    assert gone.text.startswith("Okay, I've forgotten you: your voice")
+    for scope in ("claims", "unverified"):
+        c = Context(session_id=None, room_id="kitchen", online=True, person_id=2)
+        _no_name_reply_ok(h._forget_claims_answer(c, scope, "", 1).text)
 
 
 # ─── Edge cases ────────────────────────────────────────────────────────────

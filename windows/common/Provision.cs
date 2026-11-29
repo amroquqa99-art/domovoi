@@ -10,7 +10,8 @@
 // usage_error, busy, help, stopped), restart_required, exit_code, failed_step,
 // head, tier, wsl, gpu (a list, [] for the CPU alone, null when unknown),
 // ai (true: AI chat and questions are on, false: left out, null: the run
-// stopped before that was settled), warnings and dashboard. Only a SIGKILL leaves no final line, and the
+// stopped before that was settled), phone_app (true: the Android app is on the
+// server, false: the install couldn't download it, a warning; null: unknown), warnings and dashboard. Only a SIGKILL leaves no final line, and the
 // installer treats that as a failure and runs the script again
 // (step1\REPORT.md). Exit codes: 0 done (or "stopped": the run given
 // --stop-before STEP got there), 1 failed, 2 bad usage, 3 WSL without
@@ -48,6 +49,10 @@ namespace Domovoi.Windows
         // "ai": what the run settled for AI chat and questions (from its
         // options or the household's domovoi/.env); null: unknown.
         public bool? Ai;
+        // "phone_app": the Android app on the server for phones (true), or the
+        // install couldn't download it (false: Setup's last page says so);
+        // null: unknown (no release yet, an older script).
+        public bool? PhoneApp;
         public int Warnings;
         public string Dashboard;
 
@@ -94,6 +99,7 @@ namespace Domovoi.Windows
                 p.Wsl = Json.Bool(d, "wsl");
                 p.Gpu = Json.StrList(d, "gpu");
                 p.Ai = Json.Bool(d, "ai");
+                p.PhoneApp = Json.Bool(d, "phone_app");
                 p.Warnings = Json.Int(d, "warnings") ?? 0;
                 p.Dashboard = Json.Str(d, "dashboard");
             }
@@ -171,7 +177,8 @@ namespace Domovoi.Windows
     // closed. Until the first install has been verified, every commit a job
     // since the import asked for counts (a failed install, then a newer
     // Setup, may have cloned at either); once verified, later runs (repairs)
-    // keep whatever the dashboard's updates moved the checkout to.
+    // keep whatever the dashboard's updates moved the checkout to (Kept:
+    // Setup's last page then says the server's code wasn't changed).
     public static class InstalledHead
     {
         static readonly Regex Sha = new Regex(@"^[0-9a-f]{40}\z");
@@ -205,6 +212,20 @@ namespace Domovoi.Windows
             return "Domovoi's code is at commit " + head + ", not the one Setup pinned (" + string.Join(", ", new List<string>(asked).ToArray())
                 + "), so Setup stops here; uninstall Domovoi and run a Setup you trust";
         }
+
+        // Whether this run left an existing checkout where it was: true when
+        // the HEAD a finished provision.sh reported isn't the commit this job
+        // pinned (a fresh clone always checks that commit out, and
+        // provision.sh refuses anything else, so another HEAD can only be a
+        // checkout it found and kept: the dashboard's updates moved it).
+        // False when HEAD is the pinned commit; null when either is unknown.
+        // Setup's last page says so only on true (owner, 2026-11-16: "Setup
+        // didn't update Linux").
+        public static bool? Kept(string head, string asked)
+        {
+            if (head == null || asked == null || !Sha.IsMatch(head) || !Sha.IsMatch(asked)) return null;
+            return head != asked;
+        }
     }
 
     // What the pinned provision.sh can do, from its own text: the host
@@ -229,6 +250,20 @@ namespace Domovoi.Windows
             return scriptText != null
                 && scriptText.IndexOf("\n  --ai-models ", StringComparison.Ordinal) >= 0
                 && scriptText.IndexOf("\n  --no-ai-models ", StringComparison.Ordinal) >= 0;
+        }
+
+        // --offline-kit DIR (provision.sh from 1.5.0, docs/OFFLINE_KIT.md):
+        // an older script would refuse it (exit 2), and can't install
+        // without internet anyway.
+        public static bool SupportsOfflineKit(string scriptText)
+        {
+            return scriptText != null && scriptText.IndexOf("\n  --offline-kit DIR ", StringComparison.Ordinal) >= 0;
+        }
+
+        // S3-4: provision.sh --restore-identity FILE (its usage line).
+        public static bool SupportsRestoreIdentity(string scriptText)
+        {
+            return scriptText != null && scriptText.IndexOf("\n  --restore-identity F ", StringComparison.Ordinal) >= 0;
         }
     }
 
@@ -454,11 +489,26 @@ namespace Domovoi.Windows
         // The pinned provision.sh has --ai-models / --no-ai-models
         // (ProvisionScript.SupportsAiChoice).
         public bool ScriptHasAiChoice;
+        // Installing from an offline kit: where DomovoiHost mounts it in the
+        // distro (OfflineKit.MountPoint), for provision.sh --offline-kit;
+        // null online.
+        public string OfflineKit;
+        // The pinned provision.sh takes --offline-kit (ProvisionScript).
+        public bool ScriptHasOfflineKit;
+        // S3-4: a house identity backup for provision.sh --restore-identity,
+        // at ProvisionArgs.InDistroRestoreIdentity (DomovoiHost copies it
+        // there); null: none.
+        public string RestoreIdentity;
+        // The pinned provision.sh takes --restore-identity (ProvisionScript).
+        public bool ScriptHasRestoreIdentity;
     }
 
     public static class ProvisionArgs
     {
         public static readonly string[] MediaNames = { "music", "pictures", "videos", "documents", "audiobooks", "podcasts" };
+        // Where DomovoiHost puts a house identity backup inside the distro
+        // (root-only, beside the copy of provision.sh).
+        public const string InDistroRestoreIdentity = "/var/lib/domovoi-installer/restore-identity.json";
 
         static readonly Regex Sha = new Regex(@"^[0-9a-f]{40}\z");
         static readonly Regex RepoUrl = new Regex(@"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~+-]+)+\z");
@@ -480,6 +530,14 @@ namespace Domovoi.Windows
             a.Add("--track-branch"); a.Add(o.TrackBranch);
             a.Add("--internet"); a.Add(o.Internet);
             a.Add("--tier"); a.Add("auto");
+            if (o.OfflineKit != null)
+            {
+                if (o.OfflineKit != global::Domovoi.Windows.OfflineKit.MountPoint)
+                    throw new ArgumentException("the offline kit is mounted at " + global::Domovoi.Windows.OfflineKit.MountPoint + ", not " + o.OfflineKit);
+                if (!o.ScriptHasOfflineKit)
+                    throw new ArgumentException("this Setup's provision.sh can't install from an offline kit (offline kits start with 1.5.0); use the DomovoiSetup.exe on the stick");
+                a.Add("--offline-kit"); a.Add(o.OfflineKit);
+            }
             // The household's answer, said out loud to a provision.sh that
             // takes it: with neither option, provision.sh keeps the answer
             // an earlier install left in domovoi/.env, so a Yes in a later
@@ -508,6 +566,14 @@ namespace Domovoi.Windows
                 string why = MediaPaths.Problem(m.Value);
                 if (why != null) throw new ArgumentException("media folder " + m.Key + ": " + why);
                 a.Add("--media"); a.Add(m.Key + "=" + MediaPaths.Normalize(m.Value));
+            }
+            if (o.RestoreIdentity != null)
+            {
+                if (o.RestoreIdentity != InDistroRestoreIdentity)
+                    throw new ArgumentException("the house identity backup goes to " + InDistroRestoreIdentity + ", not " + o.RestoreIdentity);
+                if (!o.ScriptHasRestoreIdentity)
+                    throw new ArgumentException("this Setup's provision.sh can't restore a house identity (that starts with 1.5.0); use a newer Setup");
+                a.Add("--restore-identity"); a.Add(o.RestoreIdentity);
             }
             a.Add("--health-timeout"); a.Add(Inv.S(o.HealthTimeoutSec));
             return a;

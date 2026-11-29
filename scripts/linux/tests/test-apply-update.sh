@@ -108,6 +108,12 @@ if [ "${1-}" = show ]; then
   case "$*" in *"-p Restart "*) cat "$SHIM_STATE/show-restart" 2>/dev/null || echo on-failure ;; esac
   # Its RestartSec= (show-restartusec), else systemd's default.
   case "$*" in *"-p RestartUSec "*) cat "$SHIM_STATE/show-restartusec" 2>/dev/null || echo 100ms ;; esac
+  # The dashboard unit (reconcile_short_address): loaded, and with the
+  # shipped unit's CAP_NET_BIND_SERVICE unless show-ambient / show-bounding
+  # / show-loadstate say otherwise.
+  case "$*" in *"-p LoadState "*) cat "$SHIM_STATE/show-loadstate" 2>/dev/null || echo loaded ;; esac
+  case "$*" in *"-p AmbientCapabilities "*) cat "$SHIM_STATE/show-ambient" 2>/dev/null || echo cap_net_bind_service ;; esac
+  case "$*" in *"-p CapabilityBoundingSet "*) cat "$SHIM_STATE/show-bounding" 2>/dev/null || echo cap_net_bind_service ;; esac
   exit 0
 fi
 # Every unit is enabled unless disabled-<unit> says otherwise; enable
@@ -351,6 +357,8 @@ case "${1-}" in
     echo "Error: No such object: ${!#}" >&2; exit 1
     ;;
   stop)
+    # A room's player (rebuild_mpd stops it before removing it).
+    case "${!#}" in domovoi-mpd-*) exit 0 ;; esac
     echo false >"$SHIM_STATE/searxng-running"
     exit 0
     ;;
@@ -819,6 +827,11 @@ run_update() {
   # Off unless a case asks (the cache_trim_* cases), so every other case's
   # step list stays as it is.
   gpu_env+=(DOMOVOI_MANAGE_CACHE_TRIM="${MANAGE_CACHE_TRIM:-0}")
+  # Off unless a case asks (the ollama_access_* cases): every other case
+  # would otherwise ask this machine's own getent about an ollama group.
+  gpu_env+=(DOMOVOI_MANAGE_OLLAMA_ACCESS="${MANAGE_OLLAMA_ACCESS:-0}")
+  # Off unless a case asks (the fh_firewall_* cases), the same way.
+  gpu_env+=(DOMOVOI_MANAGE_FH_FIREWALL="${MANAGE_FH_FIREWALL:-0}")
   # Unset, EPOCHREALTIME is an ordinary (empty) variable in that shell.
   if [ "${NO_BASH_CLOCK:-0}" = 1 ]; then run=(bash -c 'unset EPOCHREALTIME; . "$0"' "$SCRIPT"); fi
   # The script as the update verifier runs it (scripts/linux/update-verifier.sh):
@@ -844,7 +857,8 @@ run_update() {
     -u DOMOVOI_VENV -u DOMOVOI_MANAGE_SEARXNG -u DOMOVOI_REVOKED_SIGNERS \
     -u DOMOVOI_UPSTREAM_URL -u DOMOVOI_UPSTREAM_BRANCH -u DOMOVOI_USE_LOCK -u DOMOVOI_MANAGE_OS_JOBS \
     -u DOMOVOI_MANAGE_GPU_RUNTIME -u DOMOVOI_MANAGE_WAKE_TRAINER -u DOMOVOI_WAKE_TRAINER_IMAGE \
-    -u DOMOVOI_MANAGE_JOURNAL -u DOMOVOI_MANAGE_PACKAGES -u DOMOVOI_MANAGE_CACHE_TRIM PATH="$path" \
+    -u DOMOVOI_MANAGE_JOURNAL -u DOMOVOI_MANAGE_PACKAGES -u DOMOVOI_MANAGE_CACHE_TRIM \
+    -u DOMOVOI_MANAGE_OLLAMA_ACCESS -u DOMOVOI_OFFLINE_SOURCE PATH="$path" \
     DOMOVOI_REPO_DIR="$REPO" \
     DOMOVOI_PROVISION_ROOT="$OSROOT" DOMOVOI_PROVISION_TEST_HARNESS=1 \
     ${venv_env[@]+"${venv_env[@]}"} \
@@ -858,9 +872,11 @@ run_update() {
     DOMOVOI_UPDATE_RUN_DIR="$CASE/run" \
     DOMOVOI_ALLOWED_SIGNERS="${SIGNERS:-$CASE/no-allowed-signers}" \
     DOMOVOI_UPDATE_DIR="$UPD" \
+    DOMOVOI_OFFLINE_KIT_DIR="${OFFLINE_KIT_DIR:-$CASE/no-offline-kit}" \
     DOMOVOI_USER=tester \
     DOMOVOI_CORE_STATE_DIR="$CORE_STATE" \
     DOMOVOI_CORE_DROPIN_DIR="$CASE/dropins" \
+    DOMOVOI_WEB_DROPIN_DIR="$CASE/web-dropins" \
     DOMOVOI_JOURNALD_DROPIN_DIR="$CASE/journald" \
     DOMOVOI_UPDATE_HEALTH_TIMEOUT=1 \
     DOMOVOI_UPDATE_HEALTH_INTERVAL=0.2 \
@@ -877,6 +893,16 @@ run_update() {
 
 # A top-level field of the result, as raw JSON ("ok", true, null, 3 ...).
 field() { sed -n "s/^  \"$1\": \(.*\)$/\1/p" "$RESULT" | sed 's/,$//'; }
+
+# The retired-packages list as the script has it, recorded in UPD as a
+# clean uninstall would: a case about something else then sees no pip
+# uninstall from an update whose dependencies didn't change.
+record_retired_list() {
+  local RETIRED_PACKAGES
+  eval "$(sed -n '/^RETIRED_PACKAGES=(/,/)/p' "$SCRIPT")"
+  mkdir -p "$UPD" && printf '%s
+' "${RETIRED_PACKAGES[*]}" >"$UPD/retired-packages"
+}
 
 called() { grep -qF -- "$1" "$STATE/calls.log"; }
 not_said() { ! grep -qF -- "$1" "$CASE/output.log"; }
@@ -1059,15 +1085,14 @@ case_deps_changed_as_root() {
   check "backs up through the postgres container" called "docker exec domovoi-postgres pg_dump -Fc -U domovoi domovoi"
   check "verifies the dump" called "pg_restore --list"
   check "backup before stopping anything" before "pg_dump" "systemctl stop"
-  check "stops before syncing" before "systemctl stop" "install torch"
+  check "stops before syncing" before "systemctl stop" "install -e"
   check "snapshots the venv" called "pip --disable-pip-version-check --no-input freeze --exclude-editable"
-  check "CPU torch first" called "pip --disable-pip-version-check --no-input install torch --index-url https://download.pytorch.org/whl/cpu"
+  check "no torch step since 1.3.0" not_called "install torch"
   check "then the production extras" called "pip --disable-pip-version-check --no-input install -e .[real-clients,voice-profile]"
   check "no dev extra on a server" not_called "dev,"
   check "the lock is opt-in: the step has no detail, as before it existed" \
     grep -qE '\{"name": "sync-deps", "status": "ok", "duration_sec": [0-9.]+, "detail": null\}' "$RESULT"
   check "nothing asks which Python the venv runs" not_called "python -c import sys; print"
-  check "torch before extras" before "install torch" "install -e"
   check "syncs before migrating" before "install -e" "systemctl restart domovoi-db.service"
   check "migrates before starting" before "systemctl restart domovoi-db.service" "systemctl start domovoi-core.service"
   check "git runs as the service user" called "runuser -u tester -- git -C $REPO"
@@ -1089,6 +1114,7 @@ case_deps_changed_as_root() {
 
 case_mpd_changed() {
   new_case mpd_changed
+  record_retired_list
   mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
   printf 'FROM debian:trixie-slim\n' >"$REPO/domovoi/Dockerfile.mpd"
   commit_all "B: mpd" >/dev/null
@@ -1101,6 +1127,7 @@ case_mpd_changed() {
   check "with an iidfile" called "docker build --iidfile "
   check "removes room kitchen" called "docker rm -f domovoi-mpd-kitchen"
   check "removes room office" called "docker rm -f domovoi-mpd-office"
+  check "stops a room first so it saves its place" before "docker stop -t 15 domovoi-mpd-kitchen" "docker rm -f domovoi-mpd-kitchen"
   check "leaves postgres alone" not_called "docker rm -f domovoi-postgres"
   check "rebuild while core is stopped" before "systemctl stop" "docker build"
   check "rebuild before core starts" before "docker build" "systemctl start domovoi-core.service"
@@ -1335,6 +1362,68 @@ case_retired_packages_include_edge_tts() {
   end_case
 }
 
+# torch and resemblyzer joined the list in 1.3.0, when voice ID moved to an
+# ONNX speaker model: uninstalled with the others, the same way.
+case_retired_packages_include_torch() {
+  new_case retired_packages_include_torch
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  printf '[project]\nname = "domovoi"\nversion = "1"\ndependencies = ["onnxruntime"]\n' >"$REPO/pyproject.toml"
+  commit_all "B: deps without torch" >/dev/null
+  printf 'Found existing installation: torch 2.14.1+cpu\nUninstalling torch-2.14.1+cpu:\n  Successfully uninstalled torch-2.14.1+cpu\nFound existing installation: Resemblyzer 0.1.4\nUninstalling Resemblyzer-0.1.4:\n  Successfully uninstalled Resemblyzer-0.1.4\n' \
+    >"$STATE/pip-uninstall-output"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "asks pip for torch and resemblyzer too" called "uninstall -y piper-tts piper-phonemize edge-tts torch resemblyzer"
+  check "after the re-sync" before "install -e" "uninstall -y piper-tts"
+  check "the step names both" grep -qF '"detail": "uninstalled torch-2.14.1+cpu Resemblyzer-0.1.4 (no longer used)"' "$RESULT"
+  end_case
+}
+
+# The 2026-10-15 licence clean-up (mutagen, python-mpd2, lameenc, librosa
+# and what only it brought, PyAV) joined the list in 1.4.1. A house that
+# re-synced long ago gets them uninstalled by an update that changes no
+# dependency, once: the list it ran with is recorded, and the next update
+# with the same list leaves pip alone.
+case_retired_packages_new_names_without_a_resync() {
+  new_case retired_packages_new_names_without_a_resync
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  commit_all "B: code only" >/dev/null
+  printf 'Found existing installation: mutagen 1.47.0\nUninstalling mutagen-1.47.0:\n  Successfully uninstalled mutagen-1.47.0\nFound existing installation: av 15.1.0\nUninstalling av-15.1.0:\n  Successfully uninstalled av-15.1.0\n' \
+    >"$STATE/pip-uninstall-output"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no re-sync" not_called "pip --disable-pip-version-check --no-input install"
+  check "asks pip for the clean-up's packages" called "uninstall -y piper-tts piper-phonemize edge-tts torch resemblyzer mutagen python-mpd2 lameenc librosa soxr soundfile numba llvmlite lazy-loader pooch scikit-learn joblib threadpoolctl av"
+  check "with core and web stopped" before "systemctl stop domovoi-web.service" "uninstall -y piper-tts"
+  check "before they start again" before "uninstall -y piper-tts" "systemctl start domovoi-core.service"
+  check "the step names them" grep -qF '"detail": "uninstalled mutagen-1.47.0 av-15.1.0 (no longer used)"' "$RESULT"
+  check "the list is recorded" grep -qF 'mutagen python-mpd2' "$UPD/retired-packages"
+  printf 'print("c")\n' >"$REPO/domovoi/app.py"
+  commit_all "C: code only" >/dev/null
+  : >"$STATE/calls.log"
+  run_update
+  check "next update ok" eq "$(field status)" '"ok"'
+  check "pip left alone the second time" not_called "uninstall -y"
+  check "no step the second time" eq "$(grep -c 'drop-retired-packages' "$RESULT")" 0
+  end_case
+}
+
+# A failed uninstall is not recorded, so the next update tries again.
+case_retired_packages_failure_not_recorded() {
+  new_case retired_packages_failure_not_recorded
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  commit_all "B: code only" >/dev/null
+  printf 'ERROR: permission denied\n' >"$STATE/pip-uninstall-output"
+  : >"$STATE/pip-uninstall-fails"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a warn step" grep -qF '"name": "drop-retired-packages", "status": "warn"' "$RESULT"
+  check "nothing recorded" test ! -e "$UPD/retired-packages"
+  end_case
+}
+
 case_retired_packages_absent_leave_no_step() {
   new_case retired_packages_absent_leave_no_step
   mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
@@ -1514,6 +1603,88 @@ case_core_restart_overridden_drop_in_is_a_warn() {
   end_case
 }
 
+# 1.4.0, the short address: the dashboard listens on port 80 too, which
+# needs CAP_NET_BIND_SERVICE. A web unit from before it has no capability
+# at all (CapabilityBoundingSet= empty), so the update unit adds that one,
+# in a drop-in, before the services start (reconcile_short_address).
+case_short_address_drop_in_for_an_old_web_unit() {
+  new_case short_address_drop_in_for_an_old_web_unit
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  : >"$STATE/show-ambient"
+  : >"$STATE/show-bounding"
+  run_update
+  local f=$CASE/web-dropins/50-domovoi-short-address.conf
+  check "exit 0" eq "$RC" 0
+  check "status ok" eq "$(field status)" '"ok"'
+  check "the drop-in is there" test -f "$f"
+  check "a [Service] section" grep -qx '\[Service\]' "$f"
+  check "the capability, ambient" grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "$f"
+  check "and the bounding set holds just that one" grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' "$f"
+  check "nothing else is granted" eq "$(grep -c '^[A-Za-z]*Capabilit' "$f")" 2
+  check "no other capability named" bash -c '! grep -v "^#" "$1" | grep -i "cap_" | grep -vi "cap_net_bind_service"' _ "$f"
+  check "systemd reads it" called "systemctl daemon-reload"
+  check "before the services start" before "systemctl daemon-reload" "systemctl start domovoi-core.service"
+  check "an ok step" step_is short-address ok
+  check "after the signature check, before the restart" eq "$(step_names)" "signature short-address stop-services start-services health searxng"
+  end_case
+}
+
+case_short_address_drop_in_on_a_full_update() {
+  new_case short_address_drop_in_on_a_full_update
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  commit_all "B: app" >/dev/null
+  : >"$STATE/show-ambient"
+  : >"$STATE/show-bounding"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "mode update" eq "$(field mode)" '"update"'
+  check "written" grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' "$CASE/web-dropins/50-domovoi-short-address.conf"
+  check "before the backup" before "systemctl daemon-reload" "pg_dump"
+  check "an ok step" step_is short-address ok
+  end_case
+}
+
+# The shipped unit (or a drop-in already read) has it: nothing to do.
+case_short_address_left_alone_when_the_unit_has_it() {
+  new_case short_address_left_alone_when_the_unit_has_it
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo "cap_chown cap_net_bind_service cap_kill" >"$STATE/show-bounding"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no drop-in" test ! -e "$CASE/web-dropins/50-domovoi-short-address.conf"
+  check "no reload" not_called "systemctl daemon-reload"
+  check "no step" eq "$(step_names)" "signature stop-services start-services health searxng"
+  end_case
+}
+
+# No dashboard unit loaded (a hand-run dashboard): nothing to change.
+case_short_address_left_alone_without_a_web_unit() {
+  new_case short_address_left_alone_without_a_web_unit
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo not-found >"$STATE/show-loadstate"
+  : >"$STATE/show-ambient"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no drop-in" test ! -e "$CASE/web-dropins/50-domovoi-short-address.conf"
+  check "no step" eq "$(step_names)" "signature stop-services start-services health searxng"
+  end_case
+}
+
+case_short_address_overridden_drop_in_is_a_warn() {
+  new_case short_address_overridden_drop_in_is_a_warn
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  mkdir -p "$CASE/web-dropins"
+  printf '[Service]\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' >"$CASE/web-dropins/50-domovoi-short-address.conf"
+  : >"$STATE/show-ambient"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a warn step" step_is short-address warn
+  check "that names the override" grep -qF "overrides it" "$RESULT"
+  check "no rewrite, no reload" not_called "systemctl daemon-reload"
+  end_case
+}
+
 # Docker after the media folders on a box provisioned before provision.sh
 # wrote the drop-in (incident 2026-11-11): the update unit reads /etc/fstab's
 # Domovoi block and writes docker.service.d/50-domovoi-media.conf once,
@@ -1662,6 +1833,83 @@ case_cache_trim_installed_once() {
   end_case
 }
 
+# Friend Houses' firewall (2026-11-17, threat-model finding 22): an install
+# from before it gets root's copy of fh-firewall.sh and its unit with the
+# next update, enabled and started once; a second run has nothing to do; an
+# edited copy is put back and the unit started again to apply it.
+case_fh_firewall_installed_once() {
+  new_case fh_firewall_installed_once
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  local lib=$OSROOT/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh units=$OSROOT/etc/systemd/system
+  MANAGE_FH_FIREWALL=1 run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "the script is the commit's" cmp -s "$lib" "$HERE/../fh-firewall.sh"
+  check "executable by root, not writable by others" eq "$(stat -c %a "$lib")" 755
+  check "its folder 0755" eq "$(stat -c %a "$(dirname "$lib")")" 755
+  check "the unit" cmp -s "$units/domovoi-fh-firewall.service" "$HERE/../units/domovoi-fh-firewall.service"
+  check "the unit applies the rules with the root-owned copy" grep -qx 'ExecStartPre=/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh apply' "$units/domovoi-fh-firewall.service"
+  check "and watches them with it" grep -qx 'ExecStart=/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh watch' "$units/domovoi-fh-firewall.service"
+  check "it goes in before Docker" grep -qx 'Before=docker.service' "$units/domovoi-fh-firewall.service"
+  check "it follows Docker" grep -qx 'PartOf=docker.service' "$units/domovoi-fh-firewall.service"
+  check "daemon-reload" called "systemctl daemon-reload"
+  check "enabled and started" called "systemctl enable --now domovoi-fh-firewall.service"
+  check "and its rules applied now" called "systemctl try-restart domovoi-fh-firewall.service"
+  check "an ok step" step_is fh-firewall ok
+  check "where it sits" eq "$(step_names)" "signature fh-firewall stop-services start-services health searxng"
+  : >"$STATE/calls.log"
+  MANAGE_FH_FIREWALL=1 run_update
+  check "second run ok" eq "$(field status)" '"ok"'
+  check "no second start" not_called "enable --now domovoi-fh-firewall.service"
+  check "no step the second time" eq "$(step_names)" "signature stop-services start-services health searxng"
+  printf '#!/bin/sh\nexit 0\n' >"$lib"
+  : >"$STATE/calls.log"
+  MANAGE_FH_FIREWALL=1 run_update
+  check "an edited copy is put back" cmp -s "$lib" "$HERE/../fh-firewall.sh"
+  check "and the rules applied again" called "systemctl try-restart domovoi-fh-firewall.service"
+  : >"$STATE/disabled-domovoi-fh-firewall.service"
+  : >"$STATE/calls.log"
+  MANAGE_FH_FIREWALL=1 run_update
+  check "a disabled unit is enabled" called "systemctl enable --now domovoi-fh-firewall.service"
+  check "nothing changed, so no try-restart" not_called "try-restart domovoi-fh-firewall.service"
+  check "an ok step that says so" grep -qF "domovoi-fh-firewall.service enabled" "$RESULT"
+  end_case
+}
+
+case_fh_firewall_start_failure_is_a_warn() {
+  new_case fh_firewall_start_failure_is_a_warn
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo "enable --now domovoi-fh-firewall.service" >"$STATE/fail-systemctl"
+  MANAGE_FH_FIREWALL=1 run_update
+  check "the restart still ok" eq "$(field status)" '"ok"'
+  check "a warn step" step_is fh-firewall warn
+  check "that says so" grep -qF "could not be started" "$RESULT"
+  end_case
+}
+
+case_fh_firewall_refuses_a_folder_others_can_write() {
+  new_case fh_firewall_refuses_a_folder_others_can_write
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  local dir=$OSROOT/usr/local/lib/domovoi-fh-firewall
+  mkdir -p "$dir" && chmod 0777 "$dir"
+  MANAGE_FH_FIREWALL=1 run_update
+  check "the restart still ok" eq "$(field status)" '"ok"'
+  check "a warn step" step_is fh-firewall warn
+  check "nothing put there" test ! -e "$dir/fh-firewall.sh"
+  check "the unit not started" not_called "enable --now domovoi-fh-firewall.service"
+  end_case
+}
+
+case_fh_firewall_opt_out() {
+  new_case fh_firewall_opt_out
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  MANAGE_FH_FIREWALL=0 run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no script" test ! -e "$OSROOT/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh"
+  check "no unit started" not_called "domovoi-fh-firewall.service"
+  check "no step" eq "$(step_names)" "signature stop-services start-services health searxng"
+  end_case
+}
+
 case_cache_trim_enable_failure_is_a_warn() {
   new_case cache_trim_enable_failure_is_a_warn
   mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
@@ -1753,6 +2001,202 @@ case_migration_health_failure_rolls_back() {
   check "pins can reach the CPU torch index" called "--extra-index-url https://download.pytorch.org/whl/cpu -r"
   check "health re-checked after the rollback" test "$(grep -c 'curl http://127.0.0.1:6370/v1/health' "$STATE/calls.log")" -gt 1
   check "error names the failing step" eq "$(field error | grep -c 'failed at health')" 1
+  end_case
+}
+
+# ─── The venv's own CPython (step 4b) ────────────────────────────────────
+
+# own_python BUILD VERSION: a CPython as python-runtime.sh installs it
+# under the case's helper root, and its path on stdout. It answers the
+# helper's version check, and `-m venv --upgrade DIR` the way python does
+# (pyvenv.cfg's home and executable become its own).
+own_python() {
+  local d=$OSROOT/usr/local/lib/domovoi-python/$1/cpython-$2-linux-x86_64-gnu/bin
+  mkdir -p "$d"
+  echo "$2" >"$d/../version"
+  cat >"$d/python${2%.*}" <<'SH'
+#!/usr/bin/env bash
+echo "own-python $0 $*" >>"$SHIM_STATE/calls.log"
+bin=${0%/*}
+if [ "${1-}" = -I ] && [ "${2-}" = -c ]; then cat "$bin/../version"; exit 0; fi
+if [ "${1-}" = -m ] && [ "${2-}" = venv ] && [ "${3-}" = --upgrade ]; then
+  # venv-upgrade-fail names the interpreter whose --upgrade fails.
+  [ "$(cat "$SHIM_STATE/venv-upgrade-fail" 2>/dev/null)" != "$0" ] || { echo "Error: fixture" >&2; exit 1; }
+  printf 'home = %s\nexecutable = %s\nversion = %s\n' "$bin" "$0" "$(cat "$bin/../version")" >"$4/pyvenv.cfg"
+  exit 0
+fi
+exit 1
+SH
+  chmod +x "$d/python${2%.*}"
+  printf '%s' "$d/python${2%.*}"
+}
+# The manifest's CPython (scripts/linux/provision-manifest.conf), which the
+# helper finds installed, so these cases download nothing.
+OWN_PIN_BUILD=$(sed -n 's/^python_build=//p' "$HERE/../provision-manifest.conf")
+OWN_PIN_VERSION=$(sed -n 's/^python_version=//p' "$HERE/../provision-manifest.conf")
+
+# own_python_case NAME: the venv on an older own CPython build, the pinned
+# one installed beside it; commit B changes only code.
+own_python_case() {
+  new_case "$1"
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  OLD_PY=$(own_python 20260901 3.14.9)
+  NEW_PY=$(own_python "$OWN_PIN_BUILD" "$OWN_PIN_VERSION")
+  printf 'home = %s\nexecutable = %s\nversion = 3.14.9\n' "${OLD_PY%/*}" "$OLD_PY" >"$CASE/venv/pyvenv.cfg"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  SHA_B=$(commit_all "B: code only")
+}
+
+case_own_python_new_pin_moves_the_venv() {
+  own_python_case own_python_new_pin_moves_the_venv
+  run_update
+  check "exit 0" eq "$RC" 0
+  check "status ok" eq "$(field status)" '"ok"'
+  check "the preflight saw it" grep -qF 'python_changed=1' "$RESULT"
+  check "a python step" step_is python ok
+  check "moved in place" called "$NEW_PY -m venv --upgrade $CASE/venv"
+  check "with core and web stopped" before "systemctl stop domovoi-web.service" "$NEW_PY -m venv --upgrade"
+  check "before they start again" before "$NEW_PY -m venv --upgrade" "systemctl start domovoi-core.service"
+  check "pyvenv.cfg names the pinned one" grep -qxF "home = ${NEW_PY%/*}" "$CASE/venv/pyvenv.cfg"
+  check "the old one is left where it is" test -x "$OLD_PY"
+  check "no deps re-sync for it" not_called "pip --disable-pip-version-check --no-input install"
+  # Moved once: the next update finds the venv on the pin.
+  printf 'print("c")\n' >"$REPO/domovoi/app.py"
+  commit_all "C: code only" >/dev/null
+  : >"$STATE/calls.log"
+  run_update
+  check "next update: ok" eq "$(field status)" '"ok"'
+  check "next update: no python step" not_called "-m venv --upgrade"
+  end_case
+}
+
+case_own_python_rollback_moves_it_back() {
+  own_python_case own_python_rollback_moves_it_back
+  echo "$SHA_B" >"$STATE/curl-fail-when-head"
+  run_update
+  check "status rolled_back" eq "$(field status)" '"rolled_back"'
+  check "moved forward" called "$NEW_PY -m venv --upgrade $CASE/venv"
+  check "and back" called "$OLD_PY -m venv --upgrade $CASE/venv"
+  check "a rollback-python step" step_is rollback-python ok
+  check "after the checkout went back" before "reset --keep $SHA_A" "$OLD_PY -m venv --upgrade"
+  check "pyvenv.cfg names the old one again" grep -qxF "home = ${OLD_PY%/*}" "$CASE/venv/pyvenv.cfg"
+  end_case
+}
+
+case_own_python_move_failure_rolls_back() {
+  own_python_case own_python_move_failure_rolls_back
+  printf '%s' "$NEW_PY" >"$STATE/venv-upgrade-fail"
+  run_update
+  check "status rolled_back" eq "$(field status)" '"rolled_back"'
+  check "failed at python" eq "$(field error | grep -c 'failed at python')" 1
+  check "the venv put back on the old one" called "$OLD_PY -m venv --upgrade $CASE/venv"
+  end_case
+}
+
+# Under never, a pinned build that is not installed yet is not downloaded:
+# the venv stays, a warn step says so, and the update goes on.
+case_own_python_waits_under_never() {
+  own_python_case own_python_waits_under_never
+  rm -rf "$OSROOT/usr/local/lib/domovoi-python/$OWN_PIN_BUILD"
+  echo never >"$STATE/internet-policy"
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a warn step" step_is python warn
+  check "says why" grep -qF "internet access is turned off for this box, so the venv stays on ${OLD_PY%/*}" "$RESULT"
+  check "nothing downloaded" not_called "curl https://github.com"
+  check "the venv untouched" grep -qxF "home = ${OLD_PY%/*}" "$CASE/venv/pyvenv.cfg"
+  end_case
+}
+
+# A venv on the system's python3 (Ubuntu 26.04, the Windows installer's
+# distro) is never moved, whatever the manifest pins.
+case_system_python_venv_is_left_alone() {
+  new_case system_python_venv_is_left_alone
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  printf 'home = /usr/bin\nexecutable = /usr/bin/python3.14\nversion = 3.14.3\n' >"$CASE/venv/pyvenv.cfg"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  commit_all "B: code only" >/dev/null
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no python step" not_called "-m venv"
+  check "no python_changed" not_grep 'python_changed' "$RESULT"
+  check "pyvenv.cfg as it was" grep -qxF "home = /usr/bin" "$CASE/venv/pyvenv.cfg"
+  end_case
+}
+not_grep() { ! grep -qF -- "$1" "$2"; }
+
+# After a successful update that moved the venv: the build it runs on and
+# the one it came from stay, an older one no venv names goes.
+case_own_python_old_builds_go_after_a_good_update() {
+  own_python_case own_python_old_builds_go_after_a_good_update
+  local older; older=$(own_python 20260701 3.14.8)
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "the oldest build removed" test ! -e "$OSROOT/usr/local/lib/domovoi-python/20260701"
+  check "the one the venv came from kept" test -x "$OLD_PY"
+  check "the one it runs on kept" test -x "$NEW_PY"
+  check "a python-cleanup step" step_is python-cleanup ok
+  check "naming what went" grep -qF "removed CPython builds no venv uses: 20260701" "$RESULT"
+  check "the step comes after the update was healthy" eq "$(grep -o '"name": "[a-z-]*"' "$RESULT" | grep -e '"health"' -e '"python-cleanup"' | tr -d '"' | tr '\n' ' ')" "name: health name: python-cleanup "
+  check "the oldest one was there to remove" test -n "$older"
+  end_case
+}
+
+# A build another venv on the box names is never removed, nor is anything
+# removed during an update that rolls back.
+case_own_python_builds_in_use_or_rolled_back_stay() {
+  own_python_case own_python_builds_in_use_or_rolled_back_stay
+  local older other
+  older=$(own_python 20260701 3.14.8)
+  other=$(own_python 20260601 3.14.7)
+  mkdir -p "$OSROOT/opt/other/.venv"
+  printf 'home = %s\n' "${other%/*}" >"$OSROOT/opt/other/.venv/pyvenv.cfg"
+  echo "$SHA_B" >"$STATE/curl-fail-when-head"
+  run_update
+  check "rolled back" eq "$(field status)" '"rolled_back"'
+  check "nothing removed during a rolled-back update" test -x "$older"
+  check "no cleanup step" not_grep '"name": "python-cleanup"' "$RESULT"
+  # The next update is good: the unused old build goes, the one another
+  # venv names stays.
+  rm -f "$STATE/curl-fail-when-head"
+  printf 'print("c")\n' >"$REPO/domovoi/app.py"
+  commit_all "C: code only" >/dev/null
+  run_update
+  check "next update: ok" eq "$(field status)" '"ok"'
+  check "the unused build removed" test ! -e "$OSROOT/usr/local/lib/domovoi-python/20260701"
+  check "the build another venv names kept" test -x "$other"
+  check "the one the venv came from kept" test -x "$OLD_PY"
+  check "the one it runs on kept" test -x "$NEW_PY"
+  end_case
+}
+
+# An update that moves nothing keeps the current build and the newest
+# older one; and a venv on the system's python3 never has its interpreters
+# looked at.
+case_own_python_cleanup_without_a_move() {
+  new_case own_python_cleanup_without_a_move
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  local cur prev oldest
+  oldest=$(own_python 20260701 3.14.8)
+  prev=$(own_python 20260901 3.14.9)
+  cur=$(own_python "$OWN_PIN_BUILD" "$OWN_PIN_VERSION")
+  printf 'home = %s\nexecutable = %s\n' "${cur%/*}" "$cur" >"$CASE/venv/pyvenv.cfg"
+  printf 'print("b")\n' >"$REPO/domovoi/app.py"
+  commit_all "B: code only" >/dev/null
+  run_update
+  check "status ok" eq "$(field status)" '"ok"'
+  check "no python step" not_called "-m venv --upgrade"
+  check "the oldest removed" test ! -e "$OSROOT/usr/local/lib/domovoi-python/20260701"
+  check "the newest older kept" test -x "$prev"
+  check "the current kept" test -x "$cur"
+  # On the system's python3 now: nothing of Domovoi's own is touched.
+  printf 'home = /usr/bin\n' >"$CASE/venv/pyvenv.cfg"
+  printf 'print("c")\n' >"$REPO/domovoi/app.py"
+  commit_all "C: code only" >/dev/null
+  run_update
+  check "system python: ok" eq "$(field status)" '"ok"'
+  check "system python: the builds left alone" test -x "$prev"
+  check "system python: no cleanup step" not_grep '"name": "python-cleanup"' "$RESULT"
   end_case
 }
 
@@ -2816,6 +3260,7 @@ case_never_refuses_a_dependency_update() {
 # box whose answer is "never" still takes it, and no venv re-sync runs.
 case_version_bump_alone_is_not_a_dependency_change() {
   new_case version_bump_alone_is_not_a_dependency_change
+  record_retired_list
   mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
   echo never >"$STATE/internet-policy"
   printf '[project]\nname = "domovoi"\nversion = "1.0.0rc2"\n' >"$REPO/pyproject.toml"
@@ -3198,7 +3643,7 @@ case_lock_for_another_python_falls_back_loudly() {
   USE_LOCK=1 run_update "$CASE/rootbin"
   check "status ok" eq "$(field status)" '"ok"'
   check "no hash-checked install" not_called "--require-hashes"
-  check "resolver, CPU torch first" called "$PIP_RUN torch --index-url https://download.pytorch.org/whl/cpu"
+  check "resolver, no torch step" not_called "$PIP_RUN torch"
   check "the production extras" called "$PIP_RUN -e .[real-clients,voice-profile]"
   check "warns in the journal" grep -qF \
     "WARNING: not installing from a hash-pinned lock (requirements-linux-py314.lock is for Python 3.14 and the venv runs Python 3.13)" \
@@ -3331,9 +3776,8 @@ case_lock_is_opt_in_and_off_by_default() {
   check "a dependency change, as before" eq "$(field deps_changed)" true
   check "no hash-checked install" not_called "--require-hashes"
   check "the lock is not read for its Python" not_called "python -c import sys; print"
-  check "CPU torch first, as before" called "$PIP_RUN torch --index-url https://download.pytorch.org/whl/cpu"
+  check "no torch step since 1.3.0" not_called "$PIP_RUN torch"
   check "then the production extras, as before" called "$PIP_RUN -e .[real-clients,voice-profile]"
-  check "torch before extras" before "install torch" "install -e"
   check "no fallback warning: nothing was asked of the lock" not_said "WARNING: not installing from a hash-pinned lock"
   check "an ok step, not a warn: the owner did not opt in" step_is sync-deps ok
   check "the step says the lock is there to opt into" grep -qF \
@@ -3859,17 +4303,35 @@ case_added_packages_installed_on_a_restart() {
   check "mode restart" eq "$(field mode)" '"restart"'
   check "a step of its own, after the search helper" eq "$(step_names)" "signature stop-services start-services health searxng added-packages"
   check "an ok step" step_is added-packages ok
-  check "it says what it installed" grep -qF '"detail": "installed xorriso"' "$RESULT"
-  check "no recommends, a short wait for apt's lock" called "apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=20 -q install -y --no-install-recommends xorriso"
+  check "it says what it installed" grep -qF '"detail": "installed xorriso tesseract-ocr tesseract-ocr-eng dosfstools mtools"' "$RESULT"
+  check "no recommends, a short wait for apt's lock" called "apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=20 -q install -y --no-install-recommends xorriso tesseract-ocr tesseract-ocr-eng dosfstools mtools"
   check "installed after health" before "curl http://127.0.0.1:6369/api/health" "install -y --no-install-recommends xorriso"
   check "with the lists apt had: no update" not_called "DPkg::Lock::Timeout=20 -q update"
   check "not held" not_called "apt-mark"
   check "installed" grep -qx "xorriso=1" "$STATE/dpkg"
+  check "the scan reader's OCR installed" grep -qx "tesseract-ocr-eng=1" "$STATE/dpkg"
   : >"$STATE/calls.log"
   MANAGE_PACKAGES=1 run_update "$CASE/pkgbin"
   check "again: status ok" eq "$(field status)" '"ok"'
   check "again: no step" eq "$(step_names)" "signature stop-services start-services health searxng"
   check "again: no apt" not_called "apt-get"
+  end_case
+}
+
+# A box from before 1.4.0 already has xorriso: the next Restart installs
+# only the scan reader's OCR, and the failure text names only what's missing.
+case_added_packages_only_what_is_missing() {
+  new_case added_packages_only_what_is_missing
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  write_gpu_shims "$CASE/pkgbin"
+  echo "xorriso=1" >"$STATE/dpkg"
+  echo always >"$STATE/internet-policy"
+  MANAGE_PACKAGES=1 run_update "$CASE/pkgbin"
+  check "status ok" eq "$(field status)" '"ok"'
+  check "an ok step" step_is added-packages ok
+  check "it says what it installed" grep -qF '"detail": "installed tesseract-ocr tesseract-ocr-eng dosfstools mtools"' "$RESULT"
+  check "only the missing ones" called "install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng dosfstools mtools"
+  check "not xorriso again" not_called "--no-install-recommends xorriso"
   end_case
 }
 
@@ -3885,7 +4347,7 @@ case_added_packages_on_an_update_and_never_under_never() {
   check "never: status ok" eq "$(field status)" '"ok"'
   check "never: no step" eq "$(step_names)" "signature stop-services start-services health searxng"
   check "never: no apt" not_called "apt-get"
-  check "never: the journal says why" grep -qF "not installed while internet access is turned off: xorriso" "$CASE/output.log"
+  check "never: the journal says why" grep -qF "not installed while internet access is turned off: xorriso tesseract-ocr tesseract-ocr-eng dosfstools mtools (USB sticks for old computers need xorriso; reading scans and text in photos needs tesseract-ocr; offline kits need dosfstools and mtools)" "$CASE/output.log"
   printf 'print("b")\n' >"$REPO/domovoi/app.py"
   local sha_b; sha_b=$(commit_all "B: code")
   echo sometimes >"$STATE/internet-policy"
@@ -3896,6 +4358,91 @@ case_added_packages_on_an_update_and_never_under_never() {
   check "update: after the plugins check and the search helper" eq "$(step_names)" "signature preflight backup stop-services migrate start-services health plugins searxng added-packages"
   check "update: installed" grep -qx "xorriso=1" "$STATE/dpkg"
   check "update: applied_sha moves to B" file_is "$UPD/applied_sha" "$sha_b"
+  end_case
+}
+
+# ─── the core reads Ollama's models (offline kit, 1.5.0) ────────────────
+
+# write_ollama_shims BIN: an ollama group and account whose home is
+# $CASE/ollama-home (0750 is what the step makes of useradd's 0700/0750);
+# `id -nG tester` answers from $STATE/groups, which the usermod shim
+# appends to.
+write_ollama_shims() {
+  mkdir -p "$1" "$CASE/ollama-home"
+  chmod 0700 "$CASE/ollama-home"
+  : >"$STATE/groups"
+  cat >"$1/getent" <<SH
+#!/usr/bin/env bash
+case "\${1-} \${2-}" in
+  "group ollama") [ -e "$STATE/no-ollama-group" ] && exit 2; echo "ollama:x:998:" ;;
+  "passwd ollama") echo "ollama:x:998:998::$CASE/ollama-home:/bin/false" ;;
+  "passwd tester") echo "tester:x:1000:1000::$CASE/home:/bin/bash" ;;
+  *) exit 2 ;;
+esac
+SH
+  cat >"$1/id" <<SH
+#!/usr/bin/env bash
+if [ "\${1-}" = -nG ]; then echo "tester \$(tr '\n' ' ' <"$STATE/groups")"; exit 0; fi
+exec /usr/bin/id "\$@"
+SH
+  cat >"$1/usermod" <<SH
+#!/usr/bin/env bash
+echo "usermod \$*" >>"$STATE/calls.log"
+[ -e "$STATE/usermod-fail" ] && exit 6
+[ "\${1-}" = -aG ] && echo "\$2" >>"$STATE/groups"
+exit 0
+SH
+  chmod +x "$1/getent" "$1/id" "$1/usermod"
+}
+
+# A box provisioned before 1.5.0: the next Restart puts the service user in
+# the ollama group and lets that group into Ollama's home, before the
+# services stop (so the core starts in the group); the Restart after that
+# changes nothing. Off: nothing.
+case_ollama_access_granted_once() {
+  new_case ollama_access_granted_once
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  write_ollama_shims "$CASE/olbin"
+  MANAGE_OLLAMA_ACCESS=1 run_update "$CASE/olbin"
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a step before the services stop" eq "$(step_names)" "signature ollama-access stop-services start-services health searxng"
+  check "an ok step" step_is ollama-access ok
+  check "it joined the group" called "usermod -aG ollama tester"
+  check "the home lets the group in" eq "$(stat -c %a "$CASE/ollama-home")" 750
+  check "it says what it did" grep -qF "tester joined the ollama group" "$RESULT"
+  : >"$STATE/calls.log"
+  MANAGE_OLLAMA_ACCESS=1 run_update "$CASE/olbin"
+  check "again: no step" eq "$(step_names)" "signature stop-services start-services health searxng"
+  check "again: no usermod" not_called "usermod"
+  chmod 0700 "$CASE/ollama-home"
+  : >"$STATE/calls.log"
+  MANAGE_OLLAMA_ACCESS=1 run_update "$CASE/olbin"
+  check "a home closed again is opened to the group" eq "$(stat -c %a "$CASE/ollama-home")" 750
+  check "only the home this time" step_is ollama-access ok
+  check "no usermod this time" not_called "usermod"
+  chmod 0700 "$CASE/ollama-home"
+  MANAGE_OLLAMA_ACCESS=0 run_update "$CASE/olbin"
+  check "off: no step" eq "$(step_names)" "signature stop-services start-services health searxng"
+  check "off: the home as it was" eq "$(stat -c %a "$CASE/ollama-home")" 700
+  end_case
+}
+
+# usermod fails: a warn step saying what it costs; the run stays ok.
+# No ollama group (a box that uses another machine's Ollama): nothing.
+case_ollama_access_failure_is_a_warning_and_no_group_is_nothing() {
+  new_case ollama_access_failure_is_a_warning_and_no_group_is_nothing
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  write_ollama_shims "$CASE/olbin"
+  touch "$STATE/usermod-fail"
+  MANAGE_OLLAMA_ACCESS=1 run_update "$CASE/olbin"
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a warn step" step_is ollama-access warn
+  check "it says what it costs" grep -qF "the offline kit downloads the models again instead of copying them" "$RESULT"
+  rm -f "$STATE/usermod-fail"
+  touch "$STATE/no-ollama-group"
+  chmod 0700 "$CASE/ollama-home"
+  MANAGE_OLLAMA_ACCESS=1 run_update "$CASE/olbin"
+  check "no group: no step" eq "$(step_names)" "signature stop-services start-services health searxng"
   end_case
 }
 
@@ -3913,7 +4460,7 @@ case_added_packages_failure_is_a_warning_and_opt_out_is_honoured() {
   check "exit 0" eq "$RC" 0
   check "status ok" eq "$(field status)" '"ok"'
   check "a warn step" step_is added-packages warn
-  check "its detail is ours" grep -qF '"detail": "not installed: xorriso (apt-get failed, exit 100, or another program was using apt; journalctl -u domovoi-update says why). The next update or Restart tries again. USB sticks for old computers need xorriso"' "$RESULT"
+  check "its detail is ours" grep -qF '"detail": "not installed: xorriso tesseract-ocr tesseract-ocr-eng dosfstools mtools (apt-get failed, exit 100, or another program was using apt; journalctl -u domovoi-update says why). The next update or Restart tries again. USB sticks for old computers need xorriso; reading scans and text in photos needs tesseract-ocr; offline kits need dosfstools and mtools"' "$RESULT"
   check "tried again with fresh lists" called "apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=20 -q update"
   check "no error on the run" eq "$(field error)" null
   check "no rollback" not_called "reset --keep"
@@ -4016,6 +4563,7 @@ case_gpu_runtime_docker_restart_on_a_plain_restart_restarts_the_database() {
 # step with its own summary: the update stands, nothing rolls back.
 case_gpu_runtime_failure_is_a_warning() {
   new_case gpu_runtime_failure_is_a_warning
+  record_retired_list
   mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
   printf 'print("b")\n' >"$REPO/domovoi/app.py"
   local sha_b; sha_b=$(commit_all "B: code")
@@ -4623,7 +5171,7 @@ case_verifier_ignores_the_checkouts_replace_refs() {
   local sha_x; sha_x=$(g rev-parse HEAD)
   g checkout -q main
   g replace "$SHA_S" "$sha_x"
-  check "the checkout's git now reads X for S" bash -c 'git -C "$1" show "$2:scripts/linux/os-jobs.sh" | grep -q planted' _ "$REPO" "$SHA_S"
+  check "the git of the checkout now reads X for S" bash -c 'git -C "$1" show "$2:scripts/linux/os-jobs.sh" | grep -q planted' _ "$REPO" "$SHA_S"
   check "HEAD still names S" eq "$(g rev-parse HEAD)" "$SHA_S"
   SIGNERS=$CASE/keys/allowed_signers run_unit
   check "status ok" eq "$(field status)" '"ok"'
@@ -4984,7 +5532,7 @@ case_owner_a_taken_folder_is_given_back_before_any_git() {
   check "the folder is writable again" test -w "$REPO/domovoi/searxng"
   check "said so" said "gave 1 path(s) in $(cd "$REPO" && pwd -P) back to tester, which a container had taken over"
   check "no step of its own" eq "$(step_names)" "signature stop-services start-services health searxng"
-  check "the dashboard's pull can replace settings.yml now" \
+  check "the dashboard pull can replace settings.yml now" \
     bash -c 'printf "x\n" >"$1/domovoi/searxng/settings.yml.new" && rm "$1/domovoi/searxng/settings.yml.new"' _ "$REPO"
   end_case
 }
@@ -5237,6 +5785,11 @@ CASES=(
   case_core_restart_keeps_a_households_restart_sec
   case_core_restart_left_alone_when_the_unit_restarts
   case_core_restart_overridden_drop_in_is_a_warn
+  case_short_address_drop_in_for_an_old_web_unit
+  case_short_address_drop_in_on_a_full_update
+  case_short_address_left_alone_when_the_unit_has_it
+  case_short_address_left_alone_without_a_web_unit
+  case_short_address_overridden_drop_in_is_a_warn
   case_starts_do_not_wait_for_the_cores_ready
   case_journal_made_persistent_once
   case_docker_media_order_written_once
@@ -5245,6 +5798,10 @@ CASES=(
   case_journal_restart_failure_is_a_warn
   case_journal_opt_out
   case_cache_trim_installed_once
+  case_fh_firewall_installed_once
+  case_fh_firewall_start_failure_is_a_warn
+  case_fh_firewall_refuses_a_folder_others_can_write
+  case_fh_firewall_opt_out
   case_cache_trim_enable_failure_is_a_warn
   case_cache_trim_refuses_a_folder_others_can_write
   case_cache_trim_opt_out
@@ -5255,6 +5812,9 @@ CASES=(
   case_deps_changed_as_root
   case_retired_packages_uninstalled
   case_retired_packages_include_edge_tts
+  case_retired_packages_include_torch
+  case_retired_packages_new_names_without_a_resync
+  case_retired_packages_failure_not_recorded
   case_retired_packages_absent_leave_no_step
   case_retired_packages_failure_is_a_warning
   case_retired_packages_kept_through_a_rollback
@@ -5299,6 +5859,14 @@ CASES=(
   case_venv_from_the_core_unit
   case_venv_ignores_a_non_venv_interpreter
   case_venv_not_writable_aborts
+  case_own_python_new_pin_moves_the_venv
+  case_own_python_rollback_moves_it_back
+  case_own_python_move_failure_rolls_back
+  case_own_python_waits_under_never
+  case_system_python_venv_is_left_alone
+  case_own_python_old_builds_go_after_a_good_update
+  case_own_python_builds_in_use_or_rolled_back_stay
+  case_own_python_cleanup_without_a_move
   case_stop_detail_says_how_each_unit_stopped
   case_a_unit_already_down_is_said_to_be
   case_a_hung_stop_is_killed_and_the_restart_goes_on
@@ -5363,8 +5931,11 @@ CASES=(
   case_a_rewound_upstream_still_restarts
   case_a_replace_ref_never_passes_an_enforced_signature
   case_added_packages_installed_on_a_restart
+  case_added_packages_only_what_is_missing
   case_added_packages_on_an_update_and_never_under_never
   case_added_packages_failure_is_a_warning_and_opt_out_is_honoured
+  case_ollama_access_granted_once
+  case_ollama_access_failure_is_a_warning_and_no_group_is_nothing
   case_gpu_runtime_installed_while_the_services_are_stopped
   case_gpu_runtime_under_never_downloads_nothing
   case_gpu_runtime_docker_restart_on_a_plain_restart_restarts_the_database
@@ -5394,7 +5965,139 @@ CASES=(
   case_verifier_update_and_rollback_through_the_copy
   case_verifier_mirror_checks_every_object
   case_verifier_refuses_a_state_dir_others_can_write
+  case_offline_kit_deps_from_the_kit_under_never
+  case_offline_kit_request_for_another_commit_is_not_used
+  case_offline_kit_link_refuses_the_run
+  case_offline_kit_rollback_puts_the_venv_copy_back
+  case_offline_kit_rooms_go_in_after_a_good_update
 )
+
+# An update from an offline kit (1.5.0, P5): the core uploaded the kit into
+# its folder (DOMOVOI_OFFLINE_KIT_DIR here) and left a request naming HEAD.
+# Under never, a dependency change then installs from the lock with no
+# index, from root's copy of the kit's wheels; the venv is copied first and
+# the copy goes after a good update, and so does root's copy of the kit.
+offline_kit_folder() {  # SHA: a kit folder with one wheel and a request for SHA
+  local kit=$CASE/kit
+  mkdir -p "$kit/files/python/cp314-$(uname -m)"
+  printf 'wheel' >"$kit/files/python/cp314-$(uname -m)/numpy-2.4.7-cp314-cp314-manylinux_2_28_x86_64.whl"
+  printf 'commit=%s\n' "$1" >"$kit/request"
+  printf '%s' "$kit"
+}
+
+case_offline_kit_deps_from_the_kit_under_never() {
+  new_case offline_kit_deps_from_the_kit_under_never
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo never >"$STATE/internet-policy"
+  write_linux_lock numpy==2.4.7 setuptools==81.0.0 wheel==0.48.0
+  local sha_b kit; sha_b=$(commit_all "B: a new lock, from a kit")
+  kit=$(offline_kit_folder "$sha_b")
+  OFFLINE_KIT_DIR=$kit run_update
+  check "exit 0" eq "$RC" 0
+  check "status ok" eq "$(field status)" '"ok"'
+  check "a dependency change" eq "$(field deps_changed)" true
+  check "the offline-kit step" grep -q '"name": "offline-kit", "status": "ok"' "$RESULT"
+  check "the pins with no index, from root's copy of the kit's wheels" \
+    called "$PIP_RUN --no-index --find-links $UPD/offline-kit/python/cp314-$(uname -m) --require-hashes --no-build-isolation -r $REPO/requirements-linux-py314.lock"
+  check "the build tools from the kit too" called "$PIP_RUN --no-index --find-links $UPD/offline-kit/python/cp314-$(uname -m) --require-hashes -r $UPD/build-tools."
+  check "never the resolver" not_called "install -e .["
+  check "the venv copy step" grep -q '"name": "venv-copy", "status": "ok"' "$RESULT"
+  check "the venv copy goes after a good update" test ! -e "$CASE/venv.before-offline-kit"
+  check "root's copy of the kit goes" test ! -e "$UPD/offline-kit"
+  check "the step says so" grep -qF "installed from requirements-linux-py314.lock and the offline kit's packages" "$RESULT"
+  check "the core's upload is left to the core" test -f "$kit/files/python/cp314-$(uname -m)/numpy-2.4.7-cp314-cp314-manylinux_2_28_x86_64.whl"
+  check "applied_sha moves to B" file_is "$UPD/applied_sha" "$sha_b"
+  check "a kit without rooms/ skips the rooms step" step_is rooms ok
+  check "with a plain note" grep -qF "the offline kit brought no rooms' files (rooms/)" "$RESULT"
+  check "and no kit_rooms" not_called "domovoi.kit_rooms"
+  end_case
+}
+
+# A kit made with Rooms ticked (P6): after the good update, the new
+# release's kit_rooms takes root's copy of the kit (its rooms/, kit.json,
+# the release's checksums and the wake models) as the service user.
+case_offline_kit_rooms_go_in_after_a_good_update() {
+  new_case offline_kit_rooms_go_in_after_a_good_update
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo never >"$STATE/internet-policy"
+  write_linux_lock numpy==2.4.7 setuptools==81.0.0 wheel==0.48.0
+  local sha_b kit; sha_b=$(commit_all "B: a new lock, from a kit with Rooms")
+  kit=$(offline_kit_folder "$sha_b")
+  mkdir -p "$kit/files/rooms/linux-wheels" "$kit/files/release" "$kit/files/wake"
+  printf 'w' >"$kit/files/rooms/linux-wheels/tqdm-4.67.1-py3-none-any.whl"
+  printf 'sums' >"$kit/files/release/SHA256SUMS"
+  printf 'vad' >"$kit/files/wake/silero_vad.onnx"
+  printf '{"domovoi_version": "1.5.0", "includes": ["rooms"]}' >"$kit/files/kit.json"
+  OFFLINE_KIT_DIR=$kit run_update
+  check "exit 0" eq "$RC" 0
+  check "status ok" eq "$(field status)" '"ok"'
+  check "the rooms step" step_is rooms ok
+  check "kit_rooms on root's copy of the kit" called "python -m domovoi.kit_rooms install $UPD/offline-kit"
+  check "after the update is healthy" before "pip " "domovoi.kit_rooms"
+  check "root's copy of the kit goes" test ! -e "$UPD/offline-kit"
+  check "the core's upload is left to the core" test -f "$kit/files/rooms/linux-wheels/tqdm-4.67.1-py3-none-any.whl"
+  end_case
+}
+
+# A request for another commit (an earlier, failed try) is not used: under
+# never the dependency change is refused as before.
+case_offline_kit_request_for_another_commit_is_not_used() {
+  new_case offline_kit_request_for_another_commit_is_not_used
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo never >"$STATE/internet-policy"
+  write_linux_lock numpy==2.4.7 setuptools==81.0.0 wheel==0.48.0
+  local kit; commit_all "B: a new lock" >/dev/null
+  kit=$(offline_kit_folder "$SHA_A")
+  OFFLINE_KIT_DIR=$kit run_update
+  check "status aborted" eq "$(field status)" '"aborted"'
+  check "the internet refusal" eq "$(field error | grep -c 'internet access is turned off for this box')" 1
+  check "no offline-kit step" not grep -q '"name": "offline-kit"' "$RESULT"
+  check "no pip" not_called "pip "
+  end_case
+}
+
+# Root takes only files and folders out of the kit: a link refuses the run
+# before anything is touched.
+case_offline_kit_link_refuses_the_run() {
+  new_case offline_kit_link_refuses_the_run
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo never >"$STATE/internet-policy"
+  write_linux_lock numpy==2.4.7 setuptools==81.0.0 wheel==0.48.0
+  local sha_b kit; sha_b=$(commit_all "B: a new lock, from a kit")
+  kit=$(offline_kit_folder "$sha_b")
+  ln -s /etc/passwd "$kit/files/python/cp314-$(uname -m)/evil-1.0-py3-none-any.whl"
+  OFFLINE_KIT_DIR=$kit run_update
+  check "status aborted" eq "$(field status)" '"aborted"'
+  check "says the kit couldn't be used" eq "$(field error | grep -c "offline kit's files couldn't be used")" 1
+  check "nothing stopped" not_called "systemctl stop"
+  check "no backup" not_called "pg_dump"
+  check "no pip" not_called "pip "
+  check "root's copy goes" test ! -e "$UPD/offline-kit"
+  check "applied_sha untouched" file_is "$UPD/applied_sha" "$SHA_A"
+  end_case
+}
+
+# A failed update from a kit puts the venv copy back (the old packages
+# can't be fetched again offline), never a re-sync.
+case_offline_kit_rollback_puts_the_venv_copy_back() {
+  new_case offline_kit_rollback_puts_the_venv_copy_back
+  mkdir -p "$UPD" && echo "$SHA_A" >"$UPD/applied_sha"
+  echo never >"$STATE/internet-policy"
+  write_linux_lock numpy==2.4.7 setuptools==81.0.0 wheel==0.48.0
+  printf 'raise SystemExit("broken")\n' >"$REPO/domovoi/app.py"
+  local sha_b kit; sha_b=$(commit_all "B: a new lock and broken code, from a kit")
+  echo "$sha_b" >"$STATE/curl-fail-when-head"
+  kit=$(offline_kit_folder "$sha_b")
+  printf 'before' >"$CASE/venv/marker"
+  OFFLINE_KIT_DIR=$kit run_update
+  check "status rolled_back" eq "$(field status)" '"rolled_back"'
+  check "the rollback put the copy back" grep -q '"name": "rollback-deps", "status": "ok"' "$RESULT"
+  check "the venv is the copy" file_is "$CASE/venv/marker" before
+  check "no copy left beside it" test ! -e "$CASE/venv.before-offline-kit"
+  check "one locked install only (no re-sync of A)" eq "$(grep -c -- '--no-build-isolation -r ' "$STATE/calls.log")" 1
+  check "checkout back at A" eq "$(g rev-parse HEAD)" "$SHA_A"
+  end_case
+}
 
 # --case / --list / ONLY=<regex> (case-filter.sh) pick what runs; the suite
 # runs them all.

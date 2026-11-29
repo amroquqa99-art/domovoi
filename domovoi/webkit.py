@@ -42,6 +42,7 @@ stdlib/httpx/fastapi only.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 from pathlib import Path
@@ -81,10 +82,10 @@ __all__ = [
     "websocket_routes",
     "refused_websocket_routes",
     "WEBSOCKET_UNSUPPORTED",
-    "enforce_websocket_tier",
     "unlisted_tier_routes",
     "enforce_route_tier",
     "admin_required",
+    "REQUEST_TIER",
 ]
 
 log = logging.getLogger(__name__)
@@ -96,6 +97,16 @@ _OPEN_MARKER = "_domovoi_open_endpoint"
 _DEVICE_MARKER = "_domovoi_device_endpoint"
 
 EndpointTier = Literal["open", "device", "admin"]
+
+#: The tier the plugin route being served was let in at: ``"open"`` (no
+#: credential was asked for: an ``@open_endpoint``, or a GET that is neither
+#: ``@device_endpoint`` nor behind :func:`admin_required`), ``"device"`` or
+#: ``"admin"``; None outside a plugin request (a voice turn, a worker, a
+#: mail handler). Set by :func:`enforce_route_tier` and
+#: :func:`admin_required`; ``sdk.friend_houses`` refuses its calls on
+#: ``"open"`` (SDK 1.19, L16).
+REQUEST_TIER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "domovoi_request_tier", default=None)
 
 
 class EndpointTierConflict(TypeError):
@@ -237,8 +248,8 @@ def ungated_routes(routers: Iterable[Any]) -> list[str]:
 # The one sentence both processes' load errors carry for a plugin
 # websocket route they will not serve, so a plugin author can search for
 # it. The core serves a websocket route that is ``@device_endpoint`` on a
-# FastAPI router (:func:`refused_websocket_routes`); the web dashboard
-# process serves none (its plugin pages talk to the core's sockets).
+# FastAPI router (:func:`refused_websocket_routes`, SDK 1.11); the web
+# dashboard process serves none (a plugin page opens the core's socket).
 WEBSOCKET_UNSUPPORTED = (
     "plugin websocket routes must be @device_endpoint routes on the core "
     "router (core.py)"
@@ -250,8 +261,8 @@ def websocket_routes(routers: Iterable[Any]) -> list[str]:
     ``routers`` — ``@router.websocket`` / ``add_api_websocket_route``
     (FastAPI's ``APIWebSocketRoute``) or a plain Starlette
     ``WebSocketRoute``. The web process refuses a plugin with any
-    (:data:`WEBSOCKET_UNSUPPORTED`); the core refuses only
-    :func:`refused_websocket_routes`."""
+    (:data:`WEBSOCKET_UNSUPPORTED`): its gate is HTTP-only. The core
+    refuses only :func:`refused_websocket_routes`."""
     from starlette.routing import WebSocketRoute
 
     out: list[str] = []
@@ -270,14 +281,14 @@ def refused_websocket_routes(routers: Iterable[Any]) -> list[str]:
     ``APIWebSocketRoute`` (``@router.websocket`` / ``add_api_websocket_route``)
     whose function is ``@device_endpoint``:
 
-    * the tier is fixed. A socket carries a live, two-way stream for as
-      long as it stays open, so it takes the household device token (or an
-      admin Bearer) at the handshake — never the open tier, and not the
-      admin default either, which a browser cannot present on an upgrade
-      without leaking a session token into the URL;
+    * the tier is fixed. A socket is a live, two-way stream for as long as
+      it stays open, so it takes the household device token (or an admin
+      Bearer) at the handshake: never the open tier, and not the admin
+      default either, which a browser cannot present on an upgrade without
+      putting a session token into the URL;
     * a plain Starlette ``WebSocketRoute`` is mounted with no router
-      dependency at all, so the gate (enable-404, ``Origin``, tier) would
-      never run for it."""
+      dependency at all, so the gate (enable, ``Origin``, tier, limits)
+      would never run for it."""
     from fastapi.routing import APIWebSocketRoute
     from starlette.routing import WebSocketRoute
 
@@ -289,7 +300,7 @@ def refused_websocket_routes(routers: Iterable[Any]) -> list[str]:
         if not isinstance(route, APIWebSocketRoute):
             out.append(
                 f"{label} is a plain Starlette WebSocketRoute, which the "
-                "plugin gate never runs for — use @router.websocket"
+                "plugin gate never runs for: use @router.websocket"
             )
         elif endpoint_tier(getattr(route, "endpoint", None)) != "device":
             out.append(f"{label} is not @device_endpoint")
@@ -385,40 +396,26 @@ async def enforce_route_tier(request: Request) -> None:
     """
     method = request.method
     if method == "OPTIONS":
+        REQUEST_TIER.set("open")
         return
     tier = endpoint_tier(request.scope.get("endpoint"))
     if method in ("GET", "HEAD"):
         if tier == "device":
             await require_device_read(request)
+            REQUEST_TIER.set("device")
+            return
+        # No credential was asked for; a Depends(admin_required) on the
+        # route raises this to "admin" when it passes.
+        REQUEST_TIER.set("open")
         return
     if tier == "open":
+        REQUEST_TIER.set("open")
         return
     if tier == "device":
         await require_device(request)
+        REQUEST_TIER.set("device")
         return
     await admin_required(request)
-
-
-async def enforce_websocket_tier(websocket: Any) -> None:
-    """The auth half of the core's per-slug gate for a plugin WEBSOCKET
-    upgrade. Only ``@device_endpoint`` sockets are ever mounted
-    (:func:`refused_websocket_routes`); this refuses anything else anyway,
-    then requires the household token — the ``X-Device-Token`` header (the
-    Android app) or ``?token=`` (a browser, which cannot set headers on an
-    upgrade) — or an admin Bearer, with the pre-setup LAN grace and the
-    same wrong-token backoff as every other device-tier check
-    (``admin_auth.websocket_device_ok``). Refused: the handshake is closed
-    1008 before the socket is accepted, so the endpoint never runs."""
-    from fastapi import WebSocketException
-
-    from domovoi.admin_auth import websocket_device_ok
-
-    if endpoint_tier(websocket.scope.get("endpoint")) != "device":
-        raise WebSocketException(code=1008, reason="not a device-tier socket")
-    if not await websocket_device_ok(websocket):
-        raise WebSocketException(
-            code=1008, reason="household device token or admin session required"
-        )
 
 
 async def admin_required(request: Request) -> None:
@@ -428,12 +425,15 @@ async def admin_required(request: Request) -> None:
     dashboard cookie can never authorize a cross-site POST (§7.3). Keeps
     the pre-setup LAN-trust grace (a fresh install works before the admin
     password exists); afterwards a request with no usable credential is
-    refused with 401."""
-    result = await check_admin_request(request)
+    refused with 401. A write that passes with the Bearer is an admin
+    action and restarts the session's idle hour; a GET never does."""
+    result = await check_admin_request(request, activity=True)
     if result in ("ok", "pre-setup"):
+        REQUEST_TIER.set("admin")
         return
     if result == "cookie-only":
         if request.method in ("GET", "HEAD"):
+            REQUEST_TIER.set("admin")
             return  # cookies may render GET state (§7.3)
         raise HTTPException(
             status_code=403,

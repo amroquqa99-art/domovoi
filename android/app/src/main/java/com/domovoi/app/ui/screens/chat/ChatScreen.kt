@@ -139,6 +139,20 @@ internal data class ThreadRow(
     val internet_allowed: Boolean = false,
     /** A lookup in it went online (V037): the list's globe. */
     val used_internet: Boolean = false,
+    // Private chats (1.5.0, ChatPrivacy.kt): absent from an older server,
+    // which then denies nothing and says nothing about sharing.
+    /** Shared with the household (false: private to its device, or
+     *  admin-only). */
+    val shared: Boolean? = null,
+    /** This phone owns it. */
+    val mine: Boolean? = null,
+    val can_write: Boolean? = null,
+    val can_share: Boolean? = null,
+    val can_delete: Boolean? = null,
+    /** Visible only because the caller is an admin. */
+    val admin_view: Boolean = false,
+    /** The owning device's name, for an admin; else null. */
+    val owner_name: String? = null,
 )
 
 @Serializable
@@ -177,6 +191,8 @@ internal data class MessageRow(
     val doc: ServerDocReply? = null,
     /** A draft reply (documents plan D4): the draft card's draft and version. */
     val draft: ServerDraftRef? = null,
+    /** A reply offering to print a file attached in the chat (1.4.1). */
+    val print_attachment: PrintAttachmentRef? = null,
 )
 
 @Serializable
@@ -185,6 +201,12 @@ internal data class MessageList(
     /** Long-document jobs (documents plan D2): running ones show their
      *  progress, a stopped one lets its reply carry on. */
     val jobs: List<ServerJobView> = emptyList(),
+    /** The thread's video jobs (1.4.0, ChatVideo.kt), each under the
+     *  message it was sent with (`message_id`). */
+    val videos: List<ServerVideoJob> = emptyList(),
+    /** The thread itself with its access fields (1.5.0); null from an
+     *  older server. */
+    val thread: ThreadRow? = null,
 )
 
 /** Documents per message the backend accepts (documents plan D1). */
@@ -227,6 +249,7 @@ internal fun LiveMessage.finishWith(row: MessageRow) {
     row.stats?.error_code?.let { errorCode = it }
     doc = row.doc
     draft = row.draft
+    printAttachment = row.print_attachment
     retryable = row.retryable
     if (row.error == null) content = row.content
 }
@@ -253,10 +276,16 @@ internal class LiveMessage(
     val documents: List<ServerDocument> = emptyList(),
     doc: ServerDocReply? = null,
     draft: ServerDraftRef? = null,
+    printAttachment: PrintAttachmentRef? = null,
+    /** A video sent with this user message, until the thread is read
+     *  back with its job (ChatVideo.kt). */
+    val stagedVideo: StagedVideo? = null,
 ) {
     var content by mutableStateOf(content)
     /** A draft reply's draft (documents plan D4). */
     var draft by mutableStateOf(draft)
+    /** A reply offering to print a file attached in the chat (1.4.1). */
+    var printAttachment by mutableStateOf(printAttachment)
     /** A reply's sources and notes about the chat's documents. */
     var doc by mutableStateOf(doc)
     /** A long document read in parts for this pending reply: how far. */
@@ -280,6 +309,21 @@ internal class LiveMessage(
     var firstWordsAtMs: Long? = null
     var doneAtMs: Long? = null
 
+    /** A streamed `delta`: more of the reply. The first one marks when the
+     *  first words came. */
+    fun appendStreamed(text: String, now: Long = System.currentTimeMillis()) {
+        if (firstWordsAtMs == null) firstWordsAtMs = now
+        content += text
+    }
+
+    /** A streamed `replace`: the reply is [text] from now on. An empty one
+     *  starts over (a web answer follows as new deltas), so the first words
+     *  are the next delta's; a non-empty one is words shown now. */
+    fun replaceStreamed(text: String, now: Long = System.currentTimeMillis()) {
+        content = text
+        firstWordsAtMs = if (text.isEmpty()) null else firstWordsAtMs ?: now
+    }
+
     fun facts(threadId: Long) = MessageFacts(
         id = id, threadId = threadId, role = role, content = content,
         createdAt = createdAt, model = model, error = error,
@@ -297,6 +341,39 @@ internal class LiveMessage(
 // SSE send — OkHttp streaming read of the reply.
 // ---------------------------------------------------------------------------
 
+/**
+ * A message's `SendBody`: the words ([content] may be empty when a document
+ * or a video goes with it; words sent with a video are its question), which
+ * install sent it (V017), its pictures, documents and video (`videos:
+ * [{token}]`, at most one), the draft it revises, and this phone's heads-up
+ * switch and silenced kinds (the server's rules decide when a card shows).
+ */
+internal fun messageSendBody(
+    content: String,
+    deviceId: String,
+    images: List<ImageRef>,
+    documents: List<ServerDocument>,
+    videos: List<String>,
+    reviseDraft: Long?,
+    headsUp: kotlinx.serialization.json.JsonObject,
+): kotlinx.serialization.json.JsonObject = buildJsonObject {
+    put("heads_up", headsUp)
+    put("content", content)
+    put("device_id", deviceId)
+    put("images", buildJsonArray {
+        images.forEach { img ->
+            add(buildJsonObject { put("token", img.token); put("name", img.name) })
+        }
+    })
+    if (documents.isNotEmpty()) {
+        put("documents", buildJsonArray { documents.forEach { d -> add(buildJsonObject { put("token", d.token) }) } })
+    }
+    if (videos.isNotEmpty()) {
+        put("videos", buildJsonArray { videos.take(1).forEach { t -> add(buildJsonObject { put("token", t) }) } })
+    }
+    if (reviseDraft != null) put("revise_draft", reviseDraft)
+}
+
 private suspend fun sendStreaming(
     app: AppContainer,
     threadId: Long,
@@ -304,6 +381,8 @@ private suspend fun sendStreaming(
     images: List<ImageRef>,
     documents: List<ServerDocument>,
     onDelta: (String) -> Unit,
+    /** The reply streamed so far becomes exactly this text (`replace`). */
+    onReplace: (String) -> Unit,
     /** (detail, code, model): the server's plain sentence and its code. */
     onError: (String, String?, String?) -> Unit,
     onDone: (MessageRow) -> Unit = {},
@@ -319,6 +398,8 @@ private suspend fun sendStreaming(
     /** A pick on a heads-up card (documents plan D3): (card row id, option),
      *  streamed from `POST .../heads-up`. */
     headsUpPick: Pair<Long, String>? = null,
+    /** A staged video's token (ChatVideo.kt): at most one a message. */
+    videos: List<String> = emptyList(),
 ) = withContext(Dispatchers.IO) {
     val prefs = app.headsUp.prefs
     val body = (if (headsUpPick != null) buildJsonObject {
@@ -328,22 +409,8 @@ private suspend fun sendStreaming(
     } else if (decision != null) buildJsonObject {
         put("decision", decision.second)
         put("device_id", app.prefs.deviceId)
-    } else if (retry) buildJsonObject {} else buildJsonObject {
-        // This phone's heads-up switch and silenced kinds (the server's
-        // rules decide when a card shows).
-        put("heads_up", headsUpBody(prefs))
-        put("content", content)
-        // Which install sent it, for the message's details (V017).
-        put("device_id", app.prefs.deviceId)
-        put("images", buildJsonArray {
-            images.forEach { img ->
-                add(buildJsonObject { put("token", img.token); put("name", img.name) })
-            }
-        })
-        if (documents.isNotEmpty()) {
-            put("documents", buildJsonArray { documents.forEach { d -> add(buildJsonObject { put("token", d.token) }) } })
-        }
-        if (reviseDraft != null) put("revise_draft", reviseDraft)
+    } else if (retry) buildJsonObject {} else {
+        messageSendBody(content, app.prefs.deviceId, images, documents, videos, reviseDraft, headsUpBody(prefs))
     }).toString().toRequestBody("application/json".toMediaType())
     val path = when {
         headsUpPick != null -> "/api/chat/threads/$threadId/heads-up"
@@ -360,47 +427,79 @@ private suspend fun sendStreaming(
         .build()
     app.api.http.newCall(req).execute().use { resp ->
         if (!resp.isSuccessful) {
+            val text = resp.body?.string()
+            // Unshared (or deleted) while it was open: the caller says so and
+            // closes the chat (ChatPrivacy.kt).
+            if (isThreadGone(resp.code, text)) throw ChatGoneException()
             // Plain words for the household's AI features being off (a 409
             // ai-off), not "409 Conflict" or an empty reply.
-            val line = sendFailureLine(resp.code, resp.message, resp.header(com.domovoi.app.net.REFUSAL_HEADER), resp.body?.string())
+            val line = sendFailureLine(resp.code, resp.message, resp.header(com.domovoi.app.net.REFUSAL_HEADER), text)
             withContext(Dispatchers.Main) { onError(line, null, null) }
             return@use
         }
         val source = resp.body?.source() ?: return@use
-        var event = "message"
-        val data = StringBuilder()
-        while (true) {
-            val line = source.readUtf8Line() ?: break
-            when {
-                line.startsWith("event: ") -> event = line.removePrefix("event: ").trim()
-                line.startsWith("data: ") -> data.append(line.removePrefix("data: "))
-                line.isEmpty() && data.isNotEmpty() -> {
-                    runCatching {
-                        val payload = Json.parseToJsonElement(data.toString()).jsonObject
-                        when (event) {
-                            "delta" -> payload["text"]?.jsonPrimitive?.content?.let {
-                                withContext(Dispatchers.Main) { onDelta(it) }
-                            }
-                            // A lookup answer that became the honest line: the
-                            // done row carries the kept text (finishWith).
-                            "replace" -> Unit
-                            "error" -> payload["detail"]?.jsonPrimitive?.content?.let { detail ->
-                                val code = payload["code"]?.jsonPrimitive?.contentOrNull
-                                val model = payload["model"]?.jsonPrimitive?.contentOrNull
-                                withContext(Dispatchers.Main) { onError(detail, code, model) }
-                            }
-                            // The persisted row: its id, timestamp and model.
-                            "done" -> payload.decode<MessageRow>().let {
-                                withContext(Dispatchers.Main) { onDone(it) }
-                            }
-                            "job", "progress" -> payload.decode<ServerJobView>().let {
-                                withContext(Dispatchers.Main) { onJob(it) }
-                            }
-                        }
-                    }
-                    event = "message"
-                    data.setLength(0)
+        readChatStream(source) { ev ->
+            withContext(Dispatchers.Main) {
+                when (ev) {
+                    is ChatStreamEvent.Delta -> onDelta(ev.text)
+                    is ChatStreamEvent.Replace -> onReplace(ev.text)
+                    is ChatStreamEvent.Failed -> onError(ev.detail, ev.code, ev.model)
+                    is ChatStreamEvent.Done -> onDone(ev.row)
+                    is ChatStreamEvent.Job -> onJob(ev.view)
                 }
+            }
+        }
+    }
+}
+
+/** One event of a chat answer's stream (`POST .../messages` and the others
+ *  sendStreaming reads), as the app reads it. */
+internal sealed interface ChatStreamEvent {
+    /** More of the reply: appended to what streamed. */
+    data class Delta(val text: String) : ChatStreamEvent
+    /** The reply is [text] from now on, and later deltas append to it
+     *  (1.4.1). Empty: start over, a web answer follows as new deltas;
+     *  otherwise the corrected reply. Older servers never send it. */
+    data class Replace(val text: String) : ChatStreamEvent
+    /** The server's plain sentence, its code and model. */
+    data class Failed(val detail: String, val code: String?, val model: String?) : ChatStreamEvent
+    /** The persisted row: its id, timestamp, model and kept text. */
+    data class Done(val row: MessageRow) : ChatStreamEvent
+    /** A long document's job, `job` or `progress` (documents plan D2). */
+    data class Job(val view: ServerJobView) : ChatStreamEvent
+}
+
+/** A chat stream frame's event, or null for one this app doesn't read (an
+ *  unknown event, or one whose data doesn't parse). */
+internal fun chatStreamEvent(event: String, data: String): ChatStreamEvent? = runCatching {
+    val payload = Json.parseToJsonElement(data).jsonObject
+    when (event) {
+        "delta" -> payload["text"]?.jsonPrimitive?.content?.let { ChatStreamEvent.Delta(it) }
+        "replace" -> payload["text"]?.jsonPrimitive?.content?.let { ChatStreamEvent.Replace(it) }
+        "error" -> payload["detail"]?.jsonPrimitive?.content?.let { detail ->
+            ChatStreamEvent.Failed(detail, payload["code"]?.jsonPrimitive?.contentOrNull, payload["model"]?.jsonPrimitive?.contentOrNull)
+        }
+        "done" -> ChatStreamEvent.Done(payload.decode<MessageRow>())
+        "job", "progress" -> ChatStreamEvent.Job(payload.decode<ServerJobView>())
+        else -> null
+    }
+}.getOrNull()
+
+/** Reads a chat answer's SSE body to its end, handing [onEvent] each event
+ *  it reads (chatStreamEvent); the rest are skipped. */
+internal suspend fun readChatStream(source: okio.BufferedSource, onEvent: suspend (ChatStreamEvent) -> Unit) {
+    var event = "message"
+    val data = StringBuilder()
+    while (true) {
+        val line = source.readUtf8Line() ?: break
+        when {
+            line.startsWith("event: ") -> event = line.removePrefix("event: ").trim()
+            line.startsWith("data: ") -> data.append(line.removePrefix("data: "))
+            line.isEmpty() && data.isNotEmpty() -> {
+                val ev = chatStreamEvent(event, data.toString())
+                event = "message"
+                data.setLength(0)
+                ev?.let { onEvent(it) }
             }
         }
     }
@@ -425,6 +524,9 @@ internal fun ConversationPane(
     /** The thread's title as the list has it now (the model's title comes
      *  after the first reply); null: not known there yet. */
     titleOf: (Long?) -> String? = { null },
+    /** The thread as the list has it now (its access fields after a share
+     *  or unshare anywhere); null: not listed (yet). */
+    rowOf: (Long?) -> ThreadRow? = { null },
     onCreated: (ThreadRow) -> Unit = {},
 ) {
     val app = LocalApp.current
@@ -435,11 +537,51 @@ internal fun ConversationPane(
     // The thread this chat writes to: the one opened, or the one the first
     // message made.
     var current by remember { mutableStateOf(thread) }
+    // Private chats (1.5.0, ChatPrivacy.kt): whether this phone holds a
+    // device key for the server (a new chat is then private unless the
+    // switch says otherwise), and whether it is a shared screen there.
+    val sharedScreen = com.domovoi.app.net.LocalSharedScreen.current
+    val serverUrl by app.prefs.serverUrl.collectAsState()
+    val keysTick by app.prefs.deviceKeysChanged.collectAsState()
+    val hasKey = remember(serverUrl, keysTick) { app.prefs.holdsDeviceKey(serverUrl) }
+    var shareNew by remember { mutableStateOf(false) }
+    var unshareAsk by remember { mutableStateOf(false) }
+    // Shown once on this phone, and for this whole visit once shown.
+    var privateNote by remember {
+        mutableStateOf(frame.truePrivateNote && hasKey && !sharedScreen && !app.prefs.chatPrivateNoteSeen.value)
+    }
+    LaunchedEffect(privateNote) { if (privateNote) app.prefs.setChatPrivateNoteSeen() }
+    // This chat isn't this phone's to see any more: said once, and closed.
+    var gone by remember { mutableStateOf(false) }
+    fun goneNow() {
+        if (gone) return
+        gone = true
+        toast(CHAT_GONE_LINE)
+        frame.onBack()
+    }
     suspend fun ensureThread(): ThreadRow = current
-        ?: app.api.post("/api/chat/threads").decode<ThreadRow>().also {
+        ?: app.api.post("/api/chat/threads", createThreadBody(hasKey, sharedScreen, shareNew)).decode<ThreadRow>().also {
             current = it
             onCreated(it)
         }
+    // A create the server refused with a code (ChatPrivacy.kt): a shared
+    // screen it now is (the chip and switch follow), or a key it doesn't
+    // know (register again, which starts over if the key is lost). True
+    // when [e] was one of those.
+    fun createRefused(e: Throwable): Boolean {
+        when (chatRefusal(e)) {
+            ChatRefusal.SharedScreen -> {
+                app.prefs.setSharedScreen(serverUrl, true)
+                toast(CHAT_SHARED_SCREEN_LINE)
+            }
+            ChatRefusal.KeyMissing -> {
+                app.scope.launch { com.domovoi.app.net.registerDevice(app) }
+                toast((e as? com.domovoi.app.net.ApiException)?.let { com.domovoi.app.net.apiDetail(it) } ?: failureText("new chat", e))
+            }
+            null -> return false
+        }
+        return true
+    }
 
     val transcript = remember { mutableStateListOf<LiveMessage>() }
     var draft by remember { mutableStateOf("") }
@@ -448,6 +590,11 @@ internal fun ConversationPane(
     // read on the home server as they are picked.
     val docAttachments = remember { mutableStateListOf<ServerDocument>() }
     var docUploading by remember { mutableStateOf<String?>(null) }
+    // A video for the next message (ChatVideo.kt): going up, then staged on
+    // the home server; one a message.
+    var videoDraft by remember { mutableStateOf<VideoDraft?>(null) }
+    var videoUpload by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val caps = com.domovoi.app.net.LocalCapabilities.current
     var attachMenu by remember { mutableStateOf(false) }
     var openSource by remember { mutableStateOf<SourceView?>(null) }
     var sending by remember { mutableStateOf(false) }
@@ -471,7 +618,7 @@ internal fun ConversationPane(
             scope.launch {
                 runCatching { ensureThread() }
                     .onSuccess { voiceOpen = true; frame.onSent() }
-                    .onFailure { toast(failureText("new chat", it)) }
+                    .onFailure { if (!createRefused(it)) toast(failureText("new chat", it)) }
             }
         }
     }
@@ -494,24 +641,35 @@ internal fun ConversationPane(
     var canvasVersion by remember { mutableStateOf<Int?>(null) }
     var canvasKey by remember { mutableStateOf(0) }
     var printDraft by remember { mutableStateOf<Pair<Long, Int>?>(null) }
+    var printAttachment by remember { mutableStateOf<PrintAttachmentRef?>(null) }
     val draftPrinters = rememberApi("printers-for-drafts") {
         com.domovoi.app.ui.screens.printing.PrintIo(it.api).printers()
     }.data
     val draftDocs = remember { HashMap<Long, ServerDraftDoc>() }
-    fun draftDoc(id: Long) = draftDocs.getOrPut(id) { ServerDraftDoc(app, id) }
+    fun draftDoc(id: Long) = draftDocs.getOrPut(id) {
+        ServerDraftDoc(app, id, privateChat = { current?.shared == false }, canWrite = { current?.writable != false })
+    }
 
     // The thread's long-document jobs (documents plan D2).
     val jobs = remember { mutableStateListOf<ServerJobView>() }
+    // The thread's videos (ChatVideo.kt): each one's chip under its message.
+    val videoJobs = remember { mutableStateListOf<ServerVideoJob>() }
     var reloads by remember { mutableStateOf(0) }
     // A thread's messages, read from the server (opening it, and after
-    // "try again"), with its jobs.
-    suspend fun loadMessages(threadId: Long) {
+    // "try again"), with its jobs. False when it couldn't be read.
+    suspend fun loadMessages(threadId: Long): Boolean =
         runCatching {
             app.api.get("/api/chat/threads/$threadId/messages").decode<MessageList>()
+        }.onFailure {
+            if (isThreadGone(it)) goneNow()
         }.onSuccess { list ->
+            // The thread's access as the server says it now (1.5.0).
+            list.thread?.let { t -> if (current?.id == t.id) current = current?.withAccessOf(t) }
             val rows = list.messages
             jobs.clear()
             jobs.addAll(list.jobs)
+            videoJobs.clear()
+            videoJobs.addAll(list.videos)
             transcript.clear()
             rows.forEach {
                 transcript.add(
@@ -532,14 +690,31 @@ internal fun ConversationPane(
                         documents = it.documents.orEmpty(),
                         doc = it.doc,
                         draft = it.draft,
+                        printAttachment = it.print_attachment,
                     ),
                 )
             }
-        }
-    }
+        }.isSuccess
     // A thread opened from the list: its messages. A new chat has none.
     LaunchedEffect(thread?.id, reloads) {
         if (thread != null) loadMessages(thread.id)
+    }
+    // The list is read again on every chat change: its row carries this
+    // chat's access as it is now (shared or unshared on another device, by
+    // an admin). A chat that was listed and no longer is may have been
+    // unshared from this phone: asked once, and a 404 closes it.
+    val listed = rowOf(current?.id)
+    var seenInList by remember { mutableStateOf(false) }
+    LaunchedEffect(listed) {
+        val id = current?.id ?: return@LaunchedEffect
+        if (listed != null) {
+            seenInList = true
+            if (listed.knowsSharing) current = current?.withAccessOf(listed)
+        } else if (seenInList) {
+            runCatching { app.api.get("/api/chat/threads/$id/messages").decode<MessageList>() }
+                .onSuccess { l -> l.thread?.let { t -> current = current?.withAccessOf(t) } }
+                .onFailure { if (isThreadGone(it)) goneNow() }
+        }
     }
     // Keep the newest message pinned to the bottom. Two triggers, because the
     // list loses its anchor for two different reasons:
@@ -614,6 +789,24 @@ internal fun ConversationPane(
                 reloads++
                 return@LaunchedEffect
             }
+        }
+    }
+    // A video being watched: its view every three seconds while queued or
+    // running (the dashboard's pace), then the thread again when one ends
+    // (its summary, and the answer to a question sent with it, are in).
+    val liveVideos = liveVideoKey(videoJobs)
+    LaunchedEffect(liveVideos, sending) {
+        if (liveVideos.isEmpty() || sending) return@LaunchedEffect
+        val threadId = current?.id ?: return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(VIDEO_POLL_MS)
+            val poll = pollVideos(videoJobs.toList()) { fetchVideoJob(app.api, it) }
+            // Read back, the thread brings every job's view with it; if it
+            // can't be read, the views read here still show how it ended.
+            if (poll.ended && loadMessages(threadId)) return@LaunchedEffect
+            val merged = mergeVideoViews(videoJobs.toList(), poll.views)
+            merged.forEachIndexed { i, v -> if (videoJobs.getOrNull(i) != v) videoJobs[i] = v }
+            if (poll.ended) return@LaunchedEffect
         }
     }
     // Follow a streaming reply down as it grows — the size trigger above only
@@ -711,6 +904,50 @@ internal fun ConversationPane(
         }
     }
 
+    // A video (ChatVideo.kt): its length and size checked here before
+    // anything is sent, then streamed up with its progress; removing it
+    // stops the upload.
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val info = models.data?.video ?: return@rememberLauncherForActivityResult
+        if (videoDraft != null) { toast(VIDEO_ONE_A_MESSAGE); return@rememberLauncherForActivityResult }
+        uploadNote = null
+        val key = System.nanoTime()
+        // Only this pick's draft changes: a removed one stays removed.
+        fun update(f: (VideoDraft) -> VideoDraft?) {
+            val cur = videoDraft
+            if (cur != null && cur.key == key) videoDraft = f(cur)
+        }
+        videoUpload = scope.launch {
+            val picked = withContext(Dispatchers.IO) { pickedVideo(context, uri) }
+            val name = videoUploadName(picked.name, picked.mime, info.extensions)
+            videoRefusalBeforeUpload(name, picked.durationS, picked.size, info)?.let {
+                uploadNote = it
+                return@launch
+            }
+            val upName = name ?: return@launch
+            videoDraft = VideoDraft(key, upName)
+            try {
+                val staged = uploadChatVideo(
+                    app.api, upName, picked.mime?.takeIf { it.startsWith("video/") } ?: "application/octet-stream",
+                    picked.size, videoOpener(context, uri, upName),
+                    onPercent = { p -> scope.launch { update { it.copy(percent = p) } } },
+                )
+                update { it.copy(staged = staged, percent = 100) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                update { null }
+                uploadNote = videoFailureText(e)
+            }
+        }
+    }
+    val removeVideo: () -> Unit = {
+        videoUpload?.cancel()
+        videoUpload = null
+        videoDraft = null
+    }
+
     // The report for the reply at [i], or null when it is not a finished
     // reply with words (ReplyReport.draftServer).
     fun reportableAt(i: Int): ReplyReport? {
@@ -733,22 +970,30 @@ internal fun ConversationPane(
      *  message box's words and attachments. */
     fun send(revise: Pair<Long, String>? = null): Boolean {
         val content = revise?.second?.trim() ?: draft.trim()
-        if ((content.isBlank() && (revise != null || docAttachments.isEmpty())) || sending || docUploading != null) return false
+        // A video still going up can't be sent yet; a staged one can be
+        // sent alone (its question can come later, or with it).
+        if (videoDraft?.uploading == true && revise == null) return false
+        val video = if (revise != null) null else videoDraft?.staged
+        if ((content.isBlank() && (revise != null || (docAttachments.isEmpty() && video == null))) || sending || docUploading != null) return false
         val images = if (revise != null) emptyList() else attachments.toList()
         val docs = if (revise != null) emptyList() else docAttachments.toList()
         if (revise == null) {
             draft = ""
             attachments.clear()
             docAttachments.clear()
+            videoDraft = null
+            videoUpload = null
         }
         sending = true
         following = true
         frame.onSent()
         // Stamped now; the server's own row (with its id) is not sent back
         // for the user turn, and the two clocks agree to the second on a LAN.
-        transcript.add(
-            LiveMessage("user", content, images, createdAt = Instant.now().toString(), device = "this phone", documents = docs),
+        val asked = LiveMessage(
+            "user", content, images, createdAt = Instant.now().toString(), device = "this phone", documents = docs,
+            stagedVideo = video,
         )
+        transcript.add(asked)
         val live = LiveMessage("assistant", "", pending = true)
         live.sentAtMs = System.currentTimeMillis()
         transcript.add(live)
@@ -757,10 +1002,8 @@ internal fun ConversationPane(
                 val target = ensureThread()
                 sendStreaming(
                     app, target.id, content, images, docs,
-                    onDelta = {
-                        if (live.firstWordsAtMs == null) live.firstWordsAtMs = System.currentTimeMillis()
-                        live.content += it
-                    },
+                    onDelta = { live.appendStreamed(it) },
+                    onReplace = { live.replaceStreamed(it) },
                     onError = { detail, code, model ->
                         live.error = detail
                         live.errorCode = code
@@ -769,8 +1012,29 @@ internal fun ConversationPane(
                     onDone = { row -> live.finishWith(row) },
                     reviseDraft = revise?.first,
                     onJob = { live.job = it },
+                    videos = listOfNotNull(video?.token),
                 )
-            }.onFailure { live.error = failureText("send", it) }
+                // A video sent is being watched now: the thread again, for
+                // its chip under this message (the job names the message).
+                // A refused send keeps its error in place instead.
+                if (video != null && live.error == null) loadMessages(target.id)
+            }.onFailure { e ->
+                when {
+                    isThreadGone(e) -> { live.error = CHAT_GONE_LINE; goneNow() }
+                    // The chat couldn't be made as the chip said: nothing was
+                    // sent, so the words go back in the box.
+                    current == null && createRefused(e) -> {
+                        transcript.remove(live)
+                        transcript.remove(asked)
+                        if (revise == null) {
+                            draft = content
+                            attachments.addAll(images)
+                            docAttachments.addAll(docs)
+                        }
+                    }
+                    else -> live.error = failureText("send", e)
+                }
+            }
             // Refused for want of the vision model: re-read what's installed,
             // so the paperclip explains it next time.
             if (live.errorCode == "vision_model_missing") models.refresh()
@@ -818,10 +1082,8 @@ internal fun ConversationPane(
             runCatching {
                 sendStreaming(
                     app, target.id, "", emptyList(), emptyList(),
-                    onDelta = {
-                        if (live.firstWordsAtMs == null) live.firstWordsAtMs = System.currentTimeMillis()
-                        live.content += it
-                    },
+                    onDelta = { live.appendStreamed(it) },
+                    onReplace = { live.replaceStreamed(it) },
                     onError = { detail, code, model ->
                         live.error = detail
                         live.errorCode = code
@@ -831,7 +1093,7 @@ internal fun ConversationPane(
                     onJob = { live.job = it },
                     headsUpPick = id to option,
                 )
-            }.onFailure { live.error = failureText("heads-up", it) }
+            }.onFailure { if (isThreadGone(it)) goneNow() else live.error = failureText("heads-up", it) }
             live.doneAtMs = System.currentTimeMillis()
             if (live.createdAt == null) live.createdAt = Instant.now().toString()
             live.pending = false
@@ -857,10 +1119,8 @@ internal fun ConversationPane(
             runCatching {
                 sendStreaming(
                     app, target.id, "", emptyList(), emptyList(),
-                    onDelta = {
-                        if (live.firstWordsAtMs == null) live.firstWordsAtMs = System.currentTimeMillis()
-                        live.content += it
-                    },
+                    onDelta = { live.appendStreamed(it) },
+                    onReplace = { live.replaceStreamed(it) },
                     onError = { detail, code, model ->
                         live.error = detail
                         live.errorCode = code
@@ -872,7 +1132,7 @@ internal fun ConversationPane(
                 // Nothing reached the server: the old reply is still the one.
                 transcript.remove(live)
                 transcript.add(old)
-                toast(failureText("try again", it))
+                if (isThreadGone(it)) goneNow() else toast(failureText("try again", it))
             }
             live.pending = false
             sending = false
@@ -898,10 +1158,8 @@ internal fun ConversationPane(
             runCatching {
                 sendStreaming(
                     app, target.id, "", emptyList(), emptyList(),
-                    onDelta = {
-                        if (live.firstWordsAtMs == null) live.firstWordsAtMs = System.currentTimeMillis()
-                        live.content += it
-                    },
+                    onDelta = { live.appendStreamed(it) },
+                    onReplace = { live.replaceStreamed(it) },
                     onError = { detail, code, model ->
                         live.error = detail
                         live.errorCode = code
@@ -910,7 +1168,7 @@ internal fun ConversationPane(
                     onDone = { row -> live.finishWith(row) },
                     decision = id to decision,
                 )
-            }.onFailure { live.error = failureText("look it up", it) }
+            }.onFailure { if (isThreadGone(it)) goneNow() else live.error = failureText("look it up", it) }
             live.pending = false
             sending = false
             if (decision == "chat") current = target.copy(internet_allowed = true)
@@ -928,7 +1186,43 @@ internal fun ConversationPane(
         }
     }
 
+    // "Share with household" on or off (the owning phone, or an admin):
+    // turning it off asks first ([CHAT_UNSHARE_ASK]).
+    fun setShared(want: Boolean) {
+        val t = current ?: return
+        scope.launch {
+            runCatching {
+                app.api.patch("/api/chat/threads/${t.id}", buildJsonObject { put("shared", want) }).decode<ThreadRow>()
+            }.onSuccess { r ->
+                current = current?.withAccessOf(r)
+                toast(if (want) CHAT_SHARED_TOAST else CHAT_UNSHARED_TOAST)
+            }.onFailure { e ->
+                when {
+                    isThreadGone(e) -> goneNow()
+                    chatRefusal(e) == ChatRefusal.SharedScreen -> {
+                        app.prefs.setSharedScreen(serverUrl, true)
+                        toast(CHAT_SHARED_SCREEN_LINE)
+                    }
+                    else -> toast(failureText("change it", e))
+                }
+            }
+        }
+    }
+    if (unshareAsk) {
+        com.domovoi.app.ui.components.ConfirmDialog(
+            title = "stop sharing",
+            body = CHAT_UNSHARE_ASK,
+            confirmLabel = "stop sharing",
+            onConfirm = { setShared(false) },
+            onDismiss = { unshareAsk = false },
+        )
+    }
+
     val open = current
+    // What the server lets this phone do in it: a control it would refuse
+    // is not shown (an admin reading another device's private chat writes
+    // nothing; a field an older server didn't send denies nothing).
+    val writable = open?.writable != false
     if (voiceOpen && open != null) {
         VoiceView(open.id, transcript, onClose = { voiceOpen = false })
         return
@@ -950,7 +1244,21 @@ internal fun ConversationPane(
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         ChatPaneGutter()
         ThreadTitleRow(title, frame, shareChat)
-        open?.let { t ->
+        when {
+            open != null && open.knowsSharing -> {
+                if (open.admin_view) ChatNote(adminBanner(open.owner_name))
+                val shared = open.shared == true
+                ChatPrivacyBar(privacyLine(shared, sharedScreen), shared || sharedScreen, showsShareSwitch(open, sharedScreen)) { want ->
+                    if (want) setShared(true) else unshareAsk = true
+                }
+            }
+            // A new chat: what it will be, and the switch before it exists.
+            open == null -> newChatLine(hasKey, sharedScreen, shareNew)?.let { line ->
+                ChatPrivacyBar(line, shareNew || sharedScreen, hasKey && !sharedScreen) { shareNew = it }
+            }
+        }
+        if (privateNote) ChatNote(CHAT_TRULY_PRIVATE_NOTE) { privateNote = false }
+        open?.takeIf { writable }?.let { t ->
             ServerInternetChip(t, onToggle = { allowed ->
                 scope.launch {
                     runCatching {
@@ -967,7 +1275,7 @@ internal fun ConversationPane(
         if (openDraft != null) Box(Modifier.weight(1f).fillMaxWidth()) {
             DraftCanvas(
                 draftDoc(openDraft), canvasVersion, canvasKey, onClose = { canvas = null },
-                onPrint = if (draftPrinters?.hasPrinter == true) ({ v -> printDraft = openDraft to v }) else null,
+                onPrint = if (writable && draftPrinters?.hasPrinter == true) ({ v -> printDraft = openDraft to v }) else null,
             )
         } else Box(Modifier.weight(1f).fillMaxWidth().then(rememberFitStretch(listState))) {
             LazyColumn(
@@ -984,7 +1292,7 @@ internal fun ConversationPane(
                     // go, and the three answers (part 5, W1).
                     val card = m.stats?.lookup_card
                     if (card != null && m.role != "user") {
-                        com.domovoi.app.ui.screens.assistant.LookupCardView(card, enabled = !sending) { d -> decideLookup(m, d) }
+                        com.domovoi.app.ui.screens.assistant.LookupCardView(card, enabled = !sending && writable) { d -> decideLookup(m, d) }
                         return@itemsIndexed
                     }
                     // The draft is made at the tap, from the transcript then.
@@ -993,7 +1301,7 @@ internal fun ConversationPane(
                         m, threadId,
                         onReport = if (canReport(m)) ({ reporting = reportableAt(i) }) else null,
                         onSource = { openSource = it },
-                        carryOnLeft = stoppedJob?.let { it.parts - it.read }.takeIf { !sending },
+                        carryOnLeft = stoppedJob?.let { it.parts - it.read }.takeIf { !sending && writable },
                         onCarryOn = {
                             stoppedJob?.let { j ->
                                 scope.launch {
@@ -1003,25 +1311,41 @@ internal fun ConversationPane(
                                 }
                             }
                         },
-                        onRetry = if (i == transcript.lastIndex && !sending && canRetry(transcript)) ({ retry() }) else null,
+                        onRetry = if (writable && i == transcript.lastIndex && !sending && canRetry(transcript)) ({ retry() }) else null,
+                        // A video sent with this message: its job's chip.
+                        videoJobs = m.id?.let { id -> videoJobs.filter { it.message_id == id } }.orEmpty(),
+                        onStopVideo = { job ->
+                            runCatching { cancelVideoJob(app.api, job.id) }
+                                .onSuccess { v -> videoJobs.indexOfFirst { it.id == v.id }.takeIf { it >= 0 }?.let { videoJobs[it] = v } }
+                                .onFailure { toast(failureText("stop", it)) }
+                        },
                         // A card answers only while it ends the thread.
-                        onHeadsUp = if (i == transcript.lastIndex && !sending) ({ option -> pickHeadsUp(m, option) }) else null,
+                        onHeadsUp = if (writable && i == transcript.lastIndex && !sending) ({ option -> pickHeadsUp(m, option) }) else null,
                         busy = sending,
-                        draftCard = m.draft?.takeIf { !m.pending }?.let { ref ->
+                        draftCard = m.printAttachment?.takeIf { !m.pending && it.usable }?.let { att ->
+                            {
+                                AttachmentPrintCard(
+                                    att,
+                                    // Printing is a write (1.5.0): not in a chat this phone reads only.
+                                    printers = draftPrinters.takeIf { writable },
+                                    onPrint = { printAttachment = att },
+                                )
+                            }
+                        } ?: m.draft?.takeIf { !m.pending }?.let { ref ->
                             {
                                 ServerDraftCard(
                                     ref, m.content, transcript, draftDoc(ref.id), canvasKey,
-                                    canPrint = draftPrinters?.hasPrinter == true,
+                                    canPrint = writable && draftPrinters?.hasPrinter == true,
                                     onOpen = { canvas = ref.id; canvasVersion = ref.version; canvasKey++ },
                                     onPrint = { printDraft = ref.id to ref.version },
-                                    onRevise = { text -> send(ref.id to text) },
+                                    onRevise = if (writable) ({ text -> send(ref.id to text) }) else null,
                                 )
                             }
                         },
                     )
                 }
                 // A job a restart interrupted: carried on only when asked.
-                if (!sending) {
+                if (!sending && writable) {
                     items(jobs.filter { it.state == "interrupted" }, key = { "int-" + it.id }) { j ->
                         DocJobCard(j.line.ifEmpty { "this summary was interrupted — carry on?" }, j.read, j.parts, onStop = null,
                             offer = carryOnText(j.parts - j.read), onOffer = {
@@ -1094,6 +1418,11 @@ internal fun ConversationPane(
                 }
             }
         }
+        videoDraft?.let { v ->
+            Box(Modifier.padding(top = 6.dp)) {
+                StagedVideoChip(v.name, v.staged, v.percent, onRemove = removeVideo)
+            }
+        }
         openSource?.let { SourceSheet(it, onClose = { openSource = null }) }
         val printing = printDraft
         if (printing != null && draftPrinters != null) {
@@ -1104,10 +1433,18 @@ internal fun ConversationPane(
                 target = com.domovoi.app.ui.screens.printing.PrintTarget.ChatDraft(printing.first, printing.second),
             )
         }
+        val attaching = printAttachment
+        if (attaching != null && draftPrinters != null) {
+            com.domovoi.app.ui.screens.printing.PrintSheet(
+                libraryId = "", path = "", fileName = attaching.name.ifBlank { "attachment" },
+                printers = draftPrinters, onDismiss = { printAttachment = null },
+                target = com.domovoi.app.ui.screens.printing.PrintTarget.ChatAttachment(attaching.token),
+            )
+        }
         // A new chat with nothing said yet: the place can still change.
         if (open == null && transcript.isEmpty() && !sending) frame.picker?.invoke()
 
-        Row(
+        if (writable) Row(
             Modifier.fillMaxWidth().padding(top = 6.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1146,6 +1483,16 @@ internal fun ConversationPane(
                             docPicker.launch(com.domovoi.app.assistant.docs.DocExtract.PICKER_TYPES + "*/*")
                         },
                     )
+                    // Only when the home server can watch one (AI on, ffmpeg there).
+                    if (videoOffered(models.data, ChatPlaceKind.Server, caps.aiEnabled)) {
+                        DropdownMenuItem(
+                            text = { Text(VIDEO_MENU_ITEM) },
+                            onClick = {
+                                attachMenu = false
+                                if (videoDraft != null) toast(VIDEO_ONE_A_MESSAGE) else videoPicker.launch("video/*")
+                            },
+                        )
+                    }
                 }
             }
             OutlinedTextField(
@@ -1155,7 +1502,7 @@ internal fun ConversationPane(
                 maxLines = 4,
             )
             // Nothing typed: the mic, which opens the hold-to-talk view.
-            if (draft.isBlank() && attachments.isEmpty() && docAttachments.isEmpty()) {
+            if (draft.isBlank() && attachments.isEmpty() && docAttachments.isEmpty() && videoDraft == null) {
                 IconButton(onClick = openVoice, enabled = !sending) {
                     Icon(
                         Icons.Outlined.Mic, contentDescription = "talk",
@@ -1163,7 +1510,8 @@ internal fun ConversationPane(
                     )
                 }
             } else {
-                val canSend = (draft.isNotBlank() || docAttachments.isNotEmpty()) && !sending && docUploading == null
+                val canSend = (draft.isNotBlank() || docAttachments.isNotEmpty() || videoDraft?.staged != null) &&
+                    !sending && docUploading == null && videoDraft?.uploading != true
                 IconButton(onClick = { send() }, enabled = canSend) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send, contentDescription = "send",
@@ -1286,12 +1634,15 @@ private fun ServerInternetChip(thread: ThreadRow, onToggle: (Boolean) -> Unit) {
     }
 }
 
-/** The server chat chip's words: (label, on). */
+/** The server chat chip's words: (label, on), as the dashboard says them.
+ *  A chat the house asks first in, not allowed yet, says so ("internet:
+ *  ask first"), not "internet off": it can still look things up once
+ *  someone says yes, and a tap allows it in this chat. */
 internal fun serverInternetChip(policy: String, alwaysAllow: Boolean, chatAllowed: Boolean): Pair<String, Boolean> = when {
     policy == "never" -> "internet off" to false
     alwaysAllow -> "internet always on" to true
     chatAllowed -> "internet on for this chat" to true
-    else -> "internet off" to false
+    else -> "internet: ask first" to false
 }
 
 /** A message as the share text reads it. */
@@ -1375,6 +1726,9 @@ internal fun MessageBubble(
     /** A pick on this heads-up card (null: it doesn't answer now). */
     onHeadsUp: ((String) -> Unit)? = null,
     busy: Boolean = false,
+    /** Videos sent with this (user) message: their jobs' chips (ChatVideo.kt). */
+    videoJobs: List<ServerVideoJob> = emptyList(),
+    onStopVideo: (suspend (ServerVideoJob) -> Unit)? = null,
 ) {
     val app = LocalApp.current
     val context = LocalContext.current
@@ -1408,7 +1762,12 @@ internal fun MessageBubble(
         }
         // A document attached with this message: its marker line.
         m.documents.forEach { d -> DocMarker(d.summary.ifEmpty { d.name }, d.notes.map { it.text }, Modifier.padding(bottom = 4.dp)) }
-        if (isUser && m.content.isBlank() && m.documents.isNotEmpty()) return@Column
+        // A video sent with it: as sent, then its job's chip once the thread is read back.
+        if (videoJobs.isEmpty()) m.stagedVideo?.let { v -> StagedVideoChip(v.name, v, 100, onRemove = null) }
+        videoJobs.forEach { j -> VideoJobChip(j, onStopVideo) }
+        if (isUser && m.content.isBlank() &&
+            (m.documents.isNotEmpty() || m.stagedVideo != null || videoJobs.isNotEmpty())
+        ) return@Column
         // Long-press: copy / details. The menu anchors to the bubble.
         Box {
             Box(

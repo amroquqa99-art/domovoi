@@ -49,7 +49,7 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: true
 
     # iPhone and iPad (owner answer Q4: iPad ships, Simulator-tested only,
-    # because Kamron has no iPad). Not on Apple-silicon Macs until someone has
+    # because the owner has no iPad). Not on Apple-silicon Macs until someone has
     # actually used it there.
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: false
@@ -57,24 +57,24 @@ settings:
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: false
 
     # Agents only ever build for the Simulator, which needs no signing. The
-    # team is empty here and comes from Kamron's own environment in his own
+    # team is empty here and comes from the owner's own environment in his own
     # script; no certificate, profile or Apple ID is ever in this repository.
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
 
   # The bundle ID is per-configuration on purpose (plan 4.1). A bundle ID
   # registered by one team cannot be used by another, so a development build
-  # signed with Kamron's personal team must never register the real ID: it has
+  # signed with the owner's personal team must never register the real ID: it has
   # to be first registered by the Coders Farm organisation account. Debug —
   # which is what `install-on-phone.sh` builds — therefore carries a throwaway
-  # ID, and only Release, which only Kamron ever signs, carries
+  # ID, and only Release, which only the owner ever signs, carries
   # `com.domovoi.app` (owner answer Q2).
   #
   # To build under some other ID, override it on the command line:
   #   xcodebuild ... DOMOVOI_BUNDLE_ID=org.example.whatever
   configs:
     Debug:
-      DOMOVOI_BUNDLE_ID: org.codersfarm.domovoi.dev.kamron
+      DOMOVOI_BUNDLE_ID: org.codersfarm.domovoi.dev
     Release:
       DOMOVOI_BUNDLE_ID: com.domovoi.app
 
@@ -84,9 +84,20 @@ targets:
     platform: iOS
     sources:
       - path: Domovoi
+        excludes:
+          - PrivacyInfo.xcprivacy
       # The privacy manifest has to be IN the app bundle, not just in the
       # repository, or it is not there at all as far as Apple is concerned.
-      - path: PrivacyInfo.xcprivacy
+      # It is excluded above and named here so its build phase is said in so
+      # many words rather than left to XcodeGen's guess for the extension.
+      - path: Domovoi/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      # The notices of what the app links (ios/licences/README.md's
+      # procedure), bundled as the folder `notices/`: the licences card opens
+      # each one (SystemSettingsNoticeToggle). A folder reference, so the
+      # paths inside it stay what Licences.swift names.
+      - path: licences/notices
+        type: folder
         buildPhase: resources
     dependencies:
       - package: DomovoiKit
@@ -110,19 +121,16 @@ targets:
         # light and dark, and they round-trip to the two hexes Android ships
         # (`#F2A618`, `#F9AD26`), which is how they were checked.
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-        # **Empty on purpose.** The moment a target has an asset catalogue,
-        # this defaults to "AppIcon" and the build *fails* if no such set is
-        # there: "None of the input catalogs contained a matching stickers
-        # icon set, app icon set, or icon stack named AppIcon". This app has
-        # no icon yet — that is a real gap with a real owner decision behind
-        # it, not something to paper over with a placeholder square so the
-        # build goes quiet.
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # `Assets.xcassets/AppIcon.appiconset`: one single-size 1024 px icon
+        # per iOS 18 appearance (any, dark, tinted), cut from the same cat
+        # head as the Android launcher by `scripts/make_app_icon.py`. App
+        # Store Connect refuses a build without it.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # INFOPLIST_FILE is set by XcodeGen from the `info:` block below.
         #
         # No entitlements file at all in this batch. Background audio needs
         # only the UIBackgroundModes key below, and the increased-memory-limit
-        # entitlement is spike A0's decision to make, on Kamron's iPhone 14,
+        # entitlement is spike A0's decision to make, on the owner's iPhone 14,
         # with numbers — not ours to guess at.
     info:
       path: Domovoi/Info.plist
@@ -152,7 +160,7 @@ targets:
         # each one because the alert's title is the app's name and people read
         # the sentence, not the title.
 
-        # The I0 gate on Kamron's phone. iOS shows this the first time the app
+        # The I0 gate on the owner's phone. iOS shows this the first time the app
         # touches the local network, and there is no API that says whether it
         # was allowed (TN3179) — a refusal only shows up as a failure. So this
         # sentence is the whole explanation the person gets.
@@ -170,6 +178,27 @@ targets:
           Domovoi uses the camera to read the square code that sets this phone
           up as a room in your house. No photo is taken or kept.
 
+        # Room mode (I7, batch 2026-11-14): leaving it takes the phone's own
+        # unlock, through LAContext's deviceOwnerAuthentication — Android's
+        # "exit behind the phone's unlock" (RoomLockRules.kt). Without this
+        # key iOS ends the app the moment Face ID is asked for. Admin on this
+        # phone (1.5.0, KeychainGrantLocker) asks for Face ID too, to keep
+        # admin for the day and to go on as admin later that day.
+        NSFaceIDUsageDescription:
+          Domovoi asks for Face ID or your passcode before this phone stops
+          being a room, so only someone who can unlock it can leave room mode.
+          If you keep admin on this phone for the day, Face ID is what lets you
+          go on as admin without typing the password again.
+
+        # `domovoi-room:` links, as Android's setup screen takes them
+        # (AndroidManifest.xml, RoomSetupActivity's intent filter): a link
+        # only fills the room-code form; nothing becomes a room until the
+        # person has read the explainer and confirmed.
+        CFBundleURLTypes:
+          - CFBundleURLName: org.codersfarm.domovoi.room
+            CFBundleURLSchemes:
+              - domovoi-room
+
         NSPhotoLibraryUsageDescription:
           Domovoi shows your own photos and videos so you can play them here
           or send one to your house. You choose what it can see, and it never
@@ -179,16 +208,26 @@ targets:
           Domovoi saves a photo or video from your house into your photos when
           you ask it to.
 
+        # Settings → Phone calendars (1.3.0), and only when the person turns
+        # it on: read-only, the calendars they tick, to their own server.
+        # iOS 17+'s full-access key (requestFullAccessToEvents); no write
+        # key, because nothing is ever written to the phone's calendars.
+        NSCalendarsFullAccessUsageDescription:
+          Domovoi reads the calendars you choose, only if you turn on Phone
+          calendars, and shows their events on your household calendar. They
+          go only to your own Domovoi server, and nothing is ever changed on
+          this phone.
+
         # iOS 26 and later only; below that the assistant's "set a timer"
         # hides itself rather than pretending (plan 1.6).
         NSAlarmKitUsageDescription:
           Domovoi sets the timers and alarms you ask it for, so they ring even
           when your phone is silent.
 
-        # NO NSSpeechRecognitionUsageDescription. Owner answer Q12: speech to
-        # text is our own Moonshine on ONNX Runtime, pinned, the same model
-        # Android uses. Apple's speech framework is not used, so that prompt
-        # never appears — and if a later batch adds this key, something has
+        # NO NSSpeechRecognitionUsageDescription. The app does no speech
+        # recognition on the phone: Chat's talk button and room mode send
+        # the audio to the Domovoi server, which turns it into text. Apple's
+        # speech framework is not used, so that prompt never appears — and if a later batch adds this key, something has
         # gone wrong.
 
         # ---- what the app may reach in the clear ---------------------------
@@ -235,7 +274,9 @@ targets:
         # `audio` only. Room mode stays on screen in v1 (owner answer Q9 and
         # App Review guideline 2.5.4: a background mode is for its purpose and
         # nothing else), and iOS cannot restart a microphone from the
-        # background anyway.
+        # background anyway. Room mode adds NO background mode: it listens
+        # only while its screen is up, stops when the app leaves the
+        # foreground, and asks for a tap to resume (ROOMMODE-MAP §3).
         UIBackgroundModes:
           - audio
 

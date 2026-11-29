@@ -50,6 +50,9 @@ final class ShellModelTests: XCTestCase {
         ///     advances the fake clock by this much instead of sleeping, so a
         ///     wait that is minutes long runs out in a handful of yields and
         ///     nothing waits on real time.
+        ///   - answered: start as if the server had already answered, so the
+        ///     workspace is drawn at once (every test written before the
+        ///     Connecting screen, 2026-11-19); off to watch the start-up path.
         init(
             serverURL: String,
             token: String? = nil,
@@ -58,7 +61,8 @@ final class ShellModelTests: XCTestCase {
             answers: Bool = true,
             costMs: Int64 = 300,
             sharesClock: Bool = false,
-            tickAdvancesMs: Int64 = 0
+            tickAdvancesMs: Int64 = 0,
+            answered: Bool = true
         ) {
             let store = InMemoryShellStore(serverURL: serverURL, preferLocal: preferLocal, token: token)
             self.store = store
@@ -104,7 +108,9 @@ final class ShellModelTests: XCTestCase {
                     }
                     clock.advance(tickAdvancesMs)
                     _ = ms
-                }
+                },
+                lookingWait: { _ in try await Task.sleep(for: .seconds(3600)) },
+                serverAnsweredAtStart: answered
             )
         }
 
@@ -229,6 +235,44 @@ final class ShellModelTests: XCTestCase {
         rig.model.stop()
     }
 
+    /// The whole way through: a house whose manifest has a third party
+    /// declaring `stations` and our image plugin with no publisher (an older
+    /// server) offers neither screen — not on Home's grid, not on a bar that
+    /// had them pinned — and an open Stations goes home. The same house with
+    /// our two plugins offers both.
+    func testAManifestWithoutOurPluginsOffersNeitherScreen() async {
+        let notOurs = #"""
+            {"server_version":"1.3.0","features":{"ai":true},"plugins":[
+              {"slug":"skywave","name":"Skywave","publisher":"Someone Else","android_capabilities":["stations"]},
+              {"slug":"imagegen","name":"Image Generation","android_capabilities":["imagegen"]}
+            ]}
+            """#
+        StubURLProtocol.dispatch { _ in .json(notOurs) }
+        let rig = Rig(serverURL: server, token: "household-abc")
+        rig.store.setPhoneBar(PhoneBar.encode([.home, .stations, .images, .music]))
+        rig.model.sharedScreenAnswered(false)
+        rig.model.navigate(.stations)
+        XCTAssertEqual(.stations, rig.model.navigation.route, "the case never opened Stations")
+        await rig.model.refreshCapabilities()
+        XCTAssertEqual("1.3.0", rig.model.capabilities.serverVersion, "the manifest never landed")
+        XCTAssertFalse(rig.model.everything.contains(.stations))
+        XCTAssertFalse(rig.model.everything.contains(.images))
+        XCTAssertEqual([.home, .music], rig.model.phoneBar, "a pinned tab for a hidden screen stayed on the bar")
+        XCTAssertEqual(startRoute, rig.model.navigation.route, "Stations stayed open on a third party's plugin")
+
+        StubURLProtocol.dispatch { _ in
+            .json(#"""
+                {"server_version":"1.3.0","features":{"ai":true},"plugins":[
+                  {"slug":"radio","name":"Radio","publisher":"Coders Farm","android_capabilities":["stations"]},
+                  {"slug":"imagegen","name":"Image Generation","publisher":"Coders Farm","android_capabilities":["imagegen"]}
+                ]}
+                """#)
+        }
+        await rig.model.refreshCapabilities()
+        XCTAssertEqual([.home, .stations, .images, .music], rig.model.phoneBar)
+        rig.model.stop()
+    }
+
     // MARK: - the lifecycle (map §9.2, and the hazard part 1 left)
 
     /// The loop's verdict reaches the shell: it runs off the main actor and
@@ -291,6 +335,54 @@ final class ShellModelTests: XCTestCase {
         rig.model.scenePhaseChanged(to: .inactive)
         rig.model.scenePhaseChanged(to: .active)
         XCTAssertTrue(cameBack(), "log was \(rig.lines.current)")
+        rig.model.stop()
+    }
+
+    /// A real return renews every cover (asked again with its ETag) and
+    /// forgets the lock screen's remembered "no cover"s; a peek does neither
+    /// (V058, `MainActivity.onStart` → `CoverArt.appForegrounded`). The
+    /// defect: covers kept from before the app went away were trusted for
+    /// the rest of the run.
+    func testARealReturnRenewsCoversAndForgetsMisses() {
+        let rig = Rig(serverURL: server, token: "household-abc")
+        let miss = "http://10.0.0.42:6369/api/music/library/9/cover"
+        let start = MusicCoverRenewal.shared.epoch
+        PlayerArtwork.noteFailure(miss, status: 404)
+        rig.model.scenePhaseChanged(to: .inactive)
+        rig.model.scenePhaseChanged(to: .active)
+        XCTAssertEqual(start, MusicCoverRenewal.shared.epoch, "a peek is not a return")
+        XCTAssertTrue(PlayerArtwork.isMissing(miss))
+
+        rig.model.scenePhaseChanged(to: .background)
+        rig.model.scenePhaseChanged(to: .inactive)
+        rig.model.scenePhaseChanged(to: .active)
+        XCTAssertEqual(start + 1, MusicCoverRenewal.shared.epoch)
+        XCTAssertFalse(PlayerArtwork.isMissing(miss), "a song can have gained a cover meanwhile")
+        rig.model.stop()
+        PlayerArtwork.forgetMisses()
+    }
+
+    /// `library.cover.changed` (V059) reaches the app-wide versions every
+    /// cover draws from. The defect: the event fanned out to nobody, so a
+    /// changed cover stayed old on every surface that had read its row.
+    func testACoverChangedEventMovesTheAppsCoverVersions() {
+        let rig = Rig(serverURL: server, token: "household-abc")
+        MusicCoverVersions.shared.forget()
+        rig.model.coverEventArrived(StateEvent(
+            type: "library.cover.changed",
+            frame: #"{"type":"library.cover.changed","data":{"tracks":[{"id":12,"cover_v":4,"cover_url":"/api/music/library/12/cover?v=4"}]}}"#
+        ))
+        XCTAssertEqual(4, MusicCoverVersions.shared.known(12))
+        rig.model.coverEventArrived(StateEvent(type: "playlists.changed", frame: "{}"))
+        XCTAssertEqual(4, MusicCoverVersions.shared.known(12))
+        // A frame from a socket opened to a server the app has left is dropped.
+        rig.model.coverEventArrived(StateEvent(
+            type: "library.cover.changed",
+            frame: #"{"type":"library.cover.changed","data":{"tracks":[{"id":12,"cover_v":9}]}}"#,
+            server: "http://10.0.0.77:6369"
+        ))
+        XCTAssertEqual(4, MusicCoverVersions.shared.known(12), "another server's event moved this one's covers")
+        MusicCoverVersions.shared.forget()
         rig.model.stop()
     }
 
@@ -373,16 +465,17 @@ final class ShellModelTests: XCTestCase {
     }
 
     /// In the local shell only `"chat"` is acted on, and only when there is a
-    /// Chat tab to select. **Anything else waits**: a timer alert tapped
-    /// while the server is out of reach lands on Home when the workspace
-    /// comes back, rather than being thrown away.
-    func testTheLocalShellTakesChatAndLeavesTheRestPending() {
+    /// Chat tab to select. **Anything else is let go** (2026-11-19): it used
+    /// to wait, and a timer alert tapped away from home then jumped the app
+    /// to Home whenever the workspace came back, maybe hours later — the
+    /// away-layout audit's stale jump. Android lets it go the same way.
+    func testTheLocalShellTakesChatAndLetsTheRestGo() {
         let rig = Rig(serverURL: server, token: "household-abc", preferLocal: true, phoneCanChat: true)
         rig.model.sharedScreenAnswered(false)
 
         XCTAssertTrue(rig.container.requestRoute("home"))
         rig.model.refresh()
-        XCTAssertEqual("home", rig.container.pendingRoute, "the local shell has no Home to go to")
+        XCTAssertNil(rig.container.pendingRoute, "the local shell has no Home to go to, so it is not kept for later")
 
         XCTAssertTrue(rig.container.requestRoute("chat"))
         rig.model.refresh()
@@ -391,14 +484,15 @@ final class ShellModelTests: XCTestCase {
         rig.model.stop()
     }
 
-    /// A phone with no Chat tab — a shared screen — leaves even `"chat"`
-    /// pending rather than selecting a tab that is not there.
-    func testASharedScreenLeavesChatPendingRatherThanSelectingNothing() {
+    /// A phone with no Chat tab — a shared screen — selects no tab that is
+    /// not there, and lets `"chat"` go rather than keeping it to fire later
+    /// (2026-11-19, as Android's `OfflineShell` does).
+    func testASharedScreenLetsChatGoRatherThanSelectingNothing() {
         let rig = Rig(serverURL: server, token: "household-abc", preferLocal: true, phoneCanChat: true)
         rig.model.sharedScreenAnswered(true)
         XCTAssertTrue(rig.container.requestRoute("chat"))
         rig.model.refresh()
-        XCTAssertEqual("chat", rig.container.pendingRoute)
+        XCTAssertNil(rig.container.pendingRoute)
         XCTAssertEqual(.music, rig.model.localRoute)
         rig.model.stop()
     }
@@ -623,6 +717,142 @@ final class ShellModelTests: XCTestCase {
         XCTAssertTrue(left, "the card never stopped waiting; it is \(rig.model.screen)")
         XCTAssertFalse(rig.model.isCountingDownAWait, "and nothing is left counting")
         XCTAssertGreaterThanOrEqual(rig.ticks.current, 5, "a second at a time, as Android does")
+        rig.model.stop()
+    }
+
+    /// **Picking a server in the connection dialog has to move the app.** It
+    /// did not, and the owner found it on the first install, on a real phone, on
+    /// his own network — the one path no stub house can test.
+    ///
+    /// What he saw: the sweep found the house, he tapped it, the row said
+    /// `selected` — and nothing else changed. The dialog still said
+    /// `no server yet · pick one below`, `this phone` still said `in use`,
+    /// the tabs were still the local-media ones, and the top bar still
+    /// offered `connect`. Tapping `your Domovoi` did nothing either, because
+    /// ``ServerChoice/isEnabled`` is false for `.noServer` and the card
+    /// disables itself.
+    ///
+    /// The store was right the whole time. ``ServerTrustGate/overStore(_:didConnect:)``
+    /// writes trust, the known row, the address and `preferLocal = false`,
+    /// and ``ServerPickerModel/rows`` reads `store.serverURL` live — which is
+    /// exactly why the row said `selected` while everything else disagreed.
+    /// What nothing did was tell ``ShellModel``, whose ``ShellModel/inputs``
+    /// is a snapshot taken by ``AppContainer/shellInputs()`` and refreshed
+    /// only by ``ShellModel/refresh()``. The picker never calls it, and
+    /// ``ShellModel/dismissSheet()`` only clears the sheet.
+    ///
+    /// So the app sat pointed at nothing until something unrelated refreshed
+    /// it — backgrounding and coming back, or a reachability verdict landing.
+    ///
+    /// **Third time on this track for the same shape**: a write that lands in
+    /// the store with nothing pulling it back out
+    /// (``testAThrottleRaisesTheCardWithNobodyCallingRefresh``, and the
+    /// satellite onboarding bug before it). There is no `refresh()` in this
+    /// test, deliberately.
+    func testPickingAServerMovesTheAppWithNobodyCallingRefresh() async {
+        let rig = Rig(serverURL: "")
+        XCTAssertEqual("", rig.model.inputs.serverURL, "the rig starts with nothing saved")
+
+        // Exactly what the dialog does: the gate the picker builds, over the
+        // same store, for a server this phone already trusts.
+        let gate = ServerTrustGate.overStore(rig.store)
+        rig.store.trustServer(server, identity: nil)
+        XCTAssertTrue(
+            gate.select(url: server, name: "Domovoi"),
+            "an already-trusted server connects without a trust dialog"
+        )
+
+        let moved = await rig.settleVerdict {
+            rig.model.inputs.serverURL == server && !rig.model.inputs.preferLocal
+        }
+        XCTAssertTrue(
+            moved,
+            "picking a server left the shell at serverURL='\(rig.model.inputs.serverURL)' "
+                + "preferLocal=\(rig.model.inputs.preferLocal); the store had it all along"
+        )
+        XCTAssertTrue(
+            rig.model.serverChoice.isEnabled,
+            "and `your Domovoi` has to be tappable, or there is no way back by hand"
+        )
+        rig.model.stop()
+    }
+
+    /// **A throttle has to raise the card by itself.** It could not.
+    ///
+    /// Every test that has ever seen the `.waiting` card wrote
+    /// `noteWait(…)` and then `rig.model.refresh()` on the next line, so the
+    /// card was always reached by a pull the app does not make. `refresh()`
+    /// is fired by a server switch, a token arriving, a reachability verdict,
+    /// a wait **already** counting down, and a foreground return. A `429` on
+    /// an ordinary read is none of those.
+    ///
+    /// So the state was unreachable in the running app: the throttle was
+    /// observed, the wait was stored, the countdown that keeps the card alive
+    /// was ready — and nothing put the card up. The sweep of 2026-10-30 found
+    /// it by trying to audit the card against a stub house that answers 429
+    /// and never finding it on screen. There is no `refresh()` in this test,
+    /// deliberately.
+    func testAThrottleRaisesTheCardWithNobodyCallingRefresh() async {
+        let rig = Rig(serverURL: server, token: "household-abc")
+        rig.container.tokenHealth.observe(
+            url: server,
+            sent: "household-abc",
+            current: "household-abc",
+            status: 429,
+            // The core's own wording (`admin_auth.py:1892`), because
+            // `isDeviceTokenThrottle` is what decides whether this is about
+            // the token at all.
+            body: #"{"detail":"too many wrong X-Device-Token values from this address — retry in 30s"}"#,
+            retryAfter: "30"
+        )
+        let up = await rig.settleVerdict {
+            if case .tokenTroubleCard(.waiting) = rig.model.screen { return true }
+            return false
+        }
+        XCTAssertTrue(
+            up,
+            "a 429 about the household token left the screen at \(rig.model.screen); "
+                + "nothing re-derived the shell, so the card had no way to appear"
+        )
+        rig.model.stop()
+    }
+
+    /// The same for a **refused** token, which arrives the same way: on a
+    /// read, from a server, with nothing else happening.
+    ///
+    /// **Both of these fail without the hook**, measured by taking the
+    /// subscription out and running them: `a refused token left the screen at
+    /// workspace`, `a 429 … left the screen at workspace`. That is worth
+    /// writing down, because the first draft of this comment said a refusal
+    /// was reachable anyway, since a 401 also sets the client's
+    /// `pairingRequired` — and `pairingRequired` is read by
+    /// ``AppContainer/shellInputs()``, which is the same *pull* nothing was
+    /// making. The Simulator did show the pairing screen for a refused token,
+    /// so the claim looked true; what it had was a reachability verdict
+    /// landing after the 401 and refreshing the shell for its own reasons.
+    /// Timing, not a mechanism.
+    func testARefusalRaisesItsCardWithNobodyCallingRefresh() async {
+        let rig = Rig(serverURL: server, token: "household-abc")
+        rig.container.tokenHealth.observe(
+            url: server,
+            sent: "household-abc",
+            current: "household-abc",
+            status: 401,
+            body: #"{"detail":"X-Device-Token or admin session required"}"#,
+            retryAfter: nil
+        )
+        let up = await rig.settleVerdict {
+            if case .tokenTroubleCard(.notRecognised) = rig.model.screen { return true }
+            return false
+        }
+        XCTAssertTrue(
+            up,
+            "a refused token left the screen at \(rig.model.screen)"
+        )
+        XCTAssertTrue(
+            rig.store.isTokenRejected(server),
+            "and the refusal was written down, not just drawn"
+        )
         rig.model.stop()
     }
 

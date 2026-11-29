@@ -37,7 +37,7 @@ A GPU makes speech-to-text and the AI models faster; none is required.
 flowchart LR
     subgraph House["Rooms"]
         SAT1["Satellite Pi<br/>(kitchen)"]
-        SAT2["Satellite Pi<br/>(office)"]
+        SAT2["Satellite PC or phone<br/>(office)"]
         BROWSER["Browser /<br/>Android app"]
     end
 
@@ -70,9 +70,9 @@ flowchart LR
 | Process | Port | What it is |
 |---|---|---|
 | **Core voice service** (`python -m domovoi.main`) | **6370** | FastAPI app. STT → intent routing → handlers → TTS, the satellite WebSocket endpoint, background workers, the plugin runtime, admin endpoints. Whisper (faster-whisper; CUDA when there is an NVIDIA GPU, otherwise the CPU) runs in-process. |
-| **Web dashboard** (`python -m web.backend.main`) | **6369** | A separate FastAPI process. Reads the same Postgres directly; anything touching *live* state (connected satellites, now playing) is proxied to core admin endpoints. Serves the no-build React frontend. **Never imports the plugin runtime.** |
+| **Web dashboard** (`python -m web.backend.main`) | **6369** | A separate FastAPI process. Reads the same Postgres directly; anything touching *live* state (connected satellites, now playing) is proxied to core admin endpoints. Serves the no-build React frontend. **Never runs the plugin runtime** (no handlers, workers or SDK): it mounts each enabled plugin's `web` module behind an import guard that lets plugin code reach only `domovoi.webkit` (`web/backend/plugin_host.py`). |
 | **Postgres** (docker compose, `domovoi/docker-compose.yml`) | **6432** (host) → 5432 (container) | Databases `domovoi` and `domovoi_test`. The non-default host port lets Domovoi coexist with any Postgres already on 5432. |
-| **Per-room MPD** (docker, lazy) | control **6650+N**, http-stream **8050+N** | One MPD daemon per satellite room so queues/volume are independent. Provisioned on first WebSocket connect for an unknown `room_id` by `domovoi/mpd_provisioner.py`; **not** in the compose file. Container `domovoi-mpd-<room>` maps host ports onto in-container 6600/8001. Assignments persist in the `mpd_rooms` table (allocation is `max + 1` from the bases, serialized by a Postgres advisory lock). |
+| **Per-room MPD** (docker, lazy) | control **6650+N**, http-stream **8050+N** | One MPD daemon per satellite room so queues/volume are independent. Provisioned on first WebSocket connect for an unknown `room_id` by `domovoi/mpd_provisioner.py`; **not** in the compose file. Container `domovoi-mpd-<room>` maps host ports onto in-container 6600/8001. Assignments persist in the `mpd_rooms` table (allocation is `max + 1` from the bases, serialized by a Postgres advisory lock). Each container is labelled `domovoi.mpd-conf=<fingerprint>` with the `mpd.conf` it was made with (the file is mounted at create); one with another fingerprint is made again on the same data volume at the core's start while it isn't playing, else by the playback sweeper after a minute of quiet. |
 | **Ollama** | 11434 | Two model slots — see below. |
 | **SearXNG** | 6888 (default `SEARXNG_URL`) | Local metasearch for the "want me to check that online?" flows and for chat lookups ([§6](#chat-documents-lookups-and-help)). |
 | **Letta** (docker, optional `chat` profile) | **6283** (host) → 8283 | The stateful agent behind spoken chat mode only (§2 step 4). The dashboard's Chat does not use it. It runs only under the `chat` compose profile; `LETTA_BASE_URL` points at it. |
@@ -100,10 +100,17 @@ A full sequence diagram is in [uml/voice-turn.md](uml/voice-turn.md); the wire
 protocol is in [uml/satellite-protocol.md](uml/satellite-protocol.md). In
 prose:
 
-1. **The Pi owns wake.** Wake-word detection (openWakeWord, default
-   `hey_jarvis`; custom wake words such as "Hey Domovoi" are trained
-   in-product), VAD, noise gate, and barge-in detection all run on the
-   satellite. On a wake it acknowledges first — a spoken greeting, a chime
+1. **The Pi owns wake.** Wake-word detection (openWakeWord: the
+   household's word, `hey_jarvis` or Coders Farm's published "Domovoi";
+   custom wake words are trained in-product), VAD, noise gate, and barge-in detection all run on the
+   satellite. A new room boots on `hey_jarvis` and, the first time it
+   connects, the server pushes it the household's wake word
+   (`domovoi/wake_default.py`: "Domovoi" on a new install); rooms that
+   already have a word keep it. A room can wake on up to five words (V063,
+   `room_wake_words.slugs`), capped by what the device says it can run
+   (`wake_words_max` in its hello: 3 on a Pi Zero 2 W); the word that woke
+   it rides on `utterance_start` and is kept as `conversation_log.wake_word`.
+   On a wake it acknowledges first — a spoken greeting, a chime
    or the LED alone (`[wake] ack_mode`, per satellite) — plays that to the
    end, drops what its mic heard meanwhile, and only then listens.
    Captured audio streams to the core as 16 kHz mono int16 PCM between
@@ -189,14 +196,13 @@ prose:
    read for this check.
 5. **Routing** (`domovoi/router.py`) — the stages below.
 6. **TTS.** The response text is split into sentences and synthesized through
-   the engine chain **piper → system** (both local; the Microsoft Edge
-   online voices were dropped in October 2026) — per-sentence fallback. The Piper rung runs the
-   voice's ONNX model directly, fed by Domovoi's own text-to-phoneme
-   converter (`domovoi/phonemizer`: CMUdict, rules, a small model for
-   unknown words and the owner's "say it like" list; no espeak-ng). A
-   sentence rendered at a
-   different native rate is resampled to the announced rate. Sentence synthesis is pipelined so the Pi's playback buffer never
-   drains between sentences.
+   the engine chain **piper → system**, both local, with per-sentence
+   fallback. The Piper rung runs the voice's ONNX model directly, fed by
+   Domovoi's own text-to-phoneme converter (`domovoi/phonemizer`: CMUdict,
+   rules, a small model for unknown words and the household's "say it
+   like" list; no espeak-ng). A sentence rendered at a different native
+   rate is resampled to the announced rate. Sentence synthesis is pipelined
+   so the Pi's playback buffer never drains between sentences.
 7. **Post-turn coordination.** `response_end` carries `expect_followup` /
    `pi_action`; music suppressed by wake capture auto-resumes; intercom
    announcements fan out to target rooms.
@@ -217,7 +223,7 @@ falls through to the next.
 | 4 | **Volatile-question gate** | `volatile_offer` / `qa` | For freshness-critical categories (weather, prices, scores, current events) the local model's confident-but-stale guess is exactly the failure mode, so Domovoi doesn't guess: online it asks "want me to check <subject>?" and parks a `core.self_doubt_offer` confirmation; offline it says plainly that it can't answer. |
 | 5 | **QA fallthrough** | `qa` | General Q&A via the local Ollama QA model, with session history and a per-speaker profile prefix (memories, favorites, preferences). The answer is the model's plain-text reply, spoken whole — on a voice turn sentence by sentence as the model writes it (`Context.stream_qa` → `Response.qa_stream`, `domovoi/spoken_answer.py`), the turn recorded with the full text once it has been said; an empty reply is retried once (while nothing has been said; a cut tail is never spoken) and then answered with a short "no answer" line (the "language model isn't answering" line is only for a failed call). For a question, an answer that admits it may be out of date, or a heuristic category, appends "Want me to check that online?" as its own sentence (parking `core.self_doubt_offer`); an answer that already ends by offering to look it up has that offer parked instead. Otherwise the implicit memory extractor may surface one pending "should I remember that?" offer. |
 
-**AI features off** (`AI_FEATURES=false`, Settings → Models;
+**AI features off** (`AI_FEATURES=false`, Settings → Chat & AI → Models;
 `domovoi/ai_features.py`): tiers 2-5 never run. A turn no fast path took
 (or one its fast path declined) is answered with a fixed line ("I can't
 answer that one — I'm set up for home commands. Say 'what can you do' to
@@ -299,7 +305,7 @@ map (from `domovoi/handlers/__init__.py`):
 | 210 | `intercom` | Before voice_notes ("tell the kitchen X") |
 | 220 | `chat_mode` | |
 | 222 | `printing` | "Print …", "scan this", ink and paper, "set up the printer"; anchored at the verb, after `chat_mode` and before `voice_notes`; "scan for new music" stays music's |
-| 225 | `documents` | "Read me the lease", "take a letter to the landlord" (documents plan D7); before `voice_notes`, whose "write …" note capture took "write a letter" as a note; the read path claims a turn only when it will answer it: a document's exact name, a strong document word (document, file, PDF, lease, contract, …), or "letter" with a letter in Documents that fits, decided from an in-memory index of Documents' names; notes, news and its "the latest", books, podcasts, the calendar, reminders, timers and lists are never its |
+| 225 | `documents` | "Read me the lease", "take a letter to the landlord"; before `voice_notes`, whose "write …" note capture took "write a letter" as a note; the read path claims a turn only when it will answer it: a document's exact name, a strong document word (document, file, PDF, lease, contract, …), or "letter" with a letter in Documents that fits, decided from an in-memory index of Documents' names; notes, news and its "the latest", books, podcasts, the calendar, reminders, timers and lists are never its |
 | 230 | `voice_notes` | |
 | 240 | `memory` | |
 | 250 | `homelab` | |
@@ -309,6 +315,7 @@ map (from `domovoi/handlers/__init__.py`):
 | 290 | `playlist` | Before music's `^play` catch-all |
 | 295 | `music_alias` | "When I say X I mean Y" names, before music's `^play` |
 | 300 | `music` | Greedy `^play` catch-all; its room paths ("… in the garage") come first within it |
+| 305 | `media_search` | 1.5.0: "show me photos of the beach from last summer", "find the video where we sang happy birthday": an asking verb (show me, find, search, do we have, are there) and a photo or video word right after it; never "play" (music's), "print" (printing's) or "… in my library" (library's). Its tool is offered only when the turn says photo, picture, video or clip |
 | 310 | `library` | "Find X in my library" before a greedier "find X" |
 | 900 | *(media-provider plugin)* | Greedy `^find` catch-all — LAST band |
 
@@ -354,19 +361,64 @@ Everything runs on the **single core event loop** — deliberately. In-memory
 state assumptions (registries, `app.state` caches) stay valid because there is
 exactly one process and one loop that mutate them.
 
-Core's own workers live in `domovoi/workers/`: the timer watcher, library
-indexer + enricher, playback-state sweeper, media-plays pruner, news fetcher,
-podcast feed poller, audiobook indexer, memory extractor, wake-word trainer,
-the pruners for command recordings, guest sightings and voice history, the
-per-room audiobook positions, the MusicBrainz alias fetch, the three lyrics
-workers (`lyrics_scan`, `lyrics_fetch`, `lyrics_index` — §6 "Lyrics"), the
-three printing workers (§6 "Printing and scanning"), and the container guard (`container_guard`, `domovoi/container_guard/`): every
-30 s it compares the Docker containers the core expects — the compose
-stack, each room's music player, every plugin's declared containers —
-against what Docker reports, records failures and signs of tampering in
-`container_incidents` (V024), and while a tamper incident is open freezes
-plugin installs, satellite upgrades and updates. See
-[CONTAINER_GUARD.md](CONTAINER_GUARD.md).
+Blocking work leaves the loop through **named, bounded thread pools**
+(`domovoi/executors.py`, `executors.run("speech", fn)`), never the default
+`asyncio.to_thread` pool: `speech` (Whisper and the voice embedder, 8),
+`tts` (4), `downloads` (2), `plugins` (2), `tags` (reading audio files' tags
+with `domovoi/media_tags`, 2), `pictures` (3), `sheets` (1) and `documents`
+(2). A saturated pool makes only its own work wait; the default pool, which
+database connects need, stays free. The web process uses the same pools.
+
+Core's own workers live in `domovoi/workers/`:
+
+* **Voice and the house:** the timer watcher, memory extractor, wake-word
+  trainer, news fetcher, the calendar-link refresher
+  (`calendar_feed_refresher`, V055), the chat video runner (`chat_video`,
+  V064; §6 "Chat"), and the pruners for command recordings, guest
+  sightings and voice history.
+* **Library and media:** the library indexer and enricher, the playback-state
+  sweeper, the media-plays and listening-history pruners
+  (`media_plays_pruner`, `music_listens_pruner`), the podcast feed poller,
+  the audiobook indexer and per-room audiobook positions, the MusicBrainz
+  alias, year and genre fetches (`library_alias_fetch`,
+  `library_year_fetch`), the tag backfill (`library_tag_backfill`), cover
+  art (`library_cover_art`, V058), ListenBrainz similar artists and
+  popularity (`listenbrainz_fetch`, V056), the three lyrics workers
+  (`lyrics_scan`, `lyrics_fetch`, `lyrics_index`; §6 "Lyrics") and the three
+  printing workers (§6 "Printing and scanning").
+* **The Up next extender** (`up_next_extender`, V053): the rooms' listen
+  logger (`listen_logger.py`, which it replaces in `domovoi/main.py`) with Up
+  next on top. One read of each room's music player every
+  `playback_sweeper_interval_sec` writes the listening history and, for a
+  room with an active Up next session, finds the session's picks in the
+  queue, takes out picks removed by "less like this" or Autoplay off (never
+  the song playing), appends the next batch by exact file once five or fewer
+  songs are left, trims the queue to 50 songs behind the current one, and
+  ends the session when the room stopped, sat idle two hours or had its
+  queue replaced. The logic is `domovoi/up_next/rooms.py`, which the room
+  start paths call too. A streaming-search provider's song
+  (`sdk.playback.play_url` from a plugin holding that capability) arms the
+  room's session as it is queued (`rooms.follow_stream`: a `continue` mix
+  over the library songs of the stream's artist when they match, else
+  `library` with no seed), and the extender appends the first batch once the
+  stream has played 15 s and, when its length is known, has a minute or less
+  left. A playlist played in a room is the room's whole queue
+  (`handlers/shared/room_playlist.py` loads the first 50 songs at once and
+  the rest in the background, then arms a `continue` session with the
+  playlist as its source). The queue is a copy: nothing that edits a room's
+  queue writes the playlist it came from. The same read notices a player
+  that restarted (MPD's `uptime` went down): MPD restores a state file up
+  to two minutes old, so a daemon that died as a song ended comes back
+  playing that song from its middle. `domovoi/player_restarts.py` puts it
+  back (the next song from its top, or the same song where it was) and
+  logs `music player for room=… restarted`.
+* **The container guard** (`container_guard`, `domovoi/container_guard/`):
+  every 30 s it compares the Docker containers the core expects — the
+  compose stack, each room's music player, every plugin's declared
+  containers — against what Docker reports, records failures and signs of
+  tampering in `container_incidents` (V024), and while a tamper incident is
+  open freezes plugin installs, satellite upgrades and updates. See
+  [CONTAINER_GUARD.md](CONTAINER_GUARD.md).
 
 ---
 
@@ -401,6 +453,16 @@ ownership split:
     `DO`, `COPY`, `ALTER SYSTEM`, `CREATE ROLE` or `LOAD`. (A tripwire in
     front of the role; plugins are trusted code once installed, but a
     migration file is confined to its schema by Postgres, not by review.)
+
+The runner runs at install or upgrade **confirm** (not at stage), at
+**enable**, and on **every core boot** as a catch-up for each enabled plugin,
+bundled ones included; never at disable.
+
+At run time a plugin reaches its own tables through `sdk.db.session_scope()`
+(`domovoi/sdk/facade.py`), which sets `search_path = plugin_<slug>, public`
+for the transaction. The core's own `domovoi.db.session.session_scope()`
+has the default path, so unqualified plugin table names fail there; core
+tables go through SDK APIs, not raw SQL.
 
 Plugins never run DDL against core tables. Cross-schema references are **soft
 refs** (e.g. `media_acquisitions.attach_to_playlist_id` has no FK); consumers
@@ -462,11 +524,15 @@ requests (`{kind: query|url, text, metadata, …}`), never a provider wire
 format. Registered fulfillers (media-provider plugins) claim rows with
 `SELECT … FOR UPDATE SKIP LOCKED` and complete or fail them (retry with
 backoff up to `acquisition_max_attempts`, or terminal
-`failed`/`unfulfillable`).
+`failed`/`unfulfillable`). Each acquisition also has a budget that no plugin's
+own limits decide: a claimed row running past `acquisition_max_seconds` is
+failed for good by the `acquisition_budget_sweeper` worker, and a completion
+past that time or with a file bigger than `acquisition_max_bytes` is refused
+and its file removed.
 
 Graceful absence: enqueue always succeeds; with no fulfiller enabled, rows sit
-`pending` and the user hears *"I've noted that down, but no media provider is
-installed to fetch it."* Installing a fulfiller later drains the backlog — a
+`pending` and the user hears *"I've noted that down, but downloading isn't set
+up on this house."* Installing a fulfiller later drains the backlog — a
 feature, not a bug. Dedup is three-layered: library fuzzy match (pg_trgm) at
 enqueue, live-queue identity via a partial-unique `dedup_key` index, and the
 fulfiller's own post-resolve knowledge. Every state change fires
@@ -516,7 +582,7 @@ MPD text search that was always there.
   "title artist" phrase per title for requests whose "by" Whisper dropped.
   Forms of three letters or fewer match exactly only (TI, U2). ~0.3 s to build
   for 5,232 tracks; queries p50 ≈ 10 ms / p95 ≈ 25 ms there (gate run, dev i9).
-* **The scorer** is the 2026-10-02 audit's untuned ranker with fixed
+* **The scorer** is an untuned ranker with fixed
   constants: exact spoken form = 1.0, else 0.6 × spelling + 0.4 × sound; an
   entity that leaves a content word of the request unexplained is never played
   outright; "X by Y" weighs title 0.6 / artist 0.4 and also scores the whole
@@ -636,7 +702,7 @@ MPD text search that was always there.
   frozen held-out request set, parsed as production parses it, measures the
   resolver — and is never used to tune it. It reports every group over all
   transcripts and over the ones production routes to music (the ordinary
-  floor is on the latter: a misheard "play" is the parser's loss, Phase 4),
+  floor is on the latter: a misheard "play" is the parser's loss),
   and in production mode with the dialog on and off.
 
 ### Lyrics (`domovoi/lyrics/`, `workers/lyrics_*.py`, `handlers/shared/lyric_search.py`)
@@ -732,7 +798,8 @@ only).
 
 A music command may end with a place: "play jazz in the garage", "put
 Weezer on in the office", "stop / pause / skip / turn it up in the
-garage", "what's playing in the garage", "… in here", "… everywhere", or
+garage", "what's playing in the garage", "… in here", "… everywhere"
+(a shared queue, see Groups below), a named group ("… upstairs"), or
 say it first: "in the garage, play jazz". Three of `MusicHandler`'s fast
 paths read them, after the lyric paths (a lyric is read whole) and before
 "play X by Y" and the `^play (.+)` catch-all, so the catch-all no longer
@@ -763,7 +830,7 @@ garage, stop the music").
   token may only pause, resume, skip, go back or ask what's playing, and
   only while that room is actively playing (the guest rule,
   `guest_queue.py`); a play, a stop or a volume change there is refused,
-  as intercom and drop-in refuse it (CORE-11). A play, resume, skip or
+  as intercom and drop-in refuse it. A play, resume, skip or
   volume change needs the target's satellite connected. A play in a room
   without a running music player starts one (`mpd_provisioner.ensure_room`
   by the room's own id — one container per room, as the container guard
@@ -779,6 +846,60 @@ garage, stop the music").
   where it was asked ("Playing Weezer in the garage, shuffled."). The
   asking room's own music resumes after the turn as after any other.
   Playlists go through too ("play my road trip playlist in the garage").
+* **Groups** (1.3.0, `music_groups.py`, V060): rooms that share one
+  queue. One room's MPD is the HOST, and
+  each MEMBER's satellite plays the host's stream (no new container, no
+  satellite change). `clients/mpd.get_mpd_client_for` and
+  `mpd_stream_url_for` route a member to its host, so "play X", skip,
+  queue edits, pause and resume in any room are the group's; NOW_PLAYING
+  stamps, `music_pause` and Up next's target are kept by the host;
+  `own_mpd_client` / `iter_mpd_clients` see each player once (rescans,
+  the listen logger and Up next's extender, which skip members). Joining
+  pauses the member's own player (its queue kept). "Stop" in a room leaves
+  the group (`MusicHandler._leave_group`; `sdk.playback.stop` too); the
+  host leaving hands the queue (files, place, Up next session, a person's
+  pause) to the earliest member. A member's `music_failed` never pauses
+  the host. The sweeper ends a group whose host's player stopped (two
+  looks) and drops a member offline 30 minutes. Named groups (lasting
+  sets of rooms) are places for `rooms.read_place` (kind `group`; a
+  room's name wins) and need no "in" (`music_rooms.GroupPlacePattern`,
+  which matches only a group the house has). Voice: "play X everywhere /
+  upstairs / in the north wing", "play this in the office too", "share
+  this with …", "join the kitchen", "leave the group", "just in here",
+  "which rooms are playing this". "Stop" in a room of a group stops the
+  whole group and ends its shared queue (`MusicHandler._stop_group`), as
+  pause pauses it; "stop here" / "stop the music in here" / "… in the
+  office only" stop one room, which leaves (`STOP_HERE_RE`,
+  `STOP_ONLY_RE`; owner 2026-11-15). Memory is the truth; the tables mirror
+  it for the web process (now-playing and the queue show `group`) and for
+  a restart.
+* **Listen along** (1.5.0, `music_listeners.py`, V089): a paired phone at
+  home plays a room's music itself, as a LISTENER keyed by its
+  `device_id` — never a member, so routing (`host_of`), voice, the
+  hand-off order and "the last room plays on alone" are untouched, and a
+  listener neither keeps a shared queue alive nor ends one. Join records
+  the host of what the room hears; the phone plays that player's live MP3
+  stream (`own_stream_url_for` through `lan_address.stream_url_for_peer`
+  with the address it dialed, as a satellite does), so a skip, a new
+  "play X" or a queue edit reaches it with no resync, a second or three
+  behind the rooms. A hand-off (`music_groups._hand_off`) moves the
+  listeners to the new host, and so does a room playing alone joining
+  another room's shared queue; a member room leaving, or the dashboard
+  ending the shared queue, doesn't. A person's stop reaching the host (the
+  voice reply's `music_stop`, `room_music.dispatch_music`) marks them
+  `stopped` (`ended` for a skip past the last song, whose reply carries
+  `data.queue_ended`); the host's player found stopped by itself for a few
+  seconds (the sweeper, `music_groups.upkeep` ending a group, or a
+  heartbeat) marks them `ended`; each phone hears it on its next 15-second
+  heartbeat. The end of a join and every heartbeat check the host again
+  (`music_listeners.follow`). At most 32 phones listen at once; device ids
+  must have the devices tier's shape. A phone with no heartbeat for 60 s
+  is dropped; a restart reloads the mirror and gives each phone 60 s from
+  boot. Memory changes never wait; each mirror write then copies memory as
+  it is (`_sync`), so racing changes can't leave a row behind. Household tier only (a guest
+  phone can't listen along in 1.5.0), home network only (away chat has no
+  op for it). The cards and the group list carry
+  `listeners: [{device_id, name}]` from the mirror.
 * **Podcasts and audiobooks** (`handlers/spoken_audio_rooms.py`, the
   first fast path of `spoken_audio` at band 270, which would otherwise
   read the place as part of a show's or a book's name): "play the latest
@@ -790,9 +911,11 @@ garage, stop the music").
   words before it name nothing else, is that show or book, here. It plays
   with the target room's own resume position for the person (positions
   never roam) and without the asking conversation's session; only
-  commands that start playback take a room. Radio stations don't: the
-  radio plugin's paths (band 280) take the place as part of a station's
-  name, and a plugin has no room surface in the SDK yet.
+  commands that start playback take a room. Radio stations by voice don't:
+  the radio plugin's paths (band 280) take the place as part of a station's
+  name. A station is played in another room from the plugin's Stations page
+  or a phone, through a plugin route that checks the room with
+  `sdk.playback.ensure_room` (SDK 1.10).
 * **Everywhere.** A stop or a pause applies to every room that is playing;
   a play is "one room at a time".
 * **The tool.** The `music` tool's optional `room` argument takes the same
@@ -811,7 +934,7 @@ proxies its routes (`/v1/printers`, `/v1/print`, `/v1/scan` →
 | `http11.py` | A small HTTP/1.1 client: the vetted address only, `Content-Length` bodies, the TLS certificate pin checked before anything is sent |
 | `client.py` | The IPP operations: Get-Printer-Attributes, Validate-Job, Create-Job + Send-Document (Print-Job fallback), Get-Job-Attributes, Cancel-Job, Identify-Printer |
 | `lan_target.py` | The LAN-only check every address passes (the home subnet only; docs/SECURITY_PRIVACY.md) |
-| `mdns.py`, `discovery.py` | A one-shot mDNS look (group mode, then legacy unicast), saved printers followed by UUID, the /24 sweep on "Look again", typed addresses |
+| `mdns.py`, `discovery.py` | A one-shot mDNS look (group mode and legacy unicast at once), saved printers followed by UUID, the /24 sweep on "Look again", typed addresses |
 | `capabilities.py`, `options.py` | What a printer can do, its status in plain words and its supplies (`printer-supply`, else `marker-*`); options resolved against it, paper by country, the format to send (PDF, else PWG Raster, else URF) |
 | `raster.py` | PWG Raster and URF encoders, back sides per `sheet-back`, and an independent strict reader |
 | `render.py`, `render_worker.py`, `templates.py` | Page drawing in a short-lived worker process with a time limit: pypdfium2 for PDFs, ReportLab for the test page, text, tables, pictures and scan PDFs (DeviceRGB only) |
@@ -880,6 +1003,16 @@ described here, which every paired device shares.
   server only to read a PDF's text (`POST /api/chat/documents/extract`,
   nothing kept) or to run a private summary job that lives in the web
   process's memory and is deleted when it ends.
+* **Videos (V064).** A home-server chat takes one short video a message
+  (`web/backend/api/chat_videos.py`: MP4, MOV or WebM, up to 3 minutes and
+  2 GB). The core's `media_understanding` worker (`domovoi/media_understanding/`,
+  which took over from the 1.4.0 `chat_video` worker in 1.5.0; the job
+  itself is `domovoi/chat_video/`) watches one
+  video at a time in the house, at the lowest priority and pausing for any
+  voice turn: it transcribes the sound with the server's speech-to-text and
+  has the vision model describe a few frames, then writes a summary into
+  the chat. The video and its frame grabs are deleted once it has been
+  watched; only the text stays. It needs ffmpeg on the server.
 * **Exact sums and heads-ups.** The model is not asked to add up numbers it
   was given. For "calculate exactly" over a spreadsheet or a long document it
   only lists the numbers or dates the question needs, each with the passage
@@ -954,9 +1087,73 @@ described here, which every paired device shares.
   summaries of the system's own records back "what is wrong?" questions, and
   "Report a problem" builds a summary the person reads and copies: nothing is
   sent or kept. By voice, the `help_desk` handler (band 106) speaks the best
-  passage's first sentences and offers to send the steps to the asker's
-  phone as a "Help: …" chat (`help_deliveries`): only to phones marked as
-  theirs, never to everyone.
+  passage's first sentences and ends "The full answer is in the manual."
+  It asks nothing and sends nothing (the send-to-your-phone offer was
+  removed in 1.5.0). The send path it used (`domovoi/help_desk/delivery.py`,
+  `help_deliveries`) now carries only a voice photo search's results to the
+  asker's own phones.
+
+### Server identity and the signed file channels (`domovoi/server_identity.py`)
+
+Each install has an Ed25519 key pair (`~/.domovoi/server-identity.json`,
+0600); its fingerprint (`SHA256:…`) is shown on the dashboard and baked
+into prepared satellite images. It signs two things. A **challenge** on
+`GET /v1/health?challenge=` (optionally bound to the address the caller
+dialed), so a satellite can tell its own server from anything else on port
+6370. And the **file-channel manifests** satellites mirror: code
+(`/v1/satellite-code`), plugin payloads (`/v1/satellite-plugins`), sounds
+(`/v1/sounds`), trained wake models (`/v1/wake-models`) and the shared wake
+base models (`/v1/wake-base`). Each has a `manifest.sig` envelope carrying
+the list, a per-channel `serial` and `issued_at`, so a pinned satellite
+refuses a list its server did not sign and an older list replayed to it.
+The plain `manifest` endpoints remain for devices that predate signing.
+
+A new room device set up with the server address left blank asks every
+Domovoi server it finds for approval and joins only the one that proves it
+knows the six-digit code the device shows, through a SPAKE2 exchange over
+the room socket (`satellite/pairing_proof.py`, imported by the core too;
+V062). The health challenge's `pairing_proof` line, signed with the rest,
+says which exchange the server speaks, so it cannot be stripped on the way.
+Threat model:
+[SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#asking-every-house-an-approval-the-device-can-check-140).
+
+### Media understanding (1.5.0)
+
+What Domovoi works out about the photos and videos in Pictures and Videos
+(user guide: [PHOTOS_AND_VIDEOS.md](PHOTOS_AND_VIDEOS.md)). Code in
+`domovoi/media_understanding/`, tables from V078.
+
+* **Catalogue.** The `media_catalog` poll worker walks the libraries by
+  `stat()` alone (hourly, and after a rescan) and keeps one `media_items`
+  row per image or video, with a fingerprint (size plus the first and last
+  1 MB) so a moved file keeps its results. Excluded folders
+  (`media_excluded`) are never entered.
+* **Runner.** `media_understanding` (`runner.py`) is the one background
+  job, built on `VoiceFirst`: chat videos first, then the backlog in the
+  night window, and by day only new arrivals. Each analyser is a registered
+  stage with saved progress (`media_item_stages`), so a restart carries on;
+  an item gets three attempts. `budget.py` times the vision model and sets
+  the frames per video (adaptive, or an admin's manual cap). Switches live
+  in `household_settings` key `media_understanding` (`switches.py`).
+* **Analysers.** Photos: `photo_date` (EXIF date and, with places on, GPS
+  and the town from the offline GeoNames list, `geocode.py`) and
+  `photo_caption` (caption, tags, text by Tesseract). Videos: scan, faces,
+  transcript, frames and summary (`videos.py`). Faces: `faces.py` and
+  `face_engine.py` (YuNet and SFace on ONNX Runtime), fetched once by
+  `face_models.py`.
+* **Tables.** `media_items`, `media_frames`, `media_segments`,
+  `media_summaries` (all deleted with the item), `media_faces`,
+  `face_groups`, `face_denylist` (tied to no person; kept when faces go
+  off), `media_runner_state`.
+* **Search.** Each item's words (tags, captions, text, names, transcript,
+  summary, place) are one `search_doc` tsvector with a GIN index, and file
+  and folder names have a trigram index. `search.py` turns a person, a time
+  and a place out of the question with plain code, not a model.
+  `GET /api/media/search`, the `media_search` voice handler (band 305), the
+  chat step (`ask.py`) and room screens all use it. There is no vector
+  extension; faces are compared in the core.
+
+Routes and fields: [API_REFERENCE.md](API_REFERENCE.md#35c1b-photos-and-videos-media-understanding-150).
 
 ---
 
@@ -979,7 +1176,8 @@ never produces a phantom event.
 
 Core channels map NOTIFY → realtime like `acquisitions_changed →
 acquisitions`, `playlists_changed → playlists`, `library_changed →
-library.indexer`, `wake_words_changed → wake_words`, `timers_changed →
+library.indexer`, `library_cover_changed → library.cover` (a track's cover version moved, V059),
+`wake_words_changed → wake_words`, `timers_changed →
 timers` (a timer set, cancelled or fired), `chat_changed → chat.changed` (a
 thread or message written, so a second open dashboard's list stays fresh),
 `plugins_changed` (the plugin registry), and more. One channel has no NOTIFY: `files` (the filesystem
@@ -1041,7 +1239,7 @@ preserving comments, writes a `.bak`, and self-restarts.
   follow the answer (the news worker, MusicBrainz names, podcast
   downloads, the library enricher, the extra voices). A model validator
   fills each one only when nobody set it — not in the environment, not in
-  `.env` — so a hand-set value always wins; Settings → Internet can hand a
+  `.env` — so a hand-set value always wins; Settings → Privacy → Internet can hand a
   field back by commenting its `.env` line out. Unset fills nothing.
 * **It is a gate.** `domovoi/egress.py` is the one place the answer is read
   (process environment, then `domovoi/.env`, cached on the file's mtime),
@@ -1093,9 +1291,11 @@ bug even if nothing fails immediately.
 * **The DB is migration-only.** Core: Flyway, append-only, `V001` frozen.
   Plugins: own schema, own runner, checksummed, both DBs. Nobody mutates
   schema at runtime.
-* **Tests must use the test DB.** `domovoi/tests/conftest.py` derives
-  `<dbname>_test` from `DATABASE_URL` and refuses to run otherwise. It also
-  forces `USE_STUBS=true`, making Whisper/Ollama/TTS deterministic fakes.
+* **Tests must use the test DB.** `domovoi/tests/conftest.py` takes
+  `TEST_DATABASE_URL` (or derives `<dbname>_test` from `DATABASE_URL`),
+  stops when neither is set, and refuses a database whose name doesn't end
+  in `_test` (`domovoi/tests/db_guard.py`). It also forces `USE_STUBS=true`,
+  making Whisper/Ollama/TTS deterministic fakes.
 * **MPD is lazy-provisioned per room** by `domovoi/mpd_provisioner.py`; the
   `mpd_rooms` table is the source of truth for port/container assignments.
   Not in the compose file.
@@ -1118,4 +1318,6 @@ bug even if nothing fails immediately.
   data change, never after or outside it.
 * **Web process stays out of the plugin runtime.** It reads plugin state from
   the `plugins` table (manifest JSONB) and talks to core over HTTP. It never
-  imports `domovoi.plugins_runtime` or plugin code.
+  loads handlers, workers or the SDK; the only plugin code it imports is each
+  enabled plugin's `web` module, behind the import guard in
+  `web/backend/plugin_host.py` (plugin code may reach `domovoi.webkit` only).

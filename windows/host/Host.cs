@@ -14,12 +14,16 @@
 //   5. wait until both health URLs answer from Windows;
 //   6. answer one-off requests (the setup code, the household's AI answer,
 //      and an administrator's Linux update: WindowsSide.cs);
-//   6a. tell the Linux side which Windows side runs it (WindowsSide.cs:
-//      /var/lib/domovoi-windows/side.json, written as root at every
-//      bring-up), for the dashboard's Version card;
-//   6b. copy the core's journal out to logs\core.log for "Save logs"
-//      (CoreLog.cs, CoreJournal.cs): once ready, every 10 minutes, and on
-//      the helper's request;
+//   6a. tell the Linux side which Windows side runs it, and how the last
+//      Setup's bring-up went (WindowsSide.cs: /var/lib/domovoi-windows/
+//      side.json, written as root before and after every bring-up attempt,
+//      whatever its result, and whenever what was last written isn't this
+//      build's report), for the dashboard's Version card; the Setup outcome
+//      also to the tray (host\out\setup.json);
+//   6b. copy the core's journal out to logs\core.log for "Save logs", and
+//      the core's watchdog and faulthandler logs beside it (CoreLog.cs,
+//      CoreJournal.cs): once ready, every 10 minutes, and on the helper's
+//      request;
 //   6c. the household's hardware limits (HardwareLimits.cs): every 30 s,
 //      read the core's request as the service user, keep a changed choice
 //      and write it into .wslconfig (memory=, processors=), restart the
@@ -84,12 +88,17 @@ namespace Domovoi.Windows.Host
         // failure logged (one host.log line per change, not every 10 min).
         DateTime coreLogNext = DateTime.MinValue;
         string coreLogLastError;
+        // The same for the core's own files (core-watchdog.log and the rest).
+        string coreFilesLastError;
         // The household's hardware limits (HardwareLimits.cs): when the
         // request is next read, the report last written (its text without
         // the time), the last problem logged, and when the last restart for
         // them ran and how it went. Which restart ids to act on:
         // HardwareLimits.DecideRestart.
         DateTime limitsNext = DateTime.MinValue;
+        // The short address's switch (Ports.cs, ShortAddressSwitch; WIN-10):
+        // when it is next read.
+        DateTime shortAddressNext = DateTime.MinValue;
         string limitsLastReport;
         string limitsLastProblem;
         // The last restart of Domovoi's Linux system for new limits or new
@@ -111,6 +120,17 @@ namespace Domovoi.Windows.Host
         string lanLastTray;
         string lanLastProblem;
         string lanLastClaimed;
+        // The Windows side's report (WindowsSide.cs): what was last written
+        // (WindowsSideReport.Key), when the main loop may try again after a
+        // failed write, and how many failed in a row. The last Setup's
+        // outcome (host-state.json "setup"), kept here too.
+        string sideWrittenKey;
+        DateTime sideNext = DateTime.MinValue;
+        int sideFailures;
+        SetupOutcome setupOutcome;
+        // A bring-up is under way (provision.sh may be running): requests
+        // that need a settled Domovoi wait for it.
+        bool bringingUp;
 
         public Host(ManualResetEvent stop)
         {
@@ -234,6 +254,7 @@ namespace Domovoi.Windows.Host
         {
             CheckAccount();
             LoadLastLinuxRestart();
+            LoadSetupOutcome();
             StartLanName();
             log.Write("DomovoiHost started as " + WindowsIdentity.GetCurrent().Name + " (pid " + Inv.S(status.HostPid) + ")");
             Status("starting", HostProgress.PhaseConfig, 0, "Starting");
@@ -296,8 +317,10 @@ namespace Domovoi.Windows.Host
                             WriteStatus(false);
                     }
                     ProcessRequests(ready);
+                    MaybeReportWindowsSide();
                     if (ready) PeriodicCoreLog();
                     TrackLanName(ready);
+                    if (ready) PollShortAddress();
                     if (ready)
                     {
                         ready = PollLimits(job);
@@ -418,12 +441,37 @@ namespace Domovoi.Windows.Host
             }
         }
 
-        // One attempt at everything; true when Domovoi answers.
+        // One attempt at everything; true when Domovoi answers. Whatever the
+        // result, the Windows side is reported to the Linux side afterwards
+        // (2026-11-16: a failed provisioning left side.json at the old
+        // version for good), and a job Setup handed over that wasn't
+        // provisioned yet records its outcome for the card and the tray.
         bool BringUp(HostJob job)
+        {
+            bool setupRun = !AlreadyProvisioned(job);
+            bool ok;
+            bringingUp = true;
+            try { ok = BringUpOnce(job); }
+            finally { bringingUp = false; }
+            if (Stopping) return ok;
+            if (setupRun)
+            {
+                string state, step, error;
+                lock (statusGate) { state = status.State; step = status.FailedStep; error = status.Error; }
+                if (ok) RecordSetupOutcome(SetupOutcome.Ok(BuildVersion.Version, job.Generation, DateTime.UtcNow));
+                else if (state == "failed") RecordSetupOutcome(SetupOutcome.Failure(BuildVersion.Version, step, error, job.Generation, DateTime.UtcNow));
+            }
+            // Only while the holder keeps the distro up (a failed import has
+            // none to write into); the main loop tries again once it does.
+            if (holder != null && !SafeExited(holder)) ReportWindowsSide();
+            return ok;
+        }
+
+        bool BringUpOnce(HostJob job)
         {
             log.Write(Inv.F("job generation {0} attempt {1}", job.Generation, job.Attempt));
             // What this job's provision.sh reports, not an earlier one's.
-            lock (statusGate) status.Ai = null;
+            lock (statusGate) { status.Ai = null; status.PhoneApp = null; status.CheckoutKept = null; }
             Status("config", HostProgress.PhaseConfig, 0, "Configuring WSL for Domovoi");
             if (!WriteWslConfig(job)) return false;
 
@@ -453,6 +501,12 @@ namespace Domovoi.Windows.Host
             if (Stopping) return false;
             if (!AlreadyProvisioned(job) && !InteropOff()) return false;
             KeepHolder();
+            // The Windows programs are this build's already (Setup replaced
+            // them before it started this service): say so before a
+            // provisioning run that may take long or fail. After the
+            // .wslconfig and the interop check, so this wsl.exe call starts
+            // nothing they haven't settled.
+            ReportWindowsSide();
 
             if (AlreadyProvisioned(job))
             {
@@ -462,37 +516,102 @@ namespace Domovoi.Windows.Host
             {
                 if (!Provision(job)) { RecordProvisioned(job, "failed"); return false; }
                 RecordProvisioned(job, "ok");
+                // The backup did its job once (S3-4): later runs (a repair,
+                // an update) must not restore it over whatever the house has
+                // by then.
+                if (job.RestoreIdentity != null && RestorePending(job))
+                {
+                    UpdateState("identity_restored", job.RestoreIdentitySha256);
+                    WslResult rm = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/rm", "-f", ProvisionArgs.InDistroRestoreIdentity }, 60000, null, 4096);
+                    log.Write("removed the distro's copy of the house identity backup (exit " + Inv.S(rm.ExitCode) + ")");
+                }
             }
             if (!WaitHealthy(240)) return false;
             Status("ready", HostProgress.PhaseReady, 100, "Domovoi is running");
             log.Write("ready");
             PlaceSatelliteSetup();
-            ReportWindowsSide();
             return true;
         }
 
-        // This build's version and commit, into the distro as root, for the
-        // core (domovoi/windows_side.py). Never fails the bring-up: a core
-        // without it shows no Windows side and offers no Windows step.
-        void ReportWindowsSide()
+        string SideKey() { return WindowsSideReport.Key(BuildVersion.Version, BuildVersion.Commit, setupOutcome); }
+
+        // From the main loop: the report again whenever what was last
+        // written isn't this build's (the service's first pass, a failed
+        // write, a new Setup outcome), once the holder keeps the distro up
+        // and no bring-up runs.
+        void MaybeReportWindowsSide()
         {
+            bool up = !bringingUp && holder != null && !SafeExited(holder);
+            if (WindowsSideReport.Due(sideWrittenKey, SideKey(), up, DateTime.UtcNow, sideNext)) ReportWindowsSide();
+        }
+
+        // This build's version and commit and the last Setup's outcome,
+        // into the distro as root, for the core (domovoi/windows_side.py).
+        // Never fails the bring-up: a core without it shows no Windows side
+        // and offers no Windows step. True when it landed.
+        bool ReportWindowsSide()
+        {
+            string key = SideKey();
+            string why;
             try
             {
-                string text = WindowsSideReport.Content(BuildVersion.Version, BuildVersion.Commit, DateTime.UtcNow);
+                string text = WindowsSideReport.Content(BuildVersion.Version, BuildVersion.Commit, DateTime.UtcNow, setupOutcome);
                 byte[] body = new UTF8Encoding(false).GetBytes(text);
                 string sha;
                 using (var h = System.Security.Cryptography.SHA256.Create()) sha = Sha256.Hex(h.ComputeHash(body));
                 WslResult r = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", WindowsSideReport.Script() }, 60000, body, 4096);
                 if (r.ExitCode == 0 && r.Stdout.StartsWith(sha, StringComparison.Ordinal))
-                    log.Write("told the Linux side this Windows side is " + BuildVersion.Version + (BuildVersion.Commit != null ? " (" + BuildVersion.Commit.Substring(0, 12) + ")" : ""));
-                else
-                    log.Write("could not tell the Linux side the Windows side's version (exit " + Inv.S(r.ExitCode) + "): " + FirstLine(r.Stderr + r.Stdout));
+                {
+                    if (sideWrittenKey != key)
+                        log.Write("told the Linux side this Windows side is " + BuildVersion.Version + (BuildVersion.Commit != null ? " (" + BuildVersion.Commit.Substring(0, 12) + ")" : "")
+                            + (setupOutcome != null ? "; the last Setup " + (setupOutcome.Failed ? "didn't finish" : "finished") : ""));
+                    sideWrittenKey = key;
+                    sideFailures = 0;
+                    sideNext = DateTime.MinValue;
+                    return true;
+                }
+                why = "exit " + Inv.S(r.ExitCode) + ": " + FirstLine(r.Stderr + r.Stdout);
             }
             catch (Exception e)
             {
                 if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException
                       || e is ArgumentException || e is System.ComponentModel.Win32Exception)) throw;
-                log.Write("could not tell the Linux side the Windows side's version: " + e.Message);
+                why = e.Message;
+            }
+            sideFailures++;
+            TimeSpan wait = WindowsSideReport.Backoff(sideFailures);
+            sideNext = DateTime.UtcNow + wait;
+            // One line per change of mind, not one every ten minutes.
+            if (sideFailures == 1 || sideFailures % 6 == 0)
+                log.Write("could not tell the Linux side the Windows side's version (" + why + "); trying again in " + Inv.S((int)wait.TotalMinutes) + " min");
+            return false;
+        }
+
+        // The last Setup's outcome, from host-state.json, and the tray's copy
+        // of it written again (the tray's file may predate this service).
+        void LoadSetupOutcome()
+        {
+            setupOutcome = SetupOutcome.FromJson(Json.Obj(ReadState(), "setup"));
+            if (setupOutcome != null) WriteSetupForTray();
+        }
+
+        void RecordSetupOutcome(SetupOutcome o)
+        {
+            setupOutcome = o;
+            log.Write(o.Failed
+                ? "the Setup of job generation " + Inv.S(o.Generation) + " didn't finish" + (o.Step != null ? " (step " + o.Step + ")" : "") + "; the tray and the dashboard say so"
+                : "the Setup of job generation " + Inv.S(o.Generation) + " finished");
+            UpdateState("setup", o.ToJson());
+            WriteSetupForTray();
+        }
+
+        void WriteSetupForTray()
+        {
+            try { MediaPrep.WriteForUsers(Path.Combine(Paths.HostOut, SetupOutcome.TrayFile), Json.Serialize(setupOutcome.ToJson())); }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException)) throw;
+                log.Write("could not tell the tray how the last Setup went: " + e.Message);
             }
         }
 
@@ -586,6 +705,29 @@ namespace Domovoi.Windows.Host
                 if (!(e is IOException || e is UnauthorizedAccessException)) throw;
                 return "can't write " + path + ": " + e.Message;
             }
+        }
+
+        // -- the short address's switch (WIN-10) ---------------------------
+
+        // Every HardwareLimits.Every while Domovoi runs: read the switch as
+        // the service user and keep a change in host-state.json, where
+        // Setup and the next update read it to add or leave out the port-80
+        // firewall rule (this account can't change the firewall itself).
+        void PollShortAddress()
+        {
+            if (DateTime.UtcNow < shortAddressNext) return;
+            shortAddressNext = DateTime.UtcNow + HardwareLimits.Every;
+            if (holder == null || SafeExited(holder)) return;   // a wsl.exe -d would start it
+            WslResult r;
+            try { r = Wsl.Run(ShortAddressSwitch.ReadArgs(Paths.DistroName), HardwareLimits.TimeoutMs, null, ShortAddressSwitch.MaxBytes + 64); }
+            catch (System.ComponentModel.Win32Exception e) { log.Write("can't read the short address's switch: " + e.Message); return; }
+            if (r.TimedOut) return;
+            bool? on = ShortAddressSwitch.Parse(r.ExitCode, r.Stdout);
+            if (on == null) return;
+            if (Json.Bool(ReadState(), ShortAddressSwitch.HostStateKey) == on) return;
+            if (UpdateState(ShortAddressSwitch.HostStateKey, on.Value))
+                log.Write("the short address is " + (on.Value ? "on" : "off")
+                    + "; its port-80 firewall rule follows at the next update or Setup run");
         }
 
         // -- the household's hardware limits (HardwareLimits.cs) ---------
@@ -1168,8 +1310,35 @@ namespace Domovoi.Windows.Host
             }
         }
 
+        // S3-4: the disk an earlier install's keep-data uninstall kept, which
+        // Setup moved back into Paths.Distro ("use the kept data"). Imported
+        // in place: the household's database, settings and the server's
+        // identity come back as they were, and provision.sh then repairs and
+        // updates the system on it as it does any existing install. Its
+        // checkout is the earlier install's, so it is not held to this
+        // job's commit (as a distro imported before that check existed).
+        bool ImportKept()
+        {
+            string vhd = Paths.DistroDisk;
+            Status("importing", HostProgress.PhaseImport, 10, "Bringing back the data kept from the last install");
+            if (!File.Exists(vhd)) { Fail("the kept disk is not in " + Paths.Distro + " (Setup moves it there first)", null); return false; }
+            log.Write("wsl --import-in-place " + Paths.DistroName + " " + vhd);
+            WslResult r = Wsl.Run(new[] { "--import-in-place", Paths.DistroName, vhd }, 10 * 60 * 1000, null, 64 * 1024);
+            log.Write("wsl --import-in-place exit " + Inv.S(r.ExitCode) + Trailer(r));
+            bool? reg = Wsl.Registered();
+            if (r.ExitCode != 0 || reg != true)
+            {
+                Fail("wsl --import-in-place of the kept disk failed (exit " + Inv.S(r.ExitCode) + "): " + FirstLine(r.Stdout + r.Stderr), null);
+                return false;
+            }
+            UpdateState("imported", true);
+            UpdateState("imported_kept", true);
+            return true;
+        }
+
         bool Import(HostJob job)
         {
+            if (job.ImportInPlace && !ImportedBefore()) return ImportKept();
             Status("importing", HostProgress.PhaseImport, 0, "Checking the Ubuntu image");
             if (!File.Exists(job.Image)) { Fail("the Ubuntu image is missing: " + job.Image, null); return false; }
             string sha = Sha256.OfFile(job.Image);
@@ -1352,10 +1521,56 @@ namespace Domovoi.Windows.Host
             return true;
         }
 
+        // provision.sh's arguments without --restore-identity once the backup
+        // was restored (RestorePending).
+        List<string> WithoutSpentRestore(HostJob job, List<string> args)
+        {
+            if (job.RestoreIdentity == null || RestorePending(job)) return args;
+            var outArgs = new List<string>();
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (args[i] == "--restore-identity" && i + 1 < args.Count) { i++; continue; }
+                outArgs.Add(args[i]);
+            }
+            return outArgs;
+        }
+
+        // S3-4: the house identity backup Setup was given, into the distro
+        // (root-only, 0600) where provision.sh --restore-identity reads it.
+        // Checked against the SHA-256 Setup recorded; provision.sh checks
+        // the backup itself (format, key pair) before it is used.
+        // Whether this job still has a backup to restore: one, until a run
+        // with it succeeded.
+        bool RestorePending(HostJob job)
+        {
+            return job.RestoreIdentity != null && Json.Str(ReadState(), "identity_restored") != job.RestoreIdentitySha256;
+        }
+
+        bool CopyRestoreIdentityIn(HostJob job)
+        {
+            if (!RestorePending(job)) return true;
+            if (!File.Exists(job.RestoreIdentity)) { Fail("the house identity backup Setup was given is missing: " + job.RestoreIdentity, null); return false; }
+            byte[] doc = File.ReadAllBytes(job.RestoreIdentity);
+            string sha;
+            using (var h = System.Security.Cryptography.SHA256.Create()) sha = Sha256.Hex(h.ComputeHash(doc));
+            if (sha != job.RestoreIdentitySha256) { Fail("the house identity backup does not match what Setup recorded", null); return false; }
+            string target = ProvisionArgs.InDistroRestoreIdentity;
+            string sh = "umask 077 && mkdir -p " + InDistroDir + " && cat > " + target + ".new && mv -f " + target + ".new " + target;
+            WslResult r = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", sh }, 60000, doc, 4096);
+            if (r.ExitCode != 0)
+            {
+                Fail("could not copy the house identity backup into the distro (exit " + Inv.S(r.ExitCode) + ")", null);
+                return false;
+            }
+            log.Write("copied the house identity backup into the distro for provision.sh --restore-identity (never logged)");
+            return true;
+        }
+
         bool Provision(HostJob job)
         {
             Status("provisioning", HostProgress.PhaseProvision, 0, "Preparing Domovoi's Linux system");
             if (!CopyScriptIn(job)) return false;
+            if (!CopyRestoreIdentityIn(job)) return false;
             // S3 (delta security review 2026-10-16): until the first install
             // is verified, the HEAD it reports must be a commit Setup pinned.
             // A distro imported before this check existed has no list: never
@@ -1368,6 +1583,48 @@ namespace Domovoi.Windows.Host
                 asked = InstalledHead.WithAsked(asked, InstalledHead.RefOf(job.ProvisionArgs));
                 UpdateState("install_commits", asked.ToArray());
             }
+            // From an offline kit: nothing beyond this PC, and the kit
+            // mounted in the distro for each run (a distro restart between
+            // runs takes the mount with it), unmounted when provisioning ends.
+            NetGuard.Offline = job.Kit != null;
+            if (job.Kit != null) log.Write("installing from the offline kit at " + job.Kit + " (mounted read-only at " + OfflineKit.MountPoint + " while provision.sh runs)");
+            try { return ProvisionRuns(job, checkHead, asked); }
+            finally { if (job.Kit != null) UnmountKit(); }
+        }
+
+        // The offline kit, mounted afresh in the distro (OfflineKit.MountScript).
+        bool MountKit(HostJob job)
+        {
+            WslResult r;
+            try
+            {
+                byte[] src = new UTF8Encoding(false).GetBytes(OfflineKit.DrvfsSource(job.Kit) + "\n");
+                r = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", OfflineKit.MountScript() }, 120000, src, 4096);
+            }
+            catch (ArgumentException e) { Fail(e.Message, "offline-kit"); return false; }
+            catch (System.ComponentModel.Win32Exception e) { Fail("could not mount the offline kit: " + e.Message, "offline-kit"); return false; }
+            if (r.ExitCode == 0 && r.Stdout.Contains("mounted"))
+            {
+                log.Write("mounted the offline kit " + job.Kit + " at " + OfflineKit.MountPoint + " (read-only)");
+                return true;
+            }
+            log.Write("mounting the offline kit failed (exit " + Inv.S(r.ExitCode) + "): " + FirstLine(r.Stderr + r.Stdout));
+            Fail(OfflineKit.MountProblem(r.ExitCode, job.Kit), "offline-kit");
+            return false;
+        }
+
+        void UnmountKit()
+        {
+            try
+            {
+                WslResult r = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/sh", "-c", OfflineKit.UnmountScript() }, 60000, null, 4096);
+                log.Write("unmounted the offline kit (exit " + Inv.S(r.ExitCode) + ")");
+            }
+            catch (System.ComponentModel.Win32Exception e) { log.Write("could not unmount the offline kit: " + e.Message); }
+        }
+
+        bool ProvisionRuns(HostJob job, bool checkHead, List<string> asked)
+        {
             int restarts = 0, lost = 0, busy = 0;
             bool verifying = false;
             // The port check right before the start step (owner fixes
@@ -1377,7 +1634,8 @@ namespace Domovoi.Windows.Host
             while (!Stopping)
             {
                 ProvisionLine final;
-                int code = RunProvision(job, verifying, gate.Args(ProvisionArgsFor(job)), out final);
+                if (job.Kit != null && !MountKit(job)) return false;
+                int code = RunProvision(job, verifying, gate.Args(WithoutSpentRestore(job, ProvisionArgsFor(job))), out final);
                 if (Stopping) return false;
                 if (final != null)
                 {
@@ -1387,6 +1645,7 @@ namespace Domovoi.Windows.Host
                         status.Tier = final.Tier;
                         if (final.Gpu != null) { status.Gpu = final.Gpu; status.GpuKnown = true; }
                         if (final.Ai != null) status.Ai = final.Ai;
+                        if (final.PhoneApp != null) status.PhoneApp = final.PhoneApp;
                     }
                 }
                 string why;
@@ -1402,6 +1661,9 @@ namespace Domovoi.Windows.Host
                             UpdateState("head_verified", true);
                             log.Write("the installed commit " + final.Head + " is the one Setup pinned");
                         }
+                        bool? kept = InstalledHead.Kept(final.Head, InstalledHead.RefOf(job.ProvisionArgs));
+                        lock (statusGate) status.CheckoutKept = kept;
+                        if (kept == true) log.Write("the server's code stays at " + final.Head + " (the checkout was there; Setup doesn't move it, Update Domovoi does)");
                         return true;
                     case ProvisionVerdict.DoneRestartDistro:
                     case ProvisionVerdict.RestartDistroAndRerun:
@@ -1548,6 +1810,7 @@ namespace Domovoi.Windows.Host
 
         static bool Healthy(string url)
         {
+            NetGuard.Check(url);
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create(url);
@@ -1663,10 +1926,15 @@ namespace Domovoi.Windows.Host
         // administrator can write host\in, so only one can ask. The answer is
         // the CLI's: started (the update unit runs now), nothing_new, or an
         // error in the dashboard's words.
+        //
+        // Not "ready" (a Setup whose provisioning failed, 2026-11-16) still
+        // runs it when no bring-up is under way and Domovoi answers on both
+        // ports: the code it runs is the dashboard's to update, as from the
+        // dashboard itself.
         void AnswerLinuxUpdate(bool ready, Dictionary<string, object> resp)
         {
             resp["ok"] = false;
-            if (!ready) { resp["error"] = "Domovoi is not running yet"; return; }
+            if (!ready && !AnswersAnyway()) { resp["error"] = "Domovoi is not running yet"; return; }
             WslResult r = Wsl.Run(LinuxUpdate.WslArgs(Paths.DistroName, SatelliteSetupPlacement.ServiceUser), LinuxUpdate.TimeoutMs, null, 64 * 1024);
             Dictionary<string, object> a = LinuxUpdate.Answer(r.Stdout);
             if (r.TimedOut || a == null)
@@ -1680,17 +1948,35 @@ namespace Domovoi.Windows.Host
             log.Write("linux-update request: " + (Json.Bool(a, "started") == true ? "the update unit is running" : Json.Bool(a, "nothing_new") == true ? "nothing new" : "refused: " + (Json.Str(a, "error") ?? "no reason")));
         }
 
+        // Domovoi answers though the host doesn't count it as ready (its
+        // last bring-up failed with the core still up from before).
+        bool AnswersAnyway()
+        {
+            if (bringingUp || provision != null || recovery.Down || holder == null || SafeExited(holder)) return false;
+            return Healthy("http://127.0.0.1:6370/v1/health") && Healthy("http://127.0.0.1:6369/api/health");
+        }
+
         // -- the core's log (CoreLog.cs) ---------------------------------
 
         // A fresh logs\core.log; null, or why not. Only while the holder
         // keeps the distro up: a wsl.exe -d call would start a stopped one,
-        // and a distro that isn't up has no journal to give.
+        // and a distro that isn't up has no journal to give. The core's own
+        // files (core-watchdog.log and the rest) come along, except when the
+        // journal read timed out (WSL is wedged; one wait is enough); how
+        // that went is logged, not answered.
         string RefreshCoreLog()
         {
             if (holder == null || SafeExited(holder)) return "Domovoi's Linux system is not running";
-            return CoreJournal.Refresh(
-                delegate (IEnumerable<string> args, int timeoutMs, int maxOutput) { return Wsl.Run(args, timeoutMs, null, maxOutput); },
-                Paths.CoreLogFile, DateTime.UtcNow);
+            Func<IEnumerable<string>, int, int, WslResult> run =
+                delegate (IEnumerable<string> args, int timeoutMs, int maxOutput) { return Wsl.Run(args, timeoutMs, null, maxOutput); };
+            string why = CoreJournal.Refresh(run, Paths.CoreLogFile, DateTime.UtcNow);
+            string filesWhy = why == CoreLog.TimedOutWhy ? "skipped: " + why : CoreJournal.RefreshFiles(run, Paths.Logs, DateTime.UtcNow);
+            if (filesWhy != coreFilesLastError)
+            {
+                log.Write(filesWhy == null ? "copied the core's watchdog and faulthandler logs to " + Paths.Logs : "could not copy the core's watchdog and faulthandler logs: " + filesWhy);
+                coreFilesLastError = filesWhy;
+            }
+            return why;
         }
 
         void NoteCoreLog(string why)
@@ -1769,9 +2055,10 @@ namespace Domovoi.Windows.Host
             catch (UnauthorizedAccessException x) { log.Write("can't write unregister.json: " + x.Message); }
         }
 
-        public void Unregister()
+        public void Unregister(bool keep)
         {
             CheckAccount();
+            if (keep) { Release(); return; }
             log.Write("unregister requested (uninstall)");
             Status("unregistering", HostProgress.PhaseConfig, 0, "Removing Domovoi's Linux system");
             var result = new Dictionary<string, object>();
@@ -1802,6 +2089,46 @@ namespace Domovoi.Windows.Host
             try { Json.WriteFile(Paths.UnregisterResult, result); }
             catch (IOException e) { log.Write("can't write unregister.json: " + e.Message); }
             Status("unregistered", HostProgress.PhaseConfig, 0, "Removed");
+        }
+
+        // The keep-data uninstall (S3-4, Paths.KeepArg): Domovoi's units
+        // stopped, the distro terminated and this account's WSL session
+        // ended, and NOT unregistered: wsl --unregister deletes the disk,
+        // which here holds the household's database, settings and the
+        // server's identity. The uninstaller then moves the disk aside
+        // (Uninstall.KeepOrDropDisk) and the registration goes with the
+        // account's profile. The same unregister.json, with "kept": true.
+        void Release()
+        {
+            log.Write("keep-data uninstall: stopping the distro and keeping its disk");
+            Status("unregistering", HostProgress.PhaseConfig, 0, "Stopping Domovoi's Linux system and keeping its data");
+            var result = new Dictionary<string, object>();
+            bool? reg = Wsl.Registered();
+            if (reg == null)
+            {
+                result["ok"] = false;
+                result["error"] = "WSL did not answer";
+            }
+            else
+            {
+                if (reg.Value)
+                {
+                    WslResult s = Wsl.Run(new[] { "-d", Paths.DistroName, "-u", "root", "--cd", "/", "--exec", "/bin/systemctl", "stop",
+                        "domovoi-web.service", "domovoi-core.service", "domovoi-db.service" }, 120000, null, 8192);
+                    log.Write("systemctl stop exit " + Inv.S(s.ExitCode) + (s.TimedOut ? " (timed out)" : ""));
+                    WslResult t = Wsl.Run(new[] { "--terminate", Paths.DistroName }, 60000, null, 8192);
+                    log.Write("wsl --terminate exit " + Inv.S(t.ExitCode) + Trailer(t));
+                }
+                result["released"] = ReleaseWsl();
+                result["ok"] = (bool)result["released"];
+                if ((bool)result["ok"]) result["message"] = "stopped; the disk is kept";
+                else result["error"] = "wsl --shutdown failed, so WSL may still hold the disk";
+            }
+            result["kept"] = true;
+            result["at"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+            try { Json.WriteFile(Paths.UnregisterResult, result); }
+            catch (IOException e) { log.Write("can't write unregister.json: " + e.Message); }
+            Status("unregistered", HostProgress.PhaseConfig, 0, "Stopped; the data is kept");
         }
 
         // With the distro gone, this account's WSL VM still holds files in

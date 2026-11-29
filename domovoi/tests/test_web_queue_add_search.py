@@ -329,9 +329,10 @@ def test_escape_clears_the_search_and_keeps_the_player_open(driven) -> None:
 def test_casting_adds_to_the_queue_shown_and_to_the_room(driven) -> None:
     c = driven["casting"]
     assert c["acts"][0][0] == "enqueue"
-    assert c["posts"] == [["/api/music/queue/kitchen/add", {"track_ids": [11], "device_id": "dev-1"}]]
-    assert c["playNext"] == 0           # a room has no insert-next: the control is not offered
-    assert "Added: Blue Monday" in c["status"]
+    # "add" lands before the room's Up next picks (where: end, P4).
+    assert c["posts"] == [["/api/music/queue/kitchen/add", {"track_ids": [11], "device_id": "dev-1", "where": "end"}]]
+    assert c["playNext"] == 3           # play next is offered in a room too (where: next, P4)
+    assert "Added in kitchen: Blue Monday" in c["status"]
     r = driven["casting_room_refuses"]
     assert "kitchen didn't take it" in r["status"]
 
@@ -353,9 +354,9 @@ def test_save_as_playlist_is_a_secondary_button_below_the_search(driven) -> None
 def test_the_save_button_opens_a_name_prompt_and_saves(driven) -> None:
     f = driven["save_flow"]
     assert f["open"] and f["closed"]
+    # One request for the whole queue (track_ids[], P5), not one per song.
     assert f["posts"] == [["/api/playlists", {"name": "Friday"}],
-                          ["/api/playlists/7/tracks", {"track_id": 1}],
-                          ["/api/playlists/7/tracks", {"track_id": 2}]]
+                          ["/api/playlists/7/tracks", {"track_ids": [1, 2]}]]
     assert 'Saved as "Friday"' in f["status"]
 
 
@@ -376,7 +377,10 @@ def test_a_failed_save_is_said_a_refused_sign_in_is_not(driven) -> None:
 
 def test_both_queue_panels_draw_the_search_not_the_old_save_box() -> None:
     src = _src()
-    assert src.count("<PlayerQueueAdd p={p}/>") == 2          # the player's Queue tab and the bar's panel
+    # One queue view (PlayerQueueView, P5) draws both: the player's Queue
+    # tab (sheet) and the bar's floating panel.
+    assert src.count("<PlayerQueueAdd p={p}/>") == 1
+    assert src.count("<PlayerQueueView p={p}") == 2
     assert src.count("<PlayerQueueSave queue=") == 1          # only inside the search block
     assert "save queue as playlist…" not in src
 

@@ -2,7 +2,7 @@ package com.domovoi.app.ui.screens.home
 
 import com.domovoi.app.net.CAP_STATIONS
 import com.domovoi.app.net.Capabilities
-import com.domovoi.app.net.CapabilityPlugin
+import com.domovoi.app.testing.ourCaps
 import com.domovoi.app.ui.components.Tone
 import com.domovoi.app.ui.shell.DefaultNav
 import com.domovoi.app.ui.shell.Route
@@ -187,6 +187,41 @@ class HomeModelsTest {
         assertEquals(AttentionView.None, attentionView(emptyList(), "everyone", shared = true, settingKnown = true))
     }
 
+    // ─── Friend Houses' unread row ────────────────────────────────────────
+
+    @Test fun theFriendHousesRowIsACountThatOpensTheMessages() {
+        val one = fhUnreadRow(1)!!
+        assertEquals("1 unread Friend Houses message", one.text)
+        assertEquals("3 unread Friend Houses messages", fhUnreadRow(3)!!.text)
+        assertEquals(HomeTarget.Screen(Route.FriendHouses), one.target)
+        assertEquals(Tone.Brand, one.tone)
+        assertEquals("fh-unread", one.key)
+        assertNull(one.at)
+        // None at 0, and none when unknown (not read, an older server
+        // without the count, or Friend Houses hidden here).
+        assertNull(fhUnreadRow(0))
+        assertNull(fhUnreadRow(-2))
+        assertNull(fhUnreadRow(null))
+    }
+
+    @Test fun theRowJoinsWhateverTheProblemsShow() {
+        val row = fhUnreadRow(2)!!
+        assertEquals(AttentionView.Rows(twoRows + row), withRow(AttentionView.Rows(twoRows), row))
+        assertEquals(AttentionView.Summary(2, extra = listOf(row)), withRow(AttentionView.Summary(2), row))
+        // On its own where no problem shows, an "admins only" house and a
+        // setting not read yet included: it is the household's own inbox.
+        assertEquals(AttentionView.Rows(listOf(row)), withRow(AttentionView.None, row))
+        assertEquals(
+            AttentionView.Rows(listOf(row)),
+            withRow(attentionView(twoRows, "admins", shared = false, settingKnown = true), row),
+        )
+        assertEquals(AttentionView.Rows(listOf(row)), withRow(attentionView(twoRows, null, shared = false, settingKnown = false), row))
+        // No row: nothing changes.
+        assertEquals(AttentionView.Summary(2), withRow(AttentionView.Summary(2), null))
+        assertEquals(AttentionView.None, withRow(AttentionView.None, fhUnreadRow(0)))
+        assertTrue(attentionShown(withRow(AttentionView.None, row)))
+    }
+
     // ─── shared-screen masking ───────────────────────────────────────────
 
     @Test fun reminderWordsBecomeTheRoomOnASharedScreen() {
@@ -227,7 +262,7 @@ class HomeModelsTest {
 
     // ─── today ───────────────────────────────────────────────────────────
 
-    @Test fun todayAndTomorrowFromLocalMidnight() {
+    @Test fun todayTomorrowAndTheRestOfTheWeekFromLocalMidnight() {
         val now = ms("2026-09-28T19:00:00Z")          // 2:00pm Monday in Chicago
         val events = listOf(
             HomeEvent(1, "Standup", "2026-09-28T14:00:00Z", "2026-09-28T14:15:00Z"),   // over already
@@ -235,14 +270,16 @@ class HomeModelsTest {
             HomeEvent(3, "Dinner", "2026-09-29T00:00:00Z"),                            // 7pm today, no end
             HomeEvent(4, "Gym", "2026-09-29T12:00:00Z", "2026-09-29T13:00:00Z"),       // tomorrow
             HomeEvent(5, "Trip", "2026-10-01T12:00:00Z"),                               // later this week
+            HomeEvent(6, "Far", "2026-10-09T12:00:00Z"),                                // past the week
         )
         val days = todayDays(events, now, zone, shared = false)
-        assertEquals(listOf("today", "tomorrow"), days.map { it.label })
+        assertEquals(listOf("today", "tomorrow", "thu 1 oct"), days.map { it.label })
         assertEquals(listOf(2L, 3L), days[0].rows.map { it.event.id })
         assertTrue(days[0].rows[0].running)
         assertFalse(days[0].rows[1].running)
         assertNull(days[0].rows[1].endMs)
         assertEquals(listOf(4L), days[1].rows.map { it.event.id })
+        assertEquals(listOf(5L), days[2].rows.map { it.event.id })
     }
 
     @Test fun aPhonesThreeRowsNeverLeaveABareDayLabel() {
@@ -261,27 +298,65 @@ class HomeModelsTest {
         assertEquals(listOf("today", "tomorrow"), todayDays(events, now, zone, shared = false).map { it.label })
     }
 
-    @Test fun anEmptyTodaySaysSoAndNamesTheNextOne() {
+    @Test fun atMostFiveOnAWideScreen() {
         val now = ms("2026-09-28T19:00:00Z")
-        val later = HomeEvent(5, "Trip", "2026-10-01T13:00:00Z")
-        assertEquals(
-            "nothing on today · next: thu 1 oct 8:00am Trip",
-            todayEmptyText(listOf(later), now, zone, shared = false),
-        )
-        assertEquals(
-            "nothing on today · next: thu 1 oct 8:00am busy",
-            todayEmptyText(listOf(later), now, zone, shared = true),
-        )
+        val events = listOf(
+            "2026-09-28T20:00:00Z", "2026-09-28T21:00:00Z", "2026-09-28T22:00:00Z", "2026-09-28T23:00:00Z",
+            "2026-09-29T12:00:00Z", "2026-09-29T13:00:00Z", "2026-09-29T14:00:00Z", "2026-09-29T15:00:00Z",
+        ).mapIndexed { i, at -> HomeEvent(i + 1L, "E$i", at) }
+        assertEquals(HOME_NEXT_ROWS, todayDays(events, now, zone, shared = false).sumOf { it.rows.size })
+    }
+
+    @Test fun anEmptyWeekIsSaidPlainly() {
+        val now = ms("2026-09-28T19:00:00Z")
         val done = HomeEvent(1, "Standup", "2026-09-28T14:00:00Z", "2026-09-28T14:15:00Z")
-        assertEquals("nothing more today", todayEmptyText(listOf(done), now, zone, shared = false))
-        assertTrue(todayDays(listOf(done, later), now, zone, false).isEmpty())
+        val far = HomeEvent(2, "Far", "2026-10-09T12:00:00Z")
+        assertTrue(todayDays(listOf(done, far), now, zone, false).isEmpty())
+        assertEquals("nothing on the calendar this week", HOME_CAL_EMPTY)
+    }
+
+    @Test fun importedEventsCarryTheirCalendarsDotAndHouseholdOnesNone() {
+        val now = ms("2026-09-28T14:00:00Z")
+        val events = listOf(
+            HomeEvent(1, "Dentist", "2026-09-28T15:00:00Z", calendar_name = "Work", calendar_color = "#33b679", calendar_kind = "phone"),
+            HomeEvent(2, "Dinner", "2026-09-28T23:00:00Z"),
+        )
+        val rows = todayDays(events, now, zone, shared = true).single().rows
+        assertEquals(0xFF33B679L, rows[0].dot)
+        assertNull(rows[1].dot)
+        // A shared screen still says "busy" for every calendar, and names none.
+        assertEquals(listOf("busy", "busy"), rows.map { it.title })
+        assertEquals(listOf<String?>(null, null), rows.map { it.calendar })
+        // Elsewhere the source is said in words, not by the dot's colour alone.
+        val own = todayDays(events, now, zone, shared = false).single().rows
+        assertEquals(listOf("Work", null), own.map { it.calendar })
+    }
+
+    /** The server's real shape: midnight in the household's offset. */
+    @Test fun anAllDayEventInTheHouseholdsOffsetSitsOnItsWrittenDate() {
+        val now = ms("2026-09-28T00:00:00Z")           // 7pm Sunday in Chicago
+        val e = HomeEvent(1, "Holiday", "2026-09-28T00:00:00-04:00", "2026-09-29T00:00:00-04:00", all_day = true)
+        val row = todayDays(listOf(e), now, zone, shared = false).single().rows.single()
+        assertEquals(ms("2026-09-28T05:00:00Z"), row.startMs)  // Monday's local midnight in Chicago
+    }
+
+    @Test fun anAllDayEventSitsOnItsWrittenDateInAnyZone() {
+        // 7pm Sunday in Chicago, which is already Monday in UTC.
+        val now = ms("2026-09-28T00:00:00Z")
+        val e = HomeEvent(1, "Holiday", "2026-09-28T00:00:00Z", "2026-09-29T00:00:00Z", all_day = true)
+        val days = todayDays(listOf(e), now, zone, shared = false)
+        assertEquals(listOf("tomorrow"), days.map { it.label })
+        val row = days.single().rows.single()
+        assertTrue(row.allDay)
+        assertFalse(row.running)
+        assertEquals(ms("2026-09-28T05:00:00Z"), row.startMs)  // Monday's local midnight
     }
 
     @Test fun calendarReadStartsAtLocalMidnightForAWeek() {
         val day = dayStartMs(ms("2026-09-28T19:00:00Z"), zone)
         assertEquals(ms("2026-09-28T05:00:00Z"), day)
         assertEquals(
-            "/api/calendar/events?start=2026-09-28T05%3A00%3A00Z&end=2026-10-05T05%3A00%3A00Z&limit=20",
+            "/api/calendar/events?start=2026-09-28T05%3A00%3A00Z&end=2026-10-05T05%3A00%3A00Z&limit=50",
             calendarPath(day, zone),
         )
     }
@@ -555,7 +630,7 @@ class HomeModelsTest {
             listOf(Route.Podcasts, Route.Audiobooks, Route.Calendar, Route.Lists, Route.Settings, Route.Manual),
             everythingTiles(Capabilities.EMPTY, shared = true),
         )
-        val radio = Capabilities(plugins = listOf(CapabilityPlugin(slug = "radio", androidCapabilities = listOf(CAP_STATIONS))))
+        val radio = ourCaps(CAP_STATIONS)
         assertTrue(Route.Stations in everythingTiles(radio, shared = true))
     }
 
@@ -595,5 +670,16 @@ class HomeModelsTest {
     @Test fun dashboardLinksLandOnTheConnectedServer() {
         assertEquals("http://10.0.0.5:6369/#plugins", dashboardUrl("http://10.0.0.5:6369/", "#plugins"))
         assertNull(dashboardUrl("  ", "#plugins"))
+    }
+
+    /** Server V057: a private event shared as busy shows as "Busy", no place. */
+    @Test fun aBusyEventShowsAsBusy() {
+        val now = ms("2026-09-28T14:00:00Z")
+        val e = HomeEvent(1, "secret", "2026-09-28T15:00:00Z", location = "somewhere", calendar_name = "Work",
+            calendar_kind = "phone", busy = true)
+        val row = todayDays(listOf(e), now, zone, shared = false).single().rows.single()
+        assertEquals("Busy", row.title)
+        assertNull(row.location)
+        assertEquals("Work", row.calendar)
     }
 }

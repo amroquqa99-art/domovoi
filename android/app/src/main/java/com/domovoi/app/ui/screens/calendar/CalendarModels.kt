@@ -25,9 +25,92 @@ internal data class CalendarEvent(
     val source: String? = null,
     val external_id: String? = null,
     val last_synced_at: String? = null,
+    /** 1.3.0: an all-day event. Its `starts_at` names the DATE: the server
+     *  writes it as midnight in the HOUSEHOLD's offset
+     *  ("2026-11-26T00:00:00-05:00"), so it is read by its written date,
+     *  never shifted into this phone's zone (which may be another one). */
+    val all_day: Boolean = false,
+    /** The server's calendar source id (a linked or a phone calendar). */
+    val calendar_id: Long? = null,
+    val calendar_name: String? = null,
+    /** "#rrggbb", for the calendar's dot only (never a second accent). */
+    val calendar_color: String? = null,
+    /** "link" | "phone" | null (the household's own). */
+    val calendar_kind: String? = null,
+    /** The person or phone the calendar comes from. */
+    val owner_name: String? = null,
+    /** Can't be changed here: it comes from another calendar. */
+    val read_only: Boolean = false,
+    /** A private event a phone shared as busy (server V057): its title is
+     *  "Busy" and it has no place. */
+    val busy: Boolean = false,
+    /** The other calendars holding the same event (same iCalendar UID and
+     *  start), listed once: `["Family · Galaxy"]`. */
+    val also_in: List<String> = emptyList(),
 )
 
+/** What the event is called on screen: "Busy" for a private one. */
+internal fun CalendarEvent.displayTitle(): String = if (busy) "Busy" else title
+
+/** The quiet line on the detail: "also in Family · Galaxy, School"; null
+ *  when the event is in one calendar only. */
+internal fun CalendarEvent.alsoInLine(): String? =
+    also_in.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .takeIf { it.isNotEmpty() }?.joinToString(", ", prefix = "also in ")
+
 internal fun CalendarEvent.isGoogle(): Boolean = source == "google"
+
+/** Comes from a calendar outside the house (a link, a phone, Google): drawn
+ *  in the neutral tone, not the accent. */
+internal fun CalendarEvent.isImported(): Boolean =
+    read_only || calendar_kind != null || source == "google" || source == "link" || source == "phone"
+
+/** What the badge says: the calendar's name, else where it came from. */
+internal fun CalendarEvent.sourceLabel(): String =
+    calendar_name?.trim()?.takeIf { it.isNotEmpty() }
+        ?: when (source) {
+            null, "", "local" -> "household"
+            "phone" -> "phone calendar"
+            "link" -> "linked calendar"
+            else -> source
+        }
+
+/**
+ * Why a read-only event has no edit or delete: "from Work on Pixel 8 —
+ * change it on that phone", "from School — change it there". Null for an
+ * event the house can change.
+ */
+internal fun CalendarEvent.readOnlyNote(): String? {
+    if (!read_only) return null
+    val name = calendar_name?.trim()?.takeIf { it.isNotEmpty() }
+    val owner = owner_name?.trim()?.takeIf { it.isNotEmpty() }
+    return if (calendar_kind == "phone" || source == "phone") {
+        val from = listOfNotNull(name ?: "a phone calendar", owner?.let { "on $it" }).joinToString(" ")
+        "from $from — change it on that phone"
+    } else {
+        "from ${name ?: "another calendar"} — change it there"
+    }
+}
+
+/** Whether the detail's `edit` is offered: not for an event from a linked
+ *  or phone calendar (the house's read-only copy: it could only fail), nor
+ *  for a row whose `starts_at` we cannot read (D18: the editor has no
+ *  honest time to start from). Pure, so the hiding is tested, not just drawn. */
+internal fun canEdit(e: CalendarEvent): Boolean = !e.read_only && editDraftOf(e) != null
+
+/** Whether the detail's `delete` is offered: not for a read-only copy. */
+internal fun canDelete(e: CalendarEvent): Boolean = !e.read_only
+
+/** "#33b679" → 0xFF33B679; anything else null. */
+internal fun parseHexColor(hex: String?): Long? {
+    val h = hex?.trim()?.removePrefix("#") ?: return null
+    if (h.length != 6 || !h.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) return null
+    return 0xFF000000L or h.toLong(16)
+}
+
+/** The date an all-day event's ISO string names, as written. */
+internal fun writtenDate(iso: String?): LocalDate? =
+    iso?.trim()?.takeIf { it.length >= 10 }?.let { runCatching { LocalDate.parse(it.take(10)) }.getOrNull() }
 
 internal fun parseLocal(iso: String?): LocalDateTime? =
     parseInstant(iso)?.atZone(ZoneId.systemDefault())?.toLocalDateTime()
@@ -41,10 +124,13 @@ internal fun parseLocal(iso: String?): LocalDateTime? =
  * drawn, so this value is never put on screen.
  */
 internal fun CalendarEvent.startLocal(): LocalDateTime =
-    parseLocal(starts_at) ?: LocalDateTime.MAX
+    (if (all_day) writtenDate(starts_at)?.atStartOfDay() else null)
+        ?: parseLocal(starts_at) ?: LocalDateTime.MAX
 
+/** An all-day event ends at the start of its (exclusive) end date. */
 internal fun CalendarEvent.endLocal(): LocalDateTime =
-    parseLocal(ends_at) ?: startLocal()
+    (if (all_day) writtenDate(ends_at)?.atStartOfDay() else null)
+        ?: parseLocal(ends_at) ?: startLocal()
 
 /**
  * The rows with a readable `starts_at` — the only ones the calendar draws
@@ -133,7 +219,7 @@ internal fun visibleEvents(
             // (`CalendarRules.swift` `calendarStartMs($0) != Int64.max`).
             .withReadableStart()
             .filter { !it.endLocal().isBefore(floor) }
-            .sortedBy { it.starts_at }
+            .sortedBy { it.startLocal() }
             .take(25)
     }
 }
@@ -149,13 +235,32 @@ internal fun visibleEvents(
  * the same defect as the chapter counts (D48), fixed with the same
  * helper.
  *
- * Android counts the WHOLE list, not the current window, because the whole
- * list is what it read (`GET /api/calendar/events` with no window). iOS
- * reads a window per view and so says "in view" and counts that
- * (`CalendarStrings.subtitle(count:)`).
+ * It counts what was read: the six weeks of the month grid around the
+ * anchor ([calendarRangePath]), the same window the sidebar badge counts
+ * for this month. iOS reads a window per view and so says "in view" and
+ * counts that (`CalendarStrings.subtitle(count:)`).
  */
 internal fun calendarSubtitle(events: List<CalendarEvent>): String =
     "${plural(events.withReadableStart().size, "event")} · the household's calendar"
+
+/**
+ * What the calendar asks the server for: the six weeks of the month grid
+ * around [anchor] (every view, and the agenda from the anchor on, falls
+ * inside it), as the dashboard does (web/static/calendar.jsx `calPath`).
+ * Never the whole list: the server's default answer is its OLDEST 500
+ * events, which hides today and the weeks ahead once a busy linked or
+ * phone calendar is shared. Asked again when the month changes.
+ */
+internal fun calendarRangePath(anchor: LocalDate, zone: ZoneId = ZoneId.systemDefault()): String {
+    val gs = monthGridStart(anchor)
+    fun enc(d: LocalDate) = java.net.URLEncoder.encode(
+        IsoUtcFmt.format(d.atStartOfDay(zone).toInstant()), "UTF-8",
+    )
+    return "/api/calendar/events?start=${enc(gs)}&end=${enc(gs.plusDays(42))}&limit=$CALENDAR_RANGE_LIMIT"
+}
+
+/** The server's largest page (`limit` le=2000), as the dashboard asks. */
+internal const val CALENDAR_RANGE_LIMIT = 2000
 
 // ---------------------------------------------------------------------------
 // Formatting — lowercase chrome, US-style clock like the web helpers.
@@ -193,7 +298,7 @@ internal fun fmtClock(t: LocalDateTime): String =
     t.format(clockFmt).lowercase(Locale.US).replace(" ", "")
 
 internal fun fmtRange(e: CalendarEvent): String =
-    "${fmtClock(e.startLocal())} – ${fmtClock(e.endLocal())}"
+    if (e.all_day) "all day" else "${fmtClock(e.startLocal())} – ${fmtClock(e.endLocal())}"
 
 internal fun fmtDayLabel(d: LocalDate): String = d.format(dayLabelFmt).lowercase(Locale.US)
 

@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks2
 import androidx.work.WorkInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -82,7 +83,7 @@ class AssistantControllerTest {
         clockStyle = { style },
         helpIndex = { helpIndex },
         drafts = drafts,
-    ).also { c -> scope.launch { c.messages.collect { said += it } } }
+    ).also { c -> scope.launch(start = CoroutineStart.UNDISPATCHED) { c.messages.collect { said += it } } }
 
     private fun install(m: CatalogModel = llm) {
         m.files.forEach { f -> store.fileFor(m, f).apply { parentFile!!.mkdirs(); writeBytes(ByteArray(f.size.toInt())) } }
@@ -92,8 +93,9 @@ class AssistantControllerTest {
     /** Polls [ok] (often a read of the saved file) every 25 ms: each read
      *  holds the file open, and on Windows a save can't replace it then
      *  (data/AtomicFiles.kt retries; a 5 ms poll kept it busy). A timeout
-     *  says what the controller said, a failed save among it. */
-    private fun until(what: String, timeoutMs: Long = 5_000, ok: () -> Boolean) {
+     *  says what the controller said, a failed save among it. 20 s, not 5:
+     *  CI's shared runners are slow, and only a failing run waits it out. */
+    private fun until(what: String, timeoutMs: Long = 20_000, ok: () -> Boolean) {
         val end = System.currentTimeMillis() + timeoutMs
         while (!ok()) {
             if (System.currentTimeMillis() > end) fail("timed out waiting for: $what; said: $said")

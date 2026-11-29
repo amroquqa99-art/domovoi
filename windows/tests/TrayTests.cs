@@ -535,6 +535,26 @@ static partial class Tests
                     True(v.Line.Length > 0 && v.Line.Length <= 63, "tooltip fits: " + v.Line);
                 }
         });
+        Run("status: a Setup that didn't finish shows in the menu, running or not (2026-11-16)", delegate
+        {
+            SetupOutcome bad = SetupOutcome.Failure("1.2.1", "checkout", "provision-manifest.conf line 54: unknown key docker_debian_key_url", 13, now);
+            Verdict v = decide(new Facts { Service = ServiceFact.Running, Web = WebFact.Ok, Setup = bad }, now);
+            Eq(TrayState.Running, v.State, "Domovoi still runs");
+            Eq("Domovoi is running", v.Line, "and says so");
+            Eq("Domovoi Setup 1.2.1 didn't finish. Run the newest Setup again.", v.Detail, "the menu's second line");
+            Verdict down = decide(new Facts { Service = ServiceFact.Running, Setup = bad }, now.AddHours(-1));
+            Eq(TrayState.Problem, down.State, "down");
+            Eq(bad.MenuLine(), down.Detail, "the Setup is the likelier why");
+            Eq(null, decide(new Facts { Service = ServiceFact.Running, Web = WebFact.Ok, Setup = SetupOutcome.Ok("1.3.0", 14, now) }, now).Detail, "a finished Setup: nothing");
+            string dir = TempDir("setup-json");
+            string path = System.IO.Path.Combine(dir, SetupOutcome.TrayFile);
+            True(Probe.ReadSetup(path) == null, "no file");
+            System.IO.File.WriteAllText(path, Json.Serialize(bad.ToJson()));
+            SetupOutcome back = Probe.ReadSetup(path);
+            True(back != null && back.Failed && back.NoticeId() == bad.NoticeId(), "the host's file reads back");
+            System.IO.File.WriteAllText(path, "{not json");
+            True(Probe.ReadSetup(path) == null, "garbage");
+        });
         Run("status: WSL went away (an update of WSL): the icon says so and waits", delegate
         {
             var updating = new WslFacts { MsiBusy = true, Version = "2.7.14.0", Service = WslService.Stopped };
@@ -772,6 +792,26 @@ static partial class Tests
                 Eq(r[3], q.Text(), "\"" + r[0] + "\" ecc " + r[1] + " mask " + r[2]);
             }
             True(QrReference.Cases.Length >= 3, "cases");
+        });
+        Run("setup-code qr: the code in the fragment only, on a LAN address only", delegate
+        {
+            const string code = "amber-anchor-aspen-aster-bank-barn-bay-bell";
+            string url = Domovoi.Windows.Helper.SetupQr.ClaimUrl("192.168.1.30", code);
+            Eq("http://192.168.1.30:6369/#setup-code=" + code, url, "the payload");
+            var u = new Uri(url);
+            True(u.AbsolutePath == "/" && u.Query == "", "nothing in the path or the query");
+            Eq("#setup-code=" + code, u.Fragment, "the fragment");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("127.0.0.1", code), "not loopback");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("0.0.0.0", code), "not any");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("fe80::1", code), "IPv4 only");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("", code), "no address");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("auto", code), "not a word");
+            Eq(null, Domovoi.Windows.Helper.SetupQr.ClaimUrl("192.168.1.30", "amber-anchor#x"), "not a code");
+            QrCode q = Domovoi.Windows.Helper.SetupQr.Encode(url);
+            string bits = Domovoi.Windows.Helper.SetupQr.Bits(q);
+            Eq(q.Size * q.Size, bits.Length, "one character a module");
+            Eq(q.Text().Replace("\n", "").Replace('#', '1').Replace('.', '0'), bits, "row by row, 1 dark");
+            True(q.Size <= 45, "small enough for Setup's page");
         });
     }
 

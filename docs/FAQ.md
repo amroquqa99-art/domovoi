@@ -1,31 +1,49 @@
 # Frequently Asked Questions
 
-Honest answers to the questions people actually ask. For a term you don't recognize, see the [Glossary](GLOSSARY.md). When something's broken rather than confusing, head to [Troubleshooting](TROUBLESHOOTING.md).
+Short answers to common questions. For a term you don't recognize, see the [Glossary](GLOSSARY.md). When something's broken rather than confusing, head to [Troubleshooting](TROUBLESHOOTING.md).
 
+**Privacy and the internet**
 - [Is my voice data leaving my network?](#is-my-voice-data-leaving-my-network)
 - [What touches the internet, and how do I turn each thing off?](#what-touches-the-internet-and-how-do-i-turn-each-thing-off)
-- [What hardware do I need?](#what-hardware-do-i-need)
-- [Can it run without a GPU?](#can-it-run-without-a-gpu)
 - [Does it work offline?](#does-it-work-offline)
-- [How do I add rooms?](#how-do-i-add-rooms)
-- [Can another device on my network pretend to be one of my rooms?](#can-another-device-on-my-network-pretend-to-be-one-of-my-rooms)
-- [Can I rename the assistant or change the wake word?](#can-i-rename-the-assistant-or-change-the-wake-word)
-- [Which voice does Domovoi speak with, and can I fix how it says a word?](#which-voice-does-domovoi-speak-with-and-can-i-fix-how-it-says-a-word)
-- [What are plugins, and are they safe?](#what-are-plugins-and-are-they-safe)
-- [Can I use it with Home Assistant?](#can-i-use-it-with-home-assistant)
-- [Does it support multiple people?](#does-it-support-multiple-people)
-- [What music sources exist out of the box?](#what-music-sources-exist-out-of-the-box)
-- [Can I save music, podcasts, or audiobooks to my phone or computer?](#can-i-save-music-podcasts-or-audiobooks-to-my-phone-or-computer)
-- [Does the music visualizer keep the screen on?](#does-the-music-visualizer-keep-the-screen-on)
-- [Can I send pictures in chat?](#can-i-send-pictures-in-chat)
-- [Can I ask a chat about a document?](#can-i-ask-a-chat-about-a-document)
 - [Does Domovoi look things up online?](#does-domovoi-look-things-up-online)
-- [Can Domovoi print and scan?](#can-domovoi-print-and-scan)
-- [How do I ask Domovoi for help?](#how-do-i-ask-domovoi-for-help)
 - [How long is what we say kept, and can we delete it?](#how-long-is-what-we-say-kept-and-can-we-delete-it)
 - [Where is my data?](#where-is-my-data)
 - [How do I back up and restore?](#how-do-i-back-up-and-restore)
+
+**The server and rooms**
+- [What hardware do I need?](#what-hardware-do-i-need)
+- [Can it run without a GPU?](#can-it-run-without-a-gpu)
+- [Is AI optional?](#is-ai-optional)
 - [Linux or Windows for the server?](#linux-or-windows-for-the-server)
+- [How do I add rooms?](#how-do-i-add-rooms)
+- [Can a room have more than one satellite?](#can-a-room-have-more-than-one-satellite)
+- [Can an old laptop or phone be a satellite?](#can-an-old-laptop-or-phone-be-a-satellite)
+- [Why does Windows or my antivirus warn about the Windows satellite?](#why-does-windows-or-my-antivirus-warn-about-the-windows-satellite)
+- [Can the PC that runs Domovoi also be a satellite?](#can-the-pc-that-runs-domovoi-also-be-a-satellite)
+- [Can another device on my network pretend to be one of my satellites?](#can-another-device-on-my-network-pretend-to-be-one-of-my-satellites)
+- [Can I drop in on a room from my phone?](#can-i-drop-in-on-a-room-from-my-phone)
+- [Can I rename the assistant or change the wake word?](#can-i-rename-the-assistant-or-change-the-wake-word)
+- [Which voice does Domovoi speak with, and can I fix how it says a word?](#which-voice-does-domovoi-speak-with-and-can-i-fix-how-it-says-a-word)
+- [Does it support multiple people?](#does-it-support-multiple-people)
+
+**Music, files and chat**
+- [Who added that song, and can I stop someone adding more?](#who-added-that-song-and-can-i-stop-someone-adding-more)
+- [Why does music keep playing after my song ends?](#why-does-music-keep-playing-after-my-song-ends)
+- [Can a guest change the music?](#can-a-guest-change-the-music)
+- [What music sources exist out of the box?](#what-music-sources-exist-out-of-the-box)
+- [Can I save music, podcasts, or audiobooks to my phone or computer?](#can-i-save-music-podcasts-or-audiobooks-to-my-phone-or-computer)
+- [Does the music visualizer keep the screen on?](#does-the-music-visualizer-keep-the-screen-on)
+- [Can I move files around without the command line?](#can-i-move-files-around-without-the-command-line)
+- [Why do long lists load as I scroll?](#why-do-long-lists-load-as-i-scroll)
+- [Can I send pictures in chat?](#can-i-send-pictures-in-chat)
+- [Can I ask a chat about a document?](#can-i-ask-a-chat-about-a-document)
+- [Can Domovoi print and scan?](#can-domovoi-print-and-scan)
+- [How do I ask Domovoi for help?](#how-do-i-ask-domovoi-for-help)
+
+**Plugins**
+- [What are plugins, and are they safe?](#what-are-plugins-and-are-they-safe)
+- [Can I use it with Home Assistant?](#can-i-use-it-with-home-assistant)
 
 ---
 
@@ -34,41 +52,17 @@ Honest answers to the questions people actually ask. For a term you don't recogn
 **No.** Everything in the voice path is local:
 
 - Your satellite streams microphone audio over your LAN to the Domovoi server (WebSocket on port 6370). It never goes further.
-- Speech-to-text is **Whisper running on your own machine** (`faster-whisper`, CUDA by default). No cloud STT.
+- Speech-to-text is **Whisper running on your own machine** (`faster-whisper`, on the processor or an NVIDIA GPU). No cloud STT.
 - The language models are **local Ollama models** on the same machine.
 - Voice-profile identification ("who's speaking") computes voice embeddings locally and stores them in your own Postgres.
+- Domovoi's replies are spoken by **local voices** (Piper, with the computer's own system voice as a fallback). There is no online voice, so the text of a reply never leaves either.
 
-Two honest notes, so you can decide for yourself:
-
-1. **Every voice is local.** Text-to-speech is `piper`, Domovoi's local neural voices, with the OS's robotic system voice beneath it; Domovoi's replies are spoken on your own hardware. (The Microsoft Edge online voices, which sent the text of each reply to Microsoft, were dropped in October 2026.)
-2. **Song identification sends short audio clips out — but not from your microphone.** The bundled radio plugin can sample short clips of *radio streams* you've favorited, and the library enricher can fingerprint *your music files*, sending those to online identification services (Shazam via `shazamio`, optionally AcoustID/MusicBrainz). Radio-stream audio and library files, never mic audio. Both are switchable off (see the table below).
+**One thing does send audio out: song identification, and never from your microphone.** The bundled radio plugin can sample short clips of *radio streams* you've favorited, and the library enricher can fingerprint *your music files*, sending those to online identification services (Shazam via `shazamio`, optionally AcoustID/MusicBrainz). Radio-stream audio and library files, never mic audio. Both are switchable off ([every touchpoint, and how to turn each off](INTERNET.md#every-touchpoint-and-how-to-turn-each-off)).
 
 ## What touches the internet, and how do I turn each thing off?
 
-Every optional outbound touchpoint, sourced from the code. One answer covers all of them: **No, keep everything in the house** in Settings → Privacy → Internet (`INTERNET_ACCESS=never`) refuses every one, and the online controls say "needs internet" ([INTERNET.md](INTERNET.md)). The last column is how to turn one off on its own on a server that does use the internet.
-
-| Feature | What goes out | Where | How to disable |
-|---|---|---|---|
-| Connectivity probe | A TCP connection, no payload | `1.1.1.1:443` every 30 s | Answer **No** in Settings → Privacy → Internet: the probe stops dialing and the dashboard says "Turned off for this box". Otherwise **leave `CONNECTIVITY_PROBE_TARGET` on an internet address**: the failing dial is how Domovoi knows the line is down. Pointed at a LAN host (your router), it reports online when the internet isn't there, and online features fail slowly instead of saying they can't. If your network blocks `1.1.1.1`, use another public `host:443` (e.g. `9.9.9.9:443`) |
-| Model downloads | Model files, once | Hugging Face (Whisper models, Piper voices), Ollama model pulls, the fast lane's model (GitHub, only once `fastlane_mode` is `shadow`) | One-time each. Whisper loads its model from the server's own cache first and asks Hugging Face only for a model that isn't downloaded yet; under **No** it never asks (and `HF_HUB_OFFLINE=1` is set for the core), so download every model you'll use before you disconnect ([how](INTERNET.md#before-you-disconnect)) |
-| News briefings | RSS feed fetches; topic feed discovery via your local SearXNG | The feeds you configure | `NEWS_ENABLED=false` kills all background fetching (it follows the internet answer: off for **No**); `NEWS_AUTO_FETCH` (topic feeds) is already off by default |
-| "Double-check that" / web answers (weather, scores, "check that online") | Search queries; and, every time the container starts, its own fetches of the ClearURLs rule lists, a Wikidata query and the radio-browser server list | Your own SearXNG container (localhost-only, port 6888), which queries public search engines | It follows the internet answer: saving **Yes** or **Sometimes** starts it, **No** stops it (no search is sent even if it runs, but its startup fetches would be, which is why it is stopped). Not answered: it runs only if you started it (`docker compose up -d searxng`). When it isn't running Domovoi says so — "I can't search the web right now — my search helper isn't running" — instead of claiming it searched |
-| Chat lookups — **only after you allow each one** (or "Always allow internet", off by default) | A chat's search words, or the address of a page you name | Your local SearXNG (Wikipedia and Wikidata first), Wikipedia, your own SearXNG or Brave Search (with your key); the page itself when you name one (the server reads it: HTTPS only, no cookies, 2 MB); a phone away from home asks Wikipedia, and reads a page you name, itself | Answer **Not now** on the card, leave Settings → Chat & AI → Search → **Always allow internet** off, or answer **No** in Settings → Privacy → Internet (then only the manual and an offline library are searched) |
-| Radio plugin: station directory | Station-name searches; an FM favorite's call sign, to find its internet stream (when you favorite it, and at startup for FM favorites that still have none) | radio-browser.info | Disable or uninstall the radio plugin from the dashboard's Plugins page |
-| Radio plugin: FCC station import | One bulk query on demand | transition.fcc.gov | Off unless you click **Import FCC FM** (or set `RADIO_FCC_IMPORT_ON_BOOT=true`) |
-| Radio plugin: song detection | Short clips of favorited radio *streams*; ICY metadata polls | Shazam; the stations themselves | `RADIO_SAMPLER_ENABLED=false`, `RADIO_ICY_POLLER_ENABLED=false` in the plugin's own file, `~/.domovoi/plugins/radio.env` (restart the core) |
-| Library enricher | Audio fingerprints of your library files (and, to AcoustID, the AcoustID key) | AcoustID (only with an AcoustID application key: Settings → System → Advanced → Library → **AcoustID key**, or `ACOUSTID_API_KEY`; over HTTPS) and Shazam (only with the `shazam` extra installed); metadata lookups to MusicBrainz. **test the key** beside the key sends one lookup of a made-up fingerprint, never one of your files, only when an admin presses it | `LIBRARY_ENRICHER_ENABLED=false`. With neither a key nor Shazam it sends nothing and marks nothing. Under **No** neither the enricher nor the test sends anything |
-| MusicBrainz alias lookup — **off unless your internet answer is Yes or Sometimes** | Artist names from your library — tagged artists, and the "Artist" of an untagged file whose name reads "Artist - Title" (so a home recording named "Grandma Edith - Happy Birthday" would send "Grandma Edith"): one search per artist, once, then only for artists added later (about an hour and a half the first time for ~2,000 artists); the spoken stage names that come back are kept, legal names and a person's names sharing a word with one are filtered out and never stored. A band's other names (members, "The Farriss Brothers" for INXS) can be kept | musicbrainz.org, one request a second, only while the server is online | On when the internet answer is **Yes** or **Sometimes**, off when it is **No** or not answered. Settings → System → Advanced → Library → "Look up other names on MusicBrainz" (`music_alias_fetch_enabled` / `MUSIC_ALIAS_FETCH_ENABLED`) overrides the answer; switching it off stops it before its next request |
-| Synced lyrics (LRCLIB) — **off unless your internet answer is Yes or Sometimes** | A song's title, artist, album and length, for songs with no timed lyrics of their own (no `.lrc` beside them, none in their tags): one lookup per song, then again after a few weeks for songs LRCLIB didn't have (several hours the first time for 5,000 songs, about a night, longer when LRCLIB asks it to slow down). The lyrics that come back stay on the server, and with "Save lyrics as .lrc files" timed ones are also saved as a `.lrc` next to the song (never over a `.lrc` you made) | lrclib.net, about one request a second, only while the server is online | On when the internet answer is **Yes** or **Sometimes**, off when it is **No** or not answered. Settings → System → Advanced → Library → "Synced lyrics from LRCLIB" (`lyrics_lrclib_enabled` / `LYRICS_LRCLIB_ENABLED`) overrides the answer; switching it off stops it before its next request. Lyrics from `.lrc` files and the songs' own tags never touch the internet |
-| Podcasts | Feed polls + episode downloads; a show's name when you subscribe by voice or search in Discover; each show's artwork, once | Feeds you subscribe to; Apple's iTunes search | Automatic downloads follow the internet answer: on for **Yes**, off for **Sometimes**, **No** and not answered (`PODCAST_FEED_POLLER_ENABLED`). Search runs only when you ask. Show artwork is downloaded **by the server** and served to your browser and phone, which never contact the publisher |
-| Extra voices | Downloads of the other two Piper voices (about 130 MB) | Hugging Face | Off once the internet question is answered (any answer), unless `SEED_VOICE_CATALOG` is set in your `domovoi/.env` — which a server installed before October 2026 has (its old template wrote `SEED_VOICE_CATALOG=true`; Settings → Privacy → Internet → **follow the answer again** hands it back). Not answered, it's on unless `SEED_VOICE_CATALOG=false` |
-| Wake-word training — **off until an admin turns it on** | The trainer image's build and its training data, about 22 GB, once; a rebuild when an update changes the trainer. On a box with an NVIDIA GPU, the install and the Linux update unit also fetch the NVIDIA Container Toolkit | Docker Hub, GitHub, PyPI and Ubuntu's archive (the build); Hugging Face and Backblaze B2 (the data); NVIDIA's apt repository (the toolkit) | Don't turn it on (Settings → Voice → Wake words). Under **No** it can't be turned on, no training starts, and the update unit downloads none of it ([SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#wake-word-training-the-gpu-runtime-the-trainer-image-and-what-it-downloads)) |
-| A USB stick for an old computer — **only when an admin prepares one** | Debian's installer image (793 MB), once, kept for the next stick; on a server installed before October 2026, the `xorriso` package at the next update or restart | cdimage.debian.org (held to a pinned SHA-256); Ubuntu's archive | Don't press **Prepare the stick**. Under **No** it is refused unless the image is already on the server, and the update unit installs nothing. The old computer itself downloads Debian's packages and the satellite's libraries while it sets up ([SPARE_DEVICE_SATELLITES.md](SPARE_DEVICE_SATELLITES.md#old-computers-usb-stick)) |
-| Things an admin starts | Downloads, only when an admin clicks: **Update Domovoi** (and, with the update unit, Python packages and the music image's Debian packages, and the search helper's image when it starts it), plugin installs, model installs, **Refresh caches** for satellite media | GitHub; PyPI and the PyTorch CPU index; Debian's mirrors; Docker Hub; the Ollama registry; Hugging Face (a new Whisper size) | Nothing runs on its own; don't click them. Under **No** they are greyed and the server refuses them |
-
-The install-time trust screen for any *third-party* plugin lists that plugin's own network behavior — see [What are plugins, and are they safe?](#what-are-plugins-and-are-they-safe)
-
-Setting up a whole server one way or the other? [Will your Domovoi have internet?](INTERNET.md) explains the three answers, what each one switches, and what to download before a server goes without.
+Every outbound touchpoint, what it sends, where, and its own off switch, is one table in [Will your Domovoi have internet? → Every touchpoint, and how to turn each off](INTERNET.md#every-touchpoint-and-how-to-turn-each-off).
+One answer turns them all off: **No, keep everything in the house** in Settings → Privacy → Internet.
 
 ## What hardware do I need?
 
@@ -78,7 +72,7 @@ Setting up a whole server one way or the other? [Will your Domovoi have internet
 - An NVIDIA GPU is **not required**. The installers (the Linux script and the Windows installer) set the server up for its processor: Whisper `small.en` on the CPU, Qwen3 8B for routing (Qwen3 4B on a server with less than 24 GB of memory), Llama 3.2 3B for answers and Qwen3-VL 2B for pictures; Ollama uses a GPU by itself when there is one. A server set up by hand starts from defaults that want an NVIDIA GPU (Whisper `large-v3` on CUDA, a 14B tool-routing model); on a CPU-only or non-NVIDIA box, four settings get you a system that's instant for everyday commands and slower only for open-ended questions — see [CPU_HOST.md](CPU_HOST.md).
 - **~20 GB of free disk** for the software and all default models (the two Ollama models alone are ~11 GB), **plus** room for your own media library on top (the Windows installer asks for 40 GB free on the system drive). The full breakdown and ways to shrink it are in the README's [Disk footprint](../README.md#disk-footprint) section.
 
-**Satellites** — one small box per room you want to talk to:
+**Satellites** — one small box for each place you want to talk to (a room can have several satellites, one is enough):
 
 - Raspberry Pi Zero 2 W (or a Pi 4) with either:
   - **ReSpeaker 2-Mics Pi HAT** (V1 or V2.0 — they use different codecs, check yours), or
@@ -99,7 +93,7 @@ With them off, Domovoi never asks a language model anything:
 
 - **Still works:** every voice command on its usual phrases (timers, reminders, alarms, the clock and calendar, the calculator, music, playlists, podcasts and audiobooks, intercom, drop-in, announcements, voice notes, "remember that ...", news headlines, Wi-Fi and volume, "what can you do"), plugins' own commands, the dashboard and the app.
 - **Stays, because voice control needs it:** speech recognition (Whisper), Domovoi's voices (Piper), the wake word and voice recognition of who is talking. These are small machine-learning models too; they run on your server and never leave it.
-- **Off:** answers to open questions and jokes, commands said in your own words that no fixed phrase matches, "are you sure?" and the weather, the personal news briefing summary, pictures in chat, background memory suggestions and voice chat mode. A question gets "I can't answer that one — I'm set up for home commands. Say 'what can you do' to hear them." Chat is hidden on the dashboard; the app keeps only the chats on the phone itself, where the phone can run its own model. Help still works: the **?** on each page searches the manual and the docs, with no model. Plugins that ask the AI models (a Kiwix summary) get a clean "AI features are turned off" and skip that step.
+- **Off:** answers to open questions and jokes, commands said in your own words that no fixed phrase matches, "are you sure?" and the weather, the personal news briefing summary, pictures in chat, background memory suggestions and voice chat mode. A question gets "I can't answer that one — I'm set up for home commands. Say 'what can you do' to hear them." Chat on the dashboard does house commands typed the usual way ("set a timer for 5 minutes", "announce dinner is ready") and says AI is off for anything else; the app keeps only the chats on the phone itself, where the phone can run its own model. Help still works: the **?** on each page searches the manual and the docs, with no model. Plugins that ask the AI models (a Kiwix summary) get a clean "AI features are turned off" and skip that step.
 
 The Ollama program stays installed either way, so turning AI on later is a switch and a download, not a reinstall: Settings → Chat & AI → Models shows the size first, then downloads the models with a progress bar. On a box set to stay off the internet, the download has to come from a registry in the house.
 
@@ -120,10 +114,16 @@ Running with no internet at all, for good? Answer **No, keep everything in the h
 
 Yes. After setup (which downloads the software and models), answer **No, keep everything in the house** — at the end of the first-run setup, in Settings → Privacy → Internet, or `INTERNET_ACCESS=never` in `domovoi/.env`. The server then makes no connection outside your network: the internet check stops, and every feed, search, voice, download and plugin request is refused with "internet access is turned off for this box (Settings → Privacy → Internet)". Music, timers, intercom, voice, the dashboard and the app keep working. What it can't switch off is outside the server: the satellites' own operating system keeps its clock with public time servers, and your browsers and phones are your browsers and phones. [INTERNET.md](INTERNET.md#internet-in-the-house-but-domovoi-shouldnt-use-it) has the details.
 
+## What address do I type to open Domovoi?
+
+`domovoi.local`, in any browser on your home network: no `http://`, no port. That is the server's name on your network (Settings → System → Advanced → Network name; `domovoi2.local` if another device already had the name), and Domovoi answers on port 80 with a hand-over to the dashboard's real address, `domovoi.local:6369`. This **short address** is on by default when nothing else on the server uses port 80. When something does (a Pi-hole, a web server, IIS on the Windows PC), Domovoi leaves port 80 to it and Settings says "Short address off: something else on this computer uses port 80."; then type `domovoi.local:6369`. Where the name doesn't work at all (some older phones, or a network that blocks it), the server's IP address with `:6369` always works, for example `192.168.1.20:6369`.
+
+The dashboard's header shows the easiest of these that works on your network; click it to copy it and send it to someone. An admin can turn the short address off under **Settings → System → Advanced → Short address** (to free port 80 for something else). Links, rooms and the phone apps keep using `:6369` either way, so turning it off breaks nothing.
+
 ## How do I add rooms?
 
-A room *is* a satellite, and every room is added from the dashboard, as
-admin, in **Settings → Household → Rooms**:
+A room is a place and a satellite is the device in it. A satellite is added
+from the dashboard, as admin, in **Settings → Household → Rooms**:
 
 1. **A Raspberry Pi:** put Raspberry Pi OS Lite (64-bit) on a microSD card,
    put the card in the server's card reader, and use **prepare a room's
@@ -131,28 +131,54 @@ admin, in **Settings → Household → Rooms**:
    can't see SD cards, **download overlay zip** and unzip it onto the
    card). The Pi starts its own setup Wi-Fi (`Domovoi-Setup-<id>`): join it
    from a phone, pick your home Wi-Fi and name the room.
-   **A spare laptop or PC, or an old phone** (preview): **add a spare
-   device** — see [Can an old laptop or phone be a room?](#can-an-old-laptop-or-phone-be-a-room).
+   **A spare laptop or PC, or an old phone**: **add a spare
+   device** — see [Can an old laptop or phone be a satellite?](#can-an-old-laptop-or-phone-be-a-satellite).
 2. The device says or shows a six-digit code: type it under **waiting for
    approval** and press **approve**.
 3. That's it — on first connection, the server provisions that room's own
    music daemon (an MPD container with its own queue and volume) and the
-   room appears in Settings → Household → Rooms.
+   room appears in Settings → Household → Rooms. To put a second
+   satellite in the same room, set it up the same way and, when you approve
+   it, answer **Which room is it in?** with that room (see
+   [Several satellites in one room](#can-a-room-have-more-than-one-satellite)).
 
 Room names matter: intercom ("announce in the kitchen…") and drop-in ("drop in on the kitchen") address rooms by the name you gave. The by-hand route (installing the satellite client and pointing it at `ws://<server>:6370` yourself) is in the [Satellite hardware guide](SATELLITE_HARDWARE.md) and `satellite/PROVISIONING.md`.
 
-## Can an old laptop or phone be a room?
+## Can a room have more than one satellite?
+
+Yes, since 1.5.0 (a Pi on the counter and a phone on the shelf, say). The
+room stays one place with one name, queue, voice and set of wake words;
+each satellite is a device in it. Approve the second one into the existing
+room (**Which room is it in?**), or move a satellite later from the room's
+drawer in **Settings → Rooms**.
+
+- **One wake word, one answer.** The first satellite to hear it takes the
+  turn; the others stay quiet, and Domovoi transcribes the microphone that
+  heard you best.
+- **Every speaker plays.** Music, answers, timers, alarms, announcements
+  and plugins' speech come out of every speaker in the room at the same
+  moment. If they sound a little apart, use **Tune the speakers** in the
+  room's drawer.
+- **Older satellites** (before 1.5.0) can't join in; they play only when
+  they are the room's only satellite.
+
+More in [Satellites on spare devices](SPARE_DEVICE_SATELLITES.md#rooms-and-their-satellites)
+and [Troubleshooting](TROUBLESHOOTING.md#rooms-with-several-satellites).
+
+## Can an old laptop or phone be a satellite?
 
 Yes. A spare **Linux laptop or mini PC** (Debian or Ubuntu) or a
-**Windows 10/11 laptop or PC** can be a room: in the dashboard, as admin,
+**Windows 10/11 laptop or PC** can be a room's satellite: in the dashboard, as admin,
 **Settings → Household → Rooms → add a spare device**, name the room, and run the
 one-line command it shows on that computer (one for Linux, one for Windows
 PowerShell). It installs the satellite, makes sure it's talking to *your*
 server, and shows an approval code to type into the dashboard. A tray
 icon shows when its microphone is live and mutes it. An old **Android
-phone or tablet** joins through the app's room mode by scanning the QR code
-on the same card. Either is a real room: wake word, music, timers,
-announcements, and guests can control its music while it plays. What they
+phone or tablet** joins through the app's room mode, which turns it into a
+satellite for a room (voice, plus the room screen), by scanning the QR code
+on the same card. Either gives its room everything a Pi does: wake word,
+music, timers, announcements, and guests can control the room's music while
+it plays. What they
 don't do is the Pi-only part (LED ring, Wi-Fi self-healing, plugins that
 install something as root). Setup, power and battery advice:
 [Satellites on spare devices](SPARE_DEVICE_SATELLITES.md).
@@ -174,48 +200,48 @@ unsigned too: Windows SmartScreen says "Windows protected your PC", and
 `DomovoiSetup.exe`, and Smart App Control, if it is on, blocks that one
 outright ([Unsigned](WINDOWS_HOST.md#unsigned)).
 
-## Can the PC that runs Domovoi also be a room?
+## Can the PC that runs Domovoi also be a satellite?
 
 Not with the spare-device installer: it refuses on the server PC. The
-server runs whether or not anyone is signed in, a room needs a signed-in
+server runs whether or not anyone is signed in, a satellite needs a signed-in
 account for the microphone, and two programs would compete for the sound
-devices. "Use this PC as a room" is planned as part of the server's own
-tray icon on Windows.
+devices. The server PC can't be a satellite yet; nothing in the server's tray
+icon on Windows does that.
 
-## Can another device on my network pretend to be one of my rooms?
+## Can another device on my network pretend to be one of my satellites?
 
-Not once the real one has connected. Each satellite generates a random **pairing token** on first boot (stored in `~/.domovoi/pairing_token`) and sends it when it connects. The server remembers only a hash of it and binds the room to that token the first time it sees one — *trust-on-first-use*. After that, a device connecting as `kitchen` must present the matching token or the server refuses it and closes the connection. So a random device that later tries to impersonate a paired room is turned away (it can't issue commands as that room, and can't receive that room's audio or drop-ins).
+Not once the real one has connected. Each satellite generates a random **pairing token** on first boot (stored in `~/.domovoi/pairing_token`) and sends it when it connects. The server remembers only a hash of it and binds the room to that token the first time it sees one — *trust-on-first-use*. After that, a device connecting as `kitchen` must present the matching token or the server refuses it and closes the connection. So a random device that later tries to impersonate a paired satellite is turned away (it can't issue commands as that room, and can't receive that room's audio or drop-ins).
 
-Strict pairing (`SATELLITE_PAIRING_STRICT=true`) is the default, and it closes the one gap left: a tokenless connection is refused, and a room's first pairing waits for you to type in the six-digit code the satellite is showing and saying. The honest caveat applies only if you turn strict pairing off: then the *first* token wins, so there's a one-time window when a room has never paired — whoever connects first claims it — and a device with no token at all can connect under any room name nobody has paired. Such a tokenless room can use itself (timers, music, voice commands) but can never drop in on another room or announce into one. An install that upgrades into this release and never set the line becomes strict at its next restart: paired rooms are unaffected, and a satellite that hasn't paired yet asks for approval once.
+Strict pairing (`SATELLITE_PAIRING_STRICT=true`) is the default, and it closes the one gap left: a tokenless connection is refused, and a room's first pairing waits for you to type in the six-digit code the satellite is showing and saying. The honest caveat applies only if you turn strict pairing off: then the *first* token wins, so there's a one-time window when a room has never paired — whoever connects first claims it — and a device with no token at all can connect under any room name nobody has paired. Such a tokenless room can use itself (timers, music, voice commands) but can never drop in on another room or announce into one.
 
-**Re-flashed a Pi or moved a room to new hardware?** The new device has a new token that won't match, so it'll be refused. Clear the old pairing from the dashboard: Settings → Household → Rooms → open the room → **Overview → Reset pairing** (admin login required). The next connection re-pairs. Full details: [Security & Privacy](SECURITY_PRIVACY.md#satellite-pairing-ws-auth).
+**Re-flashed a Pi or gave a room a new satellite?** The new device has a new token that won't match, so it'll be refused. Clear the old pairing from the dashboard: Settings → Household → Rooms → open the room → **Overview → Reset pairing** (admin login required). The next connection re-pairs. Full details: [Security & Privacy](SECURITY_PRIVACY.md#satellite-pairing-ws-auth).
 
-One thing pairing does *not* do: encrypt the audio. LAN traffic is still unencrypted in v1 (TLS is on the hardening backlog), so keep satellites and the server on a network segment you control. See [Is my voice data leaving my network?](#is-my-voice-data-leaving-my-network).
+One thing pairing does *not* do: encrypt the audio. traffic on your home network isn't encrypted yet (TLS is on the [roadmap](ROADMAP.md)), so keep satellites and the server on a network segment you control. See [Is my voice data leaving my network?](#is-my-voice-data-leaving-my-network).
 
 ## Can I drop in on a room from my phone?
 
-Yes. In the Android app, open a satellite's page and tap **drop in from this phone** — your phone joins that room's live two-way audio bridge directly (it needs microphone permission and the room's satellite must support full-duplex/AEC audio). It works like a room-to-room drop-in, except your phone is one end instead of another Pi. Note it's one-directional in the sense that *you* call into a room; a room can't call your phone, because your phone isn't a registered room.
+Yes. In the Android app, open a satellite's page and tap **drop in from this phone** — your phone joins that room's live two-way audio bridge directly (it needs microphone permission and the room's satellite must support full-duplex/AEC audio). It works like a room-to-room drop-in, except your phone is one end instead of another Pi. Note it's one-directional in the sense that *you* call into a room; a room can't call your phone, because your phone isn't a room's satellite (unless it is in room mode).
 
 ## Can I rename the assistant or change the wake word?
 
 Those are two separate things:
 
 - **The name** — what Domovoi calls itself in speech and on screen — is the `BOT_NAME` setting (Settings → System → Advanced → Identity, takes effect on restart). Greeting and sample clips re-render with the new name.
-- **The wake word** — the phrase that opens the mic — defaults to `hey_jarvis`, one of openWakeWord's prebuilt models. You can switch among the other built-ins in the satellite config, or **train a custom one** ("Hey Domovoi" is the natural choice) entirely from the product: dashboard → Settings → Voice → Wake words. Training runs on the server, in a Docker container. An admin turns it on once there (**Turn on wake-word training**: about 32 GB of disk, a download of about 22 GB, once, a server with 24 GB of memory; it builds the trainer and downloads its data, no shell needed). Then record positive clips *on the actual satellite* (through its real mic), press Train (about 20 minutes on an NVIDIA GPU, over an hour on the CPU, where it asks first because voice answers more slowly meanwhile), and push the model to a room. A model trained this way is for your household only: its training data's licences don't allow sharing it. Details: `scripts/wake_word/README.md`.
+- **The wake word** — the phrase that opens the mic — is "Domovoi" on a new install: Coders Farm's published model (CC BY-NC-SA 4.0, downloaded by your server; [LICENSES](LICENSES.md)), given to each new room. An older install's rooms keep `hey_jarvis`, one of openWakeWord's prebuilt models, and a room also wakes on it until its server has given it its word (or while the server can't download it).
+  - **Settings → Voice → Wake words** sets the household's word for new rooms, and can give a room another.
+  - **More than one word:** a room can wake on up to 5 (3 on a Pi Zero 2 W): **Add another wake word** in the room's Settings. Most homes need one; each extra word makes accidental wake-ups a little more likely.
+  - **Your own word:** train one from the same page. An admin turns training on once (**Turn on wake-word training**: about 32 GB of disk, a one-time download of about 22 GB, and a server with 24 GB of memory; no shell needed). Then record clips *on the room's own mic*, press **Train** (about 20 minutes on an NVIDIA GPU, over an hour on the processor, where it asks first because voice answers slow down meanwhile) and push the model to a room. Training runs on your server, in a Docker container.
+  - **Sharing:** **Download** packs a trained model under CC BY-NC-SA 4.0 (non-commercial), with the licence notice in the zip; a model trained on your household's voices is your call to share. Details: [wake-word training](../scripts/wake_word/README.md).
 
 ## Which voice does Domovoi speak with, and can I fix how it says a word?
 
 One of three local voices, all public domain (recorded from LibriVox and the
 LJ Speech set, trained from scratch by Bryce Beattie): **Kristin** (female,
-the default since October 2026), **Norman** (male) and **Linda** (female).
-A server still on Norman, the old default, moves to Kristin once on the
-update (pick Norman again here to keep him). Pick one under Settings →
-Voice → Voices → *Domovoi's voice*, where each has a play button; the phone app
-offers the same three. Since October 2026 the words are turned into sounds
-by Domovoi's own converter (a pronouncing dictionary, rules and a small
-model, all permissively licensed), not by espeak-ng, which is GPL; an
-update moves a server off the voices Domovoi used to offer (lessac and the
-voices built on it) to the default, and fetches it.
+the default), **Norman** (male) and **Linda** (female). Pick one under
+Settings → Voice → Voices → *Domovoi's voice*, where each has a play
+button; the phone app offers the same three. The words are turned into
+sounds by Domovoi's own converter (a pronouncing dictionary, rules and a
+small model, all permissively licensed).
 
 When a word comes out wrong, add it under Settings → Voice → Voices → *Say it
 like*: the word, and how it sounds in plain letters, with the stressed
@@ -225,7 +251,7 @@ or remove: Domovoi = `DOH-moe-voy`, Domo = `DOH-moe`, Nguyen = `win`.
 
 ## What are plugins, and are they safe?
 
-Plugins add features — new voice commands, dashboard pages, background workers, media providers. The bundled radio plugin (`plugins/radio`, published by Coders Farm) is the reference example; it's how Domovoi does internet radio and FM.
+Plugins add features to the server — new voice commands, dashboard pages, background workers, media providers. They never add code to the Android or iPhone app: the apps' Stations and Images screens are the apps' own, shown only when Coders Farm's Radio or image plugin is installed, and any other plugin is used from the dashboard in the phone's browser, or by voice. The bundled radio plugin (`plugins/radio`, published by Coders Farm) is the reference example; it's how Domovoi does internet radio and FM.
 
 The trust model, in plain words:
 
@@ -254,7 +280,8 @@ and anyone in the household can add to it, reorder it, or drop a track from the
 dashboard's **Music → Room queue** tab or the app's **room queue** tab (on a
 phone, each row has **play next**, **up** and **down** buttons, since a finger
 can't drag; a room's card on the Music page has a **queue** button that goes
-straight there). A guest's phone can too, while the room is playing — see the
+straight there). Both have a search box to add songs from the library, and
+**save as playlist** keeps the queue as a new playlist. A guest's phone can too, while the room is playing — see the
 next question. Each
 entry carries a quiet "added by *<device>*" note, so "who put this on?" has an
 answer. Entries Domovoi has no record of — a voice request, or a cast from
@@ -262,8 +289,8 @@ before this existed — simply show nothing rather than a guess.
 
 Devices name themselves. A browser or phone introduces itself the first time
 it loads, with a name guessed from the platform ("Chrome on Windows", "Pixel
-8"); you can rename it in **Settings → Household → Phones & browsers** (dashboard) or **Settings →
-Household → Phones & browsers** (app). Renaming relabels that device's existing queue entries.
+8"); you can rename it in **Settings → Household → Phones & browsers**, on the
+dashboard or in the app. Renaming relabels that device's existing queue entries.
 
 An admin can take queue editing away from a named device — one room, or every
 room — in **Settings → Household → Phones & browsers → Queue access**. A blocked device can still
@@ -273,6 +300,20 @@ nothing on a trusted LAN forces it to be honest, so this reliably settles a
 household argument but is not a defence against someone determined. Changing
 blocks needs the admin password, which is why it can't be undone from the
 device it was applied to.
+
+## Why does music keep playing after my song ends?
+
+That's **Up next**. A song played from a list goes on with the rest of that
+list; a song on its own is followed by similar songs from your library; a
+whole playlist plays as it is, and similar songs join when it is nearly
+over. Each pick says why it was chosen ("same artist", "90s"), and
+**less like this** plays less of that artist. To stop it, switch off
+**autoplay** at the top of **up next**: in the browser's player queue
+(remembered in that browser) or on a room's queue (for that room). What
+the mix learns from comes from the listening history, kept 1 year by
+default; Settings → Privacy → **Listening history** sets 90 days or
+**Don't keep**. Details: the user manual's
+[Up next](../scripts/manual/manual.md#up-next).
 
 ## Can a guest change the music?
 
@@ -374,15 +415,15 @@ All of this is a plain file copy from your own server — nothing goes to the in
 
 ## Does the music visualizer keep the screen on?
 
-Yes, while it plays full screen: the screen doesn't dim, lock or start the screen saver, like a video site in full screen. It lets go when you leave full screen, pause, or switch away from the tab. (The visualizer is in the dashboard: Music → Player → **milkdrop visualizer**.)
+Yes, while it plays full screen: the screen doesn't dim, lock or start the screen saver, like a video site in full screen. It lets go when you leave full screen, pause, or switch away from the tab. (The visualizer is in the dashboard's player: open it from the player bar and switch on **milkdrop visualizer**.)
 
 How, and where that was checked:
 
-- **Chrome and Edge** (Windows, checked 2026-11-11 by watching Windows' "display required" flag): on an `https://` or `localhost` address the browser's Screen Wake Lock does it. On the usual plain `http://192.168.1.20:6369` address that lock doesn't exist, so the dashboard plays a tiny invisible, silent video while full screen, which these browsers keep the screen on for. Both ways were measured to hold the screen on and to let go.
+- **Chrome and Edge** (checked on Windows): on an `https://` or `localhost` address the browser's Screen Wake Lock does it. On the usual plain `http://192.168.1.20:6369` address that lock doesn't exist, so the dashboard plays a tiny invisible, silent video while full screen, which these browsers keep the screen on for. Both ways were measured to hold the screen on and to let go.
 - **Firefox and Safari**: not measured. They offer the Screen Wake Lock on `https://` addresses, and the dashboard uses it there. On plain `http://` the same silent video is tried; whether it keeps the screen on there hasn't been checked.
 - **iPhone and iPad**: Safari there can only show a video full screen, not a page part, so the visualizer has no full-screen button.
 
-The visualizer needs WebGL 2 (any current desktop browser has it). It draws only what this browser is playing; while the player is sending music to a room, there is nothing here to draw, and the Player tab says so.
+The visualizer needs WebGL 2 (any current desktop browser has it). It draws only what this browser is playing; while the player is sending music to a room, there is nothing here to draw, and the player says so.
 
 ## Can I send pictures in chat?
 
@@ -393,6 +434,50 @@ The visualizer needs WebGL 2 (any current desktop browser has it). It draws only
 The vision model isn't installed by default (a server set up by `scripts/linux/provision.sh` has it, unless it was run with `--no-vision-model`). Until it is, the paperclip explains that instead of opening the picker ("Pictures need the vision model qwen3-vl:2b-instruct-q4_K_M, which isn't installed on this Domovoi…"), and a picture sent anyway gets that same answer straight away. An admin installs it in **Settings → Chat & AI → Models** on the dashboard, or picks another vision-capable model there (a text-only model can't read pictures, and chat says so). The dashboard shows a signed-in admin a link straight to that tab; the Android app, which has no admin sign-in, opens the dashboard's Settings page instead. Pictures stay on your server: they are read by the model on your own hardware, like everything else in chat.
 
 The default vision model is the pick for a box without a GPU: a 1.9 GB download, about 3 GB of memory while it is loaded. With an NVIDIA GPU, `qwen2.5vl:7b` is the pick for the Vision row instead: quick on the GPU, but minutes per picture on a processor alone. A change in the Vision row reaches the dashboard's chat when the dashboard restarts.
+
+## Can I chat with Domovoi when I'm away from home?
+
+**Yes, from the phone app (1.5.0), if the house allows it.** **Chat from away** lets a household member's phone chat with the house's own assistant over mobile data or someone else's Wi-Fi, exactly as at home: the same chats (a chat you started stays private to your phone), the same answers, and an admin's sign-in on the phone counts as at home. Only text and pictures go: no voice and no video from away.
+
+- **Setting it up:** the app offers it after the phone pairs, and a phone that's already paired can turn it on in its Settings. Either way the phone must be on the home network then: it swaps keys with the house there, and never over the internet.
+- **How it reaches the house:** through a private Tor connection of the house's own, the same kind Friend Houses uses, with no Coders Farm server in between and no port opened on your router. It needs no friends and doesn't need Friend Houses turned on.
+- **Who decides:** it is **on** for the house unless an admin turns it off in **Settings → System → Chat from away**, which also lists the phones that set it up, each with **Remove**. It needs the internet setting to allow it: under **never** it is off, and the app says so when it's back home.
+- **Pictures:** the phone makes each one smaller (and drops its location and camera details) before sending it, at most 1 MB; the house reads the picture and saves a fresh copy of its own.
+- **When the phone drops out:** the house finishes the reply anyway and keeps it in the chat; there are no push notifications, so it's waiting when you open the chat again.
+
+Turning it off on the phone, removing the phone in Settings, marking it a shared screen or turning **Chat from away** off stops that phone at its next connection, and an open one within a few seconds. Changing the household token (what you do when a phone is lost) stops every phone's chat from away: set it up again from each phone at home. docs/SECURITY_PRIVACY.md, "Away chat", has how it's protected.
+
+## Does Domovoi send my photos anywhere?
+
+**No.** When an admin turns on **Understand photos and videos** (Settings →
+Chat & AI → Photos and videos), the server looks at the photos in Pictures
+and the videos in Videos with the models on your own hardware, at night and
+never while someone is talking to it. Nothing is uploaded, and nothing is
+written into your files. The only downloads are two small face models, if an
+admin turns on faces, and a list of towns, if an admin turns on photo
+locations: both only on request, and neither sends anything about your
+photos. Details: [Photos and videos](PHOTOS_AND_VIDEOS.md).
+
+## Why does a description say "Might show"?
+
+Because it is a small computer model's guess. It is usually right about
+plain scenes (a dog, a beach, a birthday cake) and sometimes wrong: it can
+misname a breed or an object, or see something that isn't there. So
+descriptions and tags are labelled "Might show" and are there to help you
+search, not to be taken as fact. Writing found in a picture is read by a
+different program and is exact when it is clear.
+
+## How do I make Domovoi forget my face?
+
+Faces are off unless an admin turned on **Recognize faces**. If they are on,
+open **Faces** on the dashboard from the phone or browser that is yours
+(press **this is me** if you haven't), open your page and press **Forget my
+face**; an admin can do it for anyone. Every saved face of yours is deleted
+and a pattern tied to nobody is kept, so new photos of you aren't grouped
+again. Your photos, your voice and your memories stay. That kept pattern
+survives even if faces are turned off and on again, which is what makes
+forgetting permanent. Turning faces off deletes everything else about faces.
+See [Photos and videos](PHOTOS_AND_VIDEOS.md#faces).
 
 ## Can I ask a chat about a document?
 
@@ -406,7 +491,7 @@ Where the document goes: in a home-server chat the file, and the text read from 
 
 Only when you allow it. Say "look up …", "what does this page say: https://…", or ask something Domovoi doesn't know. It searches its own manual and an offline library (the Kiwix plugin, if you installed it) first, with no question asked. Before anything goes online, a card shows the exact words and where they go: **Allow once**, **Allow in this chat** or **Not now**. Wikipedia and Wikidata come first (through the local search helper, or directly), or your own SearXNG or Brave Search key (Settings → Chat & AI → Search). The sources under an answer are listed by Domovoi, not the model, and a page's text can't make Domovoi do anything.
 
-To keep it all in the house, answer **No** in Settings → Privacy → Internet: every lookup that would leave the house is refused, and the manual and the offline library still answer. **Always allow internet** (Settings → Chat & AI → Search) starts off. A phone away from home looks up Wikipedia, and reads a page you name, by itself. What goes out, and to whom, is in [What touches the internet](#what-touches-the-internet-and-how-do-i-turn-each-thing-off).
+To keep it all in the house, answer **No** in Settings → Privacy → Internet: every lookup that would leave the house is refused, and the manual and the offline library still answer. **Always allow internet** (Settings → Chat & AI → Search) starts off. A phone away from home looks up Wikipedia, and reads a page you name, by itself. What goes out, and to whom, is in [Every touchpoint, and how to turn each off](INTERNET.md#every-touchpoint-and-how-to-turn-each-off).
 
 ## Can Domovoi print and scan?
 
@@ -416,19 +501,25 @@ Everything stays on your network, and printing and scanning keep working when th
 
 ## How do I ask Domovoi for help?
 
-Ask it. In chat or by voice, "how do I add a room?" is answered from Domovoi's own manual, this FAQ, the troubleshooting guide, an entry for every dashboard error and your installed plugins' help; the answer names the section it came from, and when none covers the question it says "The manual doesn't cover that." The dashboard has a **?** in the top bar of every page, **ask Domovoi about this** on an error, and **report a problem**, which builds a summary with addresses, tokens and codes taken out for you to copy and post yourself: nothing is sent anywhere. By voice, Domovoi can offer to send the steps to the phone marked as yours (the app's Settings → Household → Phones & browsers → "This phone belongs to"). With AI chat and questions turned off, help is a plain search of the manual and the docs.
+Ask it. In chat or by voice, "how do I add a room?" is answered from Domovoi's own manual, this FAQ, the troubleshooting guide, an entry for every dashboard error and your installed plugins' help; the answer names the section it came from, and when none covers the question it says "The manual doesn't cover that." The dashboard has a **?** in the top bar of every page, **ask Domovoi about this** on an error, and **report a problem**, which builds a summary with addresses, tokens and codes taken out for you to copy and post yourself: nothing is sent anywhere. By voice, it says the short answer and that the full answer is in the manual. With AI chat and questions turned off, help is a plain search of the manual and the docs.
 
 ## How long is what we say kept, and can we delete it?
 
 **90 days by default, and yes.** Domovoi writes down what people say to it
 and what it answered, so the Conversations and Sessions tabs can show it
-(to paired devices only). On the dashboard, **Settings → Household → People → Voice history** has:
+(to paired devices only). On the dashboard:
 
-- **Keep voice history**: 30 days, 90 days (the default), 1 year, or
-  Forever. Anything older is deleted once a day, and right away when you
-  pick a shorter time. It's also in Settings → System → Advanced → Privacy.
-- **Delete all voice history**: deletes everything said until now, in every
-  room and on every phone, after a confirmation that lists what goes.
+- **Settings → Privacy → Keep voice history**: 30 days, 90 days (the
+  default), 1 year, or Forever. Anything older is deleted once a day, and
+  right away when you pick a shorter time. An admin changes it; everyone
+  else can see what it is set to. Settings → Household → People → Voice
+  history and Settings → System → Advanced → Privacy show it and link there.
+- **Delete all voice history** (Settings → Household → People → Voice
+  history, an admin): deletes everything said until now, in every room and
+  on every phone, after a confirmation that lists what goes.
+
+The opt-in command recordings (off unless an admin turns them on for a
+room, 14 days at most) are on **Settings → Privacy → Command recordings**.
 
 Forgetting one person ("forget me" in their own voice, then "yes" when
 Domovoi asks, or **forget person** on their Profile tab) deletes what *they*
@@ -500,7 +591,7 @@ There's no one-button backup tool yet — but it's three pieces, all standard:
 2. **`~/.domovoi/`** on the server — copy the folder. Trained wake-word models and recorded training clips live here and are genuinely hard to recreate; the rest (rendered sounds, caches) regenerates itself.
 3. **Your media** — `MUSIC_DIR` and friends, which you're presumably backing up anyway.
 
-**On the Windows installer** there is no backup tool yet, and no shell in its private Linux to dump the database from. Uninstalling it deletes the database, the history, the voice profiles and the server's identity (satellites must be paired again after a reinstall); keep-data uninstall comes later ([Not in this build](WINDOWS_HOST.md#not-in-this-build)). Your media is in an ordinary Windows folder: back that up like any other.
+**On the Windows installer** there is no backup tool yet, and no shell in its private Linux to dump the database from. Since 1.5.0 uninstalling keeps them by default (the database, the history, the voice profiles and the house's identity, in an administrators-only `C:\ProgramData\Domovoi-kept-<time>`), and the next Setup offers to use them, so the rooms reconnect ([Reinstalling without losing your rooms](WINDOWS_HOST.md#reinstalling-without-losing-your-rooms)). The house identity backup (Settings → System → About & updates) keeps the rooms working on a new PC too. Your media is in an ordinary Windows folder: back that up like any other.
 
 On Linux with the update unit, the box keeps its own copies too: a dump of the database before every update in `/var/lib/domovoi-update/backups/` (newest 5, root only) and, after a rollback, the replaced database as `domovoi_failed_<time>` (newest one). They hold everything the database holds, so count them when you move, sell or wipe the machine ([SECURITY_PRIVACY.md → Data at rest](SECURITY_PRIVACY.md#data-at-rest)).
 
@@ -510,13 +601,13 @@ Restore on a new machine: install Domovoi, start Postgres, restore the dump (`do
 
 **Either. Pick by what the box is.** There are three ways in, and the README's [First install](../README.md#first-install) has all of them.
 
-**Windows 11, the installer (preview).** One download, `DomovoiSetup.exe`, sets up the same server as a Linux box, inside a private Linux (WSL2) that Windows runs for it. It is the easy way onto the household PC, which for many homes already has the best GPU in the house. It is unsigned for now (Windows asks first), and it has no backup tool or keep-data uninstall yet. Setup and what it changes: [WINDOWS_HOST.md](WINDOWS_HOST.md).
+**Windows 11, the installer.** One download, `DomovoiSetup.exe`, sets up the same server as a Linux box, inside a private Linux (WSL2) that Windows runs for it. It is the easy way onto the household PC, which for many homes already has the best GPU in the house. It is unsigned for now (Windows asks first), and it has no backup tool yet (its uninstaller keeps your data unless you ask it not to). Setup and what it changes: [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
-**Linux** is the better host for a dedicated always-on machine. A headless install leaves several GB more RAM for models, speech recognition can use an NVIDIA GPU, wake-word training runs on the box's own Docker Engine (turned on from the dashboard, the GPU runtime set up by the install), and autostart is a systemd unit. On Ubuntu 26.04 one script installs it all. Setup: [LINUX_HOST.md](LINUX_HOST.md).
+**Linux** is the better host for a dedicated always-on machine. A headless install leaves several GB more RAM for models, speech recognition can use an NVIDIA GPU, wake-word training runs on the box's own Docker Engine (turned on from the dashboard, the GPU runtime set up by the install), and autostart is a systemd unit. On Ubuntu 26.04, Debian 13, Linux Mint 22 or Pop!_OS 24.04, one command installs it all. Setup: [LINUX_HOST.md](LINUX_HOST.md).
 
-**Windows by hand** (cloning the repository and running it in Windows itself) still works. It carries genuine Windows-specific engineering: CUDA DLL preloading for Whisper (`domovoi/bootstrap.py`), Docker Desktop networking, console-encoding-safe setup codes, and a SAPI voice as the last TTS fallback.
+**Windows by hand** (cloning the repository and running it in Windows itself, with Docker Desktop) still works, and is mostly for people working on Domovoi.
 
-Postgres, MPD, and SearXNG run in containers in every case, and the application code is plain Python. The differences are real but small, and each one is documented rather than assumed.
+Postgres, MPD and SearXNG run in containers in every case, and the application code is the same Python.
 
 ---
 

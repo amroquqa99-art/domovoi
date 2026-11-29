@@ -10,7 +10,7 @@ import XCTest
 final class PhoneBarTests: XCTestCase {
 
     private let none = Capabilities.empty
-    private let radio = Capabilities(plugins: [CapabilityPlugin(slug: "radio", appCapabilities: [capStations])])
+    private let radio = Capabilities(plugins: [OurPlugins.radio])
     private let `default`: [Route] = [.home, .music, .videos, .chat]
 
     /// With an engine on the phone, so Chat is on the bar whatever a server
@@ -149,7 +149,9 @@ final class PhoneBarTests: XCTestCase {
     /// `everyChoiceIsALauncherScreen`
     func testEveryChoiceIsALauncherScreen() {
         XCTAssertEqual(.home, PhoneBar.choices.first)
-        XCTAssertEqual(workspaceRoutes, Array(PhoneBar.choices.dropFirst()))
+        // The workspace, then People: a Settings section since the nav
+        // regroup, still a deliberate pick for the bar.
+        XCTAssertEqual(workspaceRoutes + [.people], Array(PhoneBar.choices.dropFirst()))
         XCTAssertTrue(PhoneBar.choices.allSatisfy { !launcherlessRoutes.contains($0) })
         XCTAssertFalse(PhoneBar.choices.contains(.settings))
         XCTAssertFalse(PhoneBar.choices.contains(.manual))

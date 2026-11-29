@@ -20,9 +20,10 @@ from fastapi.testclient import TestClient
 
 import web.backend.api.chat as chat_api
 import web.backend.api.chat_drafts as drafts_api
-from domovoi import ai_features
+from domovoi import ai_features, chat_access
 from domovoi.config import settings as core_settings
 from domovoi.drafts import ats, prompts
+from domovoi.tests.chat_devices import DeviceTestClient
 from domovoi.tests.conftest import requires_db
 from web.backend.main import app
 
@@ -53,7 +54,8 @@ FORMAL = SHORTER.replace("I'm writing", "I am writing")
 
 
 def _client():
-    return TestClient(app, headers={"X-Requested-With": "domovoi-tests"})
+    # A device of its own: its chats are private to it (chat_access, V086).
+    return DeviceTestClient(app)
 
 
 @pytest.fixture(autouse=True)
@@ -328,6 +330,57 @@ def test_print_it_offers_the_print_card_and_never_prints_by_itself(model, monkey
         assert sent[-1]["path"] == "/v1/print/jobs" and sent[-1]["title"].endswith(" v3")
 
 
+@requires_db
+def test_print_this_with_a_picture_prints_the_picture_and_asks_no_model(model, monkeypatch):
+    from domovoi.tests.test_chat_api import TINY_PNG
+
+    sent: list[dict[str, Any]] = []
+
+    async def _forward(core_path, request, data, filename, **kw):
+        sent.append({"path": core_path, "data": data, **kw})
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse({"summary": "1 page"})
+
+    from web.backend.api import printers
+
+    monkeypatch.setattr(printers, "forward_print_bytes", _forward)
+    monkeypatch.setattr(chat_api, "schedule_title_job", lambda _tid: None)   # the title writer is a model call too
+    with _client() as c:
+        tid = _thread(c)
+        up = c.post("/api/chat/uploads", files={"file": ("cat.png", io.BytesIO(TINY_PNG), "image/png")}).json()
+        r = c.post(f"/api/chat/threads/{tid}/messages",
+                   json={"content": "can you print this please?", "images": [up]})
+        done = next(d for ev, d in _sse(r.text) if ev == "done")
+        assert model.calls == []                              # no model asked, so no "I can't print"
+        assert not done.get("draft")                          # never a draft card: old apps would draw it broken
+        assert done["print_attachment"] == {"token": up["token"], "name": "cat.png", "kind": "image"}
+        assert done["content"] == "Here's cat.png, ready to print. Check the preview, then press Print."
+        # A later "print it" finds the picture again; a draft made after it wins instead.
+        again, _ = _send(c, tid, "print it")
+        assert again["print_attachment"]["token"] == up["token"] and model.calls == []
+        r = c.post(f"/api/chat/attachments/{up['token']}/print/preview", json={"options": {"copies": 2}})
+        assert r.status_code == 200 and sent[-1]["data"] == TINY_PNG and sent[-1]["options"] == {"copies": 2}
+        assert c.post("/api/chat/attachments/" + "0" * 32 + "/print/jobs", json={}).status_code == 404
+        model.replies = ["Here is your cover letter:" + chr(10) * 2 + LETTER]
+        _send(c, tid, "Write a cover letter for the warehouse lead job at Acme Logistics")
+        draft, _ = _send(c, tid, "print it")
+        assert draft["draft"]["id"] is not None and not draft.get("print_attachment")
+
+
+@requires_db
+def test_print_this_with_nothing_to_print_goes_to_the_house_not_the_model(model):
+    """No draft or attachment to print: "print this" is a house command
+    since 1.5.0 (the core's printing handler asks which document, as the
+    chat mic does). The core isn't running here: the fixed line, no model."""
+    with _client() as c:
+        tid = _thread(c)
+        model.replies = ["I can't see anything to print."]
+        done, _ = _send(c, tid, "print this")
+        assert len(model.calls) == 0 and not done.get("draft")
+        assert done["stats"]["model_role"] == "action"
+
+
 # ─── The household's AI switch ───────────────────────────────────────────
 @requires_db
 def test_with_ai_off_nothing_is_drafted_but_saving_still_works(model, documents_dir):
@@ -372,7 +425,11 @@ def test_an_unrelated_message_never_rewrites_the_draft(model, phrase):
         model.replies = [LETTER, "Sure."]
         one, _ = _send(c, tid, "write a cover letter for Acme")
         done, _ = _send(c, tid, phrase)
-        assert done.get("draft") is None and done["content"] == "Sure."
+        assert done.get("draft") is None
+        # A house command ("fix the wifi", "add milk to my shopping list")
+        # is the house's since 1.5.0 (typed chat's router hop); the rest
+        # are the model's, as before.
+        assert done["content"] == "Sure." or done["stats"]["model_role"] == "action"
         assert [v["version"] for v in c.get(f"/api/chat/drafts/{one['draft']['id']}").json()["versions"]] == [1]
     assert model.calls[-1]["messages"][0]["content"] != prompts.REVISE_RULES
 
@@ -511,18 +568,31 @@ def test_xml_illegal_characters_are_stripped_and_the_docx_saves(model, documents
 
 @requires_db
 def test_each_version_records_the_device_that_made_it(model):
-    with _client() as c:
-        tid = _thread(c)
+    """Each version records the device its KEY names (1.5.0): a body's
+    device_id is ignored. Reads say ``mine`` and never return the ids."""
+    with _client() as a, _client() as b:
+        # Named, so a read can show the name without ever showing the id.
+        assert a.patch(f"/api/devices/{a.device_id}", json={"name": "Phone A"}).status_code == 200
+        assert b.patch(f"/api/devices/{b.device_id}", json={"name": "Phone B"}).status_code == 200
+        tid = a.post("/api/chat/threads", json={"shared": True}).json()["id"]
         model.replies = [LETTER]
-        r = c.post(f"/api/chat/threads/{tid}/messages",
-                   json={"content": "write a cover letter for Acme", "device_id": "browser-aaaa"})
+        r = a.post(f"/api/chat/threads/{tid}/messages",
+                   json={"content": "write a cover letter for Acme", "device_id": b.device_id})
         did = next(d for ev, d in _sse(r.text) if ev == "done")["draft"]["id"]
-        e = c.post(f"/api/chat/drafts/{did}/versions",
-                   json={"text": "Dear Sam,\n\nHi.", "base_version": 1, "device_id": "android-bbbb"})
+        e = b.post(f"/api/chat/drafts/{did}/versions",
+                   json={"text": "Dear Sam,\n\nHi.", "base_version": 1, "device_id": a.device_id})
         assert e.status_code == 200
-        vs = c.get(f"/api/chat/drafts/{did}").json()["versions"]
-        assert [v["device_id"] for v in vs] == ["browser-aaaa", "android-bbbb"]
-        assert "device_name" in vs[1]
+        vs = a.get(f"/api/chat/drafts/{did}", headers={"X-Device-Id": b.device_id}).json()["versions"]
+        assert [v["mine"] for v in vs] == [True, False]
+        assert all("device_id" not in v for v in vs)
+        assert vs[1]["device_name"] == "Phone B"
+        vs = b.get(f"/api/chat/drafts/{did}").json()["versions"]
+        assert [v["mine"] for v in vs] == [False, True]
+        with TestClient(app, headers={"X-Requested-With": "domovoi-tests"}) as keyless:
+            bare = keyless.get(f"/api/chat/drafts/{did}")
+        assert [v["mine"] for v in bare.json()["versions"]] == [False, False]
+        assert a.device_id not in bare.text and b.device_id not in bare.text
+        assert e.json()["version"]["mine"] is True and "device_id" not in e.json()["version"]
 
 
 @requires_db
@@ -538,10 +608,18 @@ async def test_a_version_names_its_device_and_the_person_whose_device_it_is():
         await s.commit()
     try:
         tid, did = await _new_draft()
+        # The device is the caller's (its key, here handed in as the
+        # resolved viewer; system: the test's thread has no owner), never
+        # the body's.
         await drafts_api.edit_draft(did, drafts_api.EditBody(text=LETTER + "\nMine.\n", base_version=1,
-                                                             device_id="android-d4own"))
+                                                             device_id="android-other"),
+                                    viewer=chat_access.Viewer(device_id="android-d4own", system=True))
         v = (await _all_versions(did))[1]
-        assert (v["device_id"], v["device_name"], v["person_id"]) == ("android-d4own", "Sam's phone", pid)
+        assert (v["device_name"], v["person_id"]) == ("Sam's phone", pid)
+        assert "device_id" not in v and v["mine"] is False
+        async with session_scope() as s:
+            mine = (await drafts_api._versions(s, did, "android-d4own"))[1]
+        assert mine["mine"] is True
     finally:
         async with session_scope() as s:
             await s.execute(sql("DELETE FROM devices WHERE device_id = 'android-d4own'"))

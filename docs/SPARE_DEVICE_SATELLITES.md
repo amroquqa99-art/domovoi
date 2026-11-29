@@ -1,16 +1,19 @@
 # Satellites on spare devices
 
-A room doesn't need a Raspberry Pi. A spare **Linux laptop or mini PC** can
-be one, a **Windows laptop or PC** too, an old **phone or tablet**
-through the Android app's room mode, and an **old computer** you are done
-with (a PC, a laptop, an Intel Mac) from a **USB stick** your server makes
+A room is a place in the house; its satellite is the device that listens
+and plays there, and today a room has exactly one. The satellite doesn't
+have to be a Raspberry Pi. A spare **Linux laptop or mini PC** can be one,
+a **Windows laptop or PC** too, an old **phone or tablet** through the
+Android app's room mode (which turns it into a satellite for a room: voice,
+plus the room screen), and an **old computer** you are done with (a PC, a
+laptop, an Intel Mac) from a **USB stick** your server makes
 ([below](#old-computers-usb-stick)). Each speaks the same protocol to the
-Domovoi server as a Pi, joins through the same approval code, and becomes a
-room like any other: wake word, answers, music, intercom, timers.
+Domovoi server as a Pi, joins through the same approval code, and gives its
+room everything a Pi does: wake word, answers, music, intercom, timers.
 
-**Spare devices as rooms are a preview** in Domovoi 1.0, labelled so on the
-dashboard's **add a spare device** card and in the app: they work, but have
-been tried on fewer devices than a Pi, and may still change.
+Laptops, PCs and phones work as satellites like a Pi. The one exception is the
+**USB stick for old computers**, which is still a preview (see its section
+below).
 
 This page is for people setting one up. How it works underneath:
 [uml/satellite-protocol.md](uml/satellite-protocol.md) ("Enrolling a spare
@@ -19,7 +22,7 @@ device", "The local control channel"); the security model:
 
 ## Before you start, whatever the device
 
-A spare device makes a good room only if it stays awake, stays cool and
+A spare device makes a good satellite only if it stays awake, stays cool and
 doesn't wear out its battery.
 
 | | Laptops and mini PCs | Phones and tablets |
@@ -29,7 +32,7 @@ doesn't wear out its battery.
 | **Heat** | On a hard surface with its vents clear, never closed on a cushion. | Out of direct sun and off soft surfaces while it charges. |
 | **Power** | Several to tens of watts (a Pi Zero 2 W uses about one). | A watt or two on the charger. |
 | **Sound** | A laptop's mics are tuned for someone in front of it: a counter or a desk works, across the room is weak. A USB speakerphone helps a lot. | Fine on a nightstand or a counter. |
-| **Privacy** | Use a fresh user account (or a fresh Linux install) just for the satellite. | Factory-reset it and use it only as a room. |
+| **Privacy** | Use a fresh user account (or a fresh Linux install) just for the satellite. | Factory-reset it and use it only as a satellite. |
 
 ## How a spare device joins
 
@@ -54,7 +57,7 @@ doesn't wear out its battery.
    six-digit **approval code** on its screen.
 4. Back in **Settings → Household → Rooms**, the device is under **waiting for
    approval**: type its code and press **approve**. That is the moment it
-   becomes a room.
+   becomes that room's satellite.
 
 The address in the code must be on your home network (a private address,
 or a name ending in `.local`, `.home.arpa`, `.lan` or `.internal`): a code
@@ -62,6 +65,16 @@ pointing anywhere else is refused, so nobody can send a room's microphone
 out of the house with a code on a web page. If the dashboard says the
 address it found isn't usable (a server with several network cards), tick
 **a different server address** and give the one your devices reach.
+
+A spare device always knows which server it belongs to (the enrolment code
+pins the server's key), so it asks only that one. (Asking every server in
+the house, since 1.4.0, is for Raspberry Pi satellites set up through the
+Wi-Fi portal with the server address left blank:
+[SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#asking-every-house-an-approval-the-device-can-check-140).)
+If a device cannot join for a reason only the server knows (it reached the
+server at an address the server can't prove is its own, or the room name is
+paired with another device), **Settings → Household → Rooms** says so in a
+line above the approvals.
 
 ## Linux laptops and mini PCs
 
@@ -78,9 +91,9 @@ needs it, and the installer says so before it downloads anything. An older Debia
 needs nothing extra: see [Older Linux, and Fedora, openSUSE,
 Arch](#older-linux-and-fedora-opensuse-arch) below.
 
-**An old Windows 10 laptop** can be a room as it is
+**An old Windows 10 laptop** can be a satellite as it is
 ([Windows](#windows-laptops-and-pcs), below). One that can't run Windows 11
-and will only ever be a room makes a better one on Linux: write the Debian
+and will only ever be a satellite makes a better one on Linux: write the Debian
 or Ubuntu installer to a USB stick
 (their download pages explain how), boot from it, and install. Create a
 user account just for the satellite while you're at it.
@@ -204,7 +217,8 @@ updates, so prefer Debian 12 on a laptop you reinstall anyway.
 The code is on the terminal, in a pop-up ("Waiting for approval, code
 123456"), and in the tray. Type it into the dashboard's approval card. The
 pop-up then says **Approved: this device is now the Kid's Room** and the
-wake word (the default "Hey Jarvis") works.
+laptop answers to the household's wake word ("Domovoi" on a new install;
+"Hey Jarvis" while the server doesn't have that model).
 
 Missed it? `cd ~/.local/share/domovoi-satellite && venv/bin/python -m
 satellite.client --approval-code`. The code is never written to the
@@ -292,7 +306,7 @@ calls and chat mode then work for this room. Leave it off for built-in
 speakers — a wrong "true" lets a call hear itself.
 
 Sound with nobody signed in: the installer puts the account in the
-`audio` group; for a laptop used only as a room, turning on automatic
+`audio` group; for a laptop used only as a satellite, turning on automatic
 sign-in for its account is the most reliable.
 
 ### Keeping it awake, and the battery
@@ -311,12 +325,12 @@ The installer's three questions:
 The dashboard shows the battery in the room's health block and suggests a
 charge limit when it sits at 98 % or more on the charger.
 
-### What a laptop room can and can't do
+### What a laptop satellite can and can't do
 
 It does what a Pi does with its voice: the wake word, answers, music
 (through its speakers), timers and reminders, announcements, intercom
 *into* it, wake-word recording and pushes, the live log, settings from the
-dashboard. **Guests** on your Wi-Fi can control a laptop room's music while
+dashboard. **Guests** on your Wi-Fi can control its room's music while
 it plays, like any other room's ([FAQ](FAQ.md#can-a-guest-change-the-music)).
 
 It does not do Pi things: no LED ring, no mic-gain tuning, no Wi-Fi
@@ -383,30 +397,49 @@ music player, which the container guard would otherwise keep expecting.
 | "keeps its programs in /bin and /sbin" | A Debian upgraded from version 10 or older without merged /usr. `sudo apt install usrmerge`, then the command again. |
 | "installs its few packages with apt … dnf … zypper … pacman" | A Linux the installer doesn't know. Install PortAudio, mpg123, the ALSA utilities and (with a desktop) `pactl` with its own package manager, then run the command again with `--skip-packages` added at the end. |
 | Tray grey: "refused … paired to another device" | That room already has a satellite. Pick another name, or retire the old room in the dashboard first (or **Reset pairing** in its drawer if this device replaces it). |
+| Tray grey: "did not recognise this device" | The server read another device's name in its hello than in the address it connected to (`satellite_id_mismatch`, 1.5.0); nothing was changed. Something between the two rewrites the address, or the settings were copied from another device. Remove it on the dashboard and run a new install command. |
 | Tray grey: "failed the identity check" | The server at the saved address isn't yours any more (moved, or something else answers there). It never connects to it. Re-run the install command made by your dashboard. |
 | It doesn't start: "no pinned Domovoi server identity" | A spare computer never trusts the first server that answers. Re-run the install command from the dashboard. |
 | It doesn't start: "its settings … don't load" (the tray, or `--status`) | A value in `~/.domovoi/config.toml` it refuses, named in the message (an audio device name that is not a plain ALSA one, say). Fix it, then `systemctl --user start domovoi-satellite`: it stays stopped until then rather than retrying every few seconds. |
 | No sound at the sign-in screen | See *Sound* above (automatic sign-in for its account). |
-| Anything else | `journalctl --user -u domovoi-satellite -e` (headless: `sudo journalctl -u domovoi-satellite -e`), and the live log in the dashboard's room drawer. |
+| Anything else | The room drawer's **Diagnostics** tab (1.5.0): **Run all** shows the device's recent log lines, network (signal, address, gateway, DNS and latency to the server), disk, memory, load and temperature, audio devices, versions and service restarts, read-only, with **Copy** for a bug report. Then `journalctl --user -u domovoi-satellite -e` (headless: `sudo journalctl -u domovoi-satellite -e`), and the live log in the drawer. |
 
 ## Phones and tablets (room mode)
 
-An old phone or tablet on its charger can be a **room**: it listens for the
+**Room mode** turns an old phone or tablet on its charger into a
+**satellite for a room** (voice, plus the room screen): it listens for the
 wake word, sends what you say after it to your Domovoi server, speaks the
 answer, plays the room's music and takes drop-ins and announcements, like a
-Raspberry Pi satellite. It runs inside the normal Domovoi Android app as
-**room mode**, with its own home-screen icon, **Domovoi Room**.
+Raspberry Pi satellite. It runs inside the normal Domovoi Android app,
+with its own home-screen icon, **Domovoi Room**.
 
 ### What you need
 
 | | |
 |---|---|
 | A phone or tablet | Android 8.0 or later, 32-bit or 64-bit (the join page offers the app for most phones first and the 32-bit one, for older or cheaper phones, under it: [ANDROID_COMPATIBILITY.md](ANDROID_COMPATIBILITY.md)). About 1-2 GB of RAM is enough; room mode loads none of the on-device assistant's libraries. |
-| The Domovoi app | From your own server: the QR code's page downloads it from there. The server gets the release named in its `android/release.json` from the project's GitHub release once, when you press **Download the app to this server** on the card (about 130 MB; the first download is never by itself, and until the app is on the server the card shows that step instead of the phone's QR code), or you **upload an APK** of that release on the card when internet access is off; it hands out a file only when it is exactly that release's, signed by the project's release key. After an update brings a newer release, the release already on the server keeps serving until the new one is here, and a server whose internet answer is **Yes, always** fetches it by itself, once per start with retries; under **Sometimes**, **No** or no answer it waits for an admin's press. Until the first app release is published, the card and the page say "no app release yet". |
-| Its charger | A room listens all day. Turn on the phone's battery-protection (charge limit) setting if it has one, and never use a phone whose battery has swollen. |
+| The Domovoi app | From your own server: the QR code's page offers it. The server gets it when Domovoi is installed ([below](#getting-the-app-onto-the-server)). |
+| Its charger | A satellite listens all day. Turn on the phone's battery-protection (charge limit) setting if it has one, and never use a phone whose battery has swollen. |
 | Your home Wi-Fi | Room mode uses Wi-Fi (or a wired dock) only, never mobile data: with no Wi-Fi it is offline. |
 | The server's wake-word models | The phone runs the same openWakeWord models as a Pi, fetched from your server. On the dashboard, **Settings → Household → Rooms → prepare a room's SD card → Refresh caches** once (it downloads them; it needs the internet that one time). A Pi you prepared already did this. |
 | A room code | On the dashboard, **Settings → Household → Rooms → add a spare device**: a QR code (a link to your server's join page with the code in it) and a line of text that starts `domovoi-room:1?…`. It names your server, the server's key and the room. It holds no secret. |
+
+#### Getting the app onto the server
+
+The installer downloads the phone app named in `android/release.json` from
+the project's GitHub release, with its other downloads (about 100 MB). If
+it couldn't (no internet at the time), or the server was set up by hand,
+the add-a-spare-device card says the phone app isn't on this server and
+shows that step instead of the phone's QR code: press **Download the app to
+this server** once the server has internet, or **upload an APK** of that
+release when it has none. The server hands out a file only when it is
+exactly that release's, signed by the project's release key.
+
+After an update brings a newer app release, the one already on the server
+keeps serving until the new one arrives. A server whose internet answer is
+**Yes, always** fetches it by itself (once per start, with retries); under
+**Sometimes**, **No** or no answer it waits for an admin to press the
+button.
 
 ### Setting it up (about ten minutes)
 
@@ -424,7 +457,7 @@ Raspberry Pi satellite. It runs inside the normal Domovoi Android app as
 3. Back on the page, press **open as this room**. It opens **Domovoi
    Room** with the room code filled in. (Or open **Domovoi Room** from the
    home screen and scan the code there; on a phone that already uses the
-   app with your household: Settings → Household → Rooms → **Use this device as
+   app with your household: Settings → Household → Rooms → **Use this phone in
    a room**.)
 4. Read the explainer to the end and press **Start room mode**. It says
    what room mode means: always listening, a shared device, power and
@@ -434,27 +467,39 @@ Raspberry Pi satellite. It runs inside the normal Domovoi Android app as
    otherwise **scan the room code** (the camera is asked for only now), or
    paste the text. The phone shows the server's address and the start of
    its key: compare the key with the dashboard's Settings → System → About & updates. Change
-   the room name if you like, then press **Become this room**.
+   the room name if you like, then press **Become this room**. A code made
+   with **Add a satellite to the Kitchen** says **This phone will join the
+   Kitchen** instead; the name under it is the phone's own ("Kitchen 2"),
+   and the button is **Join the Kitchen**.
 7. The room screen shows **waiting for approval** and a six-digit code. On
    the dashboard, Settings → Household → Rooms shows an approval card for the
    room: type the code the phone shows and approve. Within about half a
-   minute the phone says **Say "Hey Jarvis"** (press **check now** to skip
-   the wait).
-8. Say "Hey Jarvis, what time is it?".
+   minute the phone shows the wake word to say, as **Say "…"** (press
+   **check now** to skip the wait).
+8. Say it, then "what time is it?".
 
-A household phone (not a room) gets the app the same way: **Settings →
+A household phone (not in room mode) gets the app the same way: **Settings →
 Household → Phones & browsers → get the Domovoi app** shows a QR code and a link to the same
 page without a room code; open it on the phone, install, then open
 Domovoi, which finds your server on the Wi-Fi.
 
-The wake word is the server's default, `hey_jarvis`; a wake word you train
-and push from the dashboard (Settings → Voice → Wake words) reaches the phone the
-same way it reaches a Pi.
+The phone starts on `hey_jarvis` and the server then gives it the
+household's wake word ("Domovoi" on a new install), as it does every new
+satellite; a wake word you train and push from the dashboard (Settings → Voice →
+Wake words) reaches the phone the same way it reaches a Pi. From 1.4.0 a
+phone in room mode can wake on up to five words, like a Pi (three on a 32-bit or
+small-memory phone): see [More than one wake word in a
+room](SATELLITE_HARDWARE.md#more-than-one-wake-word-in-a-room). Phone and
+PC satellites start at the same wake defaults as a Pi: **Wake sensitivity** 0.7
+and **Wake confirmation** 2, both in the room's Settings tab (set
+confirmation to 1 if the room misses you from across it).
 
 ### The room screen
 
-A dark full-screen display, deliberately unlike the app: the room's name,
-a clock, a ring that says what the room is doing — **idle**, **listening**,
+A dark full-screen display, deliberately unlike the app: the room's name
+and where the phone is in household words (**This phone is in the
+Kitchen**; **will join** until it is approved; it follows the room when it
+is moved on the dashboard, without reconnecting), a clock, a ring that says what the room is doing — **idle**, **listening**,
 **thinking**, **speaking**, **muted**, **offline**, **mic blocked** — the
 words under it, and:
 
@@ -467,16 +512,21 @@ words under it, and:
 - **exit room mode**: hold it, then unlock with the phone's PIN, pattern or
   fingerprint, and choose to **keep this room** (come back to it later) or
   **forget this room** (its key is deleted from the phone). A phone used
-  only as a room may have no screen lock: Exit then asks for a
+  only as a satellite may have no screen lock: Exit then asks for a
   confirmation, which anyone can give. A phone that is also paired with
-  your household **needs a screen lock to be a room**: without one room
-  mode does not start, and if the lock is removed while it runs the room
+  your household **needs a screen lock for room mode**: without one room
+  mode does not start, and if the lock is removed while it runs, room mode
   stops listening and asks for one.
 
 The screen moves its contents a few pixels every minute so a display left
 on does not burn in. It is shown over the lock screen.
 
-### What a phone room does
+From 1.4.0 the room screen also shows what the room is playing (with
+pause, resume, skip and back) and the room's timers and alarms counting
+down, with a stop button when one goes off. Reminders never appear on it:
+anyone in the room can read it.
+
+### What a phone in room mode does
 
 | | |
 |---|---|
@@ -486,36 +536,36 @@ on does not burn in. It is shown over the lock screen.
 | Timer, reminder and intercom announcements | yes |
 | The room's music | yes, in its own player (not the app's); paused for an answer, resumed by the server after |
 | Volume ("turn it up") | yes: the phone's media volume |
-| Drop-ins | on phones with an echo canceller only (most phones; the app checks). The room says so to the server, which refuses a drop-in otherwise |
+| Drop-ins | on phones with an echo canceller only (most phones; the app checks). The phone says so to the server, which refuses a drop-in otherwise |
 | Chat mode | no (not in this version) |
 | Restart, upgrade, live log, wake-word clip recording on the dashboard | no: the app updates from its store or a new APK; the dashboard greys these out for an "Android room" |
 | Settings tab | only the two battery switches below; everything else is set on the phone |
 
 The dashboard shows the room with an **Android room** badge, its battery
 and % on the card (with a charging marker), and its health block shows the
-battery and **mic blocked** when Android is handing the room silence.
+battery and **mic blocked** when Android is handing the phone silence.
 
-### The battery (2026-10-25)
+### The battery
 
-Keep the phone on its charger: rooms are always on. The phone sends its
+Keep the phone on its charger: satellites are always on. The phone sends its
 battery with its health sample once a minute, and again when the charger
-goes on or off or the level moves 5 % (1 % under 20 %, off its charger). Off its charger, at **20 %** and
-again at **10 %**, once per charge (`domovoi/room_battery.py`):
+goes on or off or the level moves 5 % (1 % under 20 %, off its charger).
+Off its charger, at **20 %** and again at **10 %**, once per charge:
 
-- Home and Health → Rooms show "Pako's battery is low (15%) · plug it in",
-  and the Domovoi app on the household's phones notifies "Pako is at 15%.
+- Home and Health → Rooms show "Den's battery is low (15%) · plug it in",
+  and the Domovoi app on the household's phones notifies "Den is at 15%.
   Plug it in." (**Room batteries** channel). The notification goes away
   once the room charges.
-- The room itself says "This is Pako. My battery is low. Please plug me
+- The phone itself says "This is Den. My battery is low. Please plug me
   in." Not during the room's quiet hours (Settings → Advanced → Voice & speech, or
   the room's Settings tab); then only the notice and the notification go.
-- A phone room that went offline after a last report at 5 % or less, off
+- A phone in room mode that went offline after a last report at 5 % or less, off
   its charger, reads **probably out of battery** instead of a plain
   offline line.
 
 The room's **Settings** tab has **Say when the battery is low** and
-**Notify when the battery is low**, both on by default, kept on the server
-(V040) and read at each warning. Pis and laptops have none of this.
+**Notify when the battery is low**, both on by default and kept on the
+server. Pis and laptops have none of this.
 
 ### Android's rules
 
@@ -537,7 +587,7 @@ The room's **Settings** tab has **Say when the battery is low** and
 
 ### A phone that is also your household phone
 
-You can turn your own phone into a room for a while. Then:
+You can turn your own phone into a room's satellite for a while. Then:
 
 - the normal app is **locked** (no files, browsing, chat, assistant)
   until you exit room mode with the phone's unlock;
@@ -545,9 +595,9 @@ You can turn your own phone into a room for a while. Then:
   request carries it while room mode is on, the app's player stops and its
   live connection to the server closes (timer alerts for the household
   stop reaching this phone until you exit);
-- the room has its **own key**, made on the phone, and the server knows
-  the room by it alone. Removing the room on the dashboard and forgetting
-  the phone as a household device are two separate things.
+- room mode has its **own key**, made on the phone, and the server knows
+  the satellite by it alone. Removing the room on the dashboard and
+  forgetting the phone as a household device are two separate things.
 
 ### When something is wrong
 
@@ -555,7 +605,8 @@ You can turn your own phone into a room for a while. Then:
 |---|---|
 | waiting for approval | Approve it on the dashboard with the code on the phone. |
 | Another device is this room on the server | That room is paired with another device. On the dashboard, open the room and reset its pairing, or hold Exit, forget this room and choose another name. |
-| This room was removed on the dashboard | The room was removed (or its pairing reset) after it had been approved. Approve it again with the code shown, or hold Exit and forget it. |
+| This phone was removed on the dashboard | The phone was removed (or its pairing reset) after it had been approved. Approve it again with the code shown, or hold Exit and forget it. |
+| The server did not recognise this phone | The server read another device's name in the phone's hello (`satellite_id_mismatch`). Hold Exit, forget this room, and set the phone up again with a new code. |
 | Not listening: … needs a screen lock | This phone is also paired with your household. Set a PIN, pattern or password; the room starts again. |
 | Another device is already waiting for approval as this room | Reject the other request on the dashboard, or wait three minutes. |
 | …this is a different server… / …would not sign for… | The address in the room code answered with a different key, or something is relaying it. Make a new room code on the right server. A server reached through a name or a forwarded port needs that name in its `TRUSTED_HOSTS`. |
@@ -575,21 +626,20 @@ and what the phone holds in [SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#a-room-pho
 ## Windows laptops and PCs
 
 A Windows 10 or 11 laptop or PC (64-bit, Intel or AMD, a processor from
-about 2009 or later, as for Linux) can be a room for
+about 2009 or later, as for Linux) can be a room's satellite for
 **the account that is signed in on it**: the satellite runs in that
 person's session, because that is where Windows lets a program use the
 microphone. Nothing is installed for other accounts, nothing needs an
 administrator, and **it stops when that account signs out** (it starts
-again at the next sign-in). A laptop that is only a room works best with
+again at the next sign-in). A laptop that is only a satellite works best with
 an account of its own that signs in automatically.
 
 **Not on the PC that runs your Domovoi server.** The installer refuses
 there (it looks for the server's Windows service, its install record, its
 data folder, a server's own files in your account, and a server answering on
-this PC). Using the server PC as a room will come with the server's own
-tray icon instead; today that icon shows Domovoi's state, opens the
-dashboard and prepares Raspberry Pi satellite cards
-([WINDOWS_HOST.md, The tray icon](WINDOWS_HOST.md#the-tray-icon)).
+this PC). The server PC can't be a satellite yet; its own tray icon shows
+Domovoi's state, opens the dashboard and prepares Raspberry Pi satellite
+cards ([WINDOWS_HOST.md, The tray icon](WINDOWS_HOST.md#the-tray-icon)).
 
 **It brings Microsoft's Visual C++ runtime with it.** The wake word's
 onnxruntime needs `msvcp140.dll` and `msvcp140_1.dll` (14.44 or newer) and
@@ -652,12 +702,12 @@ both).
 Windows Setup has it already: `DomovoiSetup.exe` carries the satellite
 Setup of the same version and puts it where the dashboard finds it, so it
 works with no internet at all. A **Linux** server downloads it once from
-Domovoi's release on GitHub: when a release carries it, the card offers
-**get the Windows Setup** (a few MB, checked against that release's
-`SHA256SUMS`), and every Windows PC in the house then gets it from your
-server. Until a release carries it (the first is the release after
-1.0.0-rc3), or under `INTERNET_ACCESS=never`, the card shows the
-PowerShell command first, which installs exactly the same thing.
+the GitHub release of the Domovoi version it runs (else the latest
+release): the card offers **get the Windows Setup** (a few MB, checked
+against that release's `SHA256SUMS`), and every Windows PC in the house
+then gets it from your server. When no release carries it, or under
+`INTERNET_ACCESS=never`, the card shows the PowerShell command first,
+which installs exactly the same thing.
 
 The card may also say the server doesn't hold the **Windows files** yet
 (Python and its libraries, about 96 MB): press **get the Windows files**
@@ -803,7 +853,7 @@ As on Linux (the table above). Either way the satellite runs as the
 signed-in account with that account's rights and nothing more: no
 administrator, no service, no scheduled task. With "automatic", your
 server's key can run code as that account — which is why a dedicated
-account is the better choice for a laptop that is only a room. Change it
+account is the better choice for a laptop that is only a satellite. Change it
 later in `%LOCALAPPDATA%\Domovoi\Satellite\.domovoi\config.toml`
 (`[pc] permissions`), then stop and start the satellite from the tray.
 
@@ -893,7 +943,7 @@ same question as on every Pi; see the wake-word notes).
 | The Setup says the server "does not know the code" | The code is more than 24 hours old, the server restarted since, or it was mistyped. Make a new code on the dashboard (the same room gets the same code again while it lives). |
 | The Setup says "that is not the address of a Domovoi server on your home network" | Type the server as the card shows it (`192.168.1.20`, or `192.168.1.20:6400` for another port). The Setup talks only to an address on your home network (or this PC), never anywhere else. |
 | The Setup says "no Domovoi server answered" | This PC is on another network (a guest Wi-Fi), or the server is off. |
-| The Setup says the server "did not prove it is the Domovoi server this code was made on" | The address or the code is not the one on the dashboard, or another machine answers at that address. Check both on the dashboard (Settings → Satellites); nothing was downloaded or installed. |
+| The Setup says the server "did not prove it is the Domovoi server this code was made on" | The address or the code is not the one on the dashboard, or another machine answers at that address. Check both on the dashboard (Settings → Household → Rooms); nothing was downloaded or installed. |
 | "This is not the download the dashboard expected" (or "the server signed for this code", in the Setup) | Domovoi was updated since the command was made (or the download was changed on the way). Make a new command. |
 | "this window runs as administrator" (or the Setup says it runs as administrator) | Open a normal PowerShell window and paste it again; for the Setup, start it with a double-click, not **Run as administrator**. |
 | "never installed on the PC that runs the Domovoi server" | This PC runs the server. Use another PC. |
@@ -910,9 +960,9 @@ same question as on every Pi; see the wake-word notes).
 ## Old computers (USB stick)
 
 An old **64-bit PC, laptop or mini PC**, or an **Intel Mac from 2012 to
-2017**, can become a room that does nothing else: your Domovoi server makes
-a USB stick for the room, the computer starts from it, you type one word,
-and about half an hour later it is a room. No terminal, no password, no
+2017**, can become a satellite that does nothing else: your Domovoi server
+makes a USB stick for the room, the computer starts from it, you type one
+word, and about half an hour later it is that room's satellite. No terminal, no password, no
 account to make. The stick puts a fresh system on the computer
 ([Debian](https://www.debian.org/) 13, with no desktop) and the satellite
 on top of it, the same headless install a Linux mini PC gets.
@@ -921,10 +971,9 @@ on top of it, the same headless install a Linux mini PC gets.
 photos) is gone for good. It asks first, on the computer itself, naming the
 disk, and nothing is touched until you type ERASE.
 
-**The USB stick is a preview**, like every spare device as a room (above),
-labelled so on the card's **old computer (usb stick)** column: so far it
-has been tried in virtual machines (BIOS, UEFI, Secure Boot); real
-computers are next.
+**The USB stick is a preview**, labelled so on the card's **old computer (usb stick)** column: so far it
+has been tried in virtual machines (BIOS, UEFI, Secure Boot), not yet on
+real computers.
 
 ### What it needs
 
@@ -934,18 +983,18 @@ computers are next.
 | **Network** | A **network cable** from your router to the computer while it sets up (or a USB network adapter). Wi-Fi on the stick comes later, once it has been tried on real laptops; without a cable the stick says "plug in a network cable" before anything is erased. |
 | **Internet** | The computer downloads part of Debian (~155 MB) and the satellite's libraries while it sets up. |
 | **The stick** | 2 GB or more (everything on it is replaced; the image is about 793 MB). |
-| **The computer's disk** | 8 GB or more. An installed room uses about 1.6 GB. |
-| **Your server** | Linux, or the Windows install (its Linux side). It downloads Debian's installer image from Debian the first time (793 MB, kept for the next stick) and keeps each stick's image (about 800 MB, removable on the card); it needs `xorriso`, which the installer and the next update add. |
+| **The computer's disk** | 8 GB or more. An installed satellite uses about 1.6 GB. |
+| **Your server** | Linux, or the Windows install (its Linux side). It downloads Debian's installer image from Debian the first time (793 MB, kept for the next stick) and keeps each stick's image (about 800 MB, removable on the card); it needs `xorriso`, which the installer and updates install. |
 
 **Not suitable:** 32-bit-only PCs; tablets and netbooks with 32-bit UEFI
 (Bay Trail, Cherry Trail); Macs with Apple's T2 chip (2018-2020: the stick
 recognises them and stops); and, until a firmware setting is changed, the
 "Secured-core" PCs that refuse it (see Secure Boot below).
 
-**What it costs to run.** A room runs day and night. An old desktop tower
+**What it costs to run.** A satellite runs day and night. An old desktop tower
 draws about 30-80 W, $50-130 a year at US prices: more than a new Pi
 satellite costs. An old laptop (6-15 W, $10-25 a year) or a mini PC is the
-better room.
+better satellite.
 
 ### 1. Prepare the stick
 
@@ -1020,7 +1069,7 @@ one, then the largest. To be sure, unplug any other external disk first
 (an eSATA one can't be told from an internal one, nor a Thunderbolt one on
 some computers from before about 2019: see Known limits), and read the
 disk's name on the page before you type. It also says whether your
-Domovoi server answered (a server that is off just now is fine: the room
+Domovoi server answered (a server that is off just now is fine: the satellite
 keeps trying after it is set up). Anything but ERASE, three times, or **Go
 Back**: "Nothing was changed", and the computer turns off.
 
@@ -1029,7 +1078,7 @@ when the computer has no usable disk, its disks are joined together (LVM or
 RAID: the page names them), its processor is too old, it is a T2
 Mac, or it is not on the internet. If the computer is **already a room**
 (the stick was left in and it started from it again), the page says so:
-turn it off, take the stick out, and it stays that room.
+turn it off, take the stick out, and it stays that room's satellite.
 
 If it says **"Network autoconfiguration failed"** (Debian's own page, when
 no network answered at all): plug in the cable and choose **Retry network
@@ -1051,7 +1100,7 @@ room …" and turns off a minute later.
 
 - **Satellite updates** come from your server, signed by its key, as on a
   Pi: the stick installs with **automatic** permissions (this computer is a
-  room, not someone's laptop).
+  satellite, not someone's laptop).
 - **Debian's security updates** install every day by themselves
   (unattended-upgrades), and the computer restarts at **03:30** when one
   needs it (a new kernel).
@@ -1075,10 +1124,10 @@ signed by Microsoft with both its **2011** and its **2023** certificates.
 - **The boot loader is frozen.** Microsoft's 2011 certificate expired in
   June 2026 and new shims are signed with the 2023 one only; firmware that
   never got the 2023 certificate (no maker update, and Windows, which would
-  have brought it, is gone) would not start a room that an update moved to
-  such a shim, with nobody at a keyboard. So the room keeps the shim and
+  have brought it, is gone) would not start a satellite that an update moved to
+  such a shim, with nobody at a keyboard. So the satellite keeps the shim and
   GRUB the stick installed: their packages are held (`apt-mark hold`) and
-  kept out of the automatic updates, and nothing on the room changes the
+  kept out of the automatic updates, and nothing on the satellite changes the
   firmware's certificates (no fwupd). Kernels still update.
 - **The dashboard warns** on the room's health card ("firmware needs the
   2023 certificate") when Secure Boot is on and the firmware lacks
@@ -1114,8 +1163,8 @@ no password opens).
 
 ### Wi-Fi
 
-Off for now: the stick keeps every Wi-Fi
-driver from loading while it installs, so a computer without a cable gets
+Off for now: the stick keeps every Wi-Fi driver from loading while it
+installs, so a computer without a cable gets
 the "plug in a network cable" page. **USB_STICK_WIFI** (Settings →
 System → Advanced, "USB sticks may use Wi-Fi") makes the next stick ask Debian's own
 Wi-Fi questions instead (network, password); that path has not been tried
@@ -1125,7 +1174,7 @@ way.
 
 ### Reusing the computer, or retiring the room
 
-The room is the whole computer. To use it for something else, install
+The satellite is the whole computer. To use it for something else, install
 another system over it (or start it from a new stick for another room).
 Retire the room in the dashboard too (**Settings → Household → Rooms → the room →
 Retire room**).
@@ -1137,7 +1186,7 @@ Retire room**).
 | The computer starts as before | It didn't start from the stick: the boot-menu key (above), or USB first in its firmware settings. |
 | "Access Denied", "Secure Boot violation" | Secure Boot with Microsoft's third-party certificate off: see Secure Boot. |
 | "Plug in a network cable" | No internet: a cable from the router (or a USB network adapter), then start again. |
-| "This computer's processor is too old" | Older than about 2009: it can't be a room. |
+| "This computer's processor is too old" | Older than about 2009: it can't be a satellite. |
 | "There is no disk to put the room on" | No internal disk of 8 GB or more. |
 | "This computer's disks are joined together" | Its disk holds part of an LVM volume or a RAID, and so does another disk (a USB one counts). The stick erases only one disk. Unplug or take out the others, or wipe the ones you don't need first (see Known limits), then start again. |
 | "Something on this network tried to set up this computer" | A device on the network handed the installer setup answers (a "DHCP boot file"). Start again with a cable straight to your router. |
@@ -1184,3 +1233,149 @@ the refusals, the "already a room" page, the Wi-Fi switch),
 never for a household: `DOMOVOI_USB_STICK_REPACK` (run repack.py
 elsewhere, for a core with no xorriso) and `DOMOVOI_USB_STICK_DEBUG=1` (the
 kit's serial markers).
+
+## Rooms and their satellites
+
+A *room* is a place; a *satellite* is a device in one room. Since 1.5.0 a
+room can hold several (a Pi on the counter and a phone on the shelf).
+Manage them in **Settings → Rooms**, as a signed-in admin.
+
+### Adding a second satellite to a room
+
+1. Open the room (**Settings → Rooms**, then the Kitchen) and press
+   **Add a satellite to the Kitchen**. The **add a spare device** card
+   opens with a code made for it: the new device gets a name of its own
+   ("Kitchen 2", rename it later) and the code says which room it joins.
+   Use the code the usual way (the install command on a laptop, the QR
+   code on a phone). A Pi set up through its own setup portal, or a
+   device you already set up under any name, works too: go to step 2.
+2. When it asks for approval, type its code under **waiting for
+   approval**. The card asks **Which room is it in?** and has the Kitchen
+   pre-selected for a device made with **Add a satellite to the Kitchen**,
+   an older phone app included. For any other device, pick the existing
+   room instead of a new one.
+3. It joins the room's wake words, voice and music at once. From then on
+   the room's sound plays from both ([below](#a-room-with-several-speakers))
+   and one wake word starts one turn
+   ([below](#which-satellite-answers)).
+
+To move a satellite later, open its room (**Settings → Rooms**) and use
+the satellite's **Move to another room**; pick a room or make a new one.
+What moves and what stays is in the next list.
+
+### Managing rooms and satellites
+
+- **Open a room** to see its satellites: name, what it is, whether it is
+  connected, and which one currently speaks for the room.
+- **Rename** a satellite (an unnamed one reads "Satellite for the
+  Kitchen"), or **move** it to another room or a brand-new one. Its
+  history stays with the old room, voices it learned there are forgotten
+  (enrolled voices stay), and its speaker tuning is cleared.
+- **Add a room**, **rename** it, or **delete** it once it is empty.
+- **Merge**: when two rooms share a name, the page offers to merge them.
+  Nothing merges until you press **Merge into one** and confirm.
+- **Approving a new satellite** asks "Which room is it in?": an existing
+  room, a new one, or a room of its own. A device made with **Add a
+  satellite to the Kitchen** has the Kitchen pre-selected.
+- **Rooms that can hear this one**: see
+  [Rooms that hear each other](#rooms-that-hear-each-other).
+- **Recent turns**: in a room with several satellites, the drawer and its
+  **Conversations** say which satellite heard the person best: "Answered
+  in the Kitchen. Heard best by Kitchen phone."
+- **Update the app on this phone.** shows under a phone whose app is from
+  before 1.5.0 when it shares the room's wake word with other satellites
+  (a Pi or laptop on older software reads **Update the software on this
+  satellite.**). It still works; its duplicate recordings are dropped
+  until it is updated.
+
+Everyone else, and the phone apps, see only rooms ("the Kitchen"); the
+word "satellite" stays on the admin screens.
+
+### A room with several speakers
+
+Every satellite in a room plays the room's sound **together, in sync**:
+
+- **Music, radio, podcasts, audiobooks and Sleep sounds** play from every
+  speaker in the room at once. Pause, skip, stop and volume change on all
+  of them at the same moment.
+- **Answers, timers, alarms, announcements, intercom and plugins' speech**
+  play from every speaker too. Music dips under the words and comes back
+  after.
+- When someone says the wake word, the music goes quiet on every speaker
+  while Domovoi listens and answers, then carries on.
+- Saying the wake word during an answer, a timer or an announcement stops
+  it on every speaker (music keeps playing). Any satellite in the room
+  hears it.
+- The wake chime or greeting plays only on the satellite that heard you.
+- A **drop-in call** stays on one satellite (the one it was placed with);
+  the room's music stops for the call and comes back after it.
+- A Bluetooth speaker or headphones on a device are that device's own
+  business: Domovoi plays through whatever output the device uses.
+- An **older satellite or phone app** that can't play in sync plays the
+  room's sound only when it is the room's only device. Update it to have
+  it join in.
+
+### Which satellite answers
+
+When two satellites in a room hear the same wake word, Domovoi answers
+**once**, not twice:
+
+- The first satellite to hear it takes the turn: it chimes (or greets) and
+  records. In the room's drawer it shows **speaks for the room**.
+- The other satellites that heard it stay silent: no chime, and their
+  light fades. For up to two seconds of your command they send what they
+  hear, and Domovoi transcribes the **microphone that heard you best**
+  (usually the closest), once. Their audio is then thrown away.
+- Nothing waits for this: the first satellite answers its wake word at
+  once. If the server doesn't answer within a fraction of a second, a
+  satellite acts as if it were alone.
+- After a quiet satellite's recording it listens for the wake word again
+  after one second.
+- A satellite from before 1.5.0 can't take part in this. If it starts
+  recording while another satellite already has the turn, the server drops
+  its recording. The room's drawer says **Update the app on this phone.**
+  (or **Update the software on this satellite.**) under it.
+
+A room with one satellite never does any of this.
+
+### Rooms that hear each other
+
+One turn per wake word works **within a room**. Two rooms with an open
+doorway between them can both hear "hey Domovoi" and both answer. To make
+that one turn, open one of them and, under **Rooms that can hear this
+one**, press **Add a room** and pick the other. From then on a wake word
+heard in both is answered once, by the satellite that heard it best, in
+the room that satellite is in. Remove a room from the list (it asks first)
+to make them separate again.
+
+You don't have to find these pairs yourself: when satellites in two rooms
+keep waking on the same "hey Domovoi" (three times in two weeks), the
+Rooms page suggests linking them: **Link them** links them, **Keep them
+separate** dismisses the suggestion for good (you can still link them in
+the room's drawer). Only admins see the suggestion and the buttons.
+
+### Tuning the speakers
+
+Speakers in one room can sit a few milliseconds apart because each
+device's audio output has its own delay. In the room's drawer (admin),
+**Tune the speakers** has each speaker play a short chirp, audible, in
+turn while the others listen, and works out each speaker's delay from
+that. It is a button of two or more speakers that are connected and new
+enough to take part, and it refuses while something is playing in the
+room. It says what it tuned and what kept its old setting (a speaker the
+others couldn't hear clearly keeps its previous one).
+
+The same tuning also runs **on its own** once when a satellite joins a
+room that already has a speaker, or is moved into one: about fifteen
+seconds after it connects (satellites arriving together share one run),
+and only while the room is idle, with nothing playing and nobody talking
+to Domovoi. It never chirps in the room's quiet hours: a run due then
+waits until they end. A room that stays busy is tried again for a few
+minutes and then left for **Tune the speakers**. To stop it, turn off
+**Settings → Rooms → Tune speakers on their own** (on by default); the
+button keeps working either way.
+
+A room with one satellite works as before, with answers starting as fast
+as ever. Its music now plays through the same synced player (a moment
+later at the start, about half a second, instead of a few seconds of
+buffering). How the timing works: [ROOM_AUDIO_PROTOCOL.md](ROOM_AUDIO_PROTOCOL.md).

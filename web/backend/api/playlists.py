@@ -25,12 +25,15 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from domovoi.admin_auth import require_device
+from domovoi.library_playlists_import import READ_ONLY_MESSAGE
 from web.backend.db import session_scope
 from web.backend.schemas import (
     Playlist,
+    PlaylistBulkAdded,
     PlaylistCreate,
     PlaylistPatch,
     PlaylistReorder,
@@ -58,10 +61,10 @@ _PATCH_ALLOWED = ("name", "description", "cover_color", "cover_emoji")
 # cover_color is rendered into a CSS style on the client; constrain it to a
 # color-ish charset (hex / oklch(...) / rgb(...)) with no ';' or ':' so it
 # can't break out of the style attribute.
-_COLOR_RE = re.compile(r"^[#A-Za-z0-9().,%/ -]{0,64}$")
+_COLOR_RE = re.compile(r"^[#A-Za-z0-9().,%/ -]{0,64}\Z")
 
 
-def _playlist_from_row(r: Any, *, track_count: int) -> Playlist:
+def _playlist_from_row(r: Any, *, track_count: int, imported: bool = False) -> Playlist:
     """Build a Playlist from a row selecting
     (id, name, created_at, description, cover_color, cover_emoji)."""
     return Playlist(
@@ -73,7 +76,17 @@ def _playlist_from_row(r: Any, *, track_count: int) -> Playlist:
         cover_emoji=r[5],
         track_count=track_count,
         is_virtual=False,
+        imported=imported,
     )
+
+
+async def _refuse_if_imported(s: Any, playlist_id: int) -> None:
+    """A playlist made from the music files (V058) is the files': 409."""
+    rows = (await s.execute(
+        text("SELECT imported_from FROM playlists WHERE id = :id"), {"id": playlist_id},
+    )).all()
+    if rows and rows[0][0] is not None:
+        raise HTTPException(status_code=409, detail=READ_ONLY_MESSAGE)
 
 
 # ─── List + per-playlist read ────────────────────────────────────────────
@@ -95,7 +108,8 @@ async def list_playlists() -> list[Playlist]:
                 """
                 SELECT p.id, p.name, p.created_at,
                        p.description, p.cover_color, p.cover_emoji,
-                       COALESCE(c.track_count, 0)::bigint AS track_count
+                       COALESCE(c.track_count, 0)::bigint AS track_count,
+                       p.imported_from IS NOT NULL AS imported
                 FROM playlists p
                 LEFT JOIN (
                     SELECT playlist_id, COUNT(*) AS track_count
@@ -114,7 +128,7 @@ async def list_playlists() -> list[Playlist]:
         is_virtual=True,
     )
     real = [
-        _playlist_from_row(r, track_count=int(r[6])) for r in rows.all()
+        _playlist_from_row(r, track_count=int(r[6]), imported=bool(r[7])) for r in rows.all()
     ]
     return [favorites] + real
 
@@ -127,14 +141,14 @@ async def list_playlist_tracks(playlist_id: int) -> list[Track]:
     Virtual Favorites: ``library_tracks.id ASC`` (proxy for
     chronological since there's no ``favorited_at`` column today).
     """
+    from web.backend.api.music import track_columns
+
     async with session_scope() as s:
         if playlist_id == FAVORITES_VIRTUAL_ID:
             rows = await s.execute(
                 text(
-                    """
-                    SELECT id, file_path, title, artist, album, duration_sec,
-                           source, source_id, musicbrainz_recording_id,
-                           added_at, added_via, enriched_at, favorited
+                    f"""
+                    SELECT {track_columns()}
                     FROM library_tracks
                     WHERE favorited
                     ORDER BY id ASC
@@ -157,11 +171,8 @@ async def list_playlist_tracks(playlist_id: int) -> list[Track]:
                 )
             rows = await s.execute(
                 text(
-                    """
-                    SELECT lt.id, lt.file_path, lt.title, lt.artist, lt.album,
-                           lt.duration_sec, lt.source, lt.source_id,
-                           lt.musicbrainz_recording_id, lt.added_at,
-                           lt.added_via, lt.enriched_at, lt.favorited
+                    f"""
+                    SELECT {track_columns("lt")}
                     FROM playlist_tracks pt
                     JOIN library_tracks lt ON pt.track_id = lt.id
                     WHERE pt.playlist_id = :id
@@ -249,6 +260,7 @@ async def update_playlist(playlist_id: int, payload: PlaylistPatch) -> Playlist:
             detail="cover_color must be a color value (hex, rgb(), oklch())",
         )
     async with session_scope() as s:
+        await _refuse_if_imported(s, playlist_id)
         if "name" in updates:
             dup = (
                 await s.execute(
@@ -327,6 +339,7 @@ async def reorder_playlist(playlist_id: int, payload: PlaylistReorder) -> None:
         )
     track_ids = payload.track_ids
     async with session_scope() as s:
+        await _refuse_if_imported(s, playlist_id)
         current = {
             int(r[0])
             for r in (
@@ -364,6 +377,7 @@ async def delete_playlist(playlist_id: int) -> None:
             detail="the Favorites playlist is virtual and can't be deleted",
         )
     async with session_scope() as s:
+        await _refuse_if_imported(s, playlist_id)
         result = await s.execute(
             text("DELETE FROM playlists WHERE id = :id"),
             {"id": playlist_id},
@@ -379,11 +393,63 @@ async def delete_playlist(playlist_id: int) -> None:
 # ─── Membership: add / remove ─────────────────────────────────────────────
 
 
-@router.post("/{playlist_id}/tracks", status_code=204, dependencies=DEVICE)
+@router.post(
+    "/{playlist_id}/copy", response_model=Playlist, status_code=201, dependencies=DEVICE
+)
+async def copy_playlist(playlist_id: int) -> Playlist:
+    """A new household playlist with the same songs, in the same order:
+    how a playlist made from the music files (read-only, V058) is changed
+    in Domovoi. Named "<name> (copy)", "<name> (copy 2)" ..."""
+    if playlist_id == FAVORITES_VIRTUAL_ID:
+        raise HTTPException(status_code=400, detail="the Favorites playlist can't be copied")
+    async with session_scope() as s:
+        src = (await s.execute(
+            text("SELECT name, description FROM playlists WHERE id = :id"), {"id": playlist_id},
+        )).first()
+        if src is None:
+            raise HTTPException(status_code=404, detail=f"playlist {playlist_id} not found")
+        name, n = f"{src[0]} (copy)"[:120], 1
+        while (await s.execute(
+            text("SELECT 1 FROM playlists WHERE LOWER(name) = LOWER(:n)"), {"n": name},
+        )).first() is not None:
+            n += 1
+            name = f"{src[0]} (copy {n})"[:120]
+        row = (await s.execute(text(
+            "INSERT INTO playlists (name, description) VALUES (:n, :d) "
+            "RETURNING id, name, created_at, description, cover_color, cover_emoji"
+        ), {"n": name, "d": src[1]})).first()
+        await s.execute(text(
+            "INSERT INTO playlist_tracks (playlist_id, track_id, position) "
+            "SELECT :new, track_id, position FROM playlist_tracks WHERE playlist_id = :old"
+        ), {"new": int(row[0]), "old": playlist_id})
+        count = (await s.execute(text(
+            "SELECT count(*) FROM playlist_tracks WHERE playlist_id = :p"), {"p": int(row[0])},
+        )).scalar_one()
+        await s.execute(text("SELECT pg_notify('playlists_changed', 'created')"))
+    return _playlist_from_row(row, track_count=int(count))
+
+
+@router.post(
+    "/{playlist_id}/tracks", status_code=204, dependencies=DEVICE, response_model=None,
+    responses={200: {"model": PlaylistBulkAdded,
+                     "description": "track_ids: what the bulk add did"}},
+)
 async def add_track_to_playlist(
     playlist_id: int, payload: PlaylistTrackAdd
-) -> None:
+) -> Any:
     """Append a library track to the end of a playlist.
+
+    ``{track_id}``: one song; 204, 404 for a song the library doesn't
+    have, 409 when it is already in the playlist.
+
+    ``{track_ids: [...]}`` (P5, up to 500): many songs in one request, in
+    the order sent, after the playlist's last song. Songs already in the
+    playlist, or sent twice, are kept once; ids the library doesn't have
+    are left out. 200 ``{added, duplicates, missing}``. The browser's
+    "save as playlist" uses it (it used to send one request per song).
+
+    A playlist made from the music files (V058) is read-only: 409 for
+    either body (copy it to a new playlist with ``POST .../copy``).
 
     Refused for the virtual Favorites playlist (``id == 0``) —
     favoriting is done via ``PATCH /api/music/library/{id}
@@ -411,6 +477,12 @@ async def add_track_to_playlist(
             raise HTTPException(
                 status_code=404, detail=f"playlist {playlist_id} not found"
             )
+        # Read-only (made from the music files, V058): refused before either
+        # body is looked at, so the bulk add can't write into one either.
+        await _refuse_if_imported(s, playlist_id)
+        if payload.track_ids is not None:
+            result = await _add_many(s, playlist_id, payload.track_ids)
+            return JSONResponse(result.model_dump())
         track_exists = (
             await s.execute(
                 text("SELECT 1 FROM library_tracks WHERE id = :id"),
@@ -464,6 +536,64 @@ async def add_track_to_playlist(
         await s.execute(text("SELECT pg_notify('playlists_changed', 'added')"))
 
 
+async def _add_many(s: Any, playlist_id: int, track_ids: list[int]) -> PlaylistBulkAdded:
+    """Append ``track_ids`` (in order) to a playlist that exists, in the
+    caller's transaction: each song once, only songs the library has."""
+    known = {
+        int(r[0])
+        for r in (
+            await s.execute(
+                text("SELECT id FROM library_tracks WHERE id = ANY(:ids)"),
+                {"ids": list(set(track_ids))},
+            )
+        ).all()
+    }
+    have = {
+        int(r[0])
+        for r in (
+            await s.execute(
+                text("SELECT track_id FROM playlist_tracks WHERE playlist_id = :pid"),
+                {"pid": playlist_id},
+            )
+        ).all()
+    }
+    start = (
+        await s.execute(
+            text(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks "
+                "WHERE playlist_id = :pid"
+            ),
+            {"pid": playlist_id},
+        )
+    ).scalar() or 0
+    order: list[int] = []
+    duplicates = 0
+    missing = 0
+    for tid in track_ids:
+        if tid not in known:
+            missing += 1
+        elif tid in have:
+            duplicates += 1
+        else:
+            have.add(tid)
+            order.append(tid)
+    if order:
+        await s.execute(
+            text(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) "
+                "SELECT :pid, t.id, :start + t.ord - 1 "
+                "FROM unnest(CAST(:ids AS INTEGER[])) WITH ORDINALITY AS t(id, ord)"
+            ),
+            {"pid": playlist_id, "ids": order, "start": int(start)},
+        )
+        await s.execute(
+            text("UPDATE playlists SET updated_at = NOW() WHERE id = :id"),
+            {"id": playlist_id},
+        )
+        await s.execute(text("SELECT pg_notify('playlists_changed', 'added')"))
+    return PlaylistBulkAdded(added=len(order), duplicates=duplicates, missing=missing)
+
+
 @router.delete(
     "/{playlist_id}/tracks/{track_id}", status_code=204, dependencies=DEVICE
 )
@@ -495,6 +625,7 @@ async def remove_track_from_playlist(playlist_id: int, track_id: int) -> None:
                     detail=f"track {track_id} is not currently favorited",
                 )
             return
+        await _refuse_if_imported(s, playlist_id)
         result = await s.execute(
             text(
                 "DELETE FROM playlist_tracks "
@@ -526,22 +657,8 @@ async def remove_track_from_playlist(playlist_id: int, track_id: int) -> None:
 
 
 def _row_to_track(r: Any) -> Track:
-    # Library-relative, never the absolute server path (WEB-16) — the
-    # same helper the library reads use.
-    from web.backend.api.music import public_track_path
+    # The library reads' own builder: library-relative paths (WEB-16),
+    # the credited artists and the cover version, the same everywhere.
+    from web.backend.api.music import _row_to_track as music_row_to_track
 
-    return Track(
-        id=int(r[0]),
-        file_path=public_track_path(r[1]),
-        title=r[2],
-        artist=r[3],
-        album=r[4],
-        duration_sec=r[5],
-        source=r[6],
-        source_id=r[7],
-        musicbrainz_recording_id=r[8],
-        added_at=r[9],
-        added_via=r[10],
-        enriched_at=r[11],
-        favorited=bool(r[12]),
-    )
+    return music_row_to_track(r)

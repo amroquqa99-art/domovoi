@@ -12,19 +12,20 @@ import json
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 import web.backend.api.chat as chat_api
 import web.backend.api.help as help_api
 from domovoi.admin_auth import require_device, require_device_read
 from domovoi.help_desk import answer
+from domovoi.tests.chat_devices import DeviceTestClient
 from domovoi.tests.conftest import requires_db
 from web.backend.main import app
 
 
 def _client():
-    return TestClient(app, headers={"X-Requested-With": "domovoi-tests"})
+    # A device of its own: its chats are private to it (chat_access, V086).
+    return DeviceTestClient(app)
 
 
 def _sse(body: str) -> list[tuple[str, Any]]:
@@ -143,17 +144,19 @@ def test_a_help_chat_that_finds_nothing_never_asks_the_model(quiet_state, stub_s
 def test_a_help_chat_answers_from_the_passages_with_the_sources_under_it(quiet_state, stub_stream) -> None:
     with _client() as c:
         t = c.post("/api/chat/threads", json={"title": "Help: Settings"}).json()
-        r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "how do I change the wake word"})
+        r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "how do I pair my phone"})
         events = _sse(r.text)
         system = stub_stream[0]["messages"][0]["content"]
-        assert "HELP-DATA-" in system and "#manual/wake-word" in system
+        # Not the wake word: changing it is an admin task with a fixed
+        # answer and no model (help_desk/admin_tasks.py, F5).
+        assert "HELP-DATA-" in system and "#manual/connect" in system
         assert "Answer ONLY from the material" in system
         deltas = "".join(d["text"] for ev, d in events if ev == "delta")
         done = next(d for ev, d in events if ev == "done")
         assert done["content"] == deltas and "*From:*" in done["content"]
-        assert "(#manual/wake-word)" in done["content"]
+        assert "(#manual/connect)" in done["content"]
         assert done["stats"]["help"]["covered"] and done["stats"]["help"]["model_asked"]
-        assert any(s["link"] == "#manual/wake-word" for s in done["stats"]["help"]["sources"])
+        assert any(s["link"] == "#manual/connect" for s in done["stats"]["help"]["sources"])
 
 
 @requires_db
@@ -164,7 +167,7 @@ def test_an_ordinary_chat_is_help_only_for_a_domovoi_question_it_holds(quiet_sta
         assert "HELP-DATA-" not in stub_stream[-1]["messages"][0]["content"]
         c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "how do i bake bread for the kitchen"})
         assert "HELP-DATA-" not in stub_stream[-1]["messages"][0]["content"]
-        c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "how do I change the wake word?"})
+        c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "how do I pair my phone with domovoi?"})
         assert "HELP-DATA-" in stub_stream[-1]["messages"][0]["content"]
 
 
@@ -217,15 +220,16 @@ def test_deliveries_are_read_per_person() -> None:
         async with session_scope() as s:
             a = (await s.execute(text("INSERT INTO people (name) VALUES ('A') RETURNING id"))).scalar_one()
             b = (await s.execute(text("INSERT INTO people (name) VALUES ('B') RETURNING id"))).scalar_one()
-            await delivery.deliver(s, person_id=a, question="how do i add a room", steps="steps",
-                                   phones=[delivery.Phone("p", "p")])
+            await delivery.deliver(s, person_id=a, question="Photos of the beach", reply="I found 1 photo.",
+                                   phones=[delivery.Phone("p", "p")], title="Photos: The beach",
+                                   stats={"model_role": "media"})
             await s.commit()
             return int(a), int(b)
 
     a, b = asyncio.run(seed())
     with _client() as c:
         mine = c.get("/api/help/deliveries", params={"person_id": a}).json()["deliveries"]
-        assert [d["title"] for d in mine] == ["Help: How do I add a room"]
+        assert [d["title"] for d in mine] == ["Photos: The beach"]
         assert c.get("/api/help/deliveries", params={"person_id": b}).json()["deliveries"] == []
         assert c.get("/api/help/deliveries", params={"person_id": a, "since_id": mine[0]["id"]}).json()[
             "deliveries"] == []
@@ -233,9 +237,11 @@ def test_deliveries_are_read_per_person() -> None:
 
 @requires_db
 def test_an_admins_help_chat_holds_no_admin_only_details(quiet_state, stub_stream, monkeypatch) -> None:
-    """A help chat is household-shared: even asked by an admin (here, the
-    pre-setup grace counts as one), the update's error and the internet
-    question stay out of it; the finding says where an admin reads them."""
+    """D1: a help answer in any chat uses the household view. Even in a
+    PRIVATE chat (1.5.0: this client's own, by its device key), which every
+    admin can read but whose device needn't be an admin's, the update's
+    error and the internet question stay out of it; the finding says where
+    an admin reads them."""
     async def failed_update():
         return {"status": "failed", "error": "pip exploded in /srv/secret-build-dir",
                 "steps": [{"name": "deps", "status": "failed"}]}
@@ -244,11 +250,12 @@ def test_an_admins_help_chat_holds_no_admin_only_details(quiet_state, stub_strea
     monkeypatch.setattr(help_api.egress, "policy", lambda: "")
     with _client() as c:
         t = c.post("/api/chat/threads", json={"title": "Help: Settings"}).json()
+        assert t.get("shared") in (False, None)  # private where the server has V086
         c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "why did the update fail?"})
         system = stub_stream[-1]["messages"][0]["content"]
         assert "secret-build-dir" not in system and "the step that failed" not in system
         assert "tell Domovoi whether this box has internet" not in system
-        assert "an admin can read why in Settings → Configuration" in system
+        assert "an admin can read why in Settings → System → About & updates" in system
         # The admin's own view (the checks page) still has them.
         found = c.get("/api/help/checks").json()["findings"]
         assert any("the step that failed: deps" in d for f in found for d in f["details"])

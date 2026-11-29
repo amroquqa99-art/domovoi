@@ -14,6 +14,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.domovoi.app.data.Prefs
 import com.domovoi.app.net.ApiClient
+import com.domovoi.app.net.DomovoiJson
+import com.domovoi.app.ui.screens.music.NowPlayingGroup
+import com.domovoi.app.ui.screens.music.encComponent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,6 +64,9 @@ data class RemoteNowPlaying(
     /** [SystemClock.elapsedRealtime] when this reading came in: lyrics
      *  follow the room from it ([LyricsMath.roomPositionMs]). */
     val readAtMs: Long = 0L,
+    /** The shared queue the room hears (V060); null outside a group. A
+     *  stop there stops every room of it, so the stop buttons name it. */
+    val group: NowPlayingGroup? = null,
 )
 
 /**
@@ -128,6 +134,43 @@ class PlayerController(
 
     val current: PlayItem? get() = _queue.value.getOrNull(_index.value)
 
+    /** Listening history (listens/ListenLog.kt), set by AppContainer; null
+     *  in the tests: nothing is logged. */
+    var listens: com.domovoi.app.listens.ListenLog? = null
+
+    /** The phone's own Up next session (PhoneUpNext.kt), set by
+     *  AppContainer with [upNextHost]; null in the tests: no Up next. */
+    var upNext: PhoneUpNext? = null
+
+    /** The queue as [PhoneUpNext] edits it: picks join at the end, picks it
+     *  takes back leave, the session's id goes on the songs of its start. */
+    val upNextHost: PhoneUpNext.Host = object : PhoneUpNext.Host {
+        override val queue: List<PlayItem> get() = _queue.value
+        override val index: Int get() = _index.value
+        override val casting: Boolean get() = _target.value is PlayTarget.Room
+        override fun retag(f: (PlayItem) -> PlayItem) {
+            _queue.value = _queue.value.map(f)
+        }
+        override fun append(items: List<PlayItem>) {
+            if (items.isEmpty() || _queue.value.isEmpty()) return
+            tagQueued(items, replaced = false)
+            _queue.value = _queue.value + items
+            items.forEach { exoPlayer.addMediaItem(mediaItemFor(it)) }
+        }
+        override fun removeWaiting(drop: (PlayItem) -> Boolean) {
+            val q = _queue.value
+            val at = _index.value
+            val gone = q.indices.filter { it > at && drop(q[it]) }
+            if (gone.isEmpty()) return
+            val set = gone.toSet()
+            _queue.value = q.filterIndexed { i, _ -> i !in set }
+            gone.asReversed().forEach { exoPlayer.removeMediaItem(it) }
+        }
+        override fun sessionArrived() {
+            listens?.sessionArrived(current)
+        }
+    }
+
     private var saveJob: Job? = null
     private var sleepJob: Job? = null
     private var remotePollJob: Job? = null
@@ -172,6 +215,8 @@ class PlayerController(
 
     private fun dropServerMedia() {
         queueServer = null
+        // The session lives on the server being left.
+        upNext?.drop()
         if (_target.value is PlayTarget.Room) {
             // The room is the old server's: stop watching it, and say
             // nothing about it to the new one.
@@ -181,11 +226,52 @@ class PlayerController(
             _remote.value = null
             _target.value = PlayTarget.Local
         }
-        val plan = ServerSwitch.plan(_queue.value, _index.value)
+        applyDrop(ServerSwitch.plan(_queue.value, _index.value))
+    }
+
+    /**
+     * The saved server went out of reach (the phone left the house): stop
+     * casting to its room on this phone. The room is at home and nothing
+     * here can reach it, so nothing is sent to it; it plays on there. Without
+     * this the mini player kept saying "casting to <room>", and its play,
+     * pause, next and stop all went to a server that could not answer, with
+     * nothing to say so (a dead end the away-layout audit found, 2026-11-19).
+     * The phone's queue stays: songs from home play again once the phone is
+     * back in reach, and the phone's own songs play now.
+     */
+    fun serverOutOfReach() {
+        if (_target.value !is PlayTarget.Room) return
+        playHereGen.incrementAndGet()
+        remotePollJob?.cancel()
+        remotePollJob = null
+        _remote.value = null
+        _target.value = PlayTarget.Local
+    }
+
+    /**
+     * Something in the queue could not be played (most often a song from
+     * home, with the phone away from it): one line for a toast. The shell
+     * shows it; the engine stops on that song as it always did.
+     */
+    private val _playFailures = kotlinx.coroutines.flow.MutableSharedFlow<PlayFailure>(extraBufferCapacity = 4)
+    val playFailures: kotlinx.coroutines.flow.SharedFlow<PlayFailure> = _playFailures
+
+    /**
+     * The server stopped running our Radio plugin (removed, disabled, or
+     * another server's manifest without it; the shell calls this once a
+     * manifest has answered, AppShell): its stations leave the queue, the
+     * mini player and the media notification, as the Stations screen leaves
+     * the app. A station playing stops; anything else plays on.
+     */
+    fun dropStations() {
+        applyDrop(ServerSwitch.planDropping(_queue.value, _index.value) { it.kind == PlayKind.Radio })
+    }
+
+    private fun applyDrop(plan: ServerSwitchPlan) {
         if (plan.removed.isEmpty()) return
         if (plan.currentGoes) {
             // The queue changes first, so the pause's position save finds
-            // only the phone's own songs (nothing to send the new server).
+            // only what stays (nothing of what went to send anywhere).
             _queue.value = plan.kept
             _index.value = plan.keptIndex
             exoPlayer.pause()
@@ -193,7 +279,8 @@ class PlayerController(
             if (plan.kept.isEmpty()) exoPlayer.clearMediaItems()
             else exoPlayer.setMediaItems(plan.kept.map(::mediaItemFor), plan.keptIndex, 0L)
         } else {
-            // One of the phone's own songs is playing: it plays on.
+            // What plays now stays (one of the phone's own songs on a server
+            // move): it plays on.
             plan.removed.forEach { exoPlayer.removeMediaItem(it) }
             _queue.value = plan.kept
             _index.value = plan.keptIndex
@@ -205,14 +292,38 @@ class PlayerController(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
                 if (!isPlaying) flushSpokenPosition()
+                listens?.playing(isPlaying, current, _target.value is PlayTarget.Local, player.duration.takeIf { it > 0 }?.div(1000.0))
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 _index.value = player.currentMediaItemIndex
+                val natural = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                listens?.transition(current, natural, _target.value is PlayTarget.Local, player.isPlaying)
+                // Up next asks for more when the queue is nearly over. Not
+                // while a play is replacing the queue: the engine calls this
+                // from inside setMediaItems, before that play's own start.
+                if (!holdUpNext) upNext?.check()
+            }
+            override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                // A move or a removal around the song playing shifts its
+                // place without a transition: the queue's index follows the
+                // engine's, so Up next counts what is left from the right row.
+                if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED && !player.currentTimeline.isEmpty) {
+                    _index.value = player.currentMediaItemIndex
+                }
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) listens?.ended()
             }
             override fun onPlaybackParametersChanged(params: androidx.media3.common.PlaybackParameters) {
                 _speed.value = params.speed
             }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val item = current
+                _playFailures.tryEmit(PlayFailure(item?.title, item != null && ServerSwitch.fromServer(item)))
+            }
         })
+        // Casting: the room logs its own listens; the phone's song stops here.
+        scope.launch { _target.collect { if (it is PlayTarget.Room) listens?.stopped() } }
         // Position ticker + throttled spoken-position save (web: rAF ticker,
         // save every 10s while playing, flush on pause).
         scope.launch {
@@ -280,6 +391,30 @@ class PlayerController(
             .build()
     }
 
+    /**
+     * `library.cover.changed` moved some covers' versions (CoverArt.versions):
+     * every library song in the queue whose cover is now older takes the
+     * new versioned URL, in the queue (the player screens) and in the
+     * engine, whose item is swapped in place (same audio URI, so the song
+     * plays on). The session's metadata changes with it, and Media3's
+     * bitmap loader, which keeps the last picture by URI, loads the new one
+     * for the notification and the lock screen. A song whose version did
+     * not move is left alone.
+     */
+    fun coversChanged() {
+        val q = _queue.value
+        val changes = q.mapIndexedNotNull { i, item -> CoverArt.refreshedItem(item)?.let { i to it } }
+        if (changes.isEmpty()) return
+        _queue.value = q.toMutableList().apply { changes.forEach { (i, item) -> set(i, item) } }
+        // The engine holds the same items in the same order; swap only an
+        // entry that is still the same song there.
+        changes.forEach { (i, item) ->
+            if (i < exoPlayer.mediaItemCount && exoPlayer.getMediaItemAt(i).mediaId == item.uid) {
+                exoPlayer.replaceMediaItem(i, mediaItemFor(item))
+            }
+        }
+    }
+
     private fun ensureService() {
         runCatching {
             context.startService(Intent(context, PlaybackService::class.java))
@@ -318,35 +453,130 @@ class PlayerController(
         onLeft: ((room: String, paused: Boolean) -> Unit)? = null,
     ): String? {
         if (items.isEmpty()) return null
+        // A new play replaces the Up next session; what it plays was asked
+        // for (a restored queue's old picks included). A queue of library
+        // songs then gets a session of its own near its end (check).
+        upNext?.newPlay()
+        val left = playHere(items.map(::asAskedFor), startIndex, resumeSec, speed, onLeft)
+        upNext?.check()
+        return left
+    }
+
+    /**
+     * A library song tapped inside a list (Up next P8, the web's
+     * playFromList): the song plays here on its own, and Up next goes on
+     * with the rest of [context] (null: songs like it from the whole
+     * library). [list] is the list as shown, [at] the tapped one.
+     */
+    internal fun playFromList(
+        list: List<PlayItem>,
+        at: Int,
+        context: com.domovoi.app.ui.screens.music.UpNextContext?,
+        onLeft: ((room: String, paused: Boolean) -> Unit)? = null,
+    ): String? {
+        if (list.isEmpty()) return null
+        val track = list[at.coerceIn(0, list.lastIndex)]
+        val u = upNext
+        val gen = u?.newPlay() ?: 0
+        val left = playHere(listOf(asAskedFor(track).copy(upNextGen = gen)), 0, 0.0, null, onLeft)
+        u?.startFromList(track.id, context, list.filter { it.isLibrarySong }.map { it.id })
+        return left
+    }
+
+    /**
+     * A whole list played (or shuffled) on purpose (the web's playList): the
+     * list is the queue, as it is; Up next carries on with similar songs
+     * when it is nearly over, while autoplay is on.
+     */
+    internal fun playList(
+        items: List<PlayItem>,
+        context: com.domovoi.app.ui.screens.music.UpNextContext?,
+        onLeft: ((room: String, paused: Boolean) -> Unit)? = null,
+    ): String? {
+        if (items.isEmpty()) return null
+        val u = upNext
+        val gen = u?.newPlay() ?: 0
+        val tagged = items.map { asAskedFor(it).copy(queueOrigin = QueueOrigin.WholeList, upNextGen = gen) }
+        val left = playHere(tagged, 0, 0.0, null, onLeft)
+        u?.startWholeList(context, items.filter { it.isLibrarySong }.map { it.id })
+        return left
+    }
+
+    /** [item] without any Up next tags: somebody asked for it. */
+    private fun asAskedFor(item: PlayItem): PlayItem =
+        if (item.queueOrigin == QueueOrigin.Explicit && item.sessionId == null && item.upNextSeq == null && item.upNextGen == 0) item
+        else item.copy(queueOrigin = QueueOrigin.Explicit, upNextSeq = null, reasonLabel = null, why = null, sessionId = null, upNextGen = 0)
+
+    /** True while a play replaces the queue ([playHere]): the engine's
+     *  transition callbacks then ask Up next nothing. */
+    private var holdUpNext = false
+
+    private fun playHere(
+        items: List<PlayItem>,
+        startIndex: Int,
+        resumeSec: Double,
+        speed: Float?,
+        onLeft: ((room: String, paused: Boolean) -> Unit)?,
+    ): String? {
+        holdUpNext = true
+        try {
+            return playHereNow(items, startIndex, resumeSec, speed, onLeft)
+        } finally {
+            holdUpNext = false
+        }
+    }
+
+    private fun playHereNow(
+        items: List<PlayItem>,
+        startIndex: Int,
+        resumeSec: Double,
+        speed: Float?,
+        onLeft: ((room: String, paused: Boolean) -> Unit)?,
+    ): String? {
         val window = QueueWindow.around(items, startIndex)
         playHereGen.incrementAndGet()
         val left = leaveRoom(onLeft)
         ensureService()
         tagQueued(window.items, replaced = true)
+        listens?.stopped()
         _queue.value = window.items
         _index.value = window.index
         exoPlayer.setMediaItems(window.items.map(::mediaItemFor), window.index, (resumeSec * 1000).toLong())
         speed?.let { exoPlayer.setPlaybackSpeed(it) }
         exoPlayer.prepare()
         exoPlayer.play()
+        listens?.transition(current, natural = false, local = true, playing = exoPlayer.isPlaying)
         return left
     }
 
+    /** "Add to queue": after the songs somebody asked for, before the
+     *  first Up next pick still to come ([UpNextRules.addAt]). */
     fun enqueue(items: List<PlayItem>) {
         if (items.isEmpty()) return
         if (_queue.value.isEmpty()) { playItems(items); return }
-        tagQueued(items, replaced = false)
-        _queue.value = _queue.value + items
-        items.forEach { exoPlayer.addMediaItem(mediaItemFor(it)) }
+        val add = items.map(::asAskedFor)
+        tagQueued(add, replaced = false)
+        val at = UpNextRules.addAt(_queue.value, _index.value)
+        if (at >= _queue.value.size) {
+            _queue.value = _queue.value + add
+            add.forEach { exoPlayer.addMediaItem(mediaItemFor(it)) }
+        } else {
+            _queue.value = _queue.value.toMutableList().apply { addAll(at, add) }
+            add.forEachIndexed { i, it -> exoPlayer.addMediaItem(at + i, mediaItemFor(it)) }
+        }
+        upNext?.check()
     }
 
+    /** "Play next": right after the song playing. */
     fun playNext(items: List<PlayItem>) {
         if (items.isEmpty()) return
         if (_queue.value.isEmpty()) { playItems(items); return }
-        tagQueued(items, replaced = false)
+        val add = items.map(::asAskedFor)
+        tagQueued(add, replaced = false)
         val at = _index.value + 1
-        _queue.value = _queue.value.toMutableList().apply { addAll(at, items) }
-        items.forEachIndexed { i, it -> exoPlayer.addMediaItem(at + i, mediaItemFor(it)) }
+        _queue.value = _queue.value.toMutableList().apply { addAll(at, add) }
+        add.forEachIndexed { i, it -> exoPlayer.addMediaItem(at + i, mediaItemFor(it)) }
+        upNext?.check()
     }
 
     fun jumpTo(i: Int) {
@@ -354,6 +584,7 @@ class PlayerController(
         // playback under a room that is still playing.
         if (_target.value is PlayTarget.Room) return
         if (i in _queue.value.indices) {
+            if (i != _index.value) listens?.skip()
             if (exoPlayer.playbackState == Player.STATE_IDLE) {
                 ensureService()
                 exoPlayer.prepare()
@@ -365,8 +596,13 @@ class PlayerController(
 
     fun removeAt(i: Int) {
         if (i !in _queue.value.indices) return
+        val gone = _queue.value[i]
+        if (i == _index.value) listens?.skip()
         _queue.value = _queue.value.toMutableList().apply { removeAt(i) }
         exoPlayer.removeMediaItem(i)
+        // An Up next pick taken out: the session hears it (best-effort).
+        if (gone.queueOrigin == QueueOrigin.Auto) upNext?.removed(gone)
+        upNext?.check()
     }
 
     fun moveItem(from: Int, to: Int) {
@@ -393,7 +629,9 @@ class PlayerController(
     }
 
     fun clearQueue() {
+        listens?.stopped()
         flushSpokenPosition()
+        upNext?.drop()
         queueServer = null
         _queue.value = emptyList()
         _index.value = 0
@@ -488,6 +726,7 @@ class PlayerController(
         if (ChapterSkip.applies(item)) {
             return move(ChapterSkip.next(item!!.chapters, exoPlayer.currentPosition / 1000.0, hasNextItem()))
         }
+        listens?.skip()
         exoPlayer.seekToNextMediaItem()
     }
 
@@ -682,7 +921,7 @@ class PlayerController(
     //    it has taken the queue, so a failed cast changes nothing.
     private fun roomAction(action: String, roomId: String) {
         scope.launch(Dispatchers.IO) {
-            runCatching { api.post("/api/music/$action/$roomId") }
+            runCatching { api.post(roomActionPath(action, roomId)) }
         }
     }
 
@@ -694,7 +933,7 @@ class PlayerController(
      * room for paused — and so is a 2xx that says `ok: false`.
      */
     private suspend fun roomActionNow(action: String, roomId: String): Boolean = runCatching {
-        val answer = api.post("/api/music/$action/$roomId")
+        val answer = api.post(roomActionPath(action, roomId))
         (answer as? JsonObject)?.get("ok")?.jsonPrimitive?.booleanOrNull != false
     }.getOrDefault(false)
 
@@ -865,6 +1104,10 @@ class PlayerController(
         }
         _target.value = PlayTarget.Local
         _remote.value = null
+        // Up next comes home with the music: the session the room carried
+        // on moves back to this phone (or is dropped when the room no
+        // longer has it).
+        upNext?.handBack()
         val play = wasPlaying && paused && queue.isNotEmpty()
         if (play) resumeLocal()
         return CastOutcome.Here(
@@ -891,6 +1134,10 @@ class PlayerController(
             // The room waits paused there until play (a core from before
             // 2026-10-01 ignores it and plays, as every cast used to).
             if (startPaused) put("start_paused", true)
+            // Up next goes with the queue (P4): this phone's session carries
+            // on in the room, whose server refills it there; without one the
+            // room arms its own. Autoplay and whose mix it is go too.
+            upNext?.castFields(this)
         })
         if (playHereGen.get() != gen) return false
         // Only once the room has taken it: a failed cast leaves the phone
@@ -931,6 +1178,9 @@ class PlayerController(
             durationSec = song?.get("duration_sec")?.jsonPrimitive?.doubleOrNull,
             trackId = row["track_id"]?.jsonPrimitive?.longOrNull,
             readAtMs = SystemClock.elapsedRealtime(),
+            group = (row["group"] as? kotlinx.serialization.json.JsonObject)?.let {
+                runCatching { DomovoiJson.decodeFromJsonElement(NowPlayingGroup.serializer(), it) }.getOrNull()
+            },
         )
     }
 
@@ -971,3 +1221,8 @@ class PlayerController(
         }
     }
 }
+
+/** `/api/music/<action>/<room>`, the room id escaped as ONE path segment: a
+ *  `/`, `?`, `#` or `%` in it must not change which URL this is. */
+internal fun roomActionPath(action: String, roomId: String): String =
+    "/api/music/$action/${encComponent(roomId)}"

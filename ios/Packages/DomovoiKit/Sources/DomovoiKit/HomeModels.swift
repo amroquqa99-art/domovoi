@@ -186,14 +186,21 @@ public struct HomeNowPlaying: Equatable, Sendable, Decodable {
     public let song: HomeSong?
     public let elapsedSec: Double?
 
-    public init(state: String? = nil, song: HomeSong? = nil, elapsedSec: Double? = nil) {
+    /// The shared queue this room hears (groups, V060), or nil: absent, null,
+    /// or a server older than groups. A member room's `state`, `song` and
+    /// `elapsed_sec` are already its host's on the wire, so nothing here
+    /// recomputes them.
+    public let group: NowPlayingGroup?
+
+    public init(state: String? = nil, song: HomeSong? = nil, elapsedSec: Double? = nil, group: NowPlayingGroup? = nil) {
         self.state = state
         self.song = song
         self.elapsedSec = elapsedSec
+        self.group = group
     }
 
     enum CodingKeys: String, CodingKey {
-        case state, song
+        case state, song, group
         case elapsedSec = "elapsed_sec"
     }
 
@@ -202,6 +209,9 @@ public struct HomeNowPlaying: Equatable, Sendable, Decodable {
         state = try c.decodeIfPresent(String.self, forKey: .state)
         song = try c.decodeIfPresent(HomeSong.self, forKey: .song)
         elapsedSec = try c.decodeIfPresent(Double.self, forKey: .elapsedSec)
+        // Lenient: a group that will not decode is no group, never a rooms
+        // read thrown away.
+        group = try? c.decodeIfPresent(NowPlayingGroup.self, forKey: .group)
     }
 }
 
@@ -685,18 +695,38 @@ public struct HomeEvent: Equatable, Sendable, Decodable {
     public let endsAt: String?
     public let location: String?
 
+    /// 1.3.0 (`HomeModels.kt:212`): an all-day event, read by its **written
+    /// date** — the server writes its local midnights with the house's own
+    /// offset, so the first ten characters are the date.
+    public let allDay: Bool
+
+    /// The calendar it comes from (a linked or a phone one); nil for the
+    /// household's own. The colour is for the row's dot only, never a second
+    /// accent (`HomeModels.kt:214-218`).
+    public let calendarName: String?
+    public let calendarColor: String?
+    public let calendarKind: String?
+
     public init(
         id: Int64 = 0,
         title: String = "",
         startsAt: String = "",
         endsAt: String? = nil,
-        location: String? = nil
+        location: String? = nil,
+        allDay: Bool = false,
+        calendarName: String? = nil,
+        calendarColor: String? = nil,
+        calendarKind: String? = nil
     ) {
         self.id = id
         self.title = title
         self.startsAt = startsAt
         self.endsAt = endsAt
         self.location = location
+        self.allDay = allDay
+        self.calendarName = calendarName
+        self.calendarColor = calendarColor
+        self.calendarKind = calendarKind
     }
 
     enum CodingKeys: String, CodingKey {
@@ -704,6 +734,10 @@ public struct HomeEvent: Equatable, Sendable, Decodable {
         case startsAt = "starts_at"
         case endsAt = "ends_at"
         case location
+        case allDay = "all_day"
+        case calendarName = "calendar_name"
+        case calendarColor = "calendar_color"
+        case calendarKind = "calendar_kind"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -713,5 +747,9 @@ public struct HomeEvent: Equatable, Sendable, Decodable {
         startsAt = try c.decodeIfPresent(String.self, forKey: .startsAt) ?? ""
         endsAt = try c.decodeIfPresent(String.self, forKey: .endsAt)
         location = try c.decodeIfPresent(String.self, forKey: .location)
+        allDay = try c.decodeIfPresent(Bool.self, forKey: .allDay) ?? false
+        calendarName = try c.decodeIfPresent(String.self, forKey: .calendarName)
+        calendarColor = try c.decodeIfPresent(String.self, forKey: .calendarColor)
+        calendarKind = try c.decodeIfPresent(String.self, forKey: .calendarKind)
     }
 }

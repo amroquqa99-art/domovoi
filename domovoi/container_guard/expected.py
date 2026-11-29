@@ -199,6 +199,97 @@ def compose_expectations(
     return out
 
 
+# ─── Friend Houses' Tor daemon ────────────────────────────────────────────
+
+TOR_CONTAINER = "domovoi-tor"
+TOR_IMAGE_TAG = "domovoi-tor:latest"
+
+
+def tor_expectation(*, running: bool, image_id: str | None, hold: str | None = None) -> Expected:
+    """The Tor daemon Friend Houses runs (domovoi/friend_houses/tor_runtime.py).
+
+    RUNNING while Friend Houses wants it (an admin turned it on, the
+    internet answer isn't "never", and there's a friend or an open friend
+    file); otherwise STOPPED: it must not run, and if it does it must still
+    run the image the core built. The image is pinned by the exact local ID
+    the core built (:func:`domovoi.container_guard.engine.note_tor_image`),
+    like the music player's: nothing about it comes from a registry."""
+    return Expected(
+        name=TOR_CONTAINER,
+        owner="core",
+        role="tor",
+        label="the Friend Houses connection",
+        state=RUNNING if running else STOPPED,
+        required=running,
+        image_ref=TOR_IMAGE_TAG,
+        image_id=image_id,
+        hold=hold,
+    )
+
+
+LISTENER_CONTAINER = "domovoi-fh-listener"
+LISTENER_IMAGE_TAG = "domovoi-fh-listener:latest"
+
+
+def listener_expectation(*, image_id: str | None, hold: str | None = None) -> Expected:
+    """Friend Houses' inbound listener (domovoi/friend_houses/listener_runtime.py).
+
+    The core starts and stops it with itself and watches it closely (it
+    restarts it when it stops), so the guard has no running rule for it:
+    STOPPED, which means whenever it does run it must run the image the
+    core built (:func:`domovoi.container_guard.engine.note_listener_image`),
+    and nothing else may wear its name."""
+    return Expected(
+        name=LISTENER_CONTAINER,
+        owner="core",
+        role="fh-listener",
+        label="the Friend Houses listener",
+        state=STOPPED,
+        required=False,
+        image_ref=LISTENER_IMAGE_TAG,
+        image_id=image_id,
+        hold=hold,
+    )
+
+
+# ─── plugins' decode-only containers ──────────────────────────────────────
+
+def decoder_expectations(rows: Iterable[Any], baselines: dict[str, str | None]) -> list[Expected]:
+    """One per container slot of each installed plugin with an
+    ``[isolated]`` decoder (domovoi/plugins_runtime/isolated.py: one
+    container per friend, ``domovoi-plugin-dec-<slug>-<n>``). The core
+    starts and stops them on demand, so, like the listener, there is no
+    running rule: STOPPED, meaning whenever one runs it must run the exact
+    image the core built (``baselines``: slug -> image ID,
+    :func:`domovoi.container_guard.engine.note_decoder_image`, recorded
+    before the first run), and nothing else may wear the names. Any other
+    running container under the prefix is tampering (``detect``). An
+    installer hold on the plugin holds them too."""
+    from domovoi.container_guard.model import DECODER_CONTAINER_PREFIX, DECODER_SLOTS
+
+    out: list[Expected] = []
+    for row in rows:
+        manifest = getattr(row, "manifest", None) or {}
+        if not isinstance(manifest.get("isolated"), dict) or getattr(row, "status", "") == "uninstalled":
+            continue
+        slug = row.slug
+        for slot in range(DECODER_SLOTS):
+            out.append(
+                Expected(
+                    name=f"{DECODER_CONTAINER_PREFIX}{slug}-{slot}",
+                    owner="core",
+                    role="plugin-decoder",
+                    label=f"a decoder of the {getattr(row, 'name', slug)} plugin",
+                    state=STOPPED,
+                    required=False,
+                    image_ref=f"{DECODER_CONTAINER_PREFIX}{slug}:latest",
+                    image_id=baselines.get(slug) or None,
+                    hold=holds.held(f"plugin:{slug}"),
+                )
+            )
+    return out
+
+
 # ─── the music players ────────────────────────────────────────────────────
 
 def mpd_expectations(

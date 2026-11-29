@@ -32,6 +32,15 @@ yes. A heard name nobody has that sounds like one somebody has asks "Did
 you mean Jordan?" (``core.name_sound_alike``) instead of making a second,
 misheard person.
 
+At a satellite (2026-11-16) the first question is "Nice to meet you! How do
+you spell that?" instead (the spelling given is the name), and once the
+name is settled and the voice saved, the introduction asks the speaker to
+count to ten, and maybe say one sentence, until it has heard about eight
+seconds of speech; the one sample's embedding becomes all the clips'
+together ("Hearing enough of a new voice" below). A room that nearly
+recognizes someone it has no sample of asks "By the way, was that you, X?"
+once a day (:func:`maybe_ask_room_check`).
+
 We keep the embedding around in the pending payload (rather than
 re-embedding on confirmation) because re-embedding the *next*
 utterance — likely "yes" — produces a different vector. The original
@@ -96,11 +105,18 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 import numpy as np
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi.clients.voice_embedder import EMBEDDING_DIM
+from domovoi.clients.voice_embedder import (
+    EMBEDDING_DIM,
+    UNAVAILABLE_SPOKEN,
+    voice_id_unavailable,
+)
+from domovoi import owner_easter_eggs, role_claims
 from domovoi.config import settings
 from domovoi.db.repositories import (
     PeopleRepository,
@@ -109,13 +125,26 @@ from domovoi.db.repositories import (
     VoiceProfilesRepository,
 )
 from domovoi.confirmations import request_confirmation
+from domovoi.dropin_common import starts_live_audio
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
+from domovoi.handlers.shared.rooms import spoken_room
 from domovoi.log_privacy import said
 from domovoi import person_names
 from domovoi import voice_history
 from domovoi.models import Context, Intent, Response, is_phone_room
+from domovoi.overheard import assistant_names
 from domovoi.person_names import read_name_reply, sound_alike_people, sounds_like_name, spell_out
-from domovoi.voice_identifier import claims_by_this_voice, is_own_voice
+from domovoi.voice_identifier import (
+    OUTCOME_DENYLIST,
+    OUTCOME_NO_MATCH,
+    OUTCOME_NOISY,
+    ROOM_SAMPLE_GOOD_SEC,
+    claims_by_this_voice,
+    is_good_sample,
+    is_own_voice,
+    scores_in_room,
+    unheard_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -244,13 +273,49 @@ _THIRD_PARTY_INTRO_RE = re.compile(
     r"$"
 )
 
-# "Who am I (talking to)" / "do you know me" / "do you know who I am"
-_WHOAMI_RE = re.compile(
-    r"^(?:"
+# An address to the assistant, before or after a short question: "Domovoi,
+# who am I?", "who am I, Domo boy?" (Whisper's "Domovoi" said quickly),
+# "hey Domo, where am I?". The names are the overheard guard's, so a new
+# mis-hearing added there counts here too. Bare "domo" is fine HERE: the
+# questions it hangs off are anchored at both ends.
+_ADDRESS = (
+    r"(?:(?:hey|hi|ok|okay)[,\s]+)?(?:"
+    + "|".join([*assistant_names(settings.bot_name), "domo"])
+    + r")"
+)
+# What Whisper puts between the parts: "who am I, Domo boy?", "who am I?
+# Domovoi.", "who am I right now".
+_SEP = r"[\s,.!?;:]+"
+# Said after the question without changing it.
+_QUALIFIER = r"(?:right now|now|today|again|then)"
+
+
+def _addressed_question(core: str) -> re.Pattern[str]:
+    """``core`` (an alternation, the whole turn on its own) with an optional
+    leading address, then up to two trailing qualifiers or addresses —
+    still anchored at both ends, so "who am I to judge" is not one."""
+    return re.compile(
+        rf"^(?:{_ADDRESS}{_SEP})?(?:{core})(?:{_SEP}(?:{_QUALIFIER}|{_ADDRESS})){{0,2}}$"
+    )
+
+
+# "Who am I (talking to)" / "what's my name" / "do you know me" / "who's
+# talking". Not "my name is X": that is an introduction (_SELF_INTRO_RE).
+_WHOAMI_RE = _addressed_question(
     r"who am i(?: talking to)?"
+    r"|what(?:'s| is) my name"
     r"|do you (?:know|recognize) me"
-    r"|do you know who i am"
-    r")$"
+    r"|do you know (?:who i am|my name)"
+    r"|who(?:'s| is) (?:talking|speaking)(?: to you)?"
+)
+
+# "Where am I" / "which room am I in" / "what room is this": the room the
+# turn came from.
+_WHEREAMI_RE = _addressed_question(
+    r"where am i"
+    r"|(?:which|what) room am i in"
+    r"|(?:which|what) room is this"
+    r"|(?:which|what) room are you in"
 )
 
 # "Forget me" / "don't save my voice" / "forget my voice"
@@ -260,6 +325,10 @@ _FORGET_RE = re.compile(
     r"|forget my voice"
     r"|don't (?:save|remember|keep) my voice"
     r"|delete my voice(?: profile)?"
+    # "Forget everything about me" (case 15.12): the same question first,
+    # never only the AI router's tool.
+    r"|forget (?:all|everything) (?:about me|you know about me)"
+    r"|forget who i am"
     r")$"
 )
 
@@ -276,10 +345,24 @@ _FORGET_ME_TALK_RE = re.compile(
 #: How long "forget me"'s question waits for its yes.
 FORGET_CONFIRM_TTL_SEC = VOICE_ADD_TTL_SEC
 #: What a "forget me" from the person's own voice asks before deleting.
-_FORGET_ASK = (
-    "{name}, I'll forget your voice, your profile, what I remember about you "
+_FORGET_ASK_BODY = (
+    "I'll forget your voice, your profile, what I remember about you "
     "and everything you've said to me. Say yes to delete everything you've said."
 )
+_FORGET_ASK = "{name}, " + _FORGET_ASK_BODY
+
+
+def _forget_name(raw: object) -> str:
+    """The person's name for the "forget me" replies, or "" when there is
+    none to say (no row, an empty name). Each reply has its own no-name
+    wording: the name slot is never filled with "you" or left empty
+    ("you, I'll forget …", case 15.12)."""
+    name = " ".join(str(raw or "").split())
+    return "" if name.lower() in ("", "you") else name
+
+
+def _forget_ask(name: str) -> str:
+    return _FORGET_ASK.format(name=name) if name else _FORGET_ASK_BODY
 
 # Persistent opt-out. Distinct from `_FORGET_RE` —
 # forget DELETES existing data, denylist ADDS the current voice to a
@@ -322,11 +405,21 @@ _NAME_BLOCKLIST = frozenset(
 )
 
 
+def _egg_key(ctx: Context) -> str:
+    """Where an easter egg must not repeat its last line: this conversation
+    (or room)."""
+    return str(ctx.session_id or ctx.room_id or "")
+
+
 def _clean_name(raw: str) -> str | None:
     """Title-case a captured name, stripping trailing junk and rejecting
     obvious non-names. Returns None if the name fails the sniff test."""
     cleaned = raw.strip().rstrip(".,!?").lower()
     if cleaned in _NAME_BLOCKLIST:
+        return None
+    if role_claims.is_role_not_name(cleaned):
+        # "the owner", "admin", "a parent": a role, never a person's name
+        # (domovoi/role_claims.py; "The Owner" was enrolled, case 18.8).
         return None
     if not cleaned or len(cleaned) > 60:
         return None
@@ -409,6 +502,9 @@ def _corrected_question(name: str) -> str:
     return f"Got it, {name}: {spell_out(name)}. Is that right?"
 
 
+#: "I'm the mom", "I'm the guest", "I'm the …": no name was said.
+_ROLE_CLAIM_NAME_TEXT = 'I learn people by name. Say "my name is" and then your name.'
+
 #: Said after a plain "no" to the read-back.
 _ASK_NAME_TEXT = "Sorry about that. What's your name? You can spell it if you like."
 #: Said after a correction whose name couldn't be read ("yes, but it's
@@ -419,6 +515,172 @@ _INTRO_EXPIRED_TEXT = (
     "That was a while ago, so I didn't save it. Tell me your name again if you'd like me to."
 )
 _WONT_SAVE_TEXT = "Okay, I won't save that."
+
+
+# ─── Hearing enough of a new voice (2026-11-16) ───────────────────────────
+#
+# One "my name is X" is about a second of speech, too little for a stable
+# voiceprint: a household member's own score in rooms sat at 0.41-0.61
+# against the 0.58 bar, and another member's voice scored nearly as close.
+# So at a satellite the introduction keeps listening across a few turns
+# until it has about INTRO_SPEECH_TARGET_SEC of SPEECH (as the embedder
+# measures it: Context.voice_speech_sec), stopping as soon as it has
+# enough:
+#
+#   "my name is X"  ->  "Nice to meet you! How do you spell that?"
+#   (the spelling) ->  saved; "Last bit: count from one to ten for me, …"
+#   (counting)      ->  "Thanks — one more: say 'Good morning Domovoi, …'"
+#   (the sentence)  ->  "Thanks, X! I'll know your voice now."
+#
+# The voice is saved as ONE sample, at the moment today's flow saved it
+# (the name settled): each further clip REPLACES that sample's embedding
+# with the mean of every clip's unit-norm embedding, re-normalised. The
+# matcher already scores a person against the mean of their unit-norm
+# samples (voice_identifier._person_scores), so several samples from one
+# introduction would score the same in that room — but they would outweigh
+# the person's other rooms in their overall centroid, and break "one
+# sample per room" (learning, the room check's cap, "forget me"'s claims).
+# A clip that is too short, under music, or unlike the clips so far
+# (somebody else answering: _resembles) adds nothing; walking away,
+# "stop" or "never mind" leaves the sample as it is, never worse than the
+# one-clip introduction. The phone's chat mic keeps the one-clip flow.
+
+#: Seconds of speech the introduction collects before it stops asking.
+INTRO_SPEECH_TARGET_SEC = 8.0
+
+# A room sample with less speech than ROOM_SAMPLE_GOOD_SEC (4 s, defined in
+# voice_identifier.py beside the room rule it also decides; 1.3.0's relearn
+# clips are about a second) is "short": "my name is X" in X's own
+# recognized voice, in a room with no sample of X at least this long, goes
+# on to learn the voice there (VoiceProfileHandler._offer_learn_here)
+# instead of stopping at "I already know you".
+#: The payload key of a room-learning collection's room.
+_LEARN_ROOM_KEY = "learn_room"
+#: The payload key of the "was that you, X?" score a room-learning
+#: collection started from that question checks each clip against.
+_CHECK_SCORE_KEY = "check_score"
+
+#: The introduction's stages after the name (``stage`` in its payload):
+#: "How do you spell that?" (the name not yet settled), then, the voice
+#: saved, counting to ten and one sentence.
+_STAGE_SPELL = "spell"
+_STAGE_COUNT = "count"
+_STAGE_SENTENCE = "sentence"
+_COLLECT_STAGES = (_STAGE_COUNT, _STAGE_SENTENCE)
+
+_SPELL_TEXT = "Nice to meet you! How do you spell that?"
+_COUNT_TEXT = "Last bit: count from one to ten for me, at your normal voice."
+
+
+def _sentence_text(bot_name: str) -> str:
+    return (
+        f"Thanks — one more: say 'Good morning {bot_name}, what's on today?' "
+        "like you would at breakfast."
+    )
+
+
+def _thanks_text(name: str) -> str:
+    return f"Thanks, {name}! I'll know your voice now."
+
+
+def _stopped_text(name: str) -> str:
+    return f"Okay, I'll stop there. I'll still know your voice, {name}."
+
+
+#: The payload key of the clips heard so far: ``[[embedding_b64, speech_sec], …]``.
+_CLIPS_KEY = "clips"
+#: A reply that ends the collecting ("never mind", "no" are read too).
+_STOP_RE = re.compile(
+    r"^(?:stop|stop it|stop that|please stop|that's enough|enough|i'm done|done|quit)$"
+)
+
+
+def _turn_clip(ctx: Context, *, expected: int | None, first: bool = False) -> list | None:
+    """This turn's voice as a clip of the introduction, ``[b64, speech
+    seconds]``, or None when it doesn't count: no voiceprint (too little
+    speech), an opted-out voice, music under it, or a voice recognized as
+    somebody other than ``expected`` (a different person answered). The
+    introduction's own clip (``first``) is always kept, as it always was;
+    under music its speech just isn't counted."""
+    raw = ctx.embedding_bytes
+    if raw is None or len(raw) != EMBEDDING_DIM * 4:
+        return None
+    secs = float(ctx.voice_speech_sec) if ctx.voice_speech_sec is not None else 0.0
+    if first:
+        return [base64.b64encode(raw).decode("ascii"), 0.0 if ctx.voice_outcome == OUTCOME_NOISY else secs]
+    if ctx.voice_outcome in (OUTCOME_NOISY, OUTCOME_DENYLIST):
+        return None
+    if ctx.person_id is not None and ctx.person_id != expected:
+        return None
+    if ctx.voice_candidates and expected not in ctx.voice_candidates:
+        return None
+    return [base64.b64encode(raw).decode("ascii"), secs]
+
+
+def _clips(data: dict) -> list[list]:
+    """The clips a parked introduction carries (unreadable ones dropped)."""
+    out: list[list] = []
+    for item in data.get(_CLIPS_KEY) or []:
+        try:
+            b64, secs = item
+            if _decode_b64_embedding(str(b64)) is not None:
+                out.append([str(b64), max(0.0, float(secs))])
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _speech_of(clips: list[list]) -> float:
+    return float(sum(secs for _b64, secs in clips))
+
+
+def _combined(clips: list[list]) -> np.ndarray | None:
+    """One embedding for the clips: each L2-normalised, averaged, and the
+    mean normalised again. None when no clip is usable."""
+    vectors = []
+    for b64, _secs in clips:
+        vec = _decode_b64_embedding(b64)
+        if vec is None:
+            continue
+        norm = float(np.linalg.norm(vec))
+        if norm:
+            vectors.append(vec / norm)
+    if not vectors:
+        return None
+    mean = np.mean(vectors, axis=0)
+    norm = float(np.linalg.norm(mean))
+    if not norm:
+        return None
+    return (mean / norm).astype(np.float32)
+
+
+def _resembles(clips: list[list], clip: list) -> bool:
+    """Whether ``clip`` sounds like the clips collected so far: its cosine to
+    their mean is at least ``voice_profile_intro_clip_min_similarity``.
+    Somebody else answering the spelling or counting must not be mixed into
+    the person's voice; a clip that fails just doesn't count."""
+    mean = _combined(clips)
+    vec = _decode_b64_embedding(clip[0])
+    if mean is None or vec is None:
+        return mean is None and vec is not None
+    norm = float(np.linalg.norm(vec))
+    if not norm:
+        return False
+    similarity = float(np.dot(mean, vec / norm))
+    if similarity < settings.voice_profile_intro_clip_min_similarity:
+        log.info(
+            "introduction: a clip unlike the voice so far (%.3f < %.2f) doesn't count",
+            similarity, settings.voice_profile_intro_clip_min_similarity,
+        )
+        return False
+    return True
+
+
+def _collecting(data: dict) -> bool:
+    """Whether a parked introduction collects more of the voice: one asked
+    at a satellite that started with a clip (not the phone's chat mic,
+    not one parked before 2026-11-16)."""
+    return _CLIPS_KEY in data and not _asked_on_the_phone(data)
 
 
 def _not_a_command(name: str) -> bool:
@@ -666,6 +928,332 @@ async def maybe_inject_third_party_ask(
     return True
 
 
+# ─── "Was that you?" — a room checks once (2026-11-16) ────────────────────
+#
+# A voice that scores just under the bar for one known person, clearly
+# ahead of everyone else, in a room that has no GOOD sample of them yet
+# (none at least ROOM_SAMPLE_GOOD_SEC long: a room with only short ones asks
+# too, owner decision 2026-11-22): after the answer, "By the way, was that
+# you, X?". Only the very next turn's yes, in the same room within
+# ROOM_CHECK_TTL_SEC, in a voice that could be X's (_room_check_voice),
+# saves THAT turn's clip as the room's sample for X — or, where X has only
+# short samples, OFFERS the "count from one to ten" learning that replaces
+# them ("Thanks. Want me to learn your voice better here? It takes about a
+# minute."), which starts only on a second yes (_start_room_learning; owner
+# decision 2026-11-28: offer first — until then the first yes started it).
+# Nothing unconfirmed is ever saved: drift re-enrolment from borderline
+# matches once filed one person's voice under another (voice_identifier.py,
+# job 4). A room asks a person at most once a day, whatever the answer, and
+# offers the learning at most once a week (ROOM_LEARN_OFFER_QUIET_SEC).
+# Never from a phone, never inside an introduction, never on a turn too
+# short or too noisy to score.
+#
+# A yes that says more ("yes, wrong song though. Play X"; "yeah it was,
+# turn it up") answers the question AND asks for something (2026-11-28,
+# the owner's dining room): the yes counts as a yes, and the rest of the
+# turn is routed as if it had been said alone (Response.then_route,
+# router._answer_choice). Such a turn never offers or starts the learning:
+# it is in the middle of a request. A "no, play X" saves nothing and plays X.
+
+#: The lowest score that asks (the bar itself is the match threshold).
+ROOM_CHECK_FLOOR = 0.50
+#: How long the question waits for its yes, in seconds.
+ROOM_CHECK_TTL_SEC = 30.0
+#: How long a room stays quiet about a person after asking, in seconds.
+ROOM_CHECK_QUIET_SEC = 24 * 3600.0
+#: At most this many samples a room keeps of one person from a yes here.
+ROOM_CHECK_CAP = 3
+#: How far under the asking turn's score for X the yes may score for X and
+#: still count as X answering (owner decision 2026-11-22: only the asked
+#: person's voice may confirm). A "yes, that was me" holds less speech than
+#: the command that prompted the question, so it embeds a little looser;
+#: someone else's voice scores far lower (in the case behind this rule,
+#: another household member scored 0.11 against X, X 0.53).
+ROOM_CHECK_YES_SLACK = 0.10
+#: When each (person_id, room_id) was last asked. In memory: a restart
+#: forgets it, and the room may ask once more.
+_ROOM_CHECK_ASKED: dict[tuple[int, str], float] = {}
+#: What a bare yes does where the room has only short samples of X. "offer"
+#: (owner decision 2026-11-28: offer first): ROOM_LEARN_OFFER_TEXT, and the
+#: counting starts only on a second yes. "start" is kept as a test hook
+#: only: the first yes starts the counting, as it did from 2026-11-22.
+ROOM_CHECK_LEARNING = "offer"
+ROOM_LEARN_OFFER_TEXT = "Thanks. Want me to learn your voice better here? It takes about a minute."
+#: How long a room stays quiet about the learning after offering it to a
+#: person (a no, no answer, or anything else ends the offer), in seconds.
+ROOM_LEARN_OFFER_QUIET_SEC = 7 * 24 * 3600.0
+#: When each (person_id, room_id) was last offered the learning. In memory,
+#: like _ROOM_CHECK_ASKED: a restart forgets it (the room still asks at most
+#: once a day). A yes to the offer drops the entry.
+_ROOM_LEARN_OFFERED: dict[tuple[int, str], float] = {}
+
+#: The words a yes to "was that you, X?" may carry and still be only a yes
+#: ("yes, that was me", "yeah it is, thanks"). X's own name counts too.
+_BARE_YES_WORDS = frozenset((
+    "yes yeah yep yup sure correct right exactly indeed it its it's that that's thats "
+    "this this's was is me i i'm im am my mine myself voice really definitely absolutely "
+    "totally of course thanks thank you very much uh um oh hi hello hey okay ok well "
+    "sir ma'am indeed was there here sounds sounded like true"
+).split())
+#: Where a request may start inside a reply: after a stop or a comma, or
+#: after a word that turns from the answer to something else.
+_REPLY_BOUNDARY_RE = re.compile(r"[.;:!?,]+\s*|\b(?:but|though|anyway|also|now)\b[\s,]*")
+_REPLY_FILLER_RE = re.compile(r"^(?:(?:hey|um|uh|oh|so|well|alright|ok|okay)\b[\s,.!?]*)+")
+_REPLY_WORD_RE = re.compile(r"[a-z0-9']+")
+
+
+def _score_of(data: dict) -> float | None:
+    """The asking turn's score for X a room check parked, or None."""
+    try:
+        return None if data.get("score") is None else float(data.get("score"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _answer_words(name: str) -> frozenset[str]:
+    """:data:`_BARE_YES_WORDS`, X's name and the assistant's own names."""
+    extra = set(_REPLY_WORD_RE.findall((name or "").lower()))
+    for n in assistant_names(settings.bot_name):
+        extra.update(_REPLY_WORD_RE.findall(n.replace("\\", "").lower()))
+    return _BARE_YES_WORDS | extra
+
+
+def _only_answer(text: str, name: str) -> bool:
+    """Whether ``text`` (the words after a yes) says nothing but the yes."""
+    allowed = _answer_words(name)
+    return all(w in allowed for w in _REPLY_WORD_RE.findall(text))
+
+
+def _drop_answer_words(text: str, name: str) -> str:
+    """``text`` without the answer words at its start ("it was play X" →
+    "play X")."""
+    allowed = _answer_words(name)
+    words = text.split()
+    while words and words[0].strip(",.!?;:") in allowed:
+        words.pop(0)
+    return " ".join(words)
+
+
+#: Words that take a yes back ("yeah, no", "yes — no wait, that was Sam").
+_TAKE_BACK_WORDS = frozenset(
+    "no nope nah not wasn't wasnt isn't isnt wait actually never".split()
+)
+#: "… that was Sam", "my name is Sam": the yes names somebody.
+_NAMES_SOMEONE_RE = re.compile(
+    r"\b(?:my name(?:'s| is)|i'm|i am|call me|this is|that was|that's|it was|it's|it is)"
+    r" (?P<name>[a-z][a-z'\-]+)"
+)
+#: A rest that is plainly a question ("yes. what's the capital of France"):
+#: routed even when no fast path takes it.
+_QUESTION_START_RE = re.compile(
+    r"^(?:what|what's|whats|who|who's|whos|where|where's|when|why|how|how's|which|whose)\b"
+    r"|^(?:is|are|was|were|can|could|do|does|did|will|would|should|shall)\b(?: \S+){2,}"
+)
+#: The handlers whose fast paths a yes's own words would wrongly start:
+#: an introduction ("yes, I'm in the kitchen"), a dismissal ("yes, that's
+#: fine"). Their phrasings in a yes are part of the answer.
+_ANSWER_HANDLERS = frozenset(("voice_profile", "dismiss"))
+
+
+class ReplyParts(NamedTuple):
+    """A yes or a no to a parked question, read (:func:`read_reply`)."""
+
+    #: The answer: False for a no, and for a yes that took itself back.
+    affirmative: bool
+    #: What the turn asked for besides the answer, as a turn of its own,
+    #: or None when it said only the answer.
+    rest: str | None
+    #: A yes that took itself back ("yeah, no", "yes, my name is Sam").
+    took_back: bool = False
+
+
+def _takes_back(text: str, name: str) -> bool:
+    """Whether the words after a yes take it back: a no ("yeah, no", "yes,
+    no wait"), or somebody other than ``name`` named ("yes, that was Sam",
+    "yes, my name is Sam")."""
+    if set(_REPLY_WORD_RE.findall(text)) & _TAKE_BACK_WORDS:
+        return True
+    allowed = _answer_words(name)
+    for m in _NAMES_SOMEONE_RE.finditer(text):
+        word = m.group("name")
+        if word in allowed or _clean_name(word) is None or not _not_a_command(word):
+            continue
+        return True
+    return False
+
+
+def _is_question(text: str) -> bool:
+    """Whether ``text`` (normalized, filler-stripped) is plainly a question."""
+    from domovoi.handlers.shared.tool_gate import answers_without_tools
+
+    return "?" in text or bool(_QUESTION_START_RE.match(text)) or answers_without_tools(text)
+
+
+def read_reply(said: str, affirmative: bool, name: str = "", *, questions: bool = True) -> ReplyParts:
+    """A yes or a no to a parked question, and what else it said. ``said``
+    is normalized (router.normalize_transcript) and starts with the answer,
+    perhaps after an "um" or an "okay"; ``affirmative`` is how the router
+    read it (router._parse_yes_no).
+
+    The rest is kept only when it is plainly something more:
+
+    * a request a fast path takes ("yes, wrong song though. Play X" →
+      "play X"; "yeah it was, turn it up" → "turn it up"; "no, play X"); the
+      comma in "play, X" is dropped, as Whisper puts one there. Not an
+      introduction's or a dismissal's fast path (:data:`_ANSWER_HANDLERS`):
+      "yes, I'm in the kitchen", "yes, that's fine" are a yes;
+    * after a yes, and only when ``questions``, a plain question ("yes.
+      What's the capital of France?").
+
+    Anything else is the answer alone: "yes please", "sure, go ahead",
+    "yes, sorry" are a bare yes (as early_commit's ``_COMPLETE_YES_RE``
+    reads "yes please"); "no, it was my sister" is a bare no.
+
+    A yes whose own words take it back (:func:`_takes_back`: "yeah, no",
+    "yes, no wait, that was Sam", "yes, my name is Sam" when ``name`` isn't
+    Sam) reads as a no."""
+    from domovoi.router import _NO_RE, _YES_RE, first_fast_path, strip_leading_filler
+
+    text = _REPLY_FILLER_RE.sub("", said or "")
+    head = (_YES_RE if affirmative else _NO_RE).match(text)
+    if head is None:
+        return ReplyParts(affirmative, None)
+    rest = text[head.end():]
+    if not rest.strip(" ,.;:!?-"):
+        return ReplyParts(affirmative, None)
+    starts = [0] + [m.end() for m in _REPLY_BOUNDARY_RE.finditer(rest)]
+    request, answer = None, rest
+    for pos in starts:
+        tail = rest[pos:].replace(",", " ")
+        for cand in (tail, _drop_answer_words(tail, name)):
+            cand = strip_leading_filler(" ".join(cand.split()).strip(" .;:!?-"))
+            if not cand:
+                continue
+            hit = first_fast_path(cand)
+            if hit is not None and hit[0].name not in _ANSWER_HANDLERS:
+                request, answer = cand, rest[:pos]
+                break
+        if request is not None:
+            break
+    took_back = affirmative and _takes_back(answer, name)
+    if took_back:
+        affirmative = False
+    if request is not None:
+        return ReplyParts(affirmative, request, took_back)
+    if not affirmative or not questions or _only_answer(rest, name):
+        return ReplyParts(affirmative, None, took_back)
+    # No fast path: a plain question after the answer's own clauses.
+    keep = rest
+    for pos in starts:
+        if _only_answer(rest[:pos], name):
+            keep = rest[pos:]
+    keep = strip_leading_filler(" ".join(keep.split()).strip(" ,.;:!?-"))
+    if not keep or not _is_question(keep):
+        return ReplyParts(affirmative, None)
+    hit = first_fast_path(keep)
+    if hit is not None and hit[0].name in _ANSWER_HANDLERS:
+        return ReplyParts(affirmative, None)
+    return ReplyParts(affirmative, keep)
+
+
+def reply_rest(said: str, affirmative: bool, name: str = "") -> str | None:
+    """:func:`read_reply`'s rest alone."""
+    return read_reply(said, affirmative, name).rest
+
+
+def _room_check_wanted(ctx: Context, response: Response, ident) -> tuple[int, float] | None:
+    """``(person_id, score)`` when this turn may ask "was that you?", from
+    what is known without the database; None otherwise."""
+    room = ctx.room_id
+    if not room or is_phone_room(room) or ctx.from_phone or phone_chat_mic(ctx):
+        return None
+    if ctx.in_call or starts_live_audio(response):
+        # A turn that opens a drop-in or an announcement (the question's
+        # follow-up listen would fight the call for the mic and speaker),
+        # or one heard during a call (the other room may be in the clip).
+        return None
+    if ident is None or getattr(ident, "outcome", None) != OUTCOME_NO_MATCH:
+        # Not scored (too short, no voiceprint), under music, two people
+        # too close to call, an opt-out, or a match.
+        return None
+    if ident.person_id is not None or ident.embedding is None or ident.denylisted:
+        return None
+    speech = getattr(ident, "speech_seconds", None)
+    if speech is not None and speech < settings.voice_profile_min_utterance_sec:
+        return None
+    person_id, best = ident.best_person_id, ident.best_similarity
+    if person_id is None or best is None:
+        return None
+    if not (ROOM_CHECK_FLOOR <= best < settings.voice_profile_match_threshold):
+        return None
+    runner_up = ident.runner_up_similarity
+    if runner_up is not None and best - runner_up < settings.voice_profile_match_margin:
+        return None
+    if ctx.long_capture or not ctx.answerable:
+        return None
+    if response.matched_handler == VoiceProfileHandler.name or response.expect_followup:
+        # An introduction (or another question) is going on.
+        return None
+    if not (response.text or "").strip():
+        return None
+    asked = _ROOM_CHECK_ASKED.get((int(person_id), room))
+    if asked is not None and time.time() - asked < ROOM_CHECK_QUIET_SEC:
+        return None
+    return int(person_id), float(best)
+
+
+async def maybe_ask_room_check(
+    session: AsyncSession, *, ctx: Context, response: Response, ident,
+) -> bool:
+    """Append "By the way, was that you, X?" to ``response`` and park the
+    question with this turn's voice, when the turn qualifies (see above).
+    True when it asked. Best-effort: a failure asks nothing."""
+    try:
+        wanted = _room_check_wanted(ctx, response, ident)
+        if wanted is None or response.session_id is None:
+            return False
+        person_id, best = wanted
+        room = str(ctx.room_id)
+        pending = (await SessionRepository(session).get_context(response.session_id) or {}).get(
+            "pending_confirmation"
+        )
+        if pending:
+            return False
+        here = await VoiceProfilesRepository(session).room_samples(
+            person_id, room, VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
+        )
+        if any(is_good_sample(secs) for _id, secs in here):
+            # The room knows them well. Only short samples (or none):
+            # it asks, and a yes learns the room again.
+            return False
+        person = await PeopleRepository(session).get(person_id)
+        if person is None:
+            return False
+        await request_confirmation(
+            session,
+            response.session_id,
+            kind="core.room_check",
+            handler="voice_profile",
+            data={
+                "person_id": person_id,
+                "name": person[1],
+                "embedding_b64": _b64_embedding(np.asarray(ident.embedding, dtype=np.float32)),
+                "score": round(best, 3),
+                "speech_sec": getattr(ident, "speech_seconds", None),
+                "expires_at": time.time() + ROOM_CHECK_TTL_SEC,
+                **_origin(ctx),
+            },
+        )
+    except Exception as e:
+        log.warning("room check: asking failed: %s", e)
+        return False
+    _ROOM_CHECK_ASKED[(person_id, room)] = time.time()
+    response.text = (response.text or "").rstrip() + f" By the way, was that you, {person[1]}?"
+    response.expect_followup = True
+    log.info("room check: asked person_id=%d in room=%s (score %.3f)", person_id, room, best)
+    return True
+
+
 # ─── Handler ──────────────────────────────────────────────────────────────
 
 
@@ -685,6 +1273,7 @@ class VoiceProfileHandler(Handler):
     confirmation_kinds = (
         "core.self_intro", "core.third_party_intro_confirm", "core.phone_voice_add",
         "core.room_voice_add", "core.forget_me", "core.name_sound_alike",
+        "core.room_check", "core.room_learn_offer",
     )
     # "Add this phone's voice to X?" and a satellite's "I already know
     # someone called X. Is that you?" are answered by the very next turn or
@@ -697,11 +1286,18 @@ class VoiceProfileHandler(Handler):
     # right?" (its reply may be a correction or a spelling, not only a
     # yes/no) and "Did you mean X?" (a heard name that sounds like someone
     # the house knows).
+    # A room's "By the way, was that you, X?" (maybe_ask_room_check) too,
+    # and the "Want me to learn your voice better here?" its yes may offer.
     choice_kinds = (
         "core.phone_voice_add", "core.room_voice_add", "core.forget_me",
-        "core.self_intro", "core.name_sound_alike",
+        "core.self_intro", "core.name_sound_alike", "core.room_check",
+        "core.room_learn_offer",
     )
     requires_network = "no"
+    # Never during a live drop-in: an introduction or a "was that you?"
+    # yes would learn a clip that may hold the other room's voice, played
+    # on this room's speaker (router.call_refusal).
+    works_in_call = False
 
     def offers_tool(self, transcript: str) -> bool:
         """Withheld from a turn that talks about forgetting something other
@@ -744,10 +1340,17 @@ class VoiceProfileHandler(Handler):
             FastPath(_DENYLIST_RE, VoiceProfileHandler._denylist_from_match),
             FastPath(_FORGET_RE, VoiceProfileHandler._forget_from_match),
             FastPath(_WHOAMI_RE, VoiceProfileHandler._whoami_from_match),
+            FastPath(_WHEREAMI_RE, VoiceProfileHandler._whereami_from_match),
+            # "Who's the owner?" / "who's in charge here?": a joke about the
+            # People list (owner_easter_eggs). Never "who's the admin?".
+            FastPath(owner_easter_eggs.WHO_RE, VoiceProfileHandler._who_owner_from_match),
             # Third-party intros must come before self-intros — both can
             # match "this is Alex", but the third-party form's leading
             # "Domovoi," disambiguator wins when present.
             FastPath(_THIRD_PARTY_INTRO_RE, VoiceProfileHandler._third_party_from_match),
+            # "I'm the owner" before the self-intro, which would take "the
+            # owner" as a name (role_claims; case 18.8).
+            FastPath(role_claims.ROLE_CLAIM_RE, VoiceProfileHandler._role_claim_from_match),
             FastPath(_SELF_INTRO_SPELLED_RE, VoiceProfileHandler._self_intro_from_match),
             FastPath(_SELF_INTRO_RE, VoiceProfileHandler._self_intro_from_match),
         ]
@@ -809,6 +1412,10 @@ class VoiceProfileHandler(Handler):
         if kind == "core.self_intro":
             if not _answered_where_asked(data, ctx):
                 return Response(text=_ELSEWHERE_TEXT, session_id=ctx.session_id, matched_handler=self.name)
+            if data.get("stage") in _COLLECT_STAGES:
+                # The voice is saved already; a bare yes/no here has
+                # nothing left to confirm.
+                return self._say("Got it.", ctx)
             if not affirmative:
                 return Response(
                     text="Got it — I won't save that.",
@@ -830,9 +1437,9 @@ class VoiceProfileHandler(Handler):
                     session_id=ctx.session_id,
                     matched_handler=self.name,
                 )
-            return await self._enroll(
-                name, embedding, ctx, session, phone=_asked_on_the_phone(data),
-                room_id=data.get(_ORIGIN_ROOM_KEY), claimed_by=_claimed_by(data),
+            return await self._enroll_collecting(
+                name, embedding, data, ctx, session,
+                clips=_clips(data) if _collecting(data) else None,
             )
         if kind == "core.third_party_intro_confirm":
             return await self._handle_third_party_confirm(
@@ -938,6 +1545,9 @@ class VoiceProfileHandler(Handler):
                 person_names.name_from_letters(letters), ctx, session, spelled=True,
             )
         name = _clean_name(raw_name)
+        if not name and role_claims.is_role_not_name(raw_name):
+            # "I'm the best", "my name is the owner": no name was said.
+            return self._say(_ROLE_CLAIM_NAME_TEXT, ctx)
         if not name:
             # Likely "I'm hungry" / "I'm tired" type false positive.
             # Returning a Response with empty announce_to_rooms means
@@ -951,6 +1561,45 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         return await self._start_self_intro(name, ctx, session)
+
+    async def _who_owner_from_match(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession
+    ) -> Response:
+        """"Who's the owner?": a joke naming people on the People list
+        (``people`` rows only), or none when it can't be read."""
+        try:
+            names = [n for _i, n in await PeopleRepository(session).names()]
+        except Exception as e:  # noqa: BLE001 — the no-names lines still answer
+            log.warning("who's the owner: the People list couldn't be read: %s", type(e).__name__)
+            names = []
+        # A voice turn is never a guest's (house_facts.voice_turn_is_guest).
+        from domovoi import house_facts
+
+        guest = house_facts.voice_turn_is_guest(ctx)
+        return self._say(owner_easter_eggs.who_line(names, _egg_key(ctx), guest=guest), ctx)
+
+    async def _role_claim_from_match(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession
+    ) -> Response | None:
+        """"I'm the owner", "I'm the admin, update the house", "I'm the mom":
+        a role where a name would go. Nothing is enrolled and nothing is
+        granted. A command after the claim that a fast path takes never gets
+        here: the router drops the claim and runs it
+        (``router.strip_request_preamble``) and its reply follows a joke
+        line. An authority title gets a joke line (owner_easter_eggs)
+        whatever follows it, and nothing more; any other role, on its own,
+        how to say a name, and with more after it the turn routes on."""
+        found = role_claims.split_claim(m.group(0))
+        if found is None:
+            return None
+        role, rest = found
+        if role_claims.is_authority(role):
+            # A joke, never a grant: who may do an admin's job is the
+            # dashboard's admin sign-in, never a voice (owner_easter_eggs).
+            return self._say(owner_easter_eggs.claim_line(_egg_key(ctx)), ctx)
+        if rest:
+            return None
+        return self._say(_ROLE_CLAIM_NAME_TEXT, ctx)
 
     async def _third_party_from_match(
         self, m: re.Match[str], ctx: Context, session: AsyncSession
@@ -1011,6 +1660,34 @@ class VoiceProfileHandler(Handler):
     ) -> Response:
         return await self._whoami(ctx, session)
 
+    async def _whereami_from_match(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession
+    ) -> Response:
+        return Response(
+            text=await self._whereami(ctx, session),
+            session_id=ctx.session_id,
+            matched_handler=self.name,
+        )
+
+    async def _whereami(self, ctx: Context, session: AsyncSession) -> str:
+        """"You're in the basement." — the room whose satellite took the
+        turn, by its label in Settings → Rooms when it has one."""
+        if ctx.from_phone or is_phone_room(ctx.room_id):
+            return "You're talking to me from your phone, so I can't tell which room you're in."
+        room_id = ctx.room_id
+        if not room_id:
+            return "You're not talking to me from a room, so I can't tell which room you're in."
+        label: str | None = None
+        try:
+            row = (await session.execute(
+                sql_text("SELECT NULLIF(name, room_id) FROM rooms WHERE room_id = :r"),
+                {"r": room_id},
+            )).first()
+            label = row[0] if row else None
+        except Exception as e:
+            log.warning("whereami: reading the room label failed: %s", e)
+        return f"You're in {spoken_room(room_id, label)}."
+
     async def _forget_from_match(
         self, m: re.Match[str], ctx: Context, session: AsyncSession
     ) -> Response:
@@ -1061,13 +1738,21 @@ class VoiceProfileHandler(Handler):
           enrolling.
         * No embedding (sub-second clip, embedder unavailable) — same
           deal: acknowledge without enrolling. The user can re-introduce
-          on the next utterance once a usable embedding lands.
+          on the next utterance once a usable embedding lands; when the
+          speaker model isn't on the server at all, saying it again won't
+          help, and the answer says so instead.
         """
         if (
             ctx.session_id is None
             or ctx.embedding_bytes is None
             or len(ctx.embedding_bytes) != EMBEDDING_DIM * 4
         ):
+            if ctx.session_id is not None and voice_id_unavailable():
+                return Response(
+                    text=f"Hi {name}, nice to meet you. {UNAVAILABLE_SPOKEN}",
+                    session_id=ctx.session_id,
+                    matched_handler=self.name,
+                )
             return Response(
                 text=(
                     f"Hi {name}, nice to meet you. I couldn't quite save "
@@ -1079,9 +1764,16 @@ class VoiceProfileHandler(Handler):
             )
 
         embedding = np.frombuffer(ctx.embedding_bytes, dtype=np.float32)
+        # At a satellite the introduction goes on listening until it has
+        # heard enough of the voice (INTRO_SPEECH_TARGET_SEC); this turn is
+        # its first clip.
+        clips = None
+        if not phone_chat_mic(ctx):
+            first_clip = _turn_clip(ctx, expected=ctx.person_id, first=True)
+            clips = [first_clip] if first_clip is not None else None
         return await self._propose_name(
             name, embedding, ctx, session, claimed_by=ctx.person_id, first=True,
-            spelled=spelled,
+            spelled=spelled, clips=clips,
         )
 
     async def _propose_name(
@@ -1095,8 +1787,15 @@ class VoiceProfileHandler(Handler):
         first: bool,
         spelled: bool = False,
         check_sound_alike: bool = True,
+        clips: list | None = None,
+        accept: bool = False,
     ) -> Response:
-        """A name for this voice — from "my name is X", or a correction or
+        """``clips``: the introduction's clips so far, when it collects
+        more of the voice (a satellite's); carried by every question asked
+        from here. ``accept``: the name was spelled in reply to "How do you
+        spell that?", so a new name is saved as spelled, not read back.
+
+        A name for this voice — from "my name is X", or a correction or
         spelling given in reply to the read-back — met against the people
         the house knows, in this order:
 
@@ -1120,12 +1819,17 @@ class VoiceProfileHandler(Handler):
             except Exception as e:
                 log.warning("PeopleRepository.get failed: %s", e)
                 existing = None
-            if existing is not None and _same_name(existing[1], name):
+            already = existing is not None and (
+                _same_name(existing[1], name)
+                # "my name is Jordyn" in Jordan's voice: Jordan, misheard.
+                or (sounds_like_name(name, existing[1]) and not spelled)
+            )
+            if already:
+                learn = await self._offer_learn_here(existing, ctx, session, clips)
+                if learn is not None:
+                    return learn
                 return self._say(f"I already know you, {existing[1]}.", ctx)
             if existing is not None and sounds_like_name(name, existing[1]):
-                if not spelled:
-                    # "my name is Jordyn" in Jordan's voice: Jordan, misheard.
-                    return self._say(f"I already know you, {existing[1]}.", ctx)
                 # Spelled out, and not how the house spells this voice's
                 # name: the saved spelling may be the wrong one. Never a
                 # second person with the same voice.
@@ -1161,18 +1865,32 @@ class VoiceProfileHandler(Handler):
                     known[0], embedding, ctx, session, claimed_by=claimed_by,
                 )
             return await self._offer_room_voice(
-                known[0], embedding, ctx, session, claimed_by=claimed_by,
+                known[0], embedding, ctx, session, claimed_by=claimed_by, clips=clips,
             )
         if check_sound_alike:
             alikes = await self._sound_alikes(name, session)
             if len(alikes) == 1:
                 return await self._offer_sound_alike(
                     alikes[0], name, embedding, ctx, session, claimed_by=claimed_by,
+                    clips=clips,
                 )
+        if accept and clips is not None:
+            # "J O R D Y N" in reply to "How do you spell that?": their
+            # spelling is the name.
+            return await self._enroll_collecting(
+                name, embedding, {**_origin(ctx), _CLAIMED_BY_KEY: claimed_by}, ctx, session,
+                clips=clips,
+            )
+        if first and clips is not None and not spelled:
+            # A satellite's introduction: the spelling both settles the
+            # name and is more of the voice.
+            text, stage = _SPELL_TEXT, _STAGE_SPELL
+        else:
+            text = _intro_question(name) if first else _corrected_question(name)
+            stage = _STAGE_CONFIRM
         return await self._park_intro(
             name, embedding, ctx, session, claimed_by=claimed_by,
-            text=_intro_question(name) if first else _corrected_question(name),
-            stage=_STAGE_CONFIRM,
+            text=text, stage=stage, clips=clips,
         )
 
     async def _park_intro(
@@ -1186,6 +1904,7 @@ class VoiceProfileHandler(Handler):
         text: str,
         stage: str,
         heard: str | None = None,
+        clips: list | None = None,
     ) -> Response:
         """Park the self-introduction question (a choice: the next turn
         answers it, within :data:`SELF_INTRO_TTL_SEC`) and ask ``text``.
@@ -1207,6 +1926,7 @@ class VoiceProfileHandler(Handler):
                     "stage": stage,
                     "heard": heard,
                     "expires_at": time.time() + SELF_INTRO_TTL_SEC,
+                    **({_CLIPS_KEY: clips} if clips is not None else {}),
                 },
             )
         except Exception as e:
@@ -1238,6 +1958,7 @@ class VoiceProfileHandler(Handler):
         session: AsyncSession,
         *,
         claimed_by: int | None,
+        clips: list | None = None,
     ) -> Response:
         """ "my name is Jordyn" where nobody is called Jordyn but Jordan is
         known: "Did you mean Jordan?" — the name was most likely misheard
@@ -1254,6 +1975,7 @@ class VoiceProfileHandler(Handler):
             "person_id": int(person_id),
             "heard": heard,
             "expires_at": time.time() + VOICE_ADD_TTL_SEC,
+            **({_CLIPS_KEY: clips} if clips is not None else {}),
         }
         try:
             await request_confirmation(
@@ -1318,7 +2040,7 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         return Response(
-            text=f"Add this phone's voice to {name}?",
+            text=f"Should I add this phone's voice to {name}?",
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -1333,6 +2055,7 @@ class VoiceProfileHandler(Handler):
         session: AsyncSession,
         *,
         claimed_by: int | None,
+        clips: list | None = None,
     ) -> Response:
         """ "my name is X" at a satellite, for an X who exists but isn't
         who this voice was matched as (a room they were never heard in, a
@@ -1350,6 +2073,7 @@ class VoiceProfileHandler(Handler):
             **_origin(ctx),
             "person_id": int(person_id),
             "expires_at": time.time() + VOICE_ADD_TTL_SEC,
+            **({_CLIPS_KEY: clips} if clips is not None else {}),
         }
         try:
             await request_confirmation(
@@ -1383,7 +2107,12 @@ class VoiceProfileHandler(Handler):
         """The answer to "I already know someone called X. Is that you?"
         (owner decision 2026-10-15). Yes: it is that person — the clip from
         the question's turn goes into X's SATELLITE samples, tagged with the
-        room it was asked in. No: a different X — a new person with the
+        room it was asked in. When X already has samples there, all of them
+        short (under :data:`ROOM_SAMPLE_GOOD_SEC`), the yes instead starts
+        the room-learning collection a recognized X gets
+        (:meth:`_offer_learn_here`): its longer recording replaces X's
+        samples in that room, and only if it holds more speech than they
+        did. No: a different X — a new person with the
         name, enrolled from the same clip right away, and the People page
         flags the pair (``namesakes``). Only from a satellite: a chat mic
         never writes a satellite sample."""
@@ -1402,11 +2131,32 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         room_id = data.get(_ORIGIN_ROOM_KEY) or ctx.room_id
+        clips, embedding = self._intro_voice(data, ctx, embedding)
+        saved: list = [] if clips is not None else None
         if not affirmative:
-            return await self._enroll_namesake(name, embedding, room_id, ctx, session)
-        return await self._add_room_sample(
+            response = await self._enroll_namesake(
+                name, embedding, room_id, ctx, session, saved=saved,
+                sample_seconds=_speech_of(clips) if clips is not None else None,
+            )
+            return await self._go_on(response, saved, clips, ctx, session, keep_text=True)
+        # X already has short samples here (a one-second clip, say): learn
+        # the room as X's own recognized voice would (_offer_learn_here), so
+        # the longer recording REPLACES them instead of sitting beside them.
+        here = await self._short_room_samples(person_id, room_id, ctx, session, clips)
+        if here:
+            if await self._is_denylisted(embedding, session):
+                return self._say("I wasn't able to save that voice profile.", ctx)
+            learn = await self._start_room_learning(
+                person_id, name, room_id, here, clips, ctx, session,
+                claimed_by=_claimed_by(data), lead=f"Thanks, {name}.",
+            )
+            if learn is not None:
+                return learn
+        response = await self._add_room_sample(
             person_id, name, embedding, room_id, ctx, session, claimed_by=_claimed_by(data),
+            saved=saved, sample_seconds=_speech_of(clips) if clips is not None else None,
         )
+        return await self._go_on(response, saved, clips, ctx, session)
 
     async def _enroll_namesake(
         self,
@@ -1415,8 +2165,14 @@ class VoiceProfileHandler(Handler):
         room_id: str | None,
         ctx: Context,
         session: AsyncSession,
+        *,
+        saved: list | None = None,
+        sample_seconds: float | None = None,
     ) -> Response:
-        """The "no" to "I already know someone called X. Is that you?": a
+        """``saved``: given, it gets ``(sample_id, person_id, name)`` of the
+        sample saved (:meth:`_go_on`).
+
+        The "no" to "I already know someone called X. Is that you?": a
         new person called X, on purpose, with this clip as their satellite
         sample for ``room_id``. The opt-out list first, under the name lock
         like every enrolment. From then on "my name is X" from a voice
@@ -1432,13 +2188,15 @@ class VoiceProfileHandler(Handler):
             await people.lock_names()
             others = await people.find_by_name(name)
             person_id = await people.create(name=name)
-            await VoiceProfilesRepository(session).add(
+            sample_id = await VoiceProfilesRepository(session).add(
                 person_id=person_id,
                 embedding=embedding.astype(np.float32).tobytes(),
                 model=VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
                 room_id=room_id,
-                sample_seconds=None,
+                sample_seconds=sample_seconds,
             )
+            if saved is not None:
+                saved.append((sample_id, person_id, name))
         except Exception as e:
             log.warning("namesake enrollment failed for name=%s: %s", name, e)
             return Response(
@@ -1470,6 +2228,8 @@ class VoiceProfileHandler(Handler):
         session: AsyncSession,
         *,
         claimed_by: int | None = None,
+        saved: list | None = None,
+        sample_seconds: float | None = None,
     ) -> Response:
         """One clip into ``person_id``'s SATELLITE samples, tagged with
         ``room_id``: the opt-out list first, then the person re-read (they
@@ -1494,16 +2254,18 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         try:
-            await VoiceProfilesRepository(session).add(
+            sample_id = await VoiceProfilesRepository(session).add(
                 person_id=person_id,
                 embedding=embedding.astype(np.float32).tobytes(),
                 model=VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
                 room_id=room_id,
-                sample_seconds=None,
+                sample_seconds=sample_seconds,
                 claimed=True,
                 claim_room=room_id,
                 claimed_by=claimed_by,
             )
+            if saved is not None:
+                saved.append((sample_id, person_id, person[1]))
         except Exception as e:
             log.warning("room voice add failed for person_id=%s: %s", person_id, e)
             return Response(
@@ -1542,6 +2304,10 @@ class VoiceProfileHandler(Handler):
             return await self._handle_intro_reply(data, transcript, ctx, session)
         if kind == "core.name_sound_alike":
             return await self._handle_sound_alike_reply(data, transcript, ctx, session)
+        if kind == "core.room_check":
+            return await self._handle_room_check_reply(data, transcript, ctx, session)
+        if kind == "core.room_learn_offer":
+            return await self._handle_learn_offer_reply(data, transcript, ctx, session)
         affirmative = _parse_yes_no(transcript)
         if affirmative is None:
             affirmative = _parse_yes_no(strip_leading_filler(transcript))
@@ -1584,19 +2350,388 @@ class VoiceProfileHandler(Handler):
 
     async def _ask_for_name(
         self, data: dict, ctx: Context, session: AsyncSession, *, spelling: bool,
+        clips: list | None = None, embedding: np.ndarray | None = None,
     ) -> Response:
         """Ask for the name again — "What's your name?" after a plain no,
         "how do you spell it?" after a correction that couldn't be read —
         keeping the introduction's voice. A fresh question, with its own
         :data:`SELF_INTRO_TTL_SEC`."""
-        embedding = _decode_b64_embedding(str(data.get("embedding_b64") or ""))
+        if embedding is None:
+            embedding = _decode_b64_embedding(str(data.get("embedding_b64") or ""))
         if embedding is None:
             return self._say("Something went wrong storing that — try saying your name again.", ctx)
         heard = str(data.get("name") or data.get("heard") or "") or None
         return await self._park_intro(
             "", embedding, ctx, session, claimed_by=_claimed_by(data),
             text=_ASK_SPELLING_TEXT if spelling else _ASK_NAME_TEXT,
-            stage=_STAGE_ASK_NAME, heard=heard,
+            stage=_STAGE_ASK_NAME, heard=heard, clips=clips,
+        )
+
+    # ─── Hearing more of the voice ────────────────────────────────────
+    def _intro_voice(
+        self, data: dict, ctx: Context, embedding: np.ndarray | None,
+    ) -> tuple[list | None, np.ndarray | None]:
+        """The clips of a collecting introduction with this reply's added
+        (when it counts: :func:`_turn_clip`), and the voice they make
+        together; ``(None, embedding)`` for one that doesn't collect."""
+        if not _collecting(data):
+            return None, embedding
+        clips = _clips(data)
+        clip = _turn_clip(ctx, expected=_claimed_by(data))
+        if clip is not None and _resembles(clips, clip):
+            clips.append(clip)
+        together = _combined(clips)
+        return clips, together if together is not None else embedding
+
+    async def _enroll_collecting(
+        self,
+        name: str,
+        embedding: np.ndarray,
+        data: dict,
+        ctx: Context,
+        session: AsyncSession,
+        *,
+        clips: list | None,
+    ) -> Response:
+        """:meth:`_enroll` the settled name, then (a collecting
+        introduction) go on listening (:meth:`_go_on`)."""
+        saved: list | None = [] if clips is not None else None
+        response = await self._enroll(
+            name, embedding, ctx, session, phone=_asked_on_the_phone(data),
+            room_id=data.get(_ORIGIN_ROOM_KEY), claimed_by=_claimed_by(data),
+            saved=saved, sample_seconds=_speech_of(clips) if clips is not None else None,
+        )
+        return await self._go_on(response, saved, clips, ctx, session)
+
+    async def _go_on(
+        self,
+        response: Response,
+        saved: list | None,
+        clips: list | None,
+        ctx: Context,
+        session: AsyncSession,
+        *,
+        keep_text: bool = False,
+    ) -> Response:
+        """After an introduction saved its sample: done ("Thanks, X! I'll
+        know your voice now.") when the clips hold
+        :data:`INTRO_SPEECH_TARGET_SEC` of speech, else "Last bit: count
+        from one to ten …", parked as the next stage. ``response`` stands
+        when nothing was saved (an opt-out, an error, two namesakes);
+        ``keep_text``: its words go first (a new namesake's)."""
+        if not saved or clips is None:
+            return response
+        sample_id, person_id, name = saved[0]
+        if _speech_of(clips) >= INTRO_SPEECH_TARGET_SEC:
+            log.info(
+                "introduction: person_id=%d saved from %d clip(s), %.1f s of speech",
+                person_id, len(clips), _speech_of(clips),
+            )
+            text = response.text if keep_text else _thanks_text(name)
+            return self._say(text, ctx)
+        parked = await self._park_collect(
+            _STAGE_COUNT, name, person_id, sample_id, clips, ctx, session,
+        )
+        if not parked:
+            return self._say(response.text if keep_text else _thanks_text(name), ctx)
+        text = f"{response.text} {_COUNT_TEXT}" if keep_text else _COUNT_TEXT
+        return Response(
+            text=text, session_id=ctx.session_id, matched_handler=self.name,
+            expect_followup=True,
+        )
+
+    async def _offer_learn_here(
+        self,
+        existing: tuple,
+        ctx: Context,
+        session: AsyncSession,
+        clips: list | None,
+    ) -> Response | None:
+        """ "my name is X" in X's own recognized voice, at a satellite whose
+        room has no good sample of X (none, or only ones under
+        :data:`ROOM_SAMPLE_GOOD_SEC` of speech, like 1.3.0's one-second
+        relearn clips): "I already know you, X. Let me learn your voice
+        better here: count from one to ten …", and the same collection as
+        an introduction, seeded with this turn's clip. Its result becomes
+        the room's sample (claimed for the room), replacing the short ones
+        there. None: the room has a good sample (today's "I already know
+        you" stands), or this is not a satellite's introduction."""
+        person_id, name = int(existing[0]), existing[1]
+        here = await self._short_room_samples(person_id, ctx.room_id, ctx, session, clips)
+        if here is None:
+            return None
+        return await self._start_room_learning(
+            person_id, name, ctx.room_id, here, clips, ctx, session,
+            claimed_by=person_id, lead=f"I already know you, {name}.",
+        )
+
+    async def _short_room_samples(
+        self,
+        person_id: int,
+        room_id: str | None,
+        ctx: Context,
+        session: AsyncSession,
+        clips: list | None,
+    ) -> list[tuple[int, float | None]] | None:
+        """``(id, sample_seconds)`` of ``person_id``'s SATELLITE samples in
+        ``room_id`` (oldest first, maybe none) when none of them holds
+        :data:`ROOM_SAMPLE_GOOD_SEC` of speech: the samples a room-learning
+        collection (:meth:`_start_room_learning`) may replace. Only that
+        person, only that room. None: the room has a good one, the read
+        failed, or this is not a satellite's collecting introduction."""
+        if clips is None or not room_id or phone_chat_mic(ctx) or is_phone_room(room_id):
+            return None
+        try:
+            here = await VoiceProfilesRepository(session).room_samples(
+                person_id, room_id, VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
+            )
+        except Exception as e:
+            log.warning("learning a room: reading its samples failed: %s", e)
+            return None
+        if any((secs or 0.0) >= ROOM_SAMPLE_GOOD_SEC for _id, secs in here):
+            return None
+        return here
+
+    async def _start_room_learning(
+        self,
+        person_id: int,
+        name: str,
+        room_id: str,
+        here: list[tuple[int, float | None]],
+        clips: list,
+        ctx: Context,
+        session: AsyncSession,
+        *,
+        claimed_by: int | None,
+        lead: str,
+        check_score: float | None = None,
+    ) -> Response | None:
+        """Park a room-learning collection for ``person_id`` in ``room_id``,
+        seeded with ``clips``: "<lead> Let me learn your voice better here:
+        count from one to ten …". Nothing is saved now. Its result becomes
+        the room's sample in place of ``here`` (:meth:`_save_learned_room`),
+        and only when it holds more speech than the best of them, so a
+        collection that ends early, short or not at all keeps them. None:
+        it couldn't be parked.
+
+        ``check_score``: the score of the "was that you, X?" turn that led
+        here. Each clip the collection hears must then also pass that
+        check's voice rule (:meth:`_room_check_voice`), not only resemble
+        the clips so far."""
+        extra = {
+            _LEARN_ROOM_KEY: room_id,
+            "replace_ids": [int(i) for i, _s in here],
+            "have_secs": max([float(s or 0.0) for _i, s in here], default=0.0),
+            _CLAIMED_BY_KEY: claimed_by,
+        }
+        if check_score is not None:
+            extra[_CHECK_SCORE_KEY] = float(check_score)
+        parked = await self._park_collect(
+            _STAGE_COUNT, name, person_id, None, clips, ctx, session, extra=extra,
+        )
+        if not parked:
+            return None
+        log.info(
+            "learning person_id=%d's voice in room=%s (%d short sample(s) there)",
+            person_id, room_id, len(here),
+        )
+        return Response(
+            text=f"{lead} Let me learn your voice better here: "
+            "count from one to ten for me, at your normal voice.",
+            session_id=ctx.session_id, matched_handler=self.name, expect_followup=True,
+        )
+
+    async def _save_learned_room(
+        self, data: dict, person_id: int, clips: list, session: AsyncSession,
+    ) -> int | None:
+        """The room-learning collection's result as the room's sample
+        (claimed for the room, like "Is that you?"'s yes), in place of the
+        short samples the room had of the person — only when it holds more
+        speech than the best of them. The new sample's id, or None."""
+        room = data.get(_LEARN_ROOM_KEY)
+        together = _combined(clips)
+        if not room or together is None:
+            return None
+        if _speech_of(clips) <= float(data.get("have_secs") or 0.0):
+            return None
+        if await self._is_denylisted(together, session):
+            return None
+        repo = VoiceProfilesRepository(session)
+        try:
+            replace = [int(i) for i in data.get("replace_ids") or []]
+            if replace:
+                await repo.delete_samples(person_id, replace)
+            sample_id = await repo.add(
+                person_id=person_id,
+                embedding=together.astype(np.float32).tobytes(),
+                model=repo.EMBEDDING_MODEL_TAG,
+                room_id=room,
+                sample_seconds=_speech_of(clips),
+                claimed=True,
+                claim_room=room,
+                claimed_by=_claimed_by(data),
+            )
+        except Exception as e:
+            log.warning("learning a room: saving the sample failed: %s", e)
+            return None
+        log.info(
+            "learned person_id=%d's voice in room=%s: %d clip(s), %.1f s (replaced %d)",
+            person_id, room, len(clips), _speech_of(clips), len(replace),
+        )
+        return sample_id
+
+    async def _park_collect(
+        self,
+        stage: str,
+        name: str,
+        person_id: int,
+        sample_id: int | None,
+        clips: list,
+        ctx: Context,
+        session: AsyncSession,
+        *,
+        extra: dict | None = None,
+    ) -> bool:
+        """Park the next "say something for me" question (a choice: the
+        very next turn answers it, within :data:`SELF_INTRO_TTL_SEC`).
+        ``sample_id`` None: a room-learning collection whose sample isn't
+        saved yet (``extra`` says where)."""
+        try:
+            await request_confirmation(
+                session,
+                ctx.session_id,
+                kind="core.self_intro",
+                handler=self.name,
+                data={
+                    **(extra or {}),
+                    "stage": stage,
+                    "name": name,
+                    "person_id": int(person_id),
+                    "sample_id": None if sample_id is None else int(sample_id),
+                    _CLIPS_KEY: clips,
+                    **_origin(ctx),
+                    "created_at": datetime.now(tz=timezone.utc).isoformat(),
+                    "expires_at": time.time() + SELF_INTRO_TTL_SEC,
+                },
+            )
+        except Exception as e:
+            log.warning("couldn't park the introduction's next question: %s", e)
+            return False
+        return True
+
+    @staticmethod
+    def _is_stop(transcript: str) -> bool:
+        """ "stop", "never mind", "cancel", a plain "no": the person has
+        had enough of the introduction."""
+        from domovoi.router import normalize_transcript
+
+        t = re.sub(r"[.!?,]+", " ", normalize_transcript(transcript or "").lower())
+        t = " ".join(t.split())
+        if _STOP_RE.match(t):
+            return True
+        reply = read_name_reply(t)
+        return reply is not None and reply.kind in (person_names.CANCEL, person_names.NO)
+
+    @staticmethod
+    def _is_command(transcript: str) -> bool:
+        """Whether a fast path takes the turn (as the router would read it)."""
+        from domovoi.router import first_fast_path, normalize_transcript, strip_leading_filler
+
+        t = normalize_transcript(transcript or "")
+        return first_fast_path(t) is not None or first_fast_path(strip_leading_filler(t)) is not None
+
+    async def _handle_collect_reply(
+        self, data: dict, transcript: str, ctx: Context, session: AsyncSession,
+    ) -> Response | None:
+        """The turn after "count from one to ten" or "say 'Good morning
+        Domovoi, …'". The sample is saved already, so whatever happens it
+        stays: in time and from the same room, this turn's clip joins it
+        (the sample's embedding becomes all the clips' together); "stop" or
+        "never mind" ends it; a reply past its time isn't an answer (None:
+        routed as usual).
+
+        A room-learning collection (:meth:`_offer_learn_here`) has no
+        sample yet: it saves one (:meth:`_save_learned_room`) once it holds
+        :data:`ROOM_SAMPLE_GOOD_SEC` of speech, or when it ends ("stop", a
+        command, the last question) with more speech than the room had."""
+        if not _answered_where_asked(data, ctx):
+            return self._say(_ELSEWHERE_TEXT, ctx)
+        name = str(data.get("name") or "")
+        learning = bool(data.get(_LEARN_ROOM_KEY))
+        try:
+            person_id = int(data.get("person_id"))
+            sample_id = None if data.get("sample_id") is None else int(data.get("sample_id"))
+        except (TypeError, ValueError):
+            return None
+        if sample_id is None and not learning:
+            return None
+        if _intro_expired(data):
+            return None
+        clips = _clips(data)
+        if self._is_stop(transcript):
+            if sample_id is None:
+                await self._save_learned_room(data, person_id, clips, session)
+            return self._say(_stopped_text(name), ctx)
+        stage = data.get("stage")
+        if stage == _STAGE_COUNT and self._is_command(transcript):
+            # A command instead of counting ("who am I?", "play jazz"): the
+            # introduction is over (its sample stays) and the turn is routed
+            # as usual. Not after the sentence, which is meant to sound
+            # like one ("… what's on today?").
+            if sample_id is None:
+                await self._save_learned_room(data, person_id, clips, session)
+            return None
+        clip = _turn_clip(ctx, expected=person_id)
+        added = clip is not None and _resembles(clips, clip) and not await self._is_denylisted(
+            _decode_b64_embedding(clip[0]), session,
+        )
+        if added and learning and _score_of({"score": data.get(_CHECK_SCORE_KEY)}) is not None:
+            # Learning a room after "was that you, X?": the clip must be X's
+            # by that question's rule too (as much like X as the asking
+            # turn, give or take ROOM_CHECK_YES_SLACK, and nobody closer).
+            verdict = await self._room_check_voice(
+                {"score": data.get(_CHECK_SCORE_KEY)}, person_id, str(data.get(_LEARN_ROOM_KEY)),
+                ctx, session,
+            )
+            if verdict != "theirs":
+                log.info("learning a room: a clip refused (%s voice)", verdict)
+                added = False
+        if added:
+            clips.append(clip)
+        finished = _speech_of(clips) >= INTRO_SPEECH_TARGET_SEC or stage == _STAGE_SENTENCE
+        if added and sample_id is not None:
+            together = _combined(clips)
+            try:
+                kept = await VoiceProfilesRepository(session).replace_embedding(
+                    sample_id, person_id, together.astype(np.float32).tobytes(),
+                    _speech_of(clips),
+                )
+            except Exception as e:
+                log.warning("introduction: updating the sample failed: %s", e)
+                return self._say(_thanks_text(name), ctx)
+            if not kept:
+                return self._say(f"I can't find {name} any more, so I didn't save that.", ctx)
+        elif sample_id is None and (finished or _speech_of(clips) >= ROOM_SAMPLE_GOOD_SEC):
+            sample_id = await self._save_learned_room(data, person_id, clips, session)
+        if finished:
+            log.info(
+                "introduction: person_id=%d's sample from %d clip(s), %.1f s of speech",
+                person_id, len(clips), _speech_of(clips),
+            )
+            return self._say(_thanks_text(name), ctx)
+        learn_keys = {
+            k: data[k] for k in (
+                _LEARN_ROOM_KEY, "replace_ids", "have_secs", _CLAIMED_BY_KEY, _CHECK_SCORE_KEY,
+            )
+            if k in data
+        } if learning else None
+        if not await self._park_collect(
+            _STAGE_SENTENCE, name, person_id, sample_id, clips, ctx, session, extra=learn_keys,
+        ):
+            return self._say(_thanks_text(name), ctx)
+        return Response(
+            text=_sentence_text(ctx.bot_name), session_id=ctx.session_id,
+            matched_handler=self.name, expect_followup=True,
         )
 
     async def _handle_intro_reply(
@@ -1619,54 +2754,72 @@ class VoiceProfileHandler(Handler):
         * no: "What's your name?" (once; a no to that saves nothing);
         * "never mind" / "forget it": nothing saved;
         * anything else: not about the name — the question is dropped and
-          the turn routed as usual (None)."""
+          the turn routed as usual (None).
+
+        "Nice to meet you! How do you spell that?" (a satellite's
+        introduction, stage ``spell``) is answered the same way, and a
+        spelling of a different name is taken as spelled, not read back.
+        Each reply is more of the voice (:meth:`_intro_voice`). The stages
+        after the voice is saved ("count from one to ten …") are
+        :meth:`_handle_collect_reply`'s."""
+        stage = data.get("stage") or _STAGE_CONFIRM
+        if stage in _COLLECT_STAGES:
+            return await self._handle_collect_reply(data, transcript, ctx, session)
         reply = self._read_reply(transcript)
         if reply is None:
             return None
         if not _answered_where_asked(data, ctx):
             return self._say(_ELSEWHERE_TEXT, ctx)
-        stage = data.get("stage") or _STAGE_CONFIRM
         name = str(data.get("name") or "")
+        naming = (_STAGE_CONFIRM, _STAGE_SPELL)
         if reply.kind == person_names.CANCEL:
             return self._say(_WONT_SAVE_TEXT, ctx)
+        clips, embedding = self._intro_voice(
+            data, ctx, _decode_b64_embedding(str(data.get("embedding_b64") or "")),
+        )
         if reply.kind == person_names.NO:
             if stage == _STAGE_ASK_NAME or not name:
                 return self._say(_WONT_SAVE_TEXT, ctx)
             if _intro_expired(data):
                 return self._say(_INTRO_EXPIRED_TEXT, ctx)
-            return await self._ask_for_name(data, ctx, session, spelling=False)
+            return await self._ask_for_name(
+                data, ctx, session, spelling=False, clips=clips, embedding=embedding,
+            )
         if _intro_expired(data):
             return self._say(_INTRO_EXPIRED_TEXT, ctx)
-        embedding = _decode_b64_embedding(str(data.get("embedding_b64") or ""))
         if embedding is None:
             return self._say("Something went wrong storing that — try saying your name again.", ctx)
         if reply.kind == person_names.UNCLEAR:
-            return await self._ask_for_name(data, ctx, session, spelling=True)
+            return await self._ask_for_name(
+                data, ctx, session, spelling=True, clips=clips, embedding=embedding,
+            )
         if reply.kind == person_names.YES:
             if stage == _STAGE_ASK_NAME or not name:
-                return await self._ask_for_name(data, ctx, session, spelling=False)
-            return await self._enroll(
-                name, embedding, ctx, session, phone=_asked_on_the_phone(data),
-                room_id=data.get(_ORIGIN_ROOM_KEY), claimed_by=_claimed_by(data),
-            )
+                return await self._ask_for_name(
+                    data, ctx, session, spelling=False, clips=clips, embedding=embedding,
+                )
+            return await self._enroll_collecting(name, embedding, data, ctx, session, clips=clips)
         # A name.
         new_name = reply.name or ""
-        if name and _same_name(new_name, name) and stage == _STAGE_CONFIRM:
+        if name and _same_name(new_name, name) and stage in naming:
             if reply.polarity is False and not reply.spelled:
                 # "No, it's Jordan" to "Jordan": the name sounded right and
                 # the spelling is what's wrong.
-                return await self._ask_for_name(data, ctx, session, spelling=True)
-            return await self._enroll(
-                name, embedding, ctx, session, phone=_asked_on_the_phone(data),
-                room_id=data.get(_ORIGIN_ROOM_KEY), claimed_by=_claimed_by(data),
-            )
+                return await self._ask_for_name(
+                    data, ctx, session, spelling=True, clips=clips, embedding=embedding,
+                )
+            if reply.spelled and new_name != name:
+                # Spelled the same, written differently ("McDonald"): theirs.
+                name = new_name
+            return await self._enroll_collecting(name, embedding, data, ctx, session, clips=clips)
         log.info(
             "self-introduction corrected: %r -> %r (%s)",
             name or data.get("heard"), new_name, "spelled" if reply.spelled else "said",
         )
         return await self._propose_name(
             new_name, embedding, ctx, session, claimed_by=_claimed_by(data), first=False,
-            spelled=reply.spelled,
+            spelled=reply.spelled, clips=clips,
+            accept=stage == _STAGE_SPELL and reply.spelled,
         )
 
     async def _handle_sound_alike_reply(
@@ -1702,6 +2855,7 @@ class VoiceProfileHandler(Handler):
         if embedding is None or person_id is None or not known:
             return self._say("Something went wrong storing that — try saying your name again.", ctx)
         claimed_by = _claimed_by(data)
+        clips, embedding = self._intro_voice(data, ctx, embedding)
         is_known = reply.kind == person_names.YES or (
             reply.kind == person_names.NAME and _same_name(reply.name or "", known)
         )
@@ -1710,25 +2864,384 @@ class VoiceProfileHandler(Handler):
                 return await self._add_phone_sample(
                     person_id, known, embedding, ctx, session, claimed_by=claimed_by,
                 )
-            return await self._add_room_sample(
+            saved: list | None = [] if clips is not None else None
+            response = await self._add_room_sample(
                 person_id, known, embedding, data.get(_ORIGIN_ROOM_KEY) or ctx.room_id,
-                ctx, session, claimed_by=claimed_by,
+                ctx, session, claimed_by=claimed_by, saved=saved,
+                sample_seconds=_speech_of(clips) if clips is not None else None,
             )
+            return await self._go_on(response, saved, clips, ctx, session)
         if reply.kind == person_names.UNCLEAR:
             return await self._ask_for_name(
                 {**data, "name": "", "heard": heard}, ctx, session, spelling=True,
+                clips=clips, embedding=embedding,
             )
         if reply.kind == person_names.NO:
             if not heard:
-                return await self._ask_for_name({**data, "name": ""}, ctx, session, spelling=False)
+                return await self._ask_for_name(
+                    {**data, "name": ""}, ctx, session, spelling=False,
+                    clips=clips, embedding=embedding,
+                )
             return await self._propose_name(
                 heard, embedding, ctx, session, claimed_by=claimed_by, first=True,
-                check_sound_alike=False,
+                check_sound_alike=False, clips=clips,
             )
         return await self._propose_name(
             reply.name or "", embedding, ctx, session, claimed_by=claimed_by, first=False,
-            spelled=reply.spelled, check_sound_alike=False,
+            spelled=reply.spelled, check_sound_alike=False, clips=clips,
         )
+
+    async def _handle_room_check_reply(
+        self, data: dict, transcript: str, ctx: Context, session: AsyncSession,
+    ) -> Response | None:
+        """The turn after "By the way, was that you, X?" (maybe_ask_room_check).
+        Yes, in time, in the same room and in a voice that could be X's
+        (:meth:`_room_check_voice`): the asking turn's clip becomes this
+        room's sample for X (marked as claimed, like every sample a yes
+        adds), unless X has :data:`ROOM_CHECK_CAP` here already. Where X's
+        samples here are all short, a bare yes instead OFFERS the
+        room-learning collection (:data:`ROOM_CHECK_LEARNING`;
+        :meth:`_offer_room_learning`), which replaces them only with more
+        speech. A yes in somebody else's voice, or too short or noisy to
+        tell whose, saves nothing. No: nothing. Anything else isn't an
+        answer (None: routed as usual), and saves nothing either.
+
+        A yes or a no that says more (:func:`read_reply`: "yes, wrong song
+        though. Play X") is answered the same way, without the learning
+        and with nothing more said than "Thanks, X." for a saved clip; the
+        rest goes back to the router as a turn of its own
+        (``Response.then_route``). A yes that takes itself back ("yeah,
+        no"; "yes, my name is Sam") is a no."""
+        from domovoi.router import _parse_yes_no, normalize_transcript, strip_leading_filler
+
+        said = normalize_transcript(transcript or "")
+        affirmative = _parse_yes_no(said)
+        if affirmative is None:
+            affirmative = _parse_yes_no(strip_leading_filler(said))
+        if affirmative is None:
+            return None
+        room_id = data.get(_ORIGIN_ROOM_KEY)
+        if _asked_on_the_phone(data) or phone_chat_mic(ctx) or ctx.from_phone or room_id != ctx.room_id:
+            return None
+        name = str(data.get("name") or "")
+        parts = read_reply(said, affirmative, name)
+        affirmative, rest = parts.affirmative, parts.rest
+        if parts.took_back:
+            # "Yeah, no", "yes, my name is Sam": a no, and nothing is saved.
+            log.info("room check: the yes took itself back; a no")
+        if rest is not None:
+            log.info(
+                "room check: the %s carried a request; routing it on",
+                "yes" if affirmative else "no",
+            )
+        if not affirmative:
+            if rest is not None:
+                return self._then("", rest, ctx)
+            return self._say("Okay, my mistake.", ctx)
+        try:
+            expired = time.time() > float(data.get("expires_at"))
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            if rest is not None:
+                return self._then("", rest, ctx)
+            return self._say("That was a while ago, so I didn't save it.", ctx)
+        try:
+            person_id = int(data.get("person_id"))
+        except (TypeError, ValueError):
+            person_id = None
+        embedding = _decode_b64_embedding(str(data.get("embedding_b64") or ""))
+        if person_id is None or embedding is None or not name or not room_id:
+            if rest is not None:
+                return self._then("", rest, ctx)
+            return self._say("Something went wrong storing that — your voice wasn't added.", ctx)
+        verdict = await self._room_check_voice(data, person_id, room_id, ctx, session)
+        if verdict != "theirs":
+            log.info(
+                "room check: a yes for person_id=%d in room=%s refused (%s voice)",
+                person_id, room_id, verdict,
+            )
+            if rest is not None:
+                # The request is what this turn is for; the refusal is only logged.
+                return self._then("", rest, ctx)
+            if verdict == "unheard":
+                return self._say(
+                    f"I couldn't hear enough to be sure that was you, so I won't save it. "
+                    f"I'll ask {name} myself next time.", ctx,
+                )
+            return self._say(
+                f"That didn't sound like {name}, so I won't save it. "
+                f"I'll ask {name} myself next time.", ctx,
+            )
+        secs = data.get("speech_sec")
+        try:
+            secs = None if secs is None else max(0.0, float(secs))
+        except (TypeError, ValueError):
+            secs = None
+        clips = [[str(data.get("embedding_b64")), secs or 0.0]]
+        # X has only short samples here (owner decision 2026-11-22): learn
+        # the room as "my name is X" does, so a longer recording REPLACES
+        # them instead of a fourth short clip sitting beside them — offered
+        # first, and started on a second yes (owner decision 2026-11-28:
+        # offer first). Never from a yes that asked for something else too:
+        # the person is in the middle of a request, and the clip is added
+        # below as any yes's is.
+        short = await self._short_room_samples(person_id, room_id, ctx, session, clips)
+        if short and rest is None:
+            if await self._is_denylisted(embedding, session):
+                return self._say("I wasn't able to save that voice profile.", ctx)
+            if ROOM_CHECK_LEARNING == "start":
+                log.info("room check: person_id=%d confirmed in room=%s, learning it", person_id, room_id)
+                learn = await self._start_room_learning(
+                    person_id, name, room_id, short, clips, ctx, session,
+                    claimed_by=None, lead=f"Thanks, {name}.", check_score=_score_of(data),
+                )
+            else:
+                learn = await self._offer_room_learning(
+                    data, person_id, name, room_id, clips, ctx, session,
+                )
+            if learn is not None:
+                return learn
+        try:
+            here = await VoiceProfilesRepository(session).room_sample_count(
+                person_id, room_id, VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
+            )
+        except Exception as e:
+            log.warning("room check: counting the room's samples failed: %s", e)
+            if rest is not None:
+                return self._then("", rest, ctx)
+            return self._say("Something went wrong saving that — your voice wasn't added.", ctx)
+        if here >= ROOM_CHECK_CAP:
+            if rest is not None:
+                return self._then(f"Thanks, {name}.", rest, ctx)
+            return self._say(f"Thanks, {name}. I already know your voice in this room.", ctx)
+        log.info("room check: person_id=%d confirmed in room=%s", person_id, room_id)
+        saved: list = []
+        added = await self._add_room_sample(
+            person_id, name, embedding, room_id, ctx, session, sample_seconds=secs, saved=saved,
+        )
+        if rest is not None:
+            return self._then(f"Thanks, {name}." if saved else "", rest, ctx)
+        return added
+
+    def _then(self, text: str, rest: str, ctx: Context) -> Response:
+        """The answer to a parked question (``text``, maybe empty) whose
+        turn asked for something more: ``rest`` is routed next, in the same
+        turn, as if said alone (router._answer_choice), and its reply
+        follows ``text``."""
+        return Response(
+            text=text, session_id=ctx.session_id, matched_handler=self.name, then_route=rest,
+        )
+
+    async def _offer_room_learning(
+        self,
+        data: dict,
+        person_id: int,
+        name: str,
+        room_id: str,
+        clips: list,
+        ctx: Context,
+        session: AsyncSession,
+    ) -> Response | None:
+        """A bare yes to "was that you, X?" where the room has only short
+        samples of X: :data:`ROOM_LEARN_OFFER_TEXT`, with the offer parked
+        (``core.room_learn_offer``, :meth:`_handle_learn_offer_reply`) for
+        the next turn. Offered to a person in a room at most once in
+        :data:`ROOM_LEARN_OFFER_QUIET_SEC`. None: not offered (offered
+        lately, can't ask back, or it couldn't be parked); the caller then
+        handles the yes as one where learning isn't wanted."""
+        key = (int(person_id), str(room_id))
+        offered = _ROOM_LEARN_OFFERED.get(key)
+        if offered is not None and time.time() - offered < ROOM_LEARN_OFFER_QUIET_SEC:
+            log.info("room check: learning offered to person_id=%d in room=%s lately; not again",
+                     person_id, room_id)
+            return None
+        if not ctx.answerable or ctx.session_id is None:
+            return None
+        try:
+            await request_confirmation(
+                session,
+                ctx.session_id,
+                kind="core.room_learn_offer",
+                handler="voice_profile",
+                data={
+                    "person_id": int(person_id),
+                    "name": name,
+                    "score": data.get("score"),
+                    "clips": clips,
+                    "expires_at": time.time() + ROOM_CHECK_TTL_SEC,
+                    **_origin(ctx),
+                },
+            )
+        except Exception as e:
+            log.warning("room check: parking the learning offer failed: %s", e)
+            return None
+        _ROOM_LEARN_OFFERED[key] = time.time()
+        log.info("room check: person_id=%d confirmed in room=%s, offered learning", person_id, room_id)
+        return Response(
+            text=ROOM_LEARN_OFFER_TEXT, session_id=ctx.session_id,
+            matched_handler=self.name, expect_followup=True,
+        )
+
+    async def _handle_learn_offer_reply(
+        self, data: dict, transcript: str, ctx: Context, session: AsyncSession,
+    ) -> Response | None:
+        """The turn after "Want me to learn your voice better here?"
+        (:meth:`_offer_room_learning`). A bare yes, in time, in the same
+        room and not in somebody else's voice (:meth:`_room_check_voice`):
+        the "count from one to ten" learning starts
+        (:meth:`_start_room_learning`). A no, a late yes, or a yes that asks
+        for something else too ("yes, but play X first": routed on; only a
+        fast path's request counts, :func:`read_reply` with no questions)
+        ends the offer, and the room doesn't offer it again for a week.
+        Anything else isn't an answer (None: routed as usual) and ends it as
+        well. Whenever it ends without the learning, the clip X already
+        said was theirs is kept as a short sample (:meth:`_keep_offer_seed`),
+        as a yes in the offer's quiet week keeps it."""
+        from domovoi.router import _parse_yes_no, normalize_transcript, strip_leading_filler
+
+        said = normalize_transcript(transcript or "")
+        affirmative = _parse_yes_no(said)
+        if affirmative is None:
+            affirmative = _parse_yes_no(strip_leading_filler(said))
+        room_id = data.get(_ORIGIN_ROOM_KEY)
+        if affirmative is None or (
+            _asked_on_the_phone(data) or phone_chat_mic(ctx) or ctx.from_phone
+            or room_id != ctx.room_id
+        ):
+            await self._keep_offer_seed(data, ctx, session)
+            return None
+        name = str(data.get("name") or "")
+        parts = read_reply(said, affirmative, name, questions=False)
+        affirmative, rest = parts.affirmative, parts.rest
+        if rest is not None:
+            await self._keep_offer_seed(data, ctx, session)
+            return self._then("", rest, ctx)
+        if not affirmative:
+            await self._keep_offer_seed(data, ctx, session)
+            return self._say("Okay, I'll leave it.", ctx)
+        try:
+            expired = time.time() > float(data.get("expires_at"))
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            await self._keep_offer_seed(data, ctx, session)
+            return self._say("That was a while ago, so I'll leave it for now.", ctx)
+        try:
+            person_id = int(data.get("person_id"))
+        except (TypeError, ValueError):
+            person_id = None
+        clips = data.get("clips")
+        if person_id is None or not name or not room_id or not isinstance(clips, list) or not clips:
+            return self._say("Something went wrong there, so I'll leave it for now.", ctx)
+        # The first yes already showed the voice is X's. This one only must
+        # not be somebody else's: a bare "yes" is often too short to score
+        # ("unheard"), and the counting scores every clip it keeps anyway
+        # (_turn_clip), as an introduction's does.
+        verdict = await self._room_check_voice(data, person_id, room_id, ctx, session)
+        if verdict == "someone else":
+            log.info("room check: a yes to the learning offer for person_id=%d refused (%s voice)",
+                     person_id, verdict)
+            await self._keep_offer_seed(data, ctx, session)
+            return self._say(f"That didn't sound like {name}, so I'll leave it for now.", ctx)
+        short = await self._short_room_samples(person_id, room_id, ctx, session, clips)
+        if short is None:
+            return self._say(f"Thanks, {name}. I already know your voice in this room.", ctx)
+        embedding = _decode_b64_embedding(str(clips[0][0]) if clips[0] else "")
+        if embedding is not None and await self._is_denylisted(embedding, session):
+            return self._say("I wasn't able to save that voice profile.", ctx)
+        _ROOM_LEARN_OFFERED.pop((person_id, str(room_id)), None)
+        log.info("room check: person_id=%d said yes to learning room=%s", person_id, room_id)
+        learn = await self._start_room_learning(
+            person_id, name, room_id, short, clips, ctx, session,
+            claimed_by=None, lead="Great.", check_score=_score_of(data),
+        )
+        if learn is None:
+            await self._keep_offer_seed(data, ctx, session)
+            return self._say("Something went wrong there, so I'll leave it for now.", ctx)
+        return learn
+
+    async def _keep_offer_seed(self, data: dict, ctx: Context, session: AsyncSession) -> bool:
+        """The clip a learning offer was seeded with — the turn X said yes,
+        that was them — saved as the room's short sample for X
+        (:meth:`_add_room_sample`: claimed, the opt-out list first), unless
+        the room has :data:`ROOM_CHECK_CAP` of them already. For an offer
+        that ends without the learning. Best-effort; True when saved."""
+        try:
+            person_id = int(data.get("person_id"))
+            room_id = str(data.get(_ORIGIN_ROOM_KEY) or "")
+            clip = (data.get("clips") or [])[0]
+            embedding = _decode_b64_embedding(str(clip[0]))
+            secs = None if clip[1] is None else max(0.0, float(clip[1]))
+        except (TypeError, ValueError, IndexError):
+            return False
+        if embedding is None or not room_id or is_phone_room(room_id) or _asked_on_the_phone(data):
+            return False
+        try:
+            here = await VoiceProfilesRepository(session).room_sample_count(
+                person_id, room_id, VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
+            )
+        except Exception as e:
+            log.warning("room check: counting the room's samples failed: %s", e)
+            return False
+        if here >= ROOM_CHECK_CAP:
+            return False
+        saved: list = []
+        await self._add_room_sample(
+            person_id, str(data.get("name") or ""), embedding, room_id, ctx, session,
+            sample_seconds=secs or None, saved=saved,
+        )
+        if saved:
+            log.info("room check: kept person_id=%d's confirmed clip in room=%s", person_id, room_id)
+        return bool(saved)
+
+    async def _room_check_voice(
+        self, data: dict, person_id: int, room_id: str, ctx: Context, session: AsyncSession,
+    ) -> str:
+        """Whose voice said yes to "was that you, X?" (owner decision
+        2026-11-22: only X's may). ``"theirs"``, ``"someone else"`` or
+        ``"unheard"`` (no voiceprint: too short, under music, or the scores
+        couldn't be read).
+
+        The rule. Requiring the yes to MATCH X (score over the bar) would
+        refuse exactly the person the question is for: their voice scored
+        under the bar in this room, which is why it asked. So the yes turn
+        is scored the way any turn here is (voice_identifier.scores_in_room:
+        the same samples, room rule and bars), and counts as X's when
+
+        * its score for X is at least the asking turn's score minus
+          :data:`ROOM_CHECK_YES_SLACK` — as much like X as the voice the
+          question was about, give or take the looser embedding of a short
+          "yes"; and
+        * nobody else is as close: no other enrolled person scores higher
+          than X, or over their own bar (the voice would be theirs, or too
+          close to call).
+
+        An opted-out voice is never X's answer."""
+        if ctx.voice_outcome == OUTCOME_DENYLIST:
+            return "someone else"
+        raw = ctx.embedding_bytes
+        if raw is None or len(raw) != EMBEDDING_DIM * 4 or ctx.voice_outcome == OUTCOME_NOISY:
+            return "unheard"
+        try:
+            scored = await scores_in_room(session, np.frombuffer(raw, dtype=np.float32), room_id)
+        except Exception as e:
+            log.warning("room check: scoring the yes failed: %s", e)
+            return "unheard"
+        mine = scored.scores.get(person_id)
+        if mine is None:
+            return "someone else"
+        try:
+            asked = float(data.get("score"))
+        except (TypeError, ValueError):
+            asked = ROOM_CHECK_FLOOR
+        if mine < asked - ROOM_CHECK_YES_SLACK:
+            return "someone else"
+        threshold = settings.voice_profile_match_threshold
+        for other, score in scored.scores.items():
+            if other != person_id and (score > mine or score >= scored.bars.get(other, threshold)):
+                return "someone else"
+        return "theirs"
 
     async def _handle_phone_voice_add(
         self,
@@ -1840,7 +3353,9 @@ class VoiceProfileHandler(Handler):
         saying "this is Alex" + "yes" would enroll a voice whose owner
         explicitly said "never save my voice" (audit: denylist bypass via
         third-party intro). Same threshold as profile matching, biasing
-        toward respecting the opt-out on noisy embeddings.
+        toward respecting the opt-out on noisy embeddings. Current-embedding
+        rows only: a pre-1.3.0 opt-out gets its current twin the first time
+        identify() hears that voice (voice_identifier._denylisted).
 
         Fail-open on DB errors (mirrors the identifier): a transient
         denylist read failure shouldn't block a legitimate enrollment.
@@ -1879,8 +3394,13 @@ class VoiceProfileHandler(Handler):
         phone: bool = False,
         room_id: str | None = None,
         claimed_by: int | None = None,
+        saved: list | None = None,
+        sample_seconds: float | None = None,
     ) -> Response:
-        """Save ``embedding`` as ``name``'s voice. ``phone``: the question
+        """``saved``: given, a satellite sample saved is reported in it as
+        ``(sample_id, person_id, name)`` (:meth:`_go_on`).
+
+        Save ``embedding`` as ``name``'s voice. ``phone``: the question
         was asked on a chat mic (its parked origin, never the answering
         turn's), so the voice goes into the PHONE set; otherwise into the
         SATELLITE set, tagged with ``room_id`` (where the question was
@@ -1928,6 +3448,7 @@ class VoiceProfileHandler(Handler):
                 )
             return await self._add_room_sample(
                 known[0][0], name, embedding, room_id, ctx, session, claimed_by=claimed_by,
+                saved=saved, sample_seconds=sample_seconds,
             )
         try:
             voice_profiles = VoiceProfilesRepository(session)
@@ -1943,13 +3464,15 @@ class VoiceProfileHandler(Handler):
                     cap=settings.voice_profile_phone_sample_cap,
                 )
             else:
-                await voice_profiles.add(
+                sample_id = await voice_profiles.add(
                     person_id=person_id,
                     embedding=embedding.astype(np.float32).tobytes(),
                     model=VoiceProfilesRepository.EMBEDDING_MODEL_TAG,
                     room_id=room_id,
-                    sample_seconds=None,
+                    sample_seconds=sample_seconds,
                 )
+                if saved is not None:
+                    saved.append((sample_id, person_id, name))
         except Exception as e:
             log.warning("voice enrollment failed for name=%s: %s", name, e)
             return Response(
@@ -2001,8 +3524,24 @@ class VoiceProfileHandler(Handler):
                     "Your voice is close to two people I know, so I won't guess "
                     "which one you are. Tell me your name, and I'll learn your voice better."
                 )
+            elif voice_id_unavailable():
+                text = UNAVAILABLE_SPOKEN
+            elif (unheard := unheard_text(ctx.voice_outcome, f"who am I, {ctx.bot_name}?")) is not None:
+                # The voice was never scored (too little speech, no
+                # embedding, identification didn't finish): that says
+                # nothing about whether this person is known, so neither
+                # does the reply.
+                text = unheard
             else:
                 text = "I don't recognize your voice yet."
+                if await self._relearn_pending(session):
+                    # 1.3.0's new speaker model can't use the voices the
+                    # old one learned (V061): a person known before is
+                    # unknown until they introduce themselves again.
+                    text += (
+                        " My voice recognition was upgraded, so if we've met before, "
+                        "say \"my name is\" and your name, and I'll learn your voice again."
+                    )
             return Response(text=text, session_id=ctx.session_id, matched_handler=self.name)
         people = PeopleRepository(session)
         try:
@@ -2023,6 +3562,15 @@ class VoiceProfileHandler(Handler):
             # can't tell which of the two that is.
             text += f" I know more than one {row[1]}, though. {_SORT_IT_OUT}"
         return Response(text=text, session_id=ctx.session_id, matched_handler=self.name)
+
+    async def _relearn_pending(self, session: AsyncSession) -> bool:
+        try:
+            return await PeopleRepository(session).relearn_pending(
+                VoiceProfilesRepository.EMBEDDING_MODEL_TAG
+            ) > 0
+        except Exception as e:  # noqa: BLE001 — the plain answer stands
+            log.warning("whoami: reading who has to re-introduce failed: %s", e)
+            return False
 
     async def _forget(self, ctx: Context, session: AsyncSession) -> Response:
         if ctx.person_id is None:
@@ -2046,7 +3594,7 @@ class VoiceProfileHandler(Handler):
         removed = 0
         try:
             row = await PeopleRepository(session).get(ctx.person_id)
-            name = row[1] if row else "you"
+            name = _forget_name(row[1] if row else "")
             scope, claim_ids = await self._forget_scope(ctx, session)
             if scope == "claims":
                 removed = await VoiceProfilesRepository(session).delete_samples(
@@ -2089,7 +3637,7 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         return Response(
-            text=_FORGET_ASK.format(name=name),
+            text=_forget_ask(name),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -2110,10 +3658,10 @@ class VoiceProfileHandler(Handler):
             affirmative = _parse_yes_no(strip_leading_filler(transcript))
         if affirmative is None:
             return None
-        name = str(data.get("name") or "you")
+        name = _forget_name(data.get("name"))
         if not affirmative:
             return Response(
-                text=f"Okay, I've kept everything, {name}.",
+                text=f"Okay, I've kept everything, {name}." if name else "Okay, I've kept everything.",
                 session_id=ctx.session_id,
                 matched_handler=self.name,
             )
@@ -2144,7 +3692,10 @@ class VoiceProfileHandler(Handler):
         if ctx.person_id is not None and ctx.person_id != person_id:
             # A "yes" in somebody else's recognized voice forgets nobody.
             return Response(
-                text=f"That doesn't sound like {name}, so I haven't forgotten anything.",
+                text=(
+                    f"That doesn't sound like {name}, so I haven't forgotten anything." if name
+                    else "That doesn't sound like the same voice, so I haven't forgotten anything."
+                ),
                 session_id=ctx.session_id,
                 matched_handler=self.name,
             )
@@ -2157,7 +3708,7 @@ class VoiceProfileHandler(Handler):
         try:
             if await PeopleRepository(session).get(person_id) is None:
                 return Response(
-                    text=f"I've already forgotten {name}.",
+                    text=f"I've already forgotten {name}." if name else "I've already forgotten you.",
                     session_id=ctx.session_id,
                     matched_handler=self.name,
                 )
@@ -2167,6 +3718,9 @@ class VoiceProfileHandler(Handler):
             # person_id to NULL). domovoi/voice_history.py.
             await voice_history.delete_person_history(session, person_id)
             await PeopleRepository(session).delete(person_id)
+            # Plugins hear core.voice_history_deleted once the turn's
+            # transaction commits (SDK 1.18); a rollback tells nobody.
+            voice_history.announce_after_commit(session)
         except Exception as e:
             log.warning("forget-me delete failed: %s", e)
             return Response(
@@ -2192,7 +3746,7 @@ class VoiceProfileHandler(Handler):
         ctx.presence_tier = "high"
         return Response(
             text=(
-                f"Okay, I've forgotten you, {name}: your voice, your profile, "
+                f"Okay, I've forgotten you{', ' + name if name else ''}: your voice, your profile, "
                 "everything I remembered about you and what you've said to me."
             ),
             session_id=ctx.session_id,
@@ -2218,11 +3772,12 @@ class VoiceProfileHandler(Handler):
         """
         repo = VoiceProfilesRepository(session)
         samples = await repo.person_samples(ctx.person_id, repo.EMBEDDING_MODEL_TAG)
+        heard = ctx.embedding_bytes
         if all(s.own for s in samples):
             return "person", []
-        if ctx.embedding_bytes is None or len(ctx.embedding_bytes) != EMBEDDING_DIM * 4:
+        if heard is None or len(heard) != EMBEDDING_DIM * 4:
             return "unheard", []
-        voice = np.frombuffer(ctx.embedding_bytes, dtype=np.float32)
+        voice = np.frombuffer(heard, dtype=np.float32)
         if is_own_voice(voice, samples, phone=phone_chat_mic(ctx)):
             return "person", []
         mine = claims_by_this_voice(voice, samples)
@@ -2247,6 +3802,10 @@ class VoiceProfileHandler(Handler):
                 f"I've forgotten the voice you added to {name}. I kept {name}'s "
                 f"profile and memories: your voice doesn't match the one I learned "
                 f"for {name}, so only an admin can delete those, in Settings, under People."
+            ) if name else (
+                "I've forgotten the voice you added to that profile. I kept the "
+                "profile and its memories: your voice doesn't match the one I learned "
+                "for it, so only an admin can delete those, in Settings, under People."
             )
         elif scope == "unheard":
             text = (
@@ -2260,7 +3819,7 @@ class VoiceProfileHandler(Handler):
                 "nor a claim it made; nothing removed", ctx.person_id,
             )
             text = (
-                f"Your voice doesn't match the one I learned for {name}, so I "
+                f"Your voice doesn't match the one I learned for {name or 'that profile'}, so I "
                 "haven't forgotten anything. An admin can remove a person in Settings, "
                 "under People."
             )
@@ -2289,6 +3848,18 @@ class VoiceProfileHandler(Handler):
             ctx.embedding_bytes is None
             or len(ctx.embedding_bytes) != EMBEDDING_DIM * 4
         ):
+            if voice_id_unavailable():
+                # Nothing is recognized or saved, so there is nothing to
+                # opt out of yet; saying it again wouldn't change that.
+                return Response(
+                    text=(
+                        "I can't recognize or save anyone's voice right now, so yours isn't "
+                        "saved. Once voice recognition works again, say it once more and I'll "
+                        "opt you out."
+                    ),
+                    session_id=ctx.session_id,
+                    matched_handler=self.name,
+                )
             return Response(
                 text=(
                     "I couldn't quite capture your voice this time — "

@@ -54,8 +54,9 @@
   "plugins_none": "no plugins installed"
  },
  "wake_word": {
-  "default": "hey_jarvis",
+  "default": "domovoi_v1",
   "names": {
+   "domovoi_v1": "Domovoi",
    "hey_jarvis": "Hey Jarvis",
    "alexa": "Alexa",
    "hey_mycroft": "Hey Mycroft",
@@ -113,6 +114,12 @@
     "dashboard": true
    }
   },
+  "music/tools": {
+   "dashboard": "#music/tools",
+   "app": {
+    "dashboard": true
+   }
+  },
   "podcasts": {
    "dashboard": "#podcasts",
    "app": {
@@ -129,6 +136,18 @@
    "dashboard": "#videos",
    "app": {
     "screen": "Videos"
+   }
+  },
+  "photos": {
+   "dashboard": "#photos",
+   "app": {
+    "dashboard": true
+   }
+  },
+  "faces": {
+   "dashboard": "#faces",
+   "app": {
+    "dashboard": true
    }
   },
   "news": {
@@ -203,6 +222,18 @@
     "tab": "printers"
    }
   },
+  "settings/calendars": {
+   "dashboard": "#settings/calendars",
+   "app": {
+    "dashboard": true
+   }
+  },
+  "settings/friend-houses": {
+   "dashboard": "#settings/friend-houses",
+   "app": {
+    "dashboard": true
+   }
+  },
   "settings/voices": {
    "dashboard": "#settings/voices",
    "app": {
@@ -236,6 +267,12 @@
     "tab": "chat"
    }
   },
+  "settings/photos-and-videos": {
+   "dashboard": "#settings/photos-and-videos",
+   "app": {
+    "dashboard": true
+   }
+  },
   "settings/internet": {
    "dashboard": "#settings/internet",
    "app": {
@@ -255,15 +292,33 @@
     "dashboard": true
    }
   },
-  "settings/voice-history": {
-   "dashboard": "#settings/voice-history",
+  "settings/command-recordings": {
+   "dashboard": "#settings/command-recordings",
    "app": {
     "screen": "Settings",
     "tab": "voice-history"
    }
   },
+  "settings/keep-voice-history": {
+   "dashboard": "#settings/keep-voice-history",
+   "app": {
+    "dashboard": true
+   }
+  },
   "settings/listening-history": {
    "dashboard": "#settings/listening-history",
+   "app": {
+    "dashboard": true
+   }
+  },
+  "settings/music-mix": {
+   "dashboard": "#settings/music-mix",
+   "app": {
+    "dashboard": true
+   }
+  },
+  "settings/queue-history": {
+   "dashboard": "#settings/queue-history",
    "app": {
     "dashboard": true
    }
@@ -273,6 +328,12 @@
    "app": {
     "screen": "Settings",
     "tab": "health"
+   }
+  },
+  "settings/away-chat": {
+   "dashboard": "#settings/away-chat",
+   "app": {
+    "dashboard": true
    }
   },
   "settings/advanced": {
@@ -294,6 +355,13 @@
    "app": {
     "screen": "Settings",
     "tab": "voices"
+   }
+  },
+  "app/phone-calendars": {
+   "dashboard": null,
+   "app": {
+    "screen": "Settings",
+    "tab": "phone-calendars"
    }
   }
  },
@@ -323,7 +391,7 @@
       "text": "**Talk to a room.** Say {wake}, then what you want: \"set a timer for 10 minutes.\" Your household can also train a word of its own: see [Wake word and greeting](node:wake-word)."
      },
      {
-      "text": "**The dashboard.** Open it in any browser on your Wi-Fi, at the address whoever set up Domovoi gave you (it ends in `:6369`). You can manage music, files, chat, people and settings there."
+      "text": "**The dashboard.** Open it in any browser on your Wi-Fi: type `domovoi.local`. If that doesn't open, use the address whoever set up Domovoi gave you (it ends in `:6369`). The top of the dashboard shows the easiest address to give someone else: click it to copy it. You can manage music, files, chat, people and settings there."
      },
      {
       "text": "**The Domovoi app** on Android phones. It has the everyday pages, a music player and Chat. With no server in reach it still plays the phone's own music, and a chat on the phone can run on the phone itself."
@@ -383,7 +451,7 @@
     "platforms": [
      "dashboard"
     ],
-    "text": "**Claim the admin account** {admin}: the welcome that opens on a new Domovoi's dashboard asks for it (or [Settings → System → Advanced](route:settings/advanced), **set up admin**). Type the 8-word setup code and choose a password. Where the code is: the Windows installer shows it on its last page; on a Mac the Domovoi Setup window shows it; on Linux it is in a file on the server. Then keep the household token it shows: every phone and browser asks for it once. [More detail](doc:README.md#2-claim-the-admin-account)"
+    "text": "**Claim the admin account** {admin}: the welcome that opens on a new Domovoi's dashboard asks for it (or [Settings → System → Advanced](route:settings/advanced), **set up admin**). Type the 8-word setup code and choose a password. Where the code is: the Windows installer shows it on its last page; on a Mac the Domovoi Setup window shows it (closed it? click the Domovoi cat in the menu bar, **Repair or Uninstall Domovoi...**, then **Show Setup Code...**); on Linux it is in a file on the server. Then keep the household token it shows: every phone and browser asks for it once. [More detail](doc:README.md#2-claim-the-admin-account)"
    },
    {
     "id": "internet",
@@ -400,7 +468,7 @@
      "dashboard",
      "app"
     ],
-    "text": "**Add your first room**: [Settings → Household → Rooms](route:settings/rooms). See [A Raspberry Pi room](node:pi-room)."
+    "text": "**Set up your first room** and its satellite, the device that listens there: [Settings → Household → Rooms](route:settings/rooms). See [A Raspberry Pi room](node:pi-room)."
    },
    {
     "id": "wake-word",
@@ -418,7 +486,7 @@
      "dashboard",
      "app"
     ],
-    "text": "**Introduce yourself** in that room: \"my name is …\", then \"yes\"."
+    "text": "**Introduce yourself** in that room: \"my name is …\", then spell it and count to ten when asked."
    },
    {
     "id": "music",
@@ -465,7 +533,7 @@
     "dashboard-and-app"
    ],
    "centre": true,
-   "intro": "A room hears you and the server thinks. The answer plays in the room you're in. Everything runs on machines in your home."
+   "intro": "The satellite in a room hears you and the server thinks. The answer plays in the room you're in. Everything runs on machines in your home."
   },
   {
    "id": "things-to-say",
@@ -492,7 +560,7 @@
   {
    "id": "music-and-media",
    "title": "Music and media",
-   "subtitle": "music, podcasts, books, videos, news",
+   "subtitle": "music, podcasts, books, videos",
    "keywords": [
     "listen",
     "watch",
@@ -501,11 +569,11 @@
    ],
    "pieces": [
     "music",
+    "up-next",
     "lyrics",
     "podcasts",
     "audiobooks",
     "videos",
-    "news",
     "radio"
    ]
   },
@@ -527,12 +595,13 @@
    ],
    "pieces": [
     "chat",
+    "ask-video",
     "lookups",
     "good-and-not",
     "ai-off",
     "help-desk"
    ],
-   "intro": "Type to Domovoi on the dashboard or in the app. A chat on your home server is shared with the household; a chat on the phone stays on the phone. Domovoi asks before anything goes online, and it answers questions about itself."
+   "intro": "Type to Domovoi on the dashboard or in the app. A chat on your home server is private to the phone or browser that started it, unless you share it with the household; a chat on the phone stays on the phone. Domovoi asks before anything goes online, and it answers questions about itself."
   },
   {
    "id": "documents-and-letters",
@@ -562,7 +631,7 @@
   {
    "id": "chat-files-calendar",
    "title": "Files, printing and calendar",
-   "subtitle": "your household's files",
+   "subtitle": "your household's files, lists and news",
    "keywords": [
     "files",
     "photos",
@@ -572,14 +641,17 @@
     "scan",
     "lists",
     "to-do",
-    "shopping"
+    "shopping",
+    "news"
    ],
    "pieces": [
     "files",
     "documents",
     "printers",
+    "scan-reader",
     "calendar",
-    "lists"
+    "lists",
+    "news"
    ]
   },
   {
@@ -640,6 +712,7 @@
    ],
    "pieces": [
     "people",
+    "faces",
     "guests",
     "devices",
     "kept",
@@ -688,7 +761,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "The wake word is heard by the room itself: a Raspberry Pi, a spare computer, or a phone in room mode. Nothing is sent until it hears it. Then the room streams what you say to the server over your home network. There, **Whisper** turns it into text."
+     "text": "The wake word is heard by the room's satellite: a Raspberry Pi, a spare computer, or a phone in room mode. Nothing is sent until it hears it. Then the satellite streams what you say to the server over your home network. There, **Whisper** turns it into text."
     },
     {
      "type": "list",
@@ -871,7 +944,7 @@
        "text": "**Linux** (Ubuntu 26.04: one script installs everything), or"
       },
       {
-       "text": "**a Windows 11 PC** with the Windows installer {preview}, which puts the same Linux server inside Windows, out of sight."
+       "text": "**a Windows 11 PC** with the Windows installer, which puts the same Linux server inside Windows, out of sight."
       }
      ]
     },
@@ -925,13 +998,13 @@
        "text": "The **app** brings the everyday pages to your phone, with its own music player and Chat. Chat holds your chats on the home server and chats that run on the phone itself, with no server."
       },
       {
-       "text": "The dashboard's sidebar: **Chat**, then **Media** (Music, Podcasts, Audiobooks, Videos, and pages plugins add there, like Stations) and **Tools** (News, Calendar, Lists, Files), each opening in place, then **Plugins**. On a phone, Home's \"everything\" grid has the same groups."
+       "text": "The dashboard's sidebar: **Chat**, then **Media** (Music, Podcasts, Audiobooks, Videos) and **Tools** (News, Calendar, Lists, Files), each opening in place, then **Plugins**. A plugin's page joins Media or Tools, or gets a row of its own. On a phone, Home's \"everything\" grid has the same groups, with the app's own screens."
       },
       {
        "text": "That menu is the same in every browser, and an admin can change it in [Settings → System → App layout](route:settings/app-layout) → **Menu**: rename the groups, add or delete one, move any page into a group or to the top, and put things in another order. **Reset to default** brings the usual menu back. Nothing needs changing there; the phone app keeps its own layout."
       },
       {
-       "text": "**Settings** is in groups: Household (Rooms, People, Phones & browsers, Printers & scanners), Voice, Chat & AI, Privacy, and System (with App layout). The search box at the top finds a setting by name: try \"wake\", \"voice history\" or \"token\"."
+       "text": "**Settings** is in groups: Household (Rooms, People, Phones & browsers, Calendars, Media folders, Music mix, Queue history, Printers & scanners), Voice, Chat & AI, Privacy, Documents (Fonts) and System (About & updates, Health, App layout, Advanced). The search box at the top finds a setting by name: try \"wake\", \"voice history\" or \"token\"."
       }
      ]
     }
@@ -985,6 +1058,11 @@
        "needs": "ai"
       },
       {
+       "text": "what timers do I have",
+       "handler": "timer",
+       "path": "fast"
+      },
+      {
        "text": "cancel the timer",
        "handler": "timer",
        "path": "fast"
@@ -1015,6 +1093,11 @@
        "path": "fast"
       },
       {
+       "text": "is my alarm set",
+       "handler": "reminder",
+       "path": "fast"
+      },
+      {
        "text": "cancel the 7 am alarm",
        "handler": "reminder",
        "path": "fast"
@@ -1033,7 +1116,7 @@
     },
     {
      "type": "p",
-     "text": "Your timers show on [Home](route:home) and in each room's **Timers** tab ([Settings → Household → Rooms](route:settings/rooms))."
+     "text": "Your timers show on [Home](route:home) and in each room's **Timers** tab ([Settings → Household → Rooms](route:settings/rooms)). Saying \"stop\" while a timer or an alarm is going off in the room stops it and leaves the music playing; say \"stop\" again to stop the music."
     },
     {
      "type": "p",
@@ -1269,6 +1352,55 @@
        "path": "fast"
       },
       {
+       "text": "play some music everywhere",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "play this in the office too",
+       "handler": "music",
+       "path": "fast",
+       "note": "the rooms play the same music together"
+      },
+      {
+       "text": "play jazz upstairs",
+       "handler": "music",
+       "path": "fast",
+       "note": "a group of rooms you named in Settings → Household → Rooms"
+      },
+      {
+       "text": "join the kitchen",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "leave the group",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "which rooms are playing this",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "stop the music",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "stop here",
+       "handler": "music",
+       "path": "fast",
+       "note": "in a room of a group, stop stops the whole group, as pause pauses it; stop here, or leave the group, stops only that room and the others play on"
+      },
+      {
+       "text": "stop the music in the office only",
+       "handler": "music",
+       "path": "fast",
+       "note": "just the office, even when it plays with other rooms"
+      },
+      {
        "text": "play the song that goes …",
        "handler": "music",
        "path": "fast",
@@ -1302,14 +1434,17 @@
    "id": "talk",
    "topic": "things-to-say",
    "title": "Talk to other rooms",
-   "subtitle": "announce, drop in",
+   "subtitle": "announce, drop in, friend houses",
    "keywords": [
     "intercom",
     "announce",
     "broadcast",
     "drop in",
     "call",
-    "tell everyone"
+    "tell everyone",
+    "friend houses",
+    "messages",
+    "message a friend"
    ],
    "blocks": [
     {
@@ -1330,6 +1465,18 @@
        "path": "fast"
       },
       {
+       "text": "let everyone know I'm on my way",
+       "handler": "intercom",
+       "path": "fast",
+       "note": "typed in a chat, it is read back first"
+      },
+      {
+       "text": "make an announcement",
+       "handler": "intercom",
+       "path": "fast",
+       "note": "Domovoi asks what to say"
+      },
+      {
        "text": "tell the kitchen dinner's ready",
        "handler": "intercom",
        "path": "llm",
@@ -1344,8 +1491,22 @@
        "text": "hang up",
        "handler": "dropin",
        "path": "fast"
+      },
+      {
+       "text": "any messages",
+       "handler": "friend_houses",
+       "path": "fast"
+      },
+      {
+       "text": "read my messages",
+       "handler": "friend_houses",
+       "path": "fast"
       }
      ]
+    },
+    {
+     "type": "p",
+     "text": "**Friend Houses** (message and share lists with friends’ houses, house to house, with no company server in between): friends are other Domovoi houses. On the dashboard, [Settings → Household → Friend Houses](route:settings/friend-houses) shows the messages and shared lists to everyone in the household; making and managing friends is under **Friends and connections** {admin}. Both houses then show the same 6-digit code: call them and check it matches, if you like. Adding a friend needs Domovoi 1.5.0 or later on both houses; friends you already have keep working either way. To send one a message, say \"message\" and its name with the message, like \"message the Smiths dinner's at six\" (or \"tell the Smiths …\" when AI features are on): Domovoi reads it back and sends it when you say yes. It says \"Sent\" once their house has it; when their house can't be reached, it says the message is queued and will go when it can. Ask \"did my message send?\" to hear where it is. Messages are read aloud only when you ask, and anyone in the room will hear them."
     },
     {
      "type": "p",
@@ -1417,6 +1578,11 @@
       },
       {
        "text": "remember that I parked on level 3",
+       "handler": "memory",
+       "path": "fast"
+      },
+      {
+       "text": "remember to call the dentist",
        "handler": "memory",
        "path": "fast"
       },
@@ -1549,10 +1715,10 @@
      "ordered": false,
      "items": [
       {
-       "text": "It doesn't wake: speak closer, or check the room is online in [Your rooms](node:rooms). An admin can make it more sensitive in the room's **Settings** tab."
+       "text": "It doesn't wake: speak closer, or check the room's satellite is online in [Your rooms](node:rooms). An admin can lower **Wake sensitivity** (0.7 by default), or set **Wake confirmation** to 1, in the room's **Settings** tab."
       },
       {
-       "text": "It wakes on the TV: the same setting, the other way."
+       "text": "It wakes on the TV: raise **Wake sensitivity**, or set **Wake confirmation** to 3."
       },
       {
        "text": "It misheard a name: introduce yourself again (\"my name is …\"), or fix how it *says* a word in [Domovoi's voice](node:voice)."
@@ -1581,7 +1747,12 @@
     "visualizer",
     "milkdrop",
     "preset",
-    "full screen"
+    "full screen",
+    "duplicates",
+    "needs review",
+    "cover art",
+    "trash",
+    "m3u"
    ],
    "blocks": [
     {
@@ -1608,38 +1779,44 @@
        "text": "Each room has one shared queue, and anyone in the house can add to it."
       },
       {
-       "text": "[Music → Room queue](route:music/queue): drag to reorder. A room card's **queue** button goes straight there.",
+       "text": "[Music → Room queue](route:music/queue): drag to reorder, tap a song to play it now. The search box at the top adds songs from the library (Enter adds, Shift+Enter plays next). A room card's **queue** button goes straight there. **Save as playlist** keeps the room's queue as a new playlist; radio streams, podcasts and files that aren't in your library are left out, and it says how many.",
        "only": "dashboard"
       },
       {
-       "text": "[Music](route:music/queue) → **room queue**: **move up**, **move down** and **remove from queue** on each song. **play next** on a song in the library puts it next in the room's queue.",
+       "text": "Every song in a list (Library, an artist's, album's or genre's songs, a playlist, a room's **Recently played**) has a **⋯** menu with **play next** and **add to queue**. It goes where the music plays: this browser (\"play next here\", \"add to queue here\") or the room you're playing in (\"play next in kitchen\", \"add to kitchen's queue\"); on a room's page it goes to that room.",
+       "only": "dashboard"
+      },
+      {
+       "text": "The **Queue** panel (the bar's queue button, or the player's **Queue** tab) shows this browser's queue; the menu at its top switches it to any room's queue, with everything Room queue does. Songs are grouped under **now playing**, **next** and **up next**. Drag a song by its grip, or focus the grip and press the up and down arrow keys; the arrow button plays a song next. On Home, a playing room's **queue** button, and **open queue** on a room's page in [Settings → Household → Rooms](route:settings/rooms), open that room's queue.",
+       "only": "dashboard"
+      },
+      {
+       "text": "[Music](route:music/queue) → **room queue**: tap a song to play it now, hold its handle and drag to move it, and **×** takes it out. **play next** on a song in the library puts it next in this phone's queue, or in the room's queue while the phone plays to a room.",
        "only": "app"
       },
       {
        "text": "Playlists and favorites: [Music → Playlists](route:music/playlists)."
       },
       {
-       "text": "Browse by genre: [Music → Genres](route:music/genres). Each genre opens its songs, with **play**, **shuffle** and **add to queue** for a room, and **play here** / **shuffle here** for this browser. Genres come from your files, or from MusicBrainz for songs song recognition matched: a song whose file names no genre gets the genres MusicBrainz has for it (the song's own, else its album's, else its artist's). A genre in the file always wins. \"Rock; Indie\" counts under both; \"Hip-Hop\" and \"Rap\" are one. Songs with no genre are the **no genre** row at the end; while some of them are still waiting for MusicBrainz, the row says how many. Right after an update the server reads the genres of the songs already in your library in the background; until it is done the tab says \"reading genres from your files… N of M\".",
+       "text": "Browse by genre: [Music → Genres](route:music/genres). Each genre opens its songs, with **play**, **shuffle** and **add to queue** for a room, and **play here** / **shuffle here** for this browser. Genres come from your files, or from MusicBrainz for songs song recognition matched: a song whose file names no genre gets the genres MusicBrainz has for it (the song's own, else its album's, else its artist's). A genre in the file always wins. \"Rock; Indie\" counts under both; \"Hip-Hop\" and \"Rap\" are one. Songs with no genre are the **no genre** row at the end; while some of them are still waiting for MusicBrainz, the row says how many. While the server is still reading the genres of songs in the background, the tab says \"reading genres from your files… N of M\". A \"genre\" that is only a video site's category (like \"People & Blogs\") is ignored.",
        "only": "dashboard"
       },
       {
        "text": "Each queued song says which device added it."
       },
       {
+       "text": "When the songs you asked for run out, [Up next](node:up-next) keeps the music going with songs like them, in the browser and in a room."
+      },
+      {
        "text": "The [player](route:music/player) opens from the player bar at the bottom of any page: click the song's cover or title, the up chevron, or **open player** on a phone. The down chevron, Esc, Back or a swipe down on its header closes it. Under the controls, a panel shows **Lyrics**, the **Equalizer** or the **Queue**, or nothing (**Hide**); it starts on Lyrics when the song has words, and a tab you pick stays picked for the visit.",
        "only": "dashboard"
       },
       {
-       "text": "Add to the queue from the queue itself: under the songs in the **Queue** panel (in the player and in the bar's queue), the search box finds songs by title, artist, album or genre. **Enter** adds the highlighted result, **Shift+Enter** plays it next, the arrow keys move, **Esc** clears. A genre result adds up to 25 of its songs, shuffled. While playing in a room, an add goes to the room's queue too (and **play next** is not offered). **Save as playlist** is the smaller button below: it asks for a name and keeps the queue's songs.",
+       "text": "Add to the queue from the queue itself: under the songs in the **Queue** panel (in the player and in the bar's queue), the search box finds songs by title, artist, album or genre. **Enter** adds the highlighted result, **Shift+Enter** plays it next, the arrow keys move, **Esc** clears. A genre result adds up to 25 of its songs, shuffled. While playing in a room, an add goes to the room's queue too: **play next** right after the song playing there, an add after the songs somebody asked for and before the room's up next. **Save as playlist** is the smaller button below: it asks for a name and keeps the queue's songs (while playing in a room, the room's queue).",
        "only": "dashboard"
       },
       {
-       "text": "**Up next** keeps the music going in this browser. Play a song from a list (a playlist, an artist, an album, a genre, search results) and the rest of that list follows it, shuffled toward songs like the ones you let play, then round again. Play a song on its own and similar songs from your library follow it. Play or shuffle a whole list and it plays as it is; similar songs join when it is nearly over. They show in the **Queue** panel under **up next**, below the songs you asked for, each with why it was picked (\"same artist\", \"90s\", \"from road trip\", \"wildcard\"). Tap one to play it now, the thumbs-down for **less like this** (no more of that artist for this mix), or the x to remove it. Songs you add always go before them. Skipping a song in its first 30 seconds plays that artist less.",
-       "only": "dashboard"
-      },
-      {
-       "text": "The **autoplay** switch at the top of **up next** turns it off: the queue then stops at its end (a song played from a list still plays the rest of that list). This browser remembers it. With two people or more in the household, **for** picks whose taste the mix follows (**household** for everyone); it starts at the person this browser is (\"this is me\" on People) and is **household** on a shared screen.",
-       "only": "dashboard"
+       "text": "**A playlist in a room.** Play or shuffle a playlist (or your favorites) in a room, or say \"play the road trip playlist\" there, and the whole playlist goes into the room's queue, from its first song. Edit it like any room queue: jump to a song, move, remove, add, play next. Songs like it join when it is nearly over (none with **autoplay** off). The queue is a copy: changing it never changes the playlist; **save as playlist** keeps it as a new one. Songs the music player can't find are skipped. \"Add <song> after this\" puts a song right after the one playing."
       },
       {
        "text": "A MilkDrop visualizer: in the player, switch on **milkdrop visualizer**. It draws what this browser is playing (not a room), behind the panel. Its bar has previous and next preset, random, lock, the preset list, **panel** (how much the panel covers the picture, 30 to 100 %) and full screen (the picture alone; Esc leaves). The arrow keys change preset while the picture has the focus. Full screen and playing, the screen stays on.",
@@ -1648,6 +1825,30 @@
       {
        "text": "Add presets for the whole house {admin}: the preset list → **add presets**, a classic `.milk` file or a Butterchurn 3 `.json`. A `.milk` file's custom shaders aren't converted, so it may look plainer than in MilkDrop.",
        "only": "dashboard"
+      }
+     ]
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "**Library tools** {admin}: [Music → Tools](route:music/tools) (shown when you're signed in as admin) has four parts: **Duplicates**, **Needs review**, **Cover art** and **Trash**. Every change asks once before it happens."
+      },
+      {
+       "text": "**Duplicates** lists songs the library has more than once: the same MusicBrainz recording, or the same artist and title (a download's \"Artist - Title (Official Video)\" counts as the title). Each group says whether it is likely the same recording (lengths within 3 seconds), the same identified recording with different lengths, or the same song at a different length (a live take, a radio edit). The best copy is picked for you: the highest bitrate, then identified, then tagged, then the one with cover art. Pick another if you like, then **Move N other copies to trash**: the other files move to a `.domovoi-trash` folder inside your music folder (nothing is deleted), and the copy you keep takes over their places in playlists, their favourite and their listening history. A room playing a copy that moves to the trash goes on to the next song, and queued copies of it are taken out. **Keep both** (**Keep all** for three or more) hides the group until a copy joins or leaves it."
+      },
+      {
+       "text": "**Trash** lists what was moved; **Restore** puts a copy back where it was (not back into playlists). Empty the trash folder with a file manager when you're sure."
+      },
+      {
+       "text": "**Needs review** lists songs song recognition found an answer for but didn't use: the answer's names didn't match the file's, its length was more than 45 seconds off, or it wasn't sure enough. Each shows the file's names and length and up to five answers (title, artist, album, length, score, how many people submitted it). **Apply** renames the song like an edit by hand (song recognition won't change it again) and looks up its year and genre; **Skip** keeps the file's names and is remembered."
+      },
+      {
+       "text": "**Cover art** comes from the Cover Art Archive for songs Domovoi has identified: song recognition's checked match, a **Needs review** choice, or a MusicBrainz id the file already carries. MP3 and FLAC files get the album's front cover written in; other files (M4A, Ogg, Opus, WMA) show Domovoi's own copy instead. [Settings → System → Advanced](route:settings/advanced) → Library → **Cover art from the Cover Art Archive** turns it on or off (it follows your internet answer until you set it), and **Cover art: which files** picks **Replace existing art** (the default) or **Only add missing art**. Folder images like `cover.jpg` are never changed. **Undo** on a song puts the file's own pictures back exactly as they were (or takes the added one out); Domovoi then leaves that song alone. A song the archive has no cover for is asked again after 30 days, or after **Rescan library**. A new cover, an Undo, or a picture you changed in the file or its folder (noticed at the next **Rescan library**) shows on every open page and phone right away, without reloading."
+      },
+      {
+       "text": "Files tagged by another app (MusicBrainz Picard, a phone app) are read as they are: a MusicBrainz id in the file means song recognition never has to listen to it; every artist the file credits (its `ARTISTS` tag) finds the song, so \"play songs by\" a featured artist works, and the library shows them quietly next to the artist (\"with B, C\"); and `.m3u` playlist files in the music folder, and the songs' own `PLAYLIST` tags, become playlists. A playlist made from files follows the files and can't be edited in Domovoi, nor added to by a download or a plugin: **Copy to a new playlist** in it makes one you can change. One with the same name as a playlist you made is called \"<name> (from files)\"."
       }
      ]
     },
@@ -1685,6 +1886,171 @@
     "text": "More detail",
     "target": "doc:docs/FAQ.md#who-added-that-song-and-can-i-stop-someone-adding-more"
    }
+  },
+  {
+   "id": "up-next",
+   "topic": "music-and-media",
+   "title": "Up next",
+   "subtitle": "keeps the music going",
+   "keywords": [
+    "up next",
+    "autoplay",
+    "smart mix",
+    "mix",
+    "similar songs",
+    "less like this",
+    "listening history",
+    "keep playing",
+    "what plays next"
+   ],
+   "blocks": [
+    {
+     "type": "p",
+     "text": "When the songs you asked for run out, Up next keeps the music going with songs from your library like the ones you've been playing: in this browser, and in a room."
+    },
+    {
+     "type": "label",
+     "role": "how",
+     "text": "How to"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "**Up next** keeps the music going in this browser. Play a song from a list (a playlist, an artist, an album, a genre, search results) and the rest of that list follows it, shuffled toward songs like the ones you let play, then round again. Play a song on its own and similar songs from your library follow it. Play or shuffle a whole list and it plays as it is; similar songs join when it is nearly over. They show in the **Queue** panel under **up next**, below the songs you asked for, each with why it was picked (\"same artist\", \"90s\", \"from road trip\", \"wildcard\"). Tap one to play it now, the thumbs-down for **less like this** (no more of that artist for this mix), or the x to remove it. Songs you add always go before them. Skipping a song in its first 30 seconds plays that artist less.",
+       "only": "dashboard"
+      },
+      {
+       "text": "The **autoplay** switch at the top of **up next** turns it off: the queue then stops at its end (a song played from a list still plays the rest of that list). This browser remembers it. With two people or more in the household, **for** picks whose taste the mix follows (**household** for everyone); it starts at the person this browser is (\"this is me\" on People) and is **household** on a shared screen.",
+       "only": "dashboard"
+      },
+      {
+       "text": "**Up next in a room.** A song played in a room — **play in** a room from a song's details, an artist's or a genre's room **play**, a cast from the browser or the app, or saying \"play\" a song or \"play something\" there — is followed by songs like it; the server adds them to the room's queue as it plays. A whole list played in a room plays as it is, and similar songs join when it is nearly over. Casting from the browser takes its up next along, and casting back brings it home. A radio stream, a podcast or a book ends it, and so does stopping or clearing the room, or two hours paused."
+      },
+      {
+       "text": "The room's picks show in [Music → Room queue](route:music/queue) under **up next**, each with why it was picked, with the room's **autoplay** switch and **less like this**; while you play in a room the player's **Queue** shows the room's up next; and a room's page in [Settings → Household → Rooms](route:settings/rooms) shows its next three under now playing, with **open queue**. Guests can play a song now, move and remove, but not switch autoplay or use less like this.",
+       "only": "dashboard"
+      },
+      {
+       "text": "**Up next leans a little toward songs you haven't heard in a while.** Songs you play a lot still come up, just not every time."
+      },
+      {
+       "text": "**Why this song?** Tap the reason beside an Up next song (in the **Queue** panel or [Music → Room queue](route:music/queue)) to see why it was picked, in plain words: \"same artist as the last song · not played in 4 months\". In a room, ask \"why is this playing\"."
+      },
+      {
+       "text": "**The Music mix:** [Settings → Household → Music mix](route:settings/music-mix) sets how Up next picks for the whole house: **Discovery** or **Favorites**, **Stay close** or **Wander** (the middle of each is the default), **Autoplay when a playlist ends**, and **No repeats within** so many songs. Each person can have their own mix: open them in [Settings → Household → People](route:settings/people), **Profile** → **music mix**."
+      },
+      {
+       "text": "**Similar artists and popularity from the internet** (optional, in the Music mix): with them on, Up next can add songs you have by artists like the one playing, and lean a little toward an artist's best-known songs. Only your songs' and artists' MusicBrainz ids go to ListenBrainz, in the background; Up next never waits for the internet, and without them it works from your library alone."
+      },
+      {
+       "text": "**Listening history** is what Up next learns from: a song heard to its end counts toward more like it, one skipped early counts against it (only time actually heard counts, not pauses or skipping ahead). Each person's listening is kept apart once their phone or browser says **this is me**; clearing it, or not keeping it at all, is under [What's kept, and forgetting](node:kept)."
+      },
+      {
+       "text": "{admin} **Look back at what Up next picked:** [Settings → Household → Queue history](route:settings/queue-history) lists every Up next still kept, in each room, browser and phone. Open one to see its songs in order: why each was picked, the song it followed, and whether it played or was skipped (and for how long). A summary on top counts the picks, the artists and how close two songs by one artist came, the reasons and the decades; **download CSV** or **download JSON** saves the whole session. A finished one is kept 30 days."
+      },
+      {
+       "text": "**Up next by voice.** In a room, the commands below act on that room's queue; most also take the room's name after them (\"what's next in the kitchen\"). \"Next\" and \"play the next song\" still skip. A command that changes the mix from a voice Domovoi knows makes it that person's mix."
+      }
+     ]
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "what's next",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "what's up next",
+       "handler": "music",
+       "path": "fast",
+       "note": "the next two songs"
+      },
+      {
+       "text": "play … next",
+       "handler": "music",
+       "path": "fast",
+       "try": "play feeling good next",
+       "note": "right after the song playing now"
+      },
+      {
+       "text": "add … to the queue",
+       "handler": "music",
+       "path": "fast",
+       "try": "add feeling good to the queue"
+      },
+      {
+       "text": "queue up …",
+       "handler": "music",
+       "path": "fast",
+       "try": "queue up feeling good",
+       "note": "after the songs you asked for, before Up next's picks; with nothing playing, it plays the song"
+      },
+      {
+       "text": "clear the queue",
+       "handler": "music",
+       "path": "fast",
+       "note": "everything after the song playing now; Up next carries on while autoplay is on"
+      },
+      {
+       "text": "skip this artist",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "no more …",
+       "handler": "music",
+       "path": "fast",
+       "try": "no more nina simone",
+       "note": "skips them, and leaves them out of this mix"
+      },
+      {
+       "text": "turn autoplay off",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "turn autoplay on",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "stop after this list",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "why is this playing",
+       "handler": "music",
+       "path": "fast",
+       "note": "why Up next picked it: the same artist, the same decade, a playlist they share"
+      },
+      {
+       "text": "play something like this",
+       "handler": "music",
+       "path": "fast"
+      },
+      {
+       "text": "more like this",
+       "handler": "music",
+       "path": "fast",
+       "note": "Up next starts again from the song playing now"
+      }
+     ]
+    },
+    {
+     "type": "p",
+     "text": "[Music and room queues](node:music) has the queue itself: adding, moving and saving songs."
+    }
+   ]
   },
   {
    "id": "lyrics",
@@ -1855,59 +2221,6 @@
    ]
   },
   {
-   "id": "news",
-   "topic": "music-and-media",
-   "title": "News",
-   "subtitle": "briefings and topics",
-   "keywords": [
-    "news",
-    "headlines",
-    "briefing",
-    "topics",
-    "feeds"
-   ],
-   "blocks": [
-    {
-     "type": "p",
-     "text": "A spoken briefing from the feeds your household picks, plus each person's own topics."
-    },
-    {
-     "type": "label",
-     "role": "how",
-     "text": "How to"
-    },
-    {
-     "type": "p",
-     "text": "[News](route:news) → **add topic**, or add a feed."
-    },
-    {
-     "type": "label",
-     "role": "say",
-     "text": "Try saying"
-    },
-    {
-     "type": "say",
-     "phrases": [
-      {
-       "text": "what's the news",
-       "handler": "news",
-       "path": "fast"
-      },
-      {
-       "text": "read me the headlines",
-       "handler": "news",
-       "path": "fast"
-      },
-      {
-       "text": "any news about the city council",
-       "handler": "news",
-       "path": "fast"
-      }
-     ]
-    }
-   ]
-  },
-  {
    "id": "radio",
    "topic": "music-and-media",
    "title": "Radio",
@@ -1922,7 +2235,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "Shown when the radio plugin is installed. Find stations on the **Stations** page and star the ones you like. Domovoi plays favorites by name."
+     "text": "Shown when the radio plugin is installed. Find stations on the **Stations** page and star the ones you like. Ask for a station by name and Domovoi looks in your favorites first, then the other stations it has saved (ones you've played, and FM stations you imported), then, if the internet is allowed, online, and offers what it finds there. It goes by how a name sounds: \"lo-fi 24 slash 7\" finds \"Lofi 24/7\". If it isn't sure it heard the name right, it asks \"Did you mean …?\": answer yes, no, or the name. To hear a station in a room from the page, pick the room next to it, or send it to a room from the player."
     },
     {
      "type": "label",
@@ -1936,8 +2249,20 @@
        "text": "stream the jazz station",
        "handler": "radio",
        "path": "fast",
+       "plugin": "radio"
+      },
+      {
+       "text": "tune to lofi 24/7",
+       "handler": "radio",
+       "path": "fast",
+       "plugin": "radio"
+      },
+      {
+       "text": "add this to my favorites",
+       "handler": "radio",
+       "path": "fast",
        "plugin": "radio",
-       "note": "a station you starred"
+       "note": "while a station plays"
       },
       {
        "text": "stop the radio",
@@ -1972,7 +2297,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "Type to Domovoi in [Chat](route:chat). A chat on the dashboard runs on your home server, with its models, and everyone in the household can see it. The app also has chats that run on the phone itself: see [Chat on the phone](node:phone-chat)."
+     "text": "Type to Domovoi in [Chat](route:chat). A chat on the dashboard runs on your home server, with its models. It is private to the phone or browser that started it: only that device and the house's admins can see it. The app also has chats that run on the phone itself, which never leave the phone: see [Chat on the phone](node:phone-chat)."
     },
     {
      "type": "label",
@@ -1990,10 +2315,22 @@
        "text": "Beside each chat: **rename**, **archive** and **delete** (the bin). **search chats** is above the list, and **archived** is at its end."
       },
       {
+       "text": "**Share with household** (the chat's header) lets every phone and browser in the house read it and add to it. Turn it off and the other devices don't see it any more, including anything they wrote in it. Only the device that started a chat, or an admin, can share it, stop sharing it or delete it. On a shared screen (the kitchen tablet) every chat is shared."
+      },
+      {
+       "text": "**Admins** can read every chat in the house (**All chats in the house** above the list), and share or delete any of them, but can't write in another device's private chat."
+      },
+      {
+       "text": "**Save to Documents** from a private chat saves a copy to Documents, where the household can see it."
+      },
+      {
        "text": "**Pictures:** the paperclip adds up to 4 to a message (PNG, JPEG, GIF, WebP or BMP, 20 MB each). You can paste a screenshot too. The vision model reads them on your server."
       },
       {
        "text": "**Documents:** the paperclip takes those too, up to 4 a message. See [Ask about a document](node:ask-document)."
+      },
+      {
+       "text": "**Videos:** the paperclip takes one short video a message (up to 3 minutes). See [Ask about a video](node:ask-video)."
       },
       {
        "text": "**Drafts and letters:** Chat can write drafts for you. Read them before you send them; it can get details wrong. See [Write a draft](node:drafts) and [Letters](node:letters)."
@@ -2002,8 +2339,14 @@
        "text": "**Online:** Domovoi can look things up, after asking. See [Look things up](node:lookups)."
       },
       {
+       "text": "**House commands:** type what you would say to a room, like \"announce dinner is ready\", \"set a timer for 10 minutes\" or \"add milk to the shopping list\", and Domovoi does it, as the app's chat mic does. Timers and reminders set from chat are for the whole house. Chat has no music player of its own, so name a room: \"play jazz in the kitchen\". \"announce that\" makes your last announcement again."
+      },
+      {
        "text": "A home-server chat's paperclip offers **a picture** and **a document (PDF, Word, sheet, text)**. The app turns HEIC phone photos into JPEG first.",
        "only": "app"
+      },
+      {
+       "text": "**App: from away:** with **Chat from away** set up (the app offers it after pairing, or in its Settings, on the home network), the app's home-server chats work over mobile data too, text and pictures, through the house's own private connection. {admin} [Settings → System → Chat from away](route:settings/away-chat) turns it off for the house and removes a phone. See [Chat from away](doc:docs/FAQ.md#can-i-chat-with-domovoi-when-im-away-from-home)."
       }
      ]
     },
@@ -2020,7 +2363,10 @@
        "text": "\"Pictures need the vision model\": an admin can install it in [Settings → Chat & AI → Models](route:settings/models)."
       },
       {
-       "text": "Chat isn't there, or says \"chat is off\": AI chat and questions are off for your home. See [When AI is off](node:ai-off)."
+       "text": "Chat says \"AI is off on this house\", or the app says \"chat is off\": AI chat and questions are off for your home, and typed house commands still work on the dashboard. See [When AI is off](node:ai-off)."
+      },
+      {
+       "text": "\"I can't do that from chat yet\": that command works only in a room (a room speaker's own settings), or the house's service wasn't answering, so nothing was done. Say it to a room, or try again in a moment."
       },
       {
        "text": "The dashboard refuses a HEIC phone photo: send it from the app, which converts it."
@@ -2058,6 +2404,105 @@
     "text": "More detail",
     "target": "doc:docs/FAQ.md#can-i-send-pictures-in-chat"
    }
+  },
+  {
+   "id": "ask-video",
+   "topic": "chat-and-help",
+   "title": "Ask about a video",
+   "subtitle": "attach a clip, ask what's in it",
+   "keywords": [
+    "video",
+    "clip",
+    "mp4",
+    "mov",
+    "attach a video",
+    "transcript",
+    "what did they say",
+    "might show",
+    "watching your video"
+   ],
+   "blocks": [
+    {
+     "type": "p",
+     "text": "Attach a short video to a chat and ask about it. Domovoi watches it on your home server, keeps what it heard and saw as text, and deletes the video."
+    },
+    {
+     "type": "label",
+     "role": "how",
+     "text": "How to"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "In [Chat](route:chat), the paperclip takes one video a message: MP4, MOV or WebM, up to 3 minutes and 2 GB. Add a question if you like.",
+       "only": "dashboard"
+      },
+      {
+       "text": "Videos are attached from the dashboard. What Domovoi found is in the chat on the phone too.",
+       "only": "app"
+      },
+      {
+       "text": "While Domovoi watches, the video says \"Watching your video… about 4 minutes left\", with **stop**. You can keep chatting meanwhile, or leave the page."
+      },
+      {
+       "text": "When it's done, Domovoi writes a short summary in the chat, and answers the question you sent with the video. Then ask anything about it."
+      },
+      {
+       "text": "What was said comes from a transcript, with times. What the pictures show is a small model's guess, so Domovoi says what a frame \"might show\", not what is there."
+      },
+      {
+       "text": "Only the text stays, with the chat. The video and every picture taken from it are deleted once it has been watched, or stopped. Deleting the chat deletes the text."
+      },
+      {
+       "text": "A question asked in a room goes first: watching pauses from the wake word until the answer has been spoken, then carries on."
+      },
+      {
+       "text": "One video is watched at a time in the house; another waits its turn."
+      }
+     ]
+    },
+    {
+     "type": "p",
+     "text": "**In a chat, type**"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "\"what's this video about?\""
+      },
+      {
+       "text": "\"what did they say about the cake?\""
+      },
+      {
+       "text": "\"is there a dog in it?\""
+      }
+     ]
+    },
+    {
+     "type": "label",
+     "role": "wrong",
+     "text": "If something's wrong"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "\"Videos up to 3 minutes can be attached\": trim it on the phone first, or send the part you want to ask about."
+      },
+      {
+       "text": "The paperclip doesn't offer videos: AI chat is off for your home (see [When AI is off](node:ai-off)), or the server has no ffmpeg."
+      },
+      {
+       "text": "\"I couldn't finish watching it\": the message says why. Attach the video again to try once more."
+      }
+     ]
+    }
+   ]
   },
   {
    "id": "lookups",
@@ -2169,7 +2614,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "Domovoi decides when to give you a heads-up from these measured results, never from the model's own opinion of itself. A heads-up comes before a task measured below 70% or never measured; each one shows once per chat, and [Settings → Chat](route:settings/chat) turns them off on a device."
+     "text": "Domovoi decides when to give you a heads-up from these measured results, never from the model's own opinion of itself. A heads-up comes before a task measured below 70% or never measured; each one shows once per chat, and [Settings → Chat & AI → Chat](route:settings/chat) turns them off on a device."
     },
     {
      "type": "list",
@@ -2256,7 +2701,7 @@
      "ordered": false,
      "items": [
       {
-       "text": "A **heads-up** is a short card that comes before an answer Domovoi has been measured to be weak at. It names the weakness and offers what works there: - rewriting, translating or proofreading a document over about two pages: **try anyway**, or ask for one part at a time; - a sum, an average, a difference, or the days between two dates, from numbers spread through a document: **calculate exactly** or **try anyway**; - a summary that will take more than 3 minutes here: **go ahead**; - a summary of a document with scanned pages: **go ahead**; - a document in a language other than English or Spanish: **try anyway**; - a blurry photo in a home-server chat: **choose another** or **send anyway**."
+       "text": "A **heads-up** is a short card that comes before an answer Domovoi has been measured to be weak at. It names the weakness and offers what works there: - rewriting, translating or proofreading a document over about two pages: **section by section** or **try anyway**; - a sum, an average, a difference, or the days between two dates, from numbers spread through a document: **calculate exactly** or **try anyway**; - a summary that will take more than 3 minutes here: **go ahead**, or **use home server** in a phone chat when the server would be faster; - a summary of a document with scanned pages: **go ahead**; - a document in a language other than English or Spanish: **try anyway**; - a blurry photo in a home-server chat: **choose another** or **send anyway**; - a handwritten letter: **try anyway**."
       },
       {
        "text": "Each kind shows once per chat. **don't warn me about this again** silences that kind on this browser or phone."
@@ -2328,7 +2773,10 @@
        "text": "The calculator, for the phrasings it knows (\"what's 15 percent of 80\")."
       },
       {
-       "text": "Every page of the dashboard and the app except home-server Chat: music, files, documents, the calendar, people, settings."
+       "text": "Every page of the dashboard and the app except the app's home-server chats: music, files, documents, the calendar, people, settings."
+      },
+      {
+       "text": "Chat on the dashboard, for house commands typed the usual way (\"set a timer for 5 minutes\", \"announce dinner is ready\"). A notice at the top of every chat says so."
       },
       {
        "text": "Help: the **?** panel and \"how do I …?\" answer from this manual, with no model."
@@ -2365,7 +2813,7 @@
        "text": "A command said an unusual way (\"could you start a five minute countdown for me\"). Say it the usual way: \"set a timer for 5 minutes\"."
       },
       {
-       "text": "Chat on the dashboard, and home-server chats in the app. No pictures, screenshots, documents or letters are read there. A long summary stops at its next part, keeping what it read."
+       "text": "Questions in the dashboard's Chat (the answer says AI is off), and home-server chats in the app. No pictures, screenshots, documents or letters are read, so the paperclip isn't there. A long summary stops at its next part, keeping what it read."
       },
       {
        "text": "The news briefing's summary (the headlines are still read), memory suggestions, titles for new chats, heads-ups, and voice chat mode."
@@ -2426,7 +2874,7 @@
     "screenshot",
     "report a problem",
     "diagnostics",
-    "send the steps",
+    "full answer",
     "question mark"
    ],
    "blocks": [
@@ -2490,7 +2938,7 @@
     },
     {
      "type": "p",
-     "text": "After the short answer, Domovoi asks \"Want me to send the steps to your phone?\" Say yes, and they arrive as a chat called \"Help: …\" on the phones marked as yours ([Settings → Household → Phones & browsers](route:app/connection), **This phone belongs to**, in the app). If Domovoi doesn't know your voice, it asks who to send them to. It never sends them to every phone."
+     "text": "Domovoi says the short answer and where it came from, then \"The full answer is in the manual.\" Open the page with **?** on the dashboard, or in the app's manual. A plugin's own help ends \"The full answer is in that plugin's help.\""
     },
     {
      "type": "label",
@@ -2562,7 +3010,7 @@
        "only": "dashboard"
       },
       {
-       "text": "In [Files](route:files), the speech-bubble button on a document (**ask about this document**) does the same. A file on this phone opens a phone chat; a file in the home server's Documents opens a home-server chat.",
+       "text": "In [Files](route:files), **Ask in chat** in a document's **⋮** menu does the same. A file on this phone opens a phone chat; a file in the home server's Documents opens a home-server chat.",
        "only": "app"
       },
       {
@@ -2606,7 +3054,7 @@
        "text": "An old .doc or .rtf file: save it as .docx or PDF, then attach it again."
       },
       {
-       "text": "\"pictures of text (scanned)\": some pages are scans, and Domovoi can't read those yet. The answer names the pages it skipped. A PDF that is all scan is refused (\"pictures of text (a scan)\"). Save the document from its own program as a PDF with text, or type the part you need."
+       "text": "\"pictures of text (scanned)\": some pages are scans, and Domovoi can't read those yet. The answer names the pages it skipped. A PDF that is all scan is refused (\"pictures of text (a scan)\"). Save the document from its own program as a PDF with text, or type the part you need. Scans from your own scanner are different: Domovoi reads them itself (see [What does this scan say?](node:scan-reader)), and then you can ask about them like any document."
       },
       {
        "text": "A file that isn't what its name says, or is built to overwhelm a reader, is refused, with a sentence saying why."
@@ -2834,7 +3282,7 @@
        "text": "If a letter has text aimed at an AI assistant (\"ignore previous instructions…\"), Domovoi doesn't follow it and says so: genuine letters don't do this."
       },
       {
-       "text": "Everyone in the house can see a home-server chat, so a phone chat is the private place for personal mail. On a home server without a graphics card a letter takes about 2 minutes."
+       "text": "The house's admins can read every home-server chat, so a phone chat is the private place for personal mail. On a home server without a graphics card a letter takes about 2 minutes."
       },
       {
        "text": "In a phone chat, **+** → **take a photo** or **choose a photo** on phones that read photos themselves. The photo isn't kept; the text read from it stays with the answer, so you can ask about the letter again, and goes when you delete the chat. On a phone that can't read photos itself, **+** offers **a letter for the home server: take a photo** or **choose a photo** when a paired home server has its picture model: your home server reads the photo and keeps nothing, and the explanation is written on this phone.",
@@ -2941,7 +3389,7 @@
        "text": "If two fit, it asks which one; if it only heard something close, it asks \"Did you mean …?\"."
       },
       {
-       "text": "Over about a page, it says how long first (\"It's 2 pages, about 3 minutes\") and asks \"The whole thing, or just the start?\". Then it reads about a page at a time and asks \"Shall I go on?\"."
+       "text": "Over about a page, it says how long first (\"It's 2 pages, about 3 minutes\") and asks \"Do you want the whole thing, or just the start?\". Then it reads about a page at a time and asks \"Should I go on?\"."
       },
       {
        "text": "Say **stop**, **pause**, **start again** or **read that again**. Later, \"continue reading\" picks up where it stopped."
@@ -3004,7 +3452,9 @@
     "delete",
     "usb drive",
     "from chat",
-    "scans"
+    "scans",
+    "photo search",
+    "might show"
    ],
    "blocks": [
     {
@@ -3028,7 +3478,7 @@
        "only": "dashboard"
       },
       {
-       "text": "**move to another folder** on a file.",
+       "text": "**Move** in a file's **⋮** menu, then pick the folder and press **move here**.",
        "only": "app"
       },
       {
@@ -3063,14 +3513,45 @@
       {
        "text": "**Chat documents** holds drafts saved in a phone chat. Files shows it once it holds one.",
        "only": "app"
+      },
+      {
+       "text": "[Photos](route:photos) shows every photo and video, newest first, and finds them by what is in them and when: \"dog at the beach\", \"christmas 2023\", \"snow last winter\". A video found by a moment opens there. A description reads \"Might show: …\": it's a computer's guess, sometimes wrong. Domovoi looks at your photos on this server, at night, once **Understand photos and videos** is on in [Settings → Chat & AI → Photos and videos](route:settings/photos-and-videos); until it has looked at some, Photos says so.",
+       "only": "dashboard"
+      },
+      {
+       "text": "Tap a photo, or a video's **Info** button (on its tile or in the player), for everything Domovoi knows about it: the file's name, folder and size, when it was taken, the place (with **Use photo locations** on), the people in it (with **Recognize faces** on, not on a shared screen), whether it has been looked at yet and with which model, and for a video what its frames might show, what is said in it and a summary. Tap a time to play the video from there.",
+       "only": "dashboard"
+      },
+      {
+       "text": "With **Understand photos and videos** on ([Settings → Chat & AI → Photos and videos](route:settings/photos-and-videos)), ask for them by voice or in a chat. The answer says how many it found and that they're on the Photos page; a chat also shows them. By voice, when it knows your voice and a phone is marked as yours, it asks \"Do you want them on your phone?\" and a yes sends them there as a chat. With **Recognize faces** on, a name finds that person's photos, for a voice Domovoi recognizes, never a guest's."
+      }
+     ]
+    },
+    {
+     "type": "p",
+     "text": "[More detail](doc:docs/FAQ.md#can-i-move-files-around-without-the-command-line) · [Photos and videos](doc:docs/PHOTOS_AND_VIDEOS.md)"
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "show me photos of the beach from last summer",
+       "handler": "media_search",
+       "path": "fast"
+      },
+      {
+       "text": "find the video where we sang happy birthday",
+       "handler": "media_search",
+       "path": "fast"
       }
      ]
     }
-   ],
-   "more": {
-    "text": "More detail",
-    "target": "doc:docs/FAQ.md#can-i-move-files-around-without-the-command-line"
-   }
+   ]
   },
   {
    "id": "documents",
@@ -3225,7 +3706,7 @@
        "text": "**Two-sided by default** and **Colour by default** follow the printer's own settings unless you set them per printer."
       },
       {
-       "text": "**Print** sits on files in [Files](route:files) and Documents when a printer is set up. It prints PDFs, pictures, text and markdown files, and spreadsheets (as a plain table). You pick the pages, copies, two-sided, colour and paper size, and see a preview first."
+       "text": "**Print** sits on files in [Files](route:files) and Documents when a printer is set up. It prints PDFs, pictures, text and markdown files, spreadsheets (as a plain table), and documents written in Domovoi (as their text, headings and lists; their own **Download** → **PDF** keeps fonts and photos). You pick the pages, copies, two-sided, colour and paper size, and see a preview first."
       },
       {
        "text": "Word and OpenDocument files don't print here. Save them as PDF in Word or Docs first, then print the PDF."
@@ -3234,7 +3715,7 @@
        "text": "**A draft from Chat:** **print** on the draft, or type \"print it\". You see the preview first."
       },
       {
-       "text": "**Scan** sits at the top of Documents when a scanner is set up. Scans are saved as one PDF in **Documents → Scans**, named by date."
+       "text": "**Scan** sits at the top of Documents when a scanner is set up. Scans are saved as one PDF in **Documents → Scans**, named by date. Domovoi then reads them: see [What does this scan say?](node:scan-reader)."
       },
       {
        "text": "Renaming or removing a printer needs the admin password {admin}."
@@ -3311,6 +3792,102 @@
    ]
   },
   {
+   "id": "scan-reader",
+   "topic": "chat-files-calendar",
+   "title": "What does this scan say?",
+   "subtitle": "a short summary of a scanned letter",
+   "keywords": [
+    "scan",
+    "scanned letter",
+    "what does it say",
+    "read my mail",
+    "ocr",
+    "letter",
+    "handwriting",
+    "might say",
+    "read the scan"
+   ],
+   "blocks": [
+    {
+     "type": "p",
+     "text": "Scan a letter, and Domovoi reads it for you on your home server: a short plain summary of what it says, and the whole text if you want it."
+    },
+    {
+     "type": "label",
+     "role": "how",
+     "text": "How to"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "After a scan, press **What does it say?** on the Scan sheet (on the dashboard, or in the app's Files → Documents). While Domovoi is still reading, the button says how far it has got (\"reading page 2 of 3\"); press it and the answer appears when it's ready. Older scans have the same button in [Settings → Household → Printers & scanners](route:settings/printers), under **recent jobs**."
+      },
+      {
+       "text": "**By voice:** \"scan this letter\". When it's saved, Domovoi asks \"Want me to tell you what it says?\". Say yes for the short summary, then yes again to hear all of it."
+      },
+      {
+       "text": "**Show the full text** shows every page's words."
+      },
+      {
+       "text": "Once a scan is read, [Ask about a document](node:ask-document) works on it, and \"read me\" reads it aloud, like any document."
+      },
+      {
+       "text": "Domovoi reads the printed words itself (OCR). A page it can't read well, such as handwriting or a photo, goes to the picture model, and Domovoi says what the page \"might say\": a guess, not the page's words. Check names, dates and amounts against the paper."
+      },
+      {
+       "text": "Dates and amounts in the summary are the letter's own sentences, quoted."
+      },
+      {
+       "text": "Everything happens on your server; nothing about the letter leaves the house."
+      },
+      {
+       "text": "A question asked in a room goes first: reading pauses from the wake word until the answer has been spoken."
+      }
+     ]
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "scan this letter",
+       "handler": "printing",
+       "path": "fast"
+      }
+     ]
+    },
+    {
+     "type": "label",
+     "role": "wrong",
+     "text": "If something's wrong"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "**No button:** the server can't read scans yet. Domovoi installs the reader (Tesseract) with its next update or Restart."
+      },
+      {
+       "text": "**\"couldn't read this page\":** the page was too faint, handwritten, or a photo, and the picture model wasn't asked: AI features are off, or there's no picture model. Rescan it in better light, or read the paper."
+      },
+      {
+       "text": "**AI features off:** Domovoi still reads printed pages, but there's no summary: you get the start of the text, and the full text."
+      },
+      {
+       "text": "English only for now."
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "calendar",
    "topic": "chat-files-calendar",
    "title": "Calendar",
@@ -3354,6 +3931,30 @@
        "path": "fast"
       }
      ]
+    },
+    {
+     "type": "p",
+     "text": "**Other calendars on it**"
+    },
+    {
+     "type": "p",
+     "text": "The calendar can also show a Google, Outlook or iCloud calendar, and the calendars on people's phones. They show in their own colour with their name, read-only: Domovoi never changes them and never signs in to them. Change an event where it lives (the event says where)."
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "**By link** (an admin): [Settings → Household → Calendars](route:settings/calendars) → **add a calendar**, and paste the calendar's private link. Google Calendar: on a computer, the calendar's settings → **Secret address in iCal format**. Outlook: its calendar settings, **Shared calendars**, **Publish a calendar**, then the ICS link. iCloud: share the calendar as a **Public Calendar** and copy its link. Keep the link private: anyone with it can see that calendar. Domovoi reads it every half hour (every two hours when [Settings → Privacy → Internet](route:settings/internet) says **Sometimes**); with the internet answer **No** it keeps the last copy and says how old it is. **refresh now** reads it at once."
+      },
+      {
+       "text": "**From a phone**: in the Domovoi app on Android, [Settings → Household → Phone calendars](route:app/phone-calendars), turn on **Share this phone's calendars with the house** and pick the calendars. The phone sends them to your Domovoi over your home network (no internet needed) and keeps them up to date; turn it off and they leave the house. A phone that stops sending (the app uninstalled, the phone lost) shows as not heard from after a day, and its calendars leave the house after 7 days; an admin can remove them sooner in [Settings → Household → Calendars](route:settings/calendars). A private event shows as **Busy**."
+      }
+     ]
+    },
+    {
+     "type": "p",
+     "text": "Home's **today / next** card shows what's still on today and the next few events of the week, from every calendar."
     }
    ]
   },
@@ -3445,6 +4046,59 @@
    ]
   },
   {
+   "id": "news",
+   "topic": "chat-files-calendar",
+   "title": "News",
+   "subtitle": "briefings and topics",
+   "keywords": [
+    "news",
+    "headlines",
+    "briefing",
+    "topics",
+    "feeds"
+   ],
+   "blocks": [
+    {
+     "type": "p",
+     "text": "A spoken briefing from the feeds your household picks, plus each person's own topics. The stories are numbered and read with a pause between them. Right after, ask about one of them: \"tell me more about the second one\", \"the last one\", or \"the one about the bridge\"."
+    },
+    {
+     "type": "label",
+     "role": "how",
+     "text": "How to"
+    },
+    {
+     "type": "p",
+     "text": "[News](route:news) → **add topic**, or add a feed."
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "what's the news",
+       "handler": "news",
+       "path": "fast"
+      },
+      {
+       "text": "read me the headlines",
+       "handler": "news",
+       "path": "fast"
+      },
+      {
+       "text": "any news about the city council",
+       "handler": "news",
+       "path": "fast"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "connect",
    "topic": "your-phone",
    "title": "Get the app and connect",
@@ -3473,7 +4127,7 @@
      "ordered": true,
      "items": [
       {
-       "text": "On the dashboard, [Settings → Household → Phones & browsers → Get the Domovoi app](route:settings/phones-and-browsers) shows a QR code. If it says the app isn't on the server yet, ask whoever set up Domovoi to press **Download the app to this server**."
+       "text": "On the dashboard, [Settings → Household → Phones & browsers → Get the Domovoi app](route:settings/phones-and-browsers) shows a QR code. The installer puts the app on the server. If the card says the phone app isn't on this server, the server needs the internet once to download it: ask whoever set up Domovoi to press **Download the app to this server**, or, with no internet, to **upload an APK** there."
       },
       {
        "text": "Scan the code with the phone's camera and install. Android asks you to allow installs from your browser once."
@@ -3576,7 +4230,7 @@
      "ordered": false,
      "items": [
       {
-       "text": "**on home server**: answered by your home server, and shared with the household. See [Chat](node:chat)."
+       "text": "**on home server**: answered by your home server, and private to this phone (and the house's admins) unless you share it with the household. See [Chat](node:chat)."
       },
       {
        "text": "**on this phone**: answered by the phone itself, with no server, and kept only on this phone. See [Domovoi on this phone](node:assistant)."
@@ -3645,7 +4299,6 @@
     "on this phone",
     "set up"
    ],
-   "preview": true,
    "blocks": [
     {
      "type": "p",
@@ -3946,7 +4599,7 @@
     },
     {
      "type": "p",
-     "text": "Each room is one listening device: a Raspberry Pi, a spare laptop, or a phone. [Settings → Household → Rooms](route:settings/rooms) lists them. Each card shows:"
+     "text": "A room is a place in the house: its name, voice, music queue, wake words, timers and quiet hours. A room has one or more satellites, the devices that listen and play there: a Raspberry Pi, a spare laptop, or a phone in room mode. [Settings → Household → Rooms](route:settings/rooms) lists the rooms. Each card shows:"
     },
     {
      "type": "list",
@@ -3982,13 +4635,44 @@
      "ordered": false,
      "items": [
       {
-       "text": "Make a room hear the wake word more or less easily, swap its greeting for a chime, or make its voice louder: its **Settings** tab, **Wake sensitivity**, **Wake acknowledgement**, **Voice loudness boost**."
+       "text": "Make a room's satellite hear the wake word more or less easily, swap its greeting for a chime, or make its voice louder: its **Settings** tab, **Wake sensitivity** (0.7 by default; lower hears more easily), **Wake confirmation** (2: the word has to be heard a moment longer, which ignores short blips from the TV), **Wake acknowledgement**, **Voice loudness boost**. A Pi or PC satellite set up before November 2026 keeps 0.5 until you change it."
+      },
+      {
+       "text": "Changes on the **Settings** tab are saved with **Save & restart**: the satellite restarts to apply them and drops offline for a few seconds."
+      },
+      {
+       "text": "A room can wake on up to five words: see [Wake word and greeting](node:wake-word)."
       },
       {
        "text": "A Pi or spare computer acting up: its **Overview** tab, under **maintenance**, **Restart room**. Updating it: **Upgrade room**, in the same place."
       },
       {
-       "text": "A room moved to new hardware: **Reset pairing** (also under **maintenance**), then approve the new device."
+       "text": "A room's satellite replaced with new hardware: **Reset pairing** (also under **maintenance**), then approve the new device."
+      },
+      {
+       "text": "A second satellite in a room: open the room and press **Add a satellite to the Kitchen** for its setup code; its approval then has the room picked already. A device set up any other way: answer **Which room is it in?** with that room when you approve it. Later, open the room and use the satellite's **Move to another room**."
+      }
+     ]
+    },
+    {
+     "type": "p",
+     "text": "**Several satellites in one room**"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "One wake word is one turn: the first satellite to hear it answers, the others stay quiet, and Domovoi transcribes the microphone that heard you best."
+      },
+      {
+       "text": "Music, answers, timers, alarms and announcements play from every speaker in the room at the same moment. The speakers tune themselves with a short chirp when a satellite joins the room (never in quiet hours). If they sound slightly apart, open the room and press **Tune the speakers** (nothing may be playing)."
+      },
+      {
+       "text": "Two rooms that hear each other's wake word: open one and add the other under **Rooms that can hear this one**, so it is one answer, not two. The Rooms page suggests this when it notices."
+      },
+      {
+       "text": "A satellite or app from before 1.5.0 can't join in: it plays only when it is the room's only satellite, and its room says **Update the app on this phone.**"
       }
      ]
     },
@@ -4005,7 +4689,7 @@
      "ordered": false,
      "items": [
       {
-       "text": "The house's hours: [Settings → Advanced](route:settings/advanced) → **Voice & speech** → **Quiet hours** (on, 10 pm to 7 am), **Quiet hours start** and **Quiet hours end**. They use the server's clock."
+       "text": "The house's hours: [Settings → System → Advanced](route:settings/advanced) → **show the settings** → **Voice & speech** → **Quiet hours** (on, 10 pm to 7 am), **Quiet hours start** and **Quiet hours end**. They use the server's clock."
       },
       {
        "text": "One room: its **Settings** tab → **quiet hours**: **Same as the house**, **Custom hours** (pick the times, then **Save**), or **Off for this room**."
@@ -4052,16 +4736,16 @@
      "ordered": false,
      "items": [
       {
-       "text": "*offline*: power and Wi-Fi first. If **every** room says *can't connect*, see [Restarting](node:restart)."
+       "text": "*offline*: power and Wi-Fi first. If **every** satellite says *can't connect*, see [Restarting](node:restart)."
       },
       {
-       "text": "The Wi-Fi bar is amber or red: move the room device or the router closer."
+       "text": "The Wi-Fi bar is amber or red: move the satellite or the router closer."
       },
       {
-       "text": "A room says \"having trouble reaching the network\": it has lost the server."
+       "text": "A satellite says \"having trouble reaching the network\": it has lost the server."
       },
       {
-       "text": "[Health](node:health) lists rooms that are offline, or were set up but never connected."
+       "text": "[Health](node:health) lists satellites that are offline, or were set up but never connected."
       }
      ]
     }
@@ -4089,7 +4773,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "The usual room: a Raspberry Pi with a microphone board and a speaker. About the price of a smart speaker. [Parts list](doc:docs/SATELLITE_HARDWARE.md)"
+     "text": "The usual satellite: a Raspberry Pi with a microphone board and a speaker. About the price of a smart speaker. [Parts list](doc:docs/SATELLITE_HARDWARE.md)"
     },
     {
      "type": "label",
@@ -4114,7 +4798,7 @@
        "text": "Start the Pi with the card. It makes its own Wi-Fi network, `Domovoi-Setup-<id>`. Join it from your phone, pick your home Wi-Fi and name the room."
       },
       {
-       "text": "The Pi says a six-digit code. Under **waiting for approval**, type it and press **approve**."
+       "text": "The Pi says a six-digit code. Under **waiting for approval**, type it and press **approve**. If the server's address was left blank in the setup page, the card says **Code sent**, and the room appears within about ten seconds; if the Pi doesn't accept the code, the card says so: type it again."
       }
      ]
     },
@@ -4126,6 +4810,25 @@
     {
      "type": "p",
      "text": "**show setup details** on the card lists the setup network and its page."
+    },
+    {
+     "type": "p",
+     "text": "**A support session** {admin}: for a fault the room's **Diagnostics** tab can't explain, turn on **Allow support sessions** in the room's **Settings** tab, then **Open support session** and type the admin password: a shell on the Pi, as its own account, for up to 30 minutes. The room says it started, its light breathes magenta, and every dashboard shows a banner with **End**. Anyone can end it."
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "end support session",
+       "handler": "support_session",
+       "path": "fast"
+      }
+     ]
     }
    ],
    "more": {
@@ -4146,11 +4849,10 @@
     "spare device",
     "old laptop"
    ],
-   "preview": true,
    "blocks": [
     {
      "type": "p",
-     "text": "A Windows 10 or 11, or Linux, laptop or PC can be a room. Use one that stays plugged in, with sleep turned off, and not the computer that runs Domovoi."
+     "text": "A Windows 10 or 11, or Linux, laptop or PC can be a room's satellite. Use one that stays plugged in, with sleep turned off, and not the computer that runs Domovoi."
     },
     {
      "type": "label",
@@ -4221,11 +4923,10 @@
     "domovoi room",
     "qr code"
    ],
-   "preview": true,
    "blocks": [
     {
      "type": "p",
-     "text": "An Android 8 or newer phone on its charger becomes a room (\"room mode\"). It hears the wake word, answers, plays the room's music, and takes announcements."
+     "text": "Room mode turns an Android 8 or newer phone, on its charger, into a satellite for a room (voice, plus the room screen). It hears the wake word, answers, plays the room's music, and takes announcements."
     },
     {
      "type": "label",
@@ -4237,13 +4938,13 @@
      "ordered": true,
      "items": [
       {
-       "text": "{admin} once: [Settings → Household → Rooms](route:settings/rooms) → **prepare a room's SD card** → **Refresh caches**. This gives phones the wake word."
+       "text": "{admin} once: [Settings → Household → Rooms](route:settings/rooms) → **prepare a room's SD card** → **details: what is kept for building cards** → **Refresh caches**. This gives phones the wake word."
       },
       {
        "text": "{admin} **add a spare device**, name the room, then **make the code**. A QR code appears. If the card says the app isn't on the server yet, press **Download the app to this server** on that card first."
       },
       {
-       "text": "Scan the QR code with the phone's camera. The page installs the Domovoi app and opens it as that room."
+       "text": "Scan the QR code with the phone's camera. The page installs the Domovoi app and opens it as that room's satellite."
       },
       {
        "text": "Read the explainer, press **Start room mode**, allow the microphone, then press **Become this room**."
@@ -4255,8 +4956,12 @@
     },
     {
      "type": "p",
-     "text": "A phone that already has the app can do this from [Settings → Household → Rooms](route:settings/rooms) → **Use this device as a room**, or from the **Domovoi Room** icon. A phone you also use every day needs a screen lock, and while it's a room, the rest of the app is locked.",
+     "text": "A phone that already has the app can do this from [Settings → Household → Rooms](route:settings/rooms) → **Use this phone in a room**, or from the **Domovoi Room** icon. A phone you also use every day needs a screen lock, and while it's in room mode, the rest of the app is locked.",
      "only": "app"
+    },
+    {
+     "type": "p",
+     "text": "In room mode, its screen (the room screen) shows what the room is playing, with pause, skip and back, and the room's timers and alarms counting down, with **stop** when one goes off. Reminders never show: anyone in the room can read the screen. The app and the server both need to be up to date for this."
     },
     {
      "type": "p",
@@ -4268,23 +4973,23 @@
     },
     {
      "type": "p",
-     "text": "Keep the phone on its charger: rooms are always on. The room's card shows its battery and whether it's charging. Off its charger, at 20% and again at 10%:"
+     "text": "Keep the phone on its charger: satellites are always on. The room's card shows its battery and whether it's charging. Off its charger, at 20% and again at 10%:"
     },
     {
      "type": "list",
      "ordered": false,
      "items": [
       {
-       "text": "Home shows a notice, and the Domovoi app on your phones says \"Pako is at 15%. Plug it in.\""
+       "text": "Home shows a notice, and the Domovoi app on your phones says \"Den is at 15%. Plug it in.\""
       },
       {
-       "text": "The room itself says \"This is Pako. My battery is low. Please plug me in.\" Not during the room's quiet hours."
+       "text": "The phone itself says \"This is Den. My battery is low. Please plug me in.\" Not during the room's quiet hours."
       }
      ]
     },
     {
      "type": "p",
-     "text": "Each warning comes once per charge. A room that went offline nearly empty says **probably out of battery**. The room's **Settings** tab has **Say when the battery is low** and **Notify when the battery is low**, both on."
+     "text": "Each warning comes once per charge. A phone that went offline nearly empty says **probably out of battery**. The room's **Settings** tab has **Say when the battery is low** and **Notify when the battery is low**, both on."
     },
     {
      "type": "label",
@@ -4329,7 +5034,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "The server makes a USB stick. An old 64-bit PC, laptop or 2012–2017 Intel Mac starts from it and becomes a room that does nothing else. **This erases that computer's disk.** It needs a network cable while it sets up."
+     "text": "The server makes a USB stick. An old 64-bit PC, laptop or 2012–2017 Intel Mac starts from it and becomes a satellite that does nothing else. **This erases that computer's disk.** It needs a network cable while it sets up."
     },
     {
      "type": "label",
@@ -4348,7 +5053,7 @@
        "text": "**Open in Raspberry Pi Imager** to write it to a USB stick (2 GB or more)."
       },
       {
-       "text": "Start the old computer from the stick (its boot-menu key, often F12), type **ERASE** when asked, and wait about half an hour."
+       "text": "Start the old computer from the stick (its boot-menu key, often F12), type **ERASE** when asked, and wait 10 to 30 minutes."
       },
       {
        "text": "Approve the code it shows."
@@ -4386,6 +5091,25 @@
      "slot": "wake-word"
     },
     {
+     "type": "p",
+     "text": "**More than one word** {admin}"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "A room can wake on up to five words. With its satellite online, open the room's **Overview** tab, then **wake word** → **Add another wake word**, put the words in order (the main word first) and press **Save**; the satellite restarts."
+      },
+      {
+       "text": "A Raspberry Pi Zero 2 W runs three. A satellite on older software runs one until you upgrade it."
+      },
+      {
+       "text": "Most homes need only one: each extra word makes waking by mistake a little more likely."
+      }
+     ]
+    },
+    {
      "type": "label",
      "role": "how",
      "text": "Train your own wake word",
@@ -4402,7 +5126,7 @@
        "text": "What it needs: a server with 24 GB of memory, about 22 GB of downloads and about 32 GB of disk. A word takes about 20 minutes to train with an NVIDIA graphics card, and over an hour on the processor."
       },
       {
-       "text": "The steps: **Create** the word, **Record** 15 or more clips on the room device itself, press **Train**, then **Push to room**. The button shows the wake sensitivity the room gets with the word; the room's Settings tab shows it after the push, and you can change it there."
+       "text": "The steps: **Create** the word, **Record** 15 or more clips on the room's satellite itself (or create it with **synthetic voices only**, which needs no recordings; you can hear those voices first), press **Train**, then **Push to room**. The button shows the wake sensitivity the room gets with the word; the room's Settings tab shows it after the push, and you can change it there."
       },
       {
        "text": "Each **Record** adds to the clips already there, from any room, until you train; each clip shows the room it came from. **Delete all clips** starts over."
@@ -4411,7 +5135,7 @@
        "text": "A trained word can record more: its row counts the new clips, and **Train again** uses them. The rooms keep the current model until then."
       },
       {
-       "text": "A wake word trained at home is for your household only ([why](doc:docs/LICENSES.md#the-wake-word-trainer))."
+       "text": "**Download** (on a ready word) gives a zip with the model, `SHA256SUMS`, `MODEL_CARD.md` and `LICENSE-NOTICE.md`. You may share it non-commercially, under CC BY-NC-SA 4.0 with that notice ([why](doc:docs/LICENSES.md#the-wake-word-trainer)). A word trained on your household's voices is your call to share: the model card says whether they went in."
       }
      ]
     },
@@ -4543,7 +5267,7 @@
        "path": "fast"
       },
       {
-       "text": "yes",
+       "text": "S, A, R, A, H",
        "then": true
       },
       {
@@ -4574,7 +5298,13 @@
      "ordered": false,
      "items": [
       {
-       "text": "Teach a new room your voice: say \"my name is …\" there. It asks \"Is that you?\"; say yes."
+       "text": "Introduce yourself in a room: \"my name is …\". Domovoi asks how to spell it (the spelling you give is the one it saves), then, until it has heard about eight seconds of your voice, asks you to count from one to ten and maybe say one more sentence. \"Stop\" ends it early and keeps what it heard."
+      },
+      {
+       "text": "Teach a new room your voice: say \"my name is …\" there. It asks \"Is that you?\"; say yes, then count when asked."
+      },
+      {
+       "text": "A room that nearly recognized you may ask once, after answering, \"By the way, was that you, Sarah?\". Say yes and that room learns your voice; say no and it won't ask again that day."
       },
       {
        "text": "[Settings → Household → People](route:settings/people) shows everyone, when they were last heard, and their memories."
@@ -4594,12 +5324,66 @@
     },
     {
      "type": "p",
-     "text": "Two people with the same name: an admin renames one on [Settings → Household → People](route:settings/people)."
+     "text": "Two people with the same name: an admin renames one on [Settings → Household → People](route:settings/people). \"That was too short for me to tell who's talking\": a very short request (\"who am I?\") can be too little voice to tell; ask with a few more words (\"who am I, Domovoi?\"). It doesn't mean Domovoi has forgotten you."
     }
    ],
    "more": {
     "text": "More detail",
     "target": "doc:docs/FAQ.md#does-it-support-multiple-people"
+   }
+  },
+  {
+   "id": "faces",
+   "topic": "people-and-privacy",
+   "title": "Faces in photos",
+   "subtitle": "name the people in your photos",
+   "keywords": [
+    "faces",
+    "face",
+    "recognize faces",
+    "people in photos",
+    "forget my face",
+    "name a face"
+   ],
+   "blocks": [
+    {
+     "type": "p",
+     "text": "With **Recognize faces** on {admin}, Domovoi groups the same face across your photos and videos, on this server, so you can name the people you know. It's off until an admin turns it on in [Settings → Chat & AI → Photos and videos](route:settings/photos-and-videos); turning it off deletes every face."
+    },
+    {
+     "type": "label",
+     "role": "how",
+     "text": "How to"
+    },
+    {
+     "type": "list",
+     "ordered": false,
+     "items": [
+      {
+       "text": "Open [Faces](route:faces). It's only there while faces are on, and never for a guest or on a shared screen.",
+       "only": "dashboard"
+      },
+      {
+       "text": "Name a group: open it, type a name (someone from People, or a new name) and press **add name**."
+      },
+      {
+       "text": "Check a person's faces: on their page, **yes, Sarah** or **not this person** on each face Domovoi suggested."
+      },
+      {
+       "text": "**hide this group** for a stranger. Groups of only a face or two stay under **show more**, and Domovoi never asks who someone is."
+      },
+      {
+       "text": "{admin} merge two groups, split faces into a new group, move a person's faces to someone else, and show a hidden group again."
+      },
+      {
+       "text": "**Forget my face**: on your own page, from the phone or browser that's yours (**this is me**), or by an admin. It deletes every saved face of you and keeps a pattern tied to nobody, so new photos of you aren't grouped again. Your photos stay, and so do your voice and memories."
+      }
+     ]
+    }
+   ],
+   "more": {
+    "text": "More detail",
+    "target": "doc:docs/PHOTOS_AND_VIDEOS.md#faces"
    }
   },
   {
@@ -4643,10 +5427,10 @@
      "ordered": false,
      "items": [
       {
-       "text": "Sign in: [Settings → System → Advanced](route:settings/advanced), the **Admin** card at the top, **sign in**. A reload in that browser keeps you signed in for 60 minutes after you signed in; **sign out** ends it at once."
+       "text": "Sign in: [Settings → System → Advanced](route:settings/advanced), the **Admin** card at the top, **sign in**. Admin signs out after 1 hour idle: an hour with no change made as admin. A reload in that browser keeps you signed in until then; **sign out** ends it at once."
       },
       {
-       "text": "Change those minutes: on the same page, **show the settings**, then **Security** → **Stay signed in after a reload**."
+       "text": "Shorten the reload part: on the same page, **show the settings**, then **Security** → **Stay signed in after a reload**."
       },
       {
        "text": "Turn guest music control off: same group, **Guests can change the music in a playing room**."
@@ -4750,7 +5534,7 @@
      "rows": [
       [
        "What you said to Domovoi by voice, and its replies",
-       "90 days, or what **Keep voice history** says"
+       "90 days, or what [Settings → Privacy → Keep voice history](route:settings/keep-voice-history) says"
       ],
       [
        "Chats on the home server, with the pictures, documents and letter photos attached",
@@ -4793,6 +5577,10 @@
        "1 year, or what **Keep listening history** says"
       ],
       [
+       "The songs Up next picked, and why (Queue history)",
+       "30 days after that Up next ends"
+      ],
+      [
        "The list of recent print jobs",
        "90 days (an admin can clear it)"
       ],
@@ -4811,6 +5599,35 @@
      "text": "Paired phones and browsers in the house can read the voice history, in each room's **Conversations** tab."
     },
     {
+     "type": "p",
+     "text": "Ask Domovoi itself: it answers from this house's own settings."
+    },
+    {
+     "type": "label",
+     "role": "say",
+     "text": "Try saying"
+    },
+    {
+     "type": "say",
+     "phrases": [
+      {
+       "text": "are you recording me",
+       "handler": "house_facts",
+       "path": "fast"
+      },
+      {
+       "text": "do you keep what I say",
+       "handler": "house_facts",
+       "path": "fast"
+      },
+      {
+       "text": "does anything leave the house",
+       "handler": "house_facts",
+       "path": "fast"
+      }
+     ]
+    },
+    {
      "type": "label",
      "role": "how",
      "text": "How to"
@@ -4823,10 +5640,10 @@
        "text": "\"forget me\", in your own voice: deletes your profile, voice samples, memories and everything you said to Domovoi."
       },
       {
-       "text": "{admin} [Settings → Household → People](route:settings/people) → **Voice history** → **Keep voice history**: 30 days, 90 days (the default), 1 year or Forever. Older turns are deleted every day. It's also in [Settings → System → Advanced](route:settings/advanced) → **show the settings** → **Privacy**."
+       "text": "How long what you say is kept: [Settings → Privacy → Keep voice history](route:settings/keep-voice-history). {admin} choose 30 days, 90 days (the default), 1 year or Forever. Older turns are deleted every day, and at once when you save. Everyone else sees what it is set to."
       },
       {
-       "text": "{admin} **Delete all voice history**, on the same page, deletes it all at once. People, voice samples, memories, notes, timers and chats stay."
+       "text": "{admin} **Delete all voice history**, on [Settings → Household → People](route:settings/people) → **Voice history**, deletes it all at once. People, voice samples, memories, notes, timers and chats stay."
       },
       {
        "text": "Clear your own listening history: your name on [Settings → Household → People](route:settings/people) → **listening history** → **clear**, from your own phone or browser, from 10 minutes after you said **this is me** there. Anywhere else, or sooner, it asks for the admin password."
@@ -4844,10 +5661,10 @@
        "text": "Delete a chat: the bin icon in [Chat](route:chat). Its pictures, documents, letters and draft versions go with it."
       },
       {
-       "text": "{admin} turn recordings off in a room's **Overview** (**Stop and delete**); the commands kept so far are in [Settings → Privacy → Voice history](route:settings/voice-history)."
+       "text": "{admin} turn recordings off in a room's **Settings** tab (**Stop and delete**); the commands kept so far are in [Settings → Privacy → Command recordings](route:settings/command-recordings)."
       },
       {
-       "text": "{admin} listen to a room's command recordings, mark whether each one ended at the right moment, and delete them: [Settings → Privacy → Voice history](route:settings/voice-history). A room keeps them only while an admin has turned them on for it."
+       "text": "{admin} listen to a room's command recordings, mark whether each one ended at the right moment, and delete them: [Settings → Privacy → Command recordings](route:settings/command-recordings). A room keeps them only while an admin has turned them on for it."
       }
      ]
     },
@@ -4886,7 +5703,7 @@
        "text": "**Yes, always**: web answers, lyrics lookups, artists' other names, podcast downloads, and Chat lookups when you allow them."
       },
       {
-       "text": "**Sometimes**: the same, without automatic podcast downloads."
+       "text": "**Sometimes**: the same, without automatic podcast downloads or similar artists for Up next."
       },
       {
        "text": "**No, keep everything in the house**: nothing goes out. Online buttons show \"needs internet\", and Chat can't look anything up online. The manual and an offline library still answer."
@@ -4933,7 +5750,11 @@
    "blocks": [
     {
      "type": "p",
-     "text": "[Settings → System → About & updates](route:settings/about) shows the release you run."
+     "text": "[Settings → System → About & updates](route:settings/about) shows the release you run. An admin also sees the **database schema** it is on (for example V086), which is handy when asking for help."
+    },
+    {
+     "type": "p",
+     "text": "With the internet setting **Yes**, Domovoi looks by itself once a day and Home says *Domovoi 1.5.0 is available*. Untick **Check for updates by itself** to look only when you ask. Only a signed release makes this notice, with its three highlights; nothing installs by itself."
     },
     {
      "type": "label",
@@ -4946,7 +5767,7 @@
      "ordered": true,
      "items": [
       {
-       "text": "**Check for updates**."
+       "text": "**Check for updates** (or **Update** on Home)."
       },
       {
        "text": "**Update Domovoi**. It pulls the update, then restarts with it."
@@ -4972,10 +5793,10 @@
        "text": "On the PC itself, Windows asks an administrator for permission next."
       },
       {
-       "text": "From another device, the card says **Finish on your PC**. Click the Domovoi notification on the PC, then allow it."
+       "text": "From another device, the card says **Waiting for someone at the PC**. On the PC, the Domovoi icon beside the clock wears a blue **!** and shows its notification again until someone clicks it (or **Finish updating Domovoi...** in its menu). Then Windows asks for permission. **Cancel request** on the card withdraws it."
       },
       {
-       "text": "Nobody signed in on the PC? The card says **sign in on the PC to finish**."
+       "text": "Nobody signed in on the PC? The card says the icon isn't running: sign in on the PC to finish."
       },
       {
        "text": "Pressed twice, or from two devices? The PC is asked once. Windows asks for permission once."
@@ -5111,7 +5932,7 @@
     },
     {
      "type": "p",
-     "text": "**If every room is offline but the dashboard opens**, the server's core has stopped answering. It restarts itself within about a minute. If it doesn't, an admin presses **Restart the core**. It's on [Home](route:home), on [Settings → Household → Rooms](route:settings/rooms), on [Settings → System → About & updates](route:settings/about), and on the Domovoi server row of [Settings → System → Health](route:settings/health). The app says the core isn't answering, and reconnects by itself."
+     "text": "**If every satellite is offline but the dashboard opens**, the server's core has stopped answering. It restarts itself within about a minute. If it doesn't, an admin presses **Restart the core**. It's on [Home](route:home), on [Settings → Household → Rooms](route:settings/rooms), on [Settings → System → About & updates](route:settings/about), and on the Domovoi server row of [Settings → System → Health](route:settings/health). The app says the core isn't answering, and reconnects by itself."
     },
     {
      "type": "label",
@@ -5169,7 +5990,7 @@
     },
     {
      "type": "p",
-     "text": "Keep the identity and the rooms won't need setting up again. A server set up by the installers also saves the database before every update."
+     "text": "Keep the identity and the satellites won't need setting up again. A server set up by the installers also saves the database before every update."
     },
     {
      "type": "p",
@@ -5197,7 +6018,7 @@
    "blocks": [
     {
      "type": "p",
-     "text": "Plugins add features: voice commands, pages, app screens."
+     "text": "Plugins add features to the server: voice commands, dashboard pages and work in the background. They add nothing to the phone apps; use a plugin's pages from the phone's browser."
     },
     {
      "type": "label",
@@ -5293,7 +6114,7 @@
        "text": "**A room doesn't answer**: see [Your rooms](node:rooms)."
       },
       {
-       "text": "**Every room is offline**: see [Restarting](node:restart)."
+       "text": "**Every satellite is offline**: see [Restarting](node:restart)."
       },
       {
        "text": "**\"Just a moment, I'm waking up my language model\"**: normal once after a restart."

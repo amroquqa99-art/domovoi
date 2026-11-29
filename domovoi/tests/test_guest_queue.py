@@ -308,6 +308,26 @@ async def test_core_guest_reads_a_playing_rooms_queue(
     assert no_player_starts == []
 
 
+async def test_core_guest_queue_read_asks_for_no_why(
+    rooms, claimed, no_player_starts, monkeypatch
+) -> None:
+    """The "why this song?" text is worded from a listener's history: a
+    guest's queue read asks Up next to leave it out."""
+    from domovoi.up_next import rooms as up_next_rooms
+
+    seen: list[bool] = []
+
+    async def _view(room_id, items, *, with_why=True):
+        seen.append(with_why)
+        return {"session_id": None, "autoplay": None, "up_next": None}
+
+    monkeypatch.setattr(up_next_rooms, "queue_view", _view)
+    async with _core() as c:
+        r = await c.get(f"/v1/admin/music/queue/{ACTIVE}")
+    assert r.status_code == 200, r.text
+    assert seen == [False]
+
+
 async def test_core_guest_adds_removes_and_moves_on_a_playing_room(
     rooms, claimed, no_player_starts, core_db
 ) -> None:
@@ -385,6 +405,54 @@ async def test_core_guest_add_never_starts_a_room_that_stopped_meanwhile(
     assert no_player_starts == []
 
 
+async def test_core_guest_jump_never_starts_a_room_that_stopped_meanwhile(
+    monkeypatch, claimed, no_player_starts, core_db, fake_bans
+) -> None:
+    """The gate saw the room playing; by the time the jump ran it had
+    stopped. A guest's "play this one" is refused and the room stays
+    stopped."""
+
+    class _StopsAfterTheGate(MPDStubClient):
+        calls = 0
+
+        async def state(self):
+            type(self).calls += 1
+            return "play" if type(self).calls == 1 else "stop"
+
+        async def current_song(self):
+            return {"id": 99, "title": "fading out"}
+
+    stub = _StopsAfterTheGate()
+    await stub.queue_add_tracks([{"title": "next", "artist": "", "file_path": "next.mp3"}])
+    target = _ids(stub)[0]
+    monkeypatch.setitem(mpd_mod._clients, "gq-fading", stub)
+    monkeypatch.setattr(settings, "guest_queue_editing", True)
+    async with _core() as c:
+        r = await c.post("/v1/admin/music/queue/gq-fading/play", json={"song_id": target})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == admin_auth.GUEST_ROOM_IDLE_DETAIL
+    assert stub._state == "stop"
+    assert no_player_starts == []
+
+
+async def test_core_guest_jumps_within_a_playing_rooms_queue(
+    rooms, claimed, no_player_starts, core_db
+) -> None:
+    """The queue's "play this one" (Up next P4): a guest on a playing room
+    plays another entry now — a skip by another name — and starts nothing."""
+    stub = rooms[ACTIVE]
+    target = _ids(stub)[2]
+    async with _core() as c:
+        r = await c.post(f"/v1/admin/music/queue/{ACTIVE}/play", json={"song_id": target})
+        assert r.status_code == 200, r.text
+        assert r.json()["started"] is False
+        gone = await c.post(f"/v1/admin/music/queue/{ACTIVE}/play", json={"song_id": 9999})
+        assert gone.status_code == 404
+    assert (await stub.current_song())["id"] == target
+    assert await stub.state() == "play"
+    assert no_player_starts == []
+
+
 # ─── Core: a guest on an IDLE room, and on clear ──────────────────────────
 
 
@@ -399,6 +467,7 @@ async def test_core_guest_is_refused_an_idle_room_and_nothing_starts(
             ("POST", f"/v1/admin/music/queue/{room}/add", {"track_ids": [1]}),
             ("POST", f"/v1/admin/music/queue/{room}/remove", {"song_ids": [1]}),
             ("POST", f"/v1/admin/music/queue/{room}/move", {"song_id": 1, "to_position": 0}),
+            ("POST", f"/v1/admin/music/queue/{room}/play", {"song_id": 1}),
         ]
         for method, path, body in calls:
             r = await c.request(method, path, json=body)
@@ -558,7 +627,7 @@ def transport(monkeypatch, no_player_starts):
 
     routed: list[tuple[str, str]] = []
 
-    async def _route(transcript, room_id):
+    async def _route(transcript, room_id, *, request=None):
         routed.append((transcript, room_id))
         return Response(text="ok", matched_handler="music")
 
@@ -734,7 +803,7 @@ def _core_gates(method: str, path: str) -> list[Any]:
     return _gates_for(method, path)
 
 
-@pytest.mark.parametrize("suffix", ["add", "remove", "move"])
+@pytest.mark.parametrize("suffix", ["add", "remove", "move", "play"])
 def test_core_edit_routes_wear_the_guest_gate(suffix) -> None:
     gates = _core_gates("POST", f"/v1/admin/music/queue/{{room_id}}/{suffix}")
     assert guest_queue.require_device_or_active_room_guest in gates
@@ -844,6 +913,8 @@ _EDITS = [
     ("add", {"track_ids": [1], "device_id": "browser-guest1"}),
     ("remove", {"song_ids": [7], "device_id": "browser-guest1"}),
     ("move", {"song_id": 7, "to_position": 0, "device_id": "browser-guest1"}),
+    # The queue's "play this one" jump (Up next P4): the skip's tier.
+    ("play", {"song_id": 7, "device_id": "browser-guest1"}),
 ]
 
 _CREDENTIAL_HEADERS = ("authorization", "x-device-token", "cookie")

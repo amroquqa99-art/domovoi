@@ -6,7 +6,8 @@
 * ``next`` is idempotent: the same ``have_through_seq`` gets the same batch;
 * feedback: remove, less like this (the artist's waiting picks come back
   as ``removed``), an early skip; the Autoplay switch (off: library mode
-  draws nothing, a list stops at its end; on again: the list goes round);
+  draws nothing, a list stops at its end; on again: a short list goes on
+  in the library); a short list plays once, then continues in the library;
 * whose mix it is: listening as, the claimed device, a shared screen,
   household on purpose, an unknown person refused;
 * a device acts on its own sessions only; no credential is 401;
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -177,10 +179,9 @@ async def test_a_song_clicked_in_a_playlist_starts_a_list_session(_db, clean) ->
     assert s["seed"]["title"] == "Song 0" and s["seed"]["list"] == {"kind": "playlist", "name": "Road Trip"}
     assert s["seed"]["label"] == "from road trip"
     picks = s["picks"]
-    # The rest of the playlist, each once, then (autoplay on) round again,
-    # starting a new cycle: the batch stops before any song would repeat.
-    assert sorted(p["track_id"] for p in picks[:19]) == sorted(d["ids"][1:20])
-    assert {p["track_id"] for p in picks[19:]} <= set(d["ids"][:20])
+    # The rest of the playlist, each once. 20 songs are too few to go round
+    # again: the next refill carries on in the library.
+    assert sorted(p["track_id"] for p in picks) == sorted(d["ids"][1:20])
     assert [p["seq"] for p in picks] == list(range(1, len(picks) + 1))
     assert s["have_through_seq"] == len(picks) and s["batch_no"] == 1
     labels = {p["reason_label"] for p in picks}
@@ -230,6 +231,42 @@ async def test_library_and_continue_modes_and_a_new_start_ends_the_old(_db, clea
 
 @requires_db
 @pytest.mark.asyncio
+async def test_a_small_list_plays_once_then_goes_on_in_the_library(_db, clean) -> None:
+    # Two search results clicked: the other one, then the library's mix
+    # (never the two songs again), labelled with its own reasons; the mode
+    # moves to continue so the head reads "more like ...", not "shuffled from".
+    d = await _seed()
+    _, token = await _household()
+    two = d["ids"][:2]
+    async with _dev(token, "browser-a1") as c:
+        s = (await c.post(f"{BASE}/sessions", json=_start(
+            "browser-a1", track_id=two[0],
+            context={"kind": "ids", "track_ids": two, "name": 'results for "nin"'}))).json()
+        assert s["mode"] == "list" and [p["track_id"] for p in s["picks"]] == [two[1]]
+        assert s["picks"][0]["reason_code"] == "from_list"
+        nxt = (await c.post(f"{BASE}/sessions/{s['id']}/next",
+                            json={"have_through_seq": s["have_through_seq"]})).json()
+        assert nxt["mode"] == "continue" and nxt["ended"] is False and len(nxt["picks"]) == 30
+        assert not {p["track_id"] for p in nxt["picks"]} & set(two)
+        codes = {p["reason_code"] for p in nxt["picks"]}
+        assert "from_list" not in codes
+        assert codes <= {"same_artist", "same_era", "same_genre", "played_together", "wildcard"}
+        assert "same artist" in {p["reason_label"] for p in nxt["picks"]}
+        more = (await c.post(f"{BASE}/sessions/{s['id']}/next",
+                             json={"have_through_seq": nxt["picks"][-1]["seq"]})).json()
+        assert more["mode"] == "continue" and more["picks"]
+        assert not {p["track_id"] for p in more["picks"]} & set(two)
+        got = (await c.get(f"{BASE}/sessions/{s['id']}")).json()
+        assert got["mode"] == "continue"
+        assert got["seed"]["list"] == {"kind": "ids", "name": 'results for "nin"'}
+    async with engine.begin() as conn:
+        mode = (await conn.execute(text("SELECT mode FROM up_next_sessions WHERE id = :s"),
+                                   {"s": s["id"]})).scalar()
+    assert mode == "continue"
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_start_validation(_db, clean) -> None:
     d = await _seed(12)
     _, token = await _household()
@@ -244,8 +281,10 @@ async def test_start_validation(_db, clean) -> None:
                                   context={"kind": "album", "ref": "no bar"}))).status_code == 422
         assert (await post(_start("browser-a1", track_id=d["ids"][0],
                                   context={"kind": "ids", "track_ids": list(range(1, 502))}))).status_code == 422
-        room = {"target": {"kind": "room", "room_id": "kitchen"}, "start": {"track_id": d["ids"][0]}}
-        assert (await post(room)).status_code == 422                                      # rooms: phase P4
+        # A room plays a whole list as it is (play-tracks): not a session start.
+        room = {"target": {"kind": "room", "room_id": "kitchen"},
+                "start": {"context": {"kind": "playlist", "ref": str(d["playlist"])}, "whole_list": True}}
+        assert (await post(room)).status_code == 422
         assert (await post(_start("browser-a1", track_id=d["ids"][0], listener_person_id=4242))).status_code == 422
 
 
@@ -295,12 +334,16 @@ async def test_feedback_remove_less_like_this_and_skip(_db, clean) -> None:
         assert set(same) | {first["seq"]} <= set(nxt["removed"])
         got = (await c.get(f"{BASE}/sessions/{sid}")).json()
         assert victim["artist"] not in {p["artist"] for p in got["picks"]}
-        # Two early skips of one artist exclude it.
-        other = next(p for p in nxt["picks"] if p["artist"] != victim["artist"])
-        art = other["artist"]
+        # Two early skips of one artist exclude it. The session's shuffle is
+        # unseeded, so take an artist with two waiting picks (the newest batch
+        # alone can hold just one of each: 2 runs in 40 did).
+        waiting = list({p["seq"]: p for p in got["picks"] + nxt["picks"]}.values())
+        by_artist = Counter(p["artist"] for p in waiting if p["artist"] != victim["artist"])
+        art = next((a for a, k in sorted(by_artist.items()) if k >= 2), None)
+        assert art is not None, by_artist
+        other, second = [p for p in waiting if p["artist"] == art][:2]
         r1 = (await fb({"track_id": other["track_id"], "kind": "skip", "played_sec": 5})).json()
         assert r1 == {"removed": []}
-        second = next(p for p in nxt["picks"] if p["artist"] == art and p["seq"] != other["seq"])
         r2 = (await fb({"seq": second["seq"], "kind": "skip", "played_sec": 5})).json()
         assert r2["removed"] and all(
             p["artist"] == art for p in nxt["picks"] + got["picks"] if p["seq"] in r2["removed"])
@@ -311,7 +354,10 @@ async def test_feedback_remove_less_like_this_and_skip(_db, clean) -> None:
 @requires_db
 @pytest.mark.asyncio
 async def test_autoplay_switch(_db, clean) -> None:
-    d = await _seed()
+    # 120 tracks: enough that the library mix never has to relax its
+    # no-repeat memory (that needs 2 x batch eligible), so the short list's
+    # songs can't come back.
+    d = await _seed(120)
     _, token = await _household()
     async with _dev(token, "browser-a1") as c:
         lib = (await c.post(f"{BASE}/sessions", json=_start("browser-a1", track_id=d["ids"][0]))).json()
@@ -331,8 +377,10 @@ async def test_autoplay_switch(_db, clean) -> None:
         assert end["picks"] == [] and end["ended"] is True
         on = (await c.patch(f"{BASE}/sessions/{lst['id']}", json={"autoplay": True})).json()
         assert on["autoplay"] is True and on["ended"] is False
+        # On again: a list this short doesn't go round, it carries on in the library.
         again = (await c.post(f"{BASE}/sessions/{lst['id']}/next", json={"have_through_seq": 5})).json()
-        assert sorted(p["track_id"] for p in again["picks"]) == sorted(small)   # round again
+        assert again["mode"] == "continue" and again["picks"]
+        assert not {p["track_id"] for p in again["picks"]} & set(small)
 
 
 @requires_db
@@ -419,6 +467,13 @@ async def test_listens_feed_the_session(_db, clean, monkeypatch, keep) -> None:
         # Two early skips of one artist: out for the session.
         art = picks[1]["artist"]
         two = [p for p in picks if p["artist"] == art][:2]
+        # The mix may pick only one song by that artist (its picks are
+        # drawn by weight); any song of theirs in the library counts as a
+        # skip of the artist, so make up the second from the seed.
+        picked = {p["track_id"] for p in picks}
+        spare = [{"track_id": tid, "seq": None} for i, tid in enumerate(d["ids"])
+                 if ARTISTS[i % len(ARTISTS)] == art and tid not in picked]
+        two = (two + spare)[:2]
         assert len(two) == 2
         now = datetime.now(timezone.utc)
         await c.post("/api/music/listens", json={"listens": [

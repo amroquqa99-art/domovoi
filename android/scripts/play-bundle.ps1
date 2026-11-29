@@ -29,7 +29,8 @@ with it) and the Android SDK (local.properties, ANDROID_HOME, or
 %LOCALAPPDATA%\Android\Sdk).
 
 .PARAMETER SkipBuild
-Sign what the last build left (after a failed signing).
+Sign what the last build left (after a failed signing: a run that succeeds
+removes the unsigned copy, so there is nothing to re-sign after one).
 
 .PARAMETER Keystore
 The keystore file (asked for when not given).
@@ -135,12 +136,18 @@ $versionName = $Matches[1]
 if ($gradleFile -notmatch '(?m)^\s*applicationId\s*=\s*"([^"]+)"\s*$' -or $Matches[1] -ne $Package) { Die "the applicationId is not $Package" }
 Say "Domovoi $versionName (versionCode $versionCode), commit $($commit.Substring(0, 12))"
 
-# versionCode is YYMMDDNN: the build's date and that day's number, one
-# sequence for the GitHub APKs and this bundle (release.ps1 checks the same
-# shape).
+# The base versionCode is YYMMDDNN: the build's date and that day's number,
+# one sequence for the GitHub APKs and this bundle (release.ps1 checks the
+# same shape).
 if ("$versionCode" -notmatch '^[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(0[1-9]|[1-9][0-9])$') {
     Die "versionCode $versionCode is not YYMMDDNN (the build's date and that day's number, e.g. 26101501): set it in android\app\build.gradle.kts"
 }
+# The bundle's own code is base*10 (android\app\build.gradle.kts); the
+# GitHub APKs of the same release are base*10 + 1 and + 2. The first bundle
+# with a 9-digit code is one-way: Play never takes a lower code after it.
+$baseCode = $versionCode
+$versionCode = $baseCode * 10
+Say "the bundle's versionCode: $versionCode (base $baseCode x 10)"
 
 # The last GitHub release (android/release.json, when this checkout has
 # one): the same key, and a versionCode above it (one sequence for both).
@@ -148,11 +155,19 @@ $prevCode = 0; $prevCert = $null
 if (Test-Path 'android\release.json') {
     try {
         $prev = (Get-Content -Raw -Encoding UTF8 'android\release.json' | ConvertFrom-Json).release
-        if ($prev) { $prevCode = [long]$prev.version_code; $prevCert = [string]$prev.cert_sha256 }
+        if ($prev) {
+            # The base it was built from: version_code / 10 for a release with
+            # per-ABI codes (each APK entry names its own), else version_code.
+            $prevCode = [long]$prev.version_code; $prevCert = [string]$prev.cert_sha256
+            $apks = @($prev.apks)
+            if ($apks.Count -gt 0 -and @($apks | Where-Object { -not $_.PSObject.Properties['version_code'] }).Count -eq 0) {
+                $prevCode = [long][math]::Floor($prevCode / 10)
+            }
+        }
     } catch { Die "android\release.json can't be read: $($_.Exception.Message)" }
 }
-if ($prevCode -gt 0 -and $versionCode -lt $prevCode) {
-    Die "versionCode $versionCode is below the last GitHub release's ($prevCode): one sequence for both (YYMMDDNN), raise it"
+if ($prevCode -gt 0 -and $baseCode -lt $prevCode) {
+    Die "versionCode $baseCode is below the last GitHub release's ($prevCode): one sequence for both (YYMMDDNN), raise it"
 }
 
 # --- build ---------------------------------------------------------------
@@ -253,6 +268,13 @@ $mapping = 'android\app\build\outputs\mapping\release\mapping.txt'
 $keptMap = Join-Path $outDir "domovoi-$versionName-$versionCode-mapping.txt"
 if (Test-Path -LiteralPath $mapping) { Copy-Item -LiteralPath $mapping -Destination $keptMap } else { $keptMap = '(none: the build left no mapping.txt)' }
 
+# Play refuses the unsigned Gradle output ("All uploaded bundles must be
+# signed"), and it sits one folder over under a plainer name: the 1.2.0 and
+# 1.3.0 uploads both picked it up first. Once the signed copy has passed
+# every check, remove it, so release-signed\ holds the only .aab. A run
+# that fails stops before this line, so -SkipBuild can still re-sign.
+Remove-Item -LiteralPath $unsigned -Force
+
 Say 'done.'
 Write-Host "  bundle:      $signedAab ($([math]::Round($size / 1MB, 1)) MB)"
 Write-Host "  SHA-256:     $sha"
@@ -260,5 +282,5 @@ Write-Host "  certificate: $cert (SHA-256 of the signing certificate)"
 Write-Host "  version:     $versionName ($versionCode), commit $commit"
 Write-Host "  R8 mapping:  in the bundle (Play reads it), and $keptMap"
 Write-Host ''
-Write-Host '  Next: Play Console -> Test and release -> Testing -> Internal testing -> Create new release, upload the .aab'
-Write-Host '  (android\play\PUBLISH-CHECKLIST.md; the first upload needs App signing set up first).'
+Write-Host "  Next: upload $signedAab (the unsigned app-release.aab is removed)"
+Write-Host '  in Play Console -> Test and release -> Production -> Create new release (android\play\PUBLISH-CHECKLIST.md).'

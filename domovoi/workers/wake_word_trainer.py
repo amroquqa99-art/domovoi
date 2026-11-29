@@ -95,7 +95,7 @@ def phrase_is_speakable(phrase: str | None) -> bool:
     ``wake_word_train_command``, which the README suggests writing as a
     ``docker run …`` / ``wsl …`` wrapper.
     """
-    return bool(_PHRASE_RE.match(phrase or ""))
+    return bool(_PHRASE_RE.fullmatch(phrase or ""))
 
 
 def build_train_argv(cmd_template: str, **values: str) -> list[str]:
@@ -383,12 +383,14 @@ def _env_file_trainer_keys() -> dict[str, str]:
 
 
 def trainer_env(timeout: int, pronunciations: str = "", synth_ipa: str = "", *,
-                synthetic_only: bool = False) -> dict[str, str]:
+                synthetic_only: bool = False, extra_negatives: str = "") -> dict[str, str]:
     """The command's environment: the core's own, the trainer knobs from
     the settings and ``.env``, the wrapper's deadline and the phrase's
     pronunciations. The process environment wins over ``.env`` (as it does
     for the settings themselves), except ``WAKE_SYNTHETIC_ONLY``, which is
-    the word's own: "1" for a synthetic-voices-only word, absent otherwise."""
+    the word's own: "1" for a synthetic-voices-only word, absent otherwise,
+    and ``WAKE_EXTRA_NEGATIVES``, the near misses of the published word a
+    household copy tunes (absent for any other word)."""
     env = dict(os.environ)
     for key, value in _env_file_trainer_keys().items():
         env.setdefault(key, value)
@@ -403,7 +405,10 @@ def trainer_env(timeout: int, pronunciations: str = "", synth_ipa: str = "", *,
         env["WAKE_TRAINER_MEMORY"] = f"{mem}g"
     env["WAKE_TRAINER_DEADLINE_SEC"] = str(max(60, int(timeout) - 60))
     for key, value in (("WAKE_PRONUNCIATIONS", pronunciations), ("WAKE_SYNTH_IPA", synth_ipa),
-                       ("WAKE_SYNTHETIC_ONLY", "1" if synthetic_only else "")):
+                       ("WAKE_SYNTHETIC_ONLY", "1" if synthetic_only else ""),
+                       # A household copy of a published word ("Tune Domovoi"):
+                       # that word's own near misses (domovoi/wake_tuning.py).
+                       ("WAKE_EXTRA_NEGATIVES", extra_negatives)):
         if value:
             env[key] = value
         else:
@@ -439,7 +444,7 @@ def count_wavs(clips_dir: Path) -> int:
         return 0
 
 
-_TOKEN_RE = re.compile(r"^[a-z0-9'.-]+$")
+_TOKEN_RE = re.compile(r"^[a-z0-9'.-]+\Z")
 
 
 def phrase_pronunciations(phrase: str) -> str:
@@ -517,6 +522,20 @@ def synthesis_ipa(phrase: str) -> str:
                     and not any(c.isspace() or c in "=;" for c in ipa)):
                 out.setdefault(word, ipa)
     return ";".join(f"{w}={ipa}" for w, ipa in out.items())
+
+
+def _record_for_card(slug: str, *, synthetic_only: bool, recordings: int,
+                     env: dict[str, str]) -> None:
+    """Blocking. Keep the finished run's facts for the model card."""
+    from domovoi import wake_model_card, wake_trainer_setup
+    from domovoi.git_version import version_label
+
+    wake_model_card.record_training(
+        slug, synthetic_only=synthetic_only, recordings=recordings, env=env,
+        gpu=wake_trainer_setup.recorded_gpu(),
+        trainer_source=wake_trainer_setup.recorded_image_src(),
+        domovoi_version=version_label(),
+    )
 
 
 def _log_dir() -> Path:
@@ -719,7 +738,10 @@ class WakeWordTrainer(Worker):
         timeout = wake_trainer_setup.train_timeout_sec()
         pron = await asyncio.to_thread(phrase_pronunciations, phrase)
         synth = await asyncio.to_thread(synthesis_ipa, phrase)
-        env = trainer_env(timeout, pron, synth, synthetic_only=synthetic_only)
+        from domovoi import wake_tuning
+
+        env = trainer_env(timeout, pron, synth, synthetic_only=synthetic_only,
+                          extra_negatives=wake_tuning.extra_negatives_env(slug))
         if wake_trainer_setup.recorded_gpu():
             # Set up for the GPU: refuse the CPU rather than train for over
             # an hour under a limit sized for the GPU (review, 2026-10-13).
@@ -818,7 +840,23 @@ class WakeWordTrainer(Worker):
                     log.warning("wake-word trainer: no training marker for slug=%s (%s)",
                                 slug, e)
             await self._mark_ready(wake_word_id, slug, trained_clips=n_used)
+            # What the model card says about this run (Download on the
+            # dashboard): when, which Domovoi and trainer build, the knobs.
+            try:
+                await asyncio.to_thread(
+                    _record_for_card, slug, synthetic_only=synthetic_only,
+                    recordings=n_used, env=env,
+                )
+            except Exception as e:  # noqa: BLE001 - never fails a trained word
+                log.warning("wake-word trainer: no model-card record for slug=%s (%s)", slug, e)
             log.info("wake-word trainer: slug=%s trained → %s", slug, out_path)
+            # "Tune Domovoi": the household copy is ready, so the rooms on
+            # the published word move to it (domovoi/wake_tuning.py).
+            if wake_tuning.is_tuned(slug):
+                try:
+                    await wake_tuning.after_trained(slug)
+                except Exception as e:  # noqa: BLE001 - never fails a trained word
+                    log.warning("wake-word trainer: rooms not moved to %s (%s)", slug, e)
         else:
             # Surface the tail of the output so the dashboard shows
             # something diagnosable without exposing the full multi-MB log

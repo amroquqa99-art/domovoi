@@ -49,9 +49,14 @@ ROUTES: dict[str, dict] = {
     "music/player": {"dashboard": "#music/player", "app": {"screen": "Music"}},
     # Genres (V050): a dashboard tab only; the app opens it in the browser.
     "music/genres": {"dashboard": "#music/genres", "app": {"dashboard": True}},
+    # Library tools (V058): a dashboard tab only, for a signed-in admin.
+    "music/tools": {"dashboard": "#music/tools", "app": {"dashboard": True}},
     "podcasts": {"dashboard": "#podcasts", "app": {"screen": "Podcasts"}},
     "audiobooks": {"dashboard": "#audiobooks", "app": {"screen": "Audiobooks"}},
     "videos": {"dashboard": "#videos", "app": {"screen": "Videos"}},
+    # Photos and Faces (1.5.0): dashboard pages; the apps follow later.
+    "photos": {"dashboard": "#photos", "app": {"dashboard": True}},
+    "faces": {"dashboard": "#faces", "app": {"dashboard": True}},
     "news": {"dashboard": "#news", "app": {"screen": "News"}},
     "calendar": {"dashboard": "#calendar", "app": {"screen": "Calendar"}},
     # The Android app's Lists screen (iOS follows Android).
@@ -67,22 +72,38 @@ ROUTES: dict[str, dict] = {
     "settings/people": {"dashboard": "#settings/people", "app": {"screen": "Settings", "tab": "people"}},
     "settings/greetings": {"dashboard": "#settings/greetings", "app": {"screen": "Settings", "tab": "greetings"}},
     "settings/printers": {"dashboard": "#settings/printers", "app": {"screen": "Settings", "tab": "printers"}},
+    # Calendars from elsewhere (1.3.0): links are added on the dashboard; a
+    # phone shares its own calendars from the app's Phone calendars section.
+    "settings/calendars": {"dashboard": "#settings/calendars", "app": {"dashboard": True}},
+    "settings/friend-houses": {"dashboard": "#settings/friend-houses", "app": {"dashboard": True}},
     "settings/voices": {"dashboard": "#settings/voices", "app": {"dashboard": True}},
     "settings/wake-words": {"dashboard": "#settings/wake-words", "app": {"screen": "Settings", "tab": "wake-words"}},
     "settings/phones-and-browsers": {"dashboard": "#settings/phones-and-browsers", "app": {"dashboard": True}},
     "settings/models": {"dashboard": "#settings/models", "app": {"screen": "Settings", "tab": "models"}},
     "settings/chat": {"dashboard": "#settings/chat", "app": {"screen": "Settings", "tab": "chat"}},
+    "settings/photos-and-videos": {"dashboard": "#settings/photos-and-videos", "app": {"dashboard": True}},
     "settings/internet": {"dashboard": "#settings/internet", "app": {"screen": "Settings", "tab": "internet"}},
     "settings/search": {"dashboard": "#settings/search", "app": {"dashboard": True}},
     "settings/fonts": {"dashboard": "#settings/fonts", "app": {"dashboard": True}},
-    "settings/voice-history": {"dashboard": "#settings/voice-history", "app": {"screen": "Settings", "tab": "voice-history"}},
+    # "Voice history" until 1.5.0 (the command recordings): the app's tab
+    # for them is still "voice-history" until the apps rename it.
+    "settings/command-recordings": {"dashboard": "#settings/command-recordings", "app": {"screen": "Settings", "tab": "voice-history"}},
+    # Keep voice history (1.5.0): the app has no tab for it yet.
+    "settings/keep-voice-history": {"dashboard": "#settings/keep-voice-history", "app": {"dashboard": True}},
     # Listening history (2026-11-12): the app has no tab for it yet.
     "settings/listening-history": {"dashboard": "#settings/listening-history", "app": {"dashboard": True}},
+    "settings/music-mix": {"dashboard": "#settings/music-mix", "app": {"dashboard": True}},
+    # Queue history (1.4.0): admin, on the dashboard only.
+    "settings/queue-history": {"dashboard": "#settings/queue-history", "app": {"dashboard": True}},
     "settings/health": {"dashboard": "#settings/health", "app": {"screen": "Settings", "tab": "health"}},
+    # Chat from away (1.5.0): a dashboard section for admins.
+    "settings/away-chat": {"dashboard": "#settings/away-chat", "app": {"dashboard": True}},
     "settings/advanced": {"dashboard": "#settings/advanced", "app": {"screen": "Settings", "tab": "advanced"}},
     # the app's own: plain text on the dashboard
     "app/connection": {"dashboard": None, "app": {"screen": "Settings", "tab": "phones-and-browsers"}},
     "app/voice": {"dashboard": None, "app": {"screen": "Settings", "tab": "voices"}},
+    # The app's own "Phone calendars" (1.3.0): sharing this phone's calendars.
+    "app/phone-calendars": {"dashboard": None, "app": {"screen": "Settings", "tab": "phone-calendars"}},
 }
 
 # ── the map ───────────────────────────────────────────────────────────────
@@ -93,15 +114,15 @@ TOPICS: list[dict] = [
      "keywords": ["how does it work", "technical", "architecture", "server", "models", "privacy", "offline"]},
     {"id": "things-to-say", "title": "Things to say", "subtitle": "talk to any room",
      "keywords": ["voice", "commands", "what can I say", "phrases", "talk", "ask"]},
-    {"id": "music-and-media", "title": "Music and media", "subtitle": "music, podcasts, books, videos, news",
+    {"id": "music-and-media", "title": "Music and media", "subtitle": "music, podcasts, books, videos",
      "keywords": ["listen", "watch", "media", "library"]},
     {"id": "chat-and-help", "title": "Chat and help", "subtitle": "type to Domovoi, ask it anything",
      "keywords": ["chat", "ask", "question", "help", "look up", "search", "internet", "ai", "ai off", "trust"]},
     {"id": "documents-and-letters", "title": "Documents and letters", "subtitle": "ask about a file, write a letter",
      "keywords": ["document", "pdf", "word", "summary", "letter", "bill", "draft", "write", "read aloud", "print"]},
     # The id predates the title (the clients' topic icons key on it).
-    {"id": "chat-files-calendar", "title": "Files, printing and calendar", "subtitle": "your household's files",
-     "keywords": ["files", "photos", "documents", "calendar", "print", "scan", "lists", "to-do", "shopping"]},
+    {"id": "chat-files-calendar", "title": "Files, printing and calendar", "subtitle": "your household's files, lists and news",
+     "keywords": ["files", "photos", "documents", "calendar", "print", "scan", "lists", "to-do", "shopping", "news"]},
     {"id": "your-phone", "title": "Your phone", "subtitle": "the Domovoi app",
      "keywords": ["android", "app", "phone", "tablet", "mobile"]},
     {"id": "rooms-and-devices", "title": "Rooms and devices", "subtitle": "the speakers that listen",
@@ -128,24 +149,25 @@ PIECES: dict[str, tuple] = {
     "Timers and reminders": ("timers", "countdowns and nudges", ["timer", "reminder", "remind me", "countdown", "alarm", "kitchen timer", "at 6 pm"], {}),
     "Quick answers": ("quick-answers", "time, maths, questions", ["time", "date", "calculator", "math", "maths", "convert", "units", "weather", "question", "tip", "are you sure", "fact check"], {}),
     "Music by voice": ("music-voice", "play, pause, any room", ["play", "pause", "skip", "volume", "louder", "another room", "shuffle", "favorites"], {}),
-    "Talk to other rooms": ("talk", "announce, drop in", ["intercom", "announce", "broadcast", "drop in", "call", "tell everyone"], {}),
+    "Talk to other rooms": ("talk", "announce, drop in, friend houses", ["intercom", "announce", "broadcast", "drop in", "call", "tell everyone", "friend houses", "messages", "message a friend"], {}),
     "Notes and memory": ("notes", "jot it down, remember it", ["note", "jot", "remember", "memory", "favorite"], {}),
     "Everything it can do": ("everything", "every installed feature", ["what can you do", "features", "capabilities", "list", "help", "plugins"], {"live": "things-to-say"}),
     "When it mishears": ("mishears", "repeat, never mind, try again", ["repeat", "never mind", "misheard", "wake word not working", "doesn't hear", "sensitivity"], {}),
     # Music and media
-    "Music and room queues": ("music", "the library, every room", ["music", "queue", "playlist", "upload", "library", "favorites", "genre", "visualizer", "milkdrop", "preset", "full screen"], {}),
+    "Music and room queues": ("music", "the library, every room", ["music", "queue", "playlist", "upload", "library", "favorites", "genre", "visualizer", "milkdrop", "preset", "full screen", "duplicates", "needs review", "cover art", "trash", "m3u"], {}),
+    "Up next": ("up-next", "keeps the music going", ["up next", "autoplay", "smart mix", "mix", "similar songs", "less like this", "listening history", "keep playing", "what plays next"], {}),
     "Lyrics": ("lyrics", "see the words, find a song", ["lyrics", "words", "song that goes", "lrclib"], {}),
     "Podcasts": ("podcasts", "shows and episodes", ["podcast", "episode", "subscribe", "rss"], {}),
     "Audiobooks": ("audiobooks", "your books, with chapters", ["audiobook", "book", "chapter"], {}),
     "Videos": ("videos", "resume where you left off", ["video", "movie", "watch"], {}),
-    "News": ("news", "briefings and topics", ["news", "headlines", "briefing", "topics", "feeds"], {}),
     "Radio": ("radio", "stations you star", ["radio", "station", "fm", "stream"], {"plugin": "radio"}),
     # Chat and help
     "Chat": ("chat", "type to Domovoi, at home or on the phone", ["chat", "text", "pictures", "vision", "images", "screenshot", "new chat", "rename", "archive"], {}),
+    "Ask about a video": ("ask-video", "attach a clip, ask what's in it", ["video", "clip", "mp4", "mov", "attach a video", "transcript", "what did they say", "might show", "watching your video"], {}),
     "Look things up": ("lookups", "online only when you say yes", ["look up", "search", "internet", "wikipedia", "web", "allow once", "always allow internet", "searxng", "brave", "sources", "kiwix"], {}),
     "What Domovoi is good and not so good at": ("good-and-not", "where to trust the answers, and where to check", ["trust", "accurate", "accuracy", "reliable", "wrong", "mistakes", "heads-up", "warning", "limits", "good at", "bad at", "weak"], {}),
     "When AI is off": ("ai-off", "what still works without the AI models", ["ai off", "no ai", "without ai", "turn off ai", "ai features", "optional", "commands only", "set up for home commands"], {}),
-    "Asking Domovoi for help": ("help-desk", "ask it, show it, report it", ["help", "how do i", "ask domovoi", "screenshot", "report a problem", "diagnostics", "send the steps", "question mark"], {}),
+    "Asking Domovoi for help": ("help-desk", "ask it, show it, report it", ["help", "how do i", "ask domovoi", "screenshot", "report a problem", "diagnostics", "full answer", "question mark"], {}),
     # Documents and letters
     "Ask about a document": ("ask-document", "attach a file, ask what it says", ["document", "pdf", "word", "docx", "odt", "excel", "csv", "attach a document", "ask about", "sources", "pages", "couldn't find"], {}),
     "Summaries of long documents": ("long-documents", "read in parts, with stop", ["summary", "summarize", "long document", "progress", "carry on", "stop", "use home server"], {}),
@@ -153,11 +175,13 @@ PIECES: dict[str, tuple] = {
     "Letters": ("letters", "explain one, or take one by voice", ["letter", "bill", "what does this letter say", "photo of a letter", "take a letter", "dictate", "landlord", "end of letter"], {}),
     "Read it to me": ("read-aloud", "a document read out in a room", ["read me", "read aloud", "read it back", "continue reading", "stop reading", "lease"], {}),
     # Files, printing and calendar
-    "Files and photos": ("files", "every library, one place", ["files", "upload", "photos", "pictures", "move", "delete", "usb drive", "from chat", "scans"], {}),
+    "Files and photos": ("files", "every library, one place", ["files", "upload", "photos", "pictures", "move", "delete", "usb drive", "from chat", "scans", "photo search", "might show"], {}),
     "Documents and spreadsheets": ("documents", "write, edit and share, together", ["document", "spreadsheet", "sheet", "drawing", "text file", "markdown", "xlsx", "editor", "word", "docx", "pdf", "fonts", "photo", "picture", "caption", "crop", "co-editing", "together", "version history", "restore", "read-only"], {}),
+    "What does this scan say?": ("scan-reader", "a short summary of a scanned letter", ["scan", "scanned letter", "what does it say", "read my mail", "ocr", "letter", "handwriting", "might say", "read the scan"], {}),
     "Printers and scanners": ("printers", "print and scan, by voice too", ["print", "printer", "scan", "scanner", "ink", "toner", "paper", "airprint", "mopria", "test page", "print a draft", "print it"], {}),
     "Calendar": ("calendar", "the household's events", ["calendar", "event", "appointment", "what's on"], {}),
     "Lists": ("lists", "to-do, shopping, any list", ["list", "lists", "to-do", "todo", "to do", "shopping", "groceries", "grocery", "cross off", "check off", "tick off"], {}),
+    "News": ("news", "briefings and topics", ["news", "headlines", "briefing", "topics", "feeds"], {}),
     # Your phone
     "Get the app and connect": ("connect", "from your own server", ["install", "apk", "connect", "pair", "household token", "server", "qr"], {}),
     "Music on the phone": ("phone-music", "here or in a room, saved offline", ["offline", "download", "save to device", "player", "your device", "add folder"], {}),
@@ -176,6 +200,7 @@ PIECES: dict[str, tuple] = {
     "Domovoi's voice": ("voice", "pick it, fix a word", ["voice", "say it like", "pronunciation", "kristin", "norman", "linda", "piper"], {}),
     # People and privacy
     "People and voices": ("people", "Domovoi learns who's talking", ["people", "voice id", "who am i", "my name is", "forget me", "profile"], {}),
+    "Faces in photos": ("faces", "name the people in your photos", ["faces", "face", "recognize faces", "people in photos", "forget my face", "name a face"], {}),
     "Guests, household and admin": ("guests", "who can change what", ["admin", "password", "guest", "sign in", "setup code", "household token", "paired"], {}),
     "Devices and house rules": ("devices", "names, queue and file access", ["devices", "ban", "queue access", "files access", "shared screen", "kitchen tablet"], {}),
     "What's kept, and forgetting": ("kept", "how long, and \"forget me\"", ["privacy", "data", "history", "delete", "forget", "retention", "recordings", "transcripts", "voice history"], {}),
@@ -214,17 +239,22 @@ CHECKLIST: list[dict] = [
 # mark comes off). Checked through POST /v1/intent on v1.0.0-rc2.
 PHRASES: dict[str, tuple] = {
     "set a timer for 10 minutes": ("timer", "fast", {}),
+    "are you recording me": ("house_facts", "fast", {}),
+    "do you keep what I say": ("house_facts", "fast", {}),
+    "does anything leave the house": ("house_facts", "fast", {}),
     "what's the weather tomorrow": (None, "qa", {}),
     "play some jazz in the kitchen": ("music", "fast", {}),
     "tell everyone dinner's ready": ("intercom", "fast", {}),
     "set a timer for 8 minutes for the pasta": ("timer", "fast", {}),
     "how much time is left on the timer": ("timer", "llm", {}),
+    "what timers do I have": ("timer", "fast", {}),
     "cancel the timer": ("timer", "fast", {}),
     "remind me to call Mom in 20 minutes": ("reminder", "fast", {}),
     "remind me in 2 hours to take the bins out": ("reminder", "fast", {}),
     "remind me at 6 pm to take the bins out": ("reminder", "fast", {}),
     "wake me up at 7": ("reminder", "fast", {}),
     "set an alarm for 6:30": ("reminder", "fast", {}),
+    "is my alarm set": ("reminder", "fast", {}),
     "cancel the 7 am alarm": ("reminder", "fast", {}),
     "what reminders do I have": ("reminder", "fast", {}),
     "what time is it": ("clock", "fast", {}),
@@ -246,15 +276,46 @@ PHRASES: dict[str, tuple] = {
     "play some music in the garage": ("music", "fast", {}),
     "in the garage, stop the music": ("music", "fast", {}),
     "what's playing in the office": ("music", "fast", {}),
+    # Groups (1.3.0, music_rooms.py): rooms sharing one queue.
+    "play some music everywhere": ("music", "fast", {}),
+    "play this in the office too": ("music", "fast", {}),
+    "play jazz upstairs": ("music", "fast", {}),
+    "join the kitchen": ("music", "fast", {}),
+    "leave the group": ("music", "fast", {}),
+    # Stop in a group (owner, 2026-11-15): the whole group; "here" or "only": one room.
+    "stop the music": ("music", "fast", {}),
+    "stop here": ("music", "fast", {}),
+    "stop the music in the office only": ("music", "fast", {}),
+    "which rooms are playing this": ("music", "fast", {}),
     "play the song that goes …": ("music", "fast", {"try": "play the song that goes warm stones by the fire"}),
+    # Up next by voice (phase P6, handlers/music_queue_voice.py).
+    "what's next": ("music", "fast", {}),
+    "what's up next": ("music", "fast", {}),
+    "play … next": ("music", "fast", {"try": "play feeling good next"}),
+    "add … to the queue": ("music", "fast", {"try": "add feeling good to the queue"}),
+    "queue up …": ("music", "fast", {"try": "queue up feeling good"}),
+    "clear the queue": ("music", "fast", {}),
+    "skip this artist": ("music", "fast", {}),
+    "no more …": ("music", "fast", {"try": "no more nina simone"}),
+    "turn autoplay off": ("music", "fast", {}),
+    "turn autoplay on": ("music", "fast", {}),
+    "stop after this list": ("music", "fast", {}),
+    "why is this playing": ("music", "fast", {}),
+    "play something like this": ("music", "fast", {}),
+    "more like this": ("music", "fast", {}),
     "when I say Gramps I mean Hearth Ensemble": ("music_alias", "fast", {}),
+    "let everyone know I'm on my way": ("intercom", "fast", {}),
+    "make an announcement": ("intercom", "fast", {}),
     "tell the kitchen dinner's ready": ("intercom", "llm", {}),
     "drop in on the kitchen": ("dropin", "fast", {}),
+    "any messages": ("friend_houses", "fast", {}),
+    "read my messages": ("friend_houses", "fast", {}),
     "hang up": ("dropin", "fast", {}),
     "jot down buy milk and eggs": ("voice_notes", "fast", {}),
     "read my notes": ("voice_notes", "fast", {}),
     "what was my last note": ("voice_notes", "fast", {}),
     "remember that I parked on level 3": ("memory", "fast", {}),
+    "remember to call the dentist": ("memory", "fast", {}),
     "my favorite band is Weezer": ("memory", "fast", {}),
     "what do you remember about me": ("memory", "fast", {}),
     "forget that I parked on level 3": ("memory", "fast", {}),
@@ -265,11 +326,14 @@ PHRASES: dict[str, tuple] = {
     "fix the wifi": ("wifi", "fast", {}),
     "how's domovoi doing": ("homelab", "fast", {}),
     "how many songs do I have": ("library", "fast", {}),
+    "show me photos of the beach from last summer": ("media_search", "fast", {}),
+    "find the video where we sang happy birthday": ("media_search", "fast", {}),
     "what did I add this week": ("library", "fast", {}),
     "let's chat": ("chat_mode", "fast", {}),
     "how do I change the wake word": ("help_desk", "fast", {}),
     "say that again": ("repeat", "fast", {}),
     "never mind": ("dismiss", "fast", {}),
+    "end support session": ("support_session", "fast", {}),
     "what voices are there": ("voice", "fast", {}),
     "let me hear Norman's voice": ("voice", "fast", {}),
     "switch to Norman's voice": ("voice", "fast", {}),
@@ -285,6 +349,8 @@ PHRASES: dict[str, tuple] = {
     "read me the headlines": ("news", "fast", {}),
     "any news about the city council": ("news", "fast", {}),
     "stream the jazz station": ("radio", "fast", {"plugin": "radio"}),
+    "tune to lofi 24/7": ("radio", "fast", {"plugin": "radio"}),
+    "add this to my favorites": ("radio", "fast", {"plugin": "radio"}),
     "stop the radio": ("radio", "fast", {"plugin": "radio"}),
     "what's on my calendar today": ("calendar", "fast", {}),
     "what's next on my calendar": ("calendar", "fast", {}),
@@ -303,6 +369,7 @@ PHRASES: dict[str, tuple] = {
     "is the printer out of paper": ("printing", "fast", {}),
     "set up the printer": ("printing", "fast", {}),
     "scan this to Documents": ("printing", "fast", {}),
+    "scan this letter": ("printing", "fast", {}),
     "stop printing": ("printing", "fast", {}),
     "read me the lease": ("documents", "fast", {}),
     "read it back": ("documents", "fast", {}),
@@ -318,11 +385,16 @@ PHRASES: dict[str, tuple] = {
 # answers to hey_jarvis (owner, 2026-10-17); the live slot shows what the
 # household's rooms really answer to.
 WAKE_WORD = {
-    "default": "hey_jarvis",
-    # openWakeWord's own words; a trained word's phrase comes from the
-    # server (the satellite row's wake_phrase), else its slug in words.
-    "names": {"hey_jarvis": "Hey Jarvis", "alexa": "Alexa", "hey_mycroft": "Hey Mycroft",
-              "hey_rhasspy": "Hey Rhasspy"},
+    # A new install's household word (domovoi/wake_default.py NEW_INSTALL_WORD),
+    # shown while no room has said which word it answers to; once rooms
+    # have, the word most of them use leads (an upgraded house keeps
+    # "Hey Jarvis").
+    "default": "domovoi_v1",
+    # openWakeWord's own words and Domovoi's published one; a trained word's
+    # phrase comes from the server (the satellite row's wake_phrase), else
+    # its slug in words.
+    "names": {"domovoi_v1": "Domovoi", "hey_jarvis": "Hey Jarvis", "alexa": "Alexa",
+              "hey_mycroft": "Hey Mycroft", "hey_rhasspy": "Hey Rhasspy"},
     # {wake}: the word most rooms answer to (the default while any room
     # does, or nothing is known), in quotes.
     "quoted": "“{phrase}”",

@@ -7,7 +7,10 @@
 // includes, whether a Windows step is needed, and an admin's request from
 // the dashboard. A request from a browser on this PC starts the Windows
 // step at once (Windows' permission prompt comes next); one from another
-// device shows a notification, and a click on it starts the step. "Update
+// device puts the icon in an attention state and shows a notification, again
+// and again with a back-off until it is handled (Reminder.cs), and a click on
+// the notification or the icon starts the step; the next poll tells the core
+// the tray has seen it (?seen=, for the card's words). "Update
 // Domovoi..." in the menu does both halves: the Linux part runs first, in
 // the elevated program, then the Windows part.
 //
@@ -23,6 +26,15 @@
 // every tray to replace its file, so the run goes into pending.txt, and the
 // next tray reports its outcome (with the claim) BEFORE it reads the state
 // again (UpdatePoll), so a finished run never starts another.
+//
+// The menu's run decides whether there is a Windows part from the state it
+// reads BEFORE the Linux part, and the Linux part can change it: the code it
+// pulls may include a newer release (2026-11-14: a 1.1.0 tray updated the
+// Linux side to code with v1.2.0 in it and stopped, reporting a bare "ok").
+// So after a Linux part alone that updated, the tray reads the state again
+// and goes on to the Windows part when it is now needed
+// (UpdateDecision.WindowsAfterLinux), and every report says what ran
+// (ReportKind), so the core never reads the Linux part as a Windows result.
 //
 // WindowsStep is pure orchestration over four interfaces (the core, the
 // release download, Windows' elevation, the clock and files), so the tests
@@ -63,7 +75,9 @@ namespace Domovoi.Windows.Tray
         // tray took it, or it is gone).
         string Claim(string requestId);
         // False only when the core should hear it again later (no answer).
-        bool Report(string requestId, string claim, string outcome, string detail, string log, string version);
+        // kind: ReportKind (what ran); afterLinux: a menu run's Windows part
+        // after its Linux part (the core's words for a declined prompt).
+        bool Report(string requestId, string claim, string outcome, string detail, string log, string version, string kind, bool afterLinux);
     }
 
     public interface IReleaseFiles
@@ -135,8 +149,12 @@ namespace Domovoi.Windows.Tray
             if (s.Internet == "never") return R(Outcome.InternetOff, "Internet access is turned off for this Domovoi (Settings > Privacy > Internet), and updates come from Domovoi's releases on the internet.");
             if (env.Helper == null) return R(Outcome.NotInstalled, "This PC's Domovoi wasn't installed by Domovoi Setup, so the tray can't update it. Run the newer DomovoiSetup.exe by hand.");
             if (s.LinuxBusy) return R(Outcome.Failed, "Domovoi is updating or restarting right now. Try again when it's done.");
-            bool windows = s.StepNeeded && s.TargetTag != null;
-            if (!windows && !linuxFirst) return R(Outcome.NothingNew, "The Windows side is already up to date.");
+            bool current = AlreadyCurrent(s, env.Installed);
+            bool windows = WindowsNeeded(s, env.Installed);
+            if (!windows && !linuxFirst)
+                return R(Outcome.NothingNew, current
+                    ? "The Windows side is already up to date: it is " + env.Installed + ", and the server's code includes Domovoi " + s.TargetVersion + "."
+                    : "The Windows side is already up to date.");
             runDir = UpdateRun.NewRunDir(env.UpdatesRoot, env.Now());
             string run = Path.GetFileName(runDir);
             if (!windows)
@@ -193,6 +211,32 @@ namespace Domovoi.Windows.Tray
             {
                 if (held != null && !keep) held.Dispose();
             }
+        }
+
+        // The core asks for the Windows step, but this tray (the Windows
+        // side's own programs, from Program Files, which only administrators
+        // can change) is already at that release or newer: the Setup would
+        // only be refused as not newer (SetupCheck), so it isn't downloaded,
+        // and the menu's run goes on with the Linux part alone. The core's
+        // record of the Windows side (side.json) lagged behind (2026-11-16:
+        // a failed provisioning left it at 1.2.0 under a 1.2.1 tray, and
+        // every "Update Domovoi" downloaded the 1.2.1 Setup, refused it and
+        // stopped without the Linux part). Only when both versions are known
+        // releases: anything else takes the usual path, which fails closed.
+        // This can't skip a needed update: an older target than the tray's
+        // own is one SetupCheck would never run, and the comparison is with
+        // the tray's own build, which nothing on the loopback can change.
+        public static bool AlreadyCurrent(UpdateState s, string installed)
+        {
+            if (s == null || !s.StepNeeded || s.TargetTag == null) return false;
+            if (!ReleaseVersion.IsValid(installed) || !ReleaseVersion.IsValid(s.TargetVersion)) return false;
+            return ReleaseVersion.Compare(s.TargetVersion, installed) <= 0;
+        }
+
+        // Whether there is a Windows step to run from this tray.
+        public static bool WindowsNeeded(UpdateState s, string installed)
+        {
+            return s != null && s.StepNeeded && s.TargetTag != null && !AlreadyCurrent(s, installed);
         }
 
         static StepResult Undownloaded(UpdateState s, string why)
@@ -274,8 +318,21 @@ namespace Domovoi.Windows.Tray
         }
     }
 
-    // What the tray does with a poll's answer.
-    public enum UpdateAction { Nothing, StartNow, Notify }
+    // What the tray does with a poll's answer. AlreadyCurrent: a request
+    // for a release this tray already is (WindowsStep.AlreadyCurrent):
+    // claimed and answered at once, nothing downloaded, nobody asked.
+    public enum UpdateAction { Nothing, StartNow, Notify, AlreadyCurrent }
+
+    // What a report is about, in the core's words (domovoi/windows_side.py
+    // RESULT_KINDS): "linux" only for the menu run's Linux part alone,
+    // "windows" for the Windows step (a Setup run, or why none ran).
+    public static class ReportKind
+    {
+        public const string Linux = "linux";
+        public const string Windows = "windows";
+
+        public static string Of(string stepKind) { return stepKind == "linux" ? Linux : Windows; }
+    }
 
     public static class UpdateDecision
     {
@@ -287,9 +344,38 @@ namespace Domovoi.Windows.Tray
         // tray has claimed it, or when the request no longer needs a step.
         public static UpdateAction OnState(UpdateState s, string seenRequest, bool stepRunning, bool pendingRun)
         {
+            return OnState(s, seenRequest, stepRunning, pendingRun, null);
+        }
+
+        // installed: this tray's own version. A request for a release it
+        // already is gets answered ("nothing_new", with the claim, which
+        // ends the request) instead of a download Setup's check would
+        // refuse, or a notification that leads nowhere.
+        public static UpdateAction OnState(UpdateState s, string seenRequest, bool stepRunning, bool pendingRun, string installed)
+        {
             if (s == null || s.RequestId == null || s.RequestId == seenRequest || stepRunning || pendingRun) return UpdateAction.Nothing;
             if (!s.StepNeeded || s.LinuxBusy || s.RequestClaimed) return UpdateAction.Nothing;
+            if (WindowsStep.AlreadyCurrent(s, installed)) return UpdateAction.AlreadyCurrent;
             return s.RequestOnThisPc ? UpdateAction.StartNow : UpdateAction.Notify;
+        }
+
+        // The menu's run did the Linux part alone (no Windows step was
+        // needed when it read the state) and that part updated: go on to the
+        // Windows part when the state read NOW says it is needed (the code
+        // just pulled includes a newer release). Not after a refusal or
+        // "nothing new", not while an update still runs, not without a core.
+        public static bool WindowsAfterLinux(string stepKind, StepResult linux, UpdateState now)
+        {
+            return WindowsAfterLinux(stepKind, linux, now, null);
+        }
+
+        // installed: this tray's own version (no Windows part for a release
+        // it already is).
+        public static bool WindowsAfterLinux(string stepKind, StepResult linux, UpdateState now, string installed)
+        {
+            if (stepKind != "linux" || linux == null || linux.Outcome != Outcome.Ok) return false;
+            if (now == null || !WindowsStep.WindowsNeeded(now, installed) || now.LinuxBusy || now.Internet == "never") return false;
+            return true;
         }
     }
 
@@ -302,9 +388,15 @@ namespace Domovoi.Windows.Tray
         public static UpdateAction Run(IUpdateServer srv, string root, string adminRoot, DateTime utcNow, string seenRequest, bool stepRunning,
             out UpdateState state, out PendingDone done)
         {
+            return Run(srv, root, adminRoot, utcNow, seenRequest, stepRunning, null, out state, out done);
+        }
+
+        public static UpdateAction Run(IUpdateServer srv, string root, string adminRoot, DateTime utcNow, string seenRequest, bool stepRunning,
+            string installed, out UpdateState state, out PendingDone done)
+        {
             done = stepRunning ? null : PendingFlow.Finish(srv, root, adminRoot, utcNow);
             state = srv.State();
-            return UpdateDecision.OnState(state, seenRequest, stepRunning, PendingRun.Load(root) != null);
+            return UpdateDecision.OnState(state, seenRequest, stepRunning, PendingRun.Load(root) != null, installed);
         }
     }
 
@@ -338,7 +430,7 @@ namespace Domovoi.Windows.Tray
                 p.Outcome = fin.Outcome; p.Detail = fin.Detail; p.Log = fin.Log; p.Version = fin.Version ?? p.Version;
                 p.Save(root);
             }
-            if (!srv.Report(p.RequestId, p.Claim, p.Outcome, p.Detail, p.Log, p.Version)) return null;
+            if (!srv.Report(p.RequestId, p.Claim, p.Outcome, p.Detail, p.Log, p.Version, ReportKind.Of(p.Kind), p.AfterLinux)) return null;
             PendingRun.Clear(root);
             return new PendingDone
             {
@@ -419,9 +511,20 @@ namespace Domovoi.Windows.Tray
 
         public HttpUpdateServer(string coreUrl) { core = Probe.Loopback((coreUrl ?? Loopback.Core).TrimEnd('/')); }
 
+        // The request this tray has noticed and reminds about: each poll says
+        // so (?seen=), and the core keeps the first time for the card.
+        public volatile string Noticed;
+
+        public string StateUrl()
+        {
+            string seen = Noticed;
+            return core + Loopback.StatePath + "?tray=" + Uri.EscapeDataString(BuildVersion.Version ?? "")
+                + (seen != null ? "&seen=" + Uri.EscapeDataString(seen) : "");
+        }
+
         public UpdateState State()
         {
-            JsonReply r = Loopback.Send("GET", core + Loopback.StatePath + "?tray=" + Uri.EscapeDataString(BuildVersion.Version ?? ""), null, 10000);
+            JsonReply r = Loopback.Send("GET", StateUrl(), null, 10000);
             return r != null && r.Status == 200 ? UpdateState.From(r.Body) : null;
         }
 
@@ -431,14 +534,16 @@ namespace Domovoi.Windows.Tray
             return r != null && r.Status == 200 ? Json.Str(r.Body, "claim") : null;
         }
 
-        public bool Report(string requestId, string claim, string outcome, string detail, string log, string version)
+        public bool Report(string requestId, string claim, string outcome, string detail, string log, string version, string kind, bool afterLinux)
         {
             string json = "{\"request_id\": " + (requestId == null ? "null" : Loopback.Quote(requestId))
                 + ", \"claim\": " + (claim == null ? "null" : Loopback.Quote(claim))
                 + ", \"outcome\": " + Loopback.Quote(outcome)
                 + ", \"detail\": " + (detail == null ? "null" : Loopback.Quote(detail.Length > 400 ? detail.Substring(0, 400) : detail))
                 + ", \"log\": " + (log == null ? "null" : Loopback.Quote(log))
-                + ", \"version\": " + (version == null ? "null" : Loopback.Quote(version)) + "}";
+                + ", \"version\": " + (version == null ? "null" : Loopback.Quote(version))
+                + ", \"kind\": " + Loopback.Quote(kind == ReportKind.Linux ? ReportKind.Linux : ReportKind.Windows)
+                + ", \"after_linux\": " + (afterLinux ? "true" : "false") + "}";
             JsonReply r = Loopback.Send("POST", core + Loopback.ResultPath, json, 10000);
             // A refusal (403: not this tray's claim; 422) won't change on a retry.
             return r != null && r.Status < 500;

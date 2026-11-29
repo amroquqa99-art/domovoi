@@ -162,7 +162,7 @@ async def test_a_stranger_claims_priya_then_forget_me_takes_only_the_strangers_v
     tid = await _thread()
     async with _client() as c:
         asked = await _say(c, tid, whisper, "My name is Priya.", STRANGER)
-        assert asked["reply"] == "Add this phone's voice to Priya?"
+        assert asked["reply"] == "Should I add this phone's voice to Priya?"
         await _say(c, tid, whisper, "Yes.", STRANGER)
         rows = await _rows(priya)
         assert [(r["source"], r["claimed_at"] is not None) for r in rows] == [
@@ -242,7 +242,7 @@ async def test_a_known_voice_claiming_someone_else_is_recorded_as_who_claimed(
     tid = await _thread()
     async with _client() as c:
         assert (await _say(c, tid, whisper, "My name is Priya.", STRANGER))["reply"] == (
-            "Add this phone's voice to Priya?"
+            "Should I add this phone's voice to Priya?"
         )
         await _say(c, tid, whisper, "Yes.", STRANGER)
     claim = (await _rows(priya))[-1]
@@ -287,7 +287,9 @@ async def test_a_room_claim_is_marked_and_forget_me_from_that_voice_keeps_the_pe
         pending = (await SessionRepository(s).get_context(sid))["pending_confirmation"]
         done = await handler.handle_choice_reply(pending["kind"], pending, "yes", ctx, s)
         await s.commit()
-    assert done.text == "Done — I'll know your voice in this room now, Priya."
+    # 1.3.0's longer introduction: the clip is saved (and claimed) as the
+    # name settles, then it asks for more speech.
+    assert done.text == "Last bit: count from one to ten for me, at your normal voice."
     [row] = await _rows(priya)
     assert row["claimed_at"] is not None and row["claim_room"] == "garage"
     assert row["claimed_by_person_id"] is None
@@ -418,7 +420,7 @@ def test_the_listing_marks_claims_and_keeps_who_and_where_for_an_admin(monkeypat
                 await conn.execute(
                     text(
                         "INSERT INTO voice_profiles (person_id, embedding, model, room_id, source, "
-                        "claimed_at, claim_room, claimed_by_person_id) VALUES (:p, :e, 'resemblyzer-v1', "
+                        "claimed_at, claim_room, claimed_by_person_id) VALUES (:p, :e, 'eres2net-vox-v1', "
                         ":r, :s, CASE WHEN :c THEN NOW() END, CASE WHEN :c THEN :r END, :b)"
                     ),
                     {"p": priya, "e": b"\0" * 1024, "r": room, "s": source, "c": claimed, "b": by},
@@ -428,10 +430,10 @@ def test_the_listing_marks_claims_and_keeps_who_and_where_for_an_admin(monkeypat
     priya, chevy = asyncio.run(_seed())
     install_fake_db(monkeypatch, admin=True, sessions={ADMIN_TOKEN}, device_token=DEVICE_TOKEN)
     with TestClient(web_app) as c:
-        open_rows = c.get(f"/api/people/{priya}/profiles").json()
+        open_rows = c.get(f"/api/people/{priya}/profiles", headers={"X-Device-Token": DEVICE_TOKEN}).json()
         admin_rows = c.get(f"/api/people/{priya}/profiles", headers=bearer(ADMIN_TOKEN)).json()
     by_room_open = sorted((r["source"], r["room_id"], r["claimed"]) for r in open_rows)
-    # N4: an open caller never sees a phone's id, nor who claimed or where.
+    # N4: a device caller never sees a phone's id, nor who claimed or where.
     assert by_room_open == [("phone", None, False), ("phone", None, True), ("satellite", "kitchen", False)]
     assert all(r["claim_room"] is None and r["claimed_by_person_id"] is None
                and r["claimed_by_name"] is None for r in open_rows)

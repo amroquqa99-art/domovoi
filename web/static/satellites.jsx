@@ -22,6 +22,7 @@
  *   * POST /api/satellites/{room}/dropin/end                  — drawer · overview · Hang up
  *   * GET  /api/satellites/{room}/config                      — drawer · settings tab (load)
  *   * PATCH /api/satellites/{room}/config                     — drawer · settings tab (save → Pi rewrites config.toml + restarts)
+ *   * GET/POST /api/satellites/{room}/mic_dsp[/mark]           — drawer · settings tab · XVF3800 mic presets (admin, declared mic_dsp only)
  *   * GET  /api/satellites/{room}/logs                        — drawer · logs tab (lazy: fetched only when the tab is opened)
  *   * /ws/state · `satellites.presence.changed`               — refresh roster
  *   * /ws/state · `satellites.wifi.changed`                   — refresh roster
@@ -128,12 +129,180 @@ const SatRoomBattery = ({ s, online }) => {
  * here is live: no room can connect, and "offline" would say the
  * satellite is the problem. The card says "can't connect" and when the
  * room was last heard from instead. */
+/* Which word the room wakes on (GET /api/satellites `wakes_on`), by name
+ * only: its sensitivity is a separate setting (Settings tab). Display only,
+ * in the room drawer's details above the voice (owner 2026-11-15: not on the
+ * room card, not in the drawer header).
+ * `source` says where the name came from; the tooltip says it in words. */
+const SAT_WAKES_ON_WHY = {
+  device: 'the wake word this room device reported loading',
+  assigned: 'the household’s wake word, given to this room; it hasn’t reported its word itself yet',
+  chosen: 'the word pushed to this room; it hasn’t reported its word itself yet',
+  pending: 'this room is waiting for this word’s model to reach the server; it wakes on its first word until then',
+  unknown: 'this room’s software doesn’t say which word it wakes on; upgrading it does',
+};
+const SatWakeWord = ({ s }) => {
+  const w = s && s.wakes_on;
+  if (!w || !w.text) return null;
+  const known = w.source !== 'unknown';
+  return (
+    <div className="mono" title={SAT_WAKES_ON_WHY[w.source] || undefined}
+         style={{ color: known ? 'var(--fg)' : 'var(--fg-faint)' }}>
+      {known ? `“${w.text}”` : w.text}
+    </div>
+  );
+};
+
+/* A room's wake words (1.4.0, V063; domovoi/wake_default.py). Most rooms
+ * have one, and that is all this shows until an admin, with the room
+ * online, opens "Add another wake word": up to 5, main word first, as many
+ * as the room's device can run (`wakes_on.limit`; a Pi Zero 2 W runs 3,
+ * older room software 1). No add button where none can be added: the
+ * reason shows instead. Reorder and remove are staged; Save sends the list
+ * (PUT /api/wake-words/room) and the room restarts to load it. */
+const WAKE_EXTRA_NOTE = 'Each extra word makes accidental wake-ups a little more likely.';
+const wakeAddBlocked = (w, count, offered) => {
+  if (count >= w.max_words) return `A room can have up to ${w.max_words} wake words.`;
+  if (count >= w.limit) {
+    return w.device_max
+      ? `This room’s device can run ${w.limit} wake word${w.limit === 1 ? '' : 's'}.`
+      : 'This room’s software runs one wake word. Upgrading it lets it run more.';
+  }
+  if (offered === 0) return 'No other wake words are on this server yet.';
+  return null;
+};
+const RoomWakeWords = ({ s, fire, refresh }) => {
+  const admin = useAdminSignedIn();
+  const w = (s && s.wakes_on) || null;
+  const listed = (w && Array.isArray(w.words)) ? w.words : [];
+  const editable = !!(admin && w && s.status === 'online' && satCan(s, 'wake_models')
+                      && w.source !== 'unknown' && listed.length > 0);
+  const { data: st } = useApiObject(editable ? '/api/wake-words/default' : null,
+    { quiet: true, refetchOnAuth: true });
+  const [draft, setDraft] = React.useState(null);
+  const [adding, setAdding] = React.useState(false);
+  const [pick, setPick] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  if (!w || !w.text) return null;
+  if (!editable) return <SatWakeWord s={s}/>;
+
+  const saved = listed.map(x => x.slug);
+  const words = draft || saved;
+  const names = {};
+  for (const o of (st && st.options) || []) names[o.slug] = o.name;
+  for (const x of listed) names[x.slug] = names[x.slug] || x.name;
+  const nameOf = (slug) => names[slug] || slug;
+  const notRunning = new Set(listed.filter(x => !x.running).map(x => x.slug));
+  const offered = ((st && st.options) || []).filter(o => o.available && !words.includes(o.slug));
+  const blocked = st ? wakeAddBlocked(w, words.length, offered.length) : null;
+  const changed = words.join('|') !== saved.join('|');
+  const tooMany = words.length > w.limit;
+
+  const move = (i, by) => {
+    const next = words.slice();
+    const [x] = next.splice(i, 1);
+    next.splice(i + by, 0, x);
+    setDraft(next);
+  };
+  const remove = (i) => setDraft(words.filter((_, j) => j !== i));
+  const add = () => {
+    if (!pick) return;
+    setDraft([...words, pick]);
+    setPick(''); setAdding(false);
+  };
+  const save = async () => {
+    setBusy(true);
+    try {
+      await apiPut('/api/wake-words/room', { room_id: s.room_id, slugs: words });
+      fire(words.length === 1
+        ? `${s.room_id} now wakes on “${nameOf(words[0])}”: it restarts to load it`
+        : `${s.room_id} now wakes on ${words.map(x => `“${nameOf(x)}”`).join(', ')}: it restarts to load them`);
+      setDraft(null);
+      if (refresh) refresh();
+    } catch (e) {
+      reportMutationFailure(fire, 'change the wake words', e);
+    } finally { setBusy(false); }
+  };
+  const small = { fontSize: 11.5, color: 'var(--fg-muted)', lineHeight: 1.5 };
+  const iconBtn = { padding: '0 6px', height: 24, minWidth: 0 };
+  return (
+    <div className="room-wake-words" style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+      {words.length === 1 && !adding ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <SatWakeWord s={s}/>
+        </div>
+      ) : (
+        <ol style={{ margin: 0, padding: 0, listStyle: 'none', display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {words.map((slug, i) => (
+            <li key={slug} className="room-wake-word" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span className="mono" style={{ color: 'var(--fg)' }}>“{nameOf(slug)}”</span>
+              {i === 0 && words.length > 1 && <span style={small}>main word</span>}
+              {(notRunning.has(slug) && !draft) && (
+                <Pill tone="warn">not loaded on this device</Pill>
+              )}
+              {i >= w.limit && <Pill tone="warn">more than this device can run</Pill>}
+              <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 2 }}>
+                {i > 0 && (
+                  <Button variant="ghost" style={iconBtn} disabled={busy} onClick={() => move(i, -1)}
+                          aria-label={`move “${nameOf(slug)}” up`} title="move up">↑</Button>
+                )}
+                {i < words.length - 1 && (
+                  <Button variant="ghost" style={iconBtn} disabled={busy} onClick={() => move(i, 1)}
+                          aria-label={`move “${nameOf(slug)}” down`} title="move down">↓</Button>
+                )}
+                {words.length > 1 && (
+                  <Button variant="ghost" style={iconBtn} disabled={busy} onClick={() => remove(i)}
+                          aria-label={`remove “${nameOf(slug)}”`} title="remove">✕</Button>
+                )}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+      {adding ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <select aria-label="wake word to add" value={pick} disabled={busy}
+                  onChange={e => setPick(e.target.value)}
+                  style={{ flex: 1, minWidth: 0, maxWidth: 240, font: 'inherit', fontSize: 12, height: 28, padding: '0 6px',
+                           borderRadius: 'var(--r-sm)', border: '1px solid var(--border)', background: 'var(--card)', color: 'var(--fg)' }}>
+            <option value="">choose a word…</option>
+            {offered.map(o => (
+              <option key={o.slug} value={o.slug}>{o.name}{o.phrase ? ` (“${o.phrase}”)` : ''}</option>
+            ))}
+          </select>
+          <Button variant="secondary" disabled={!pick || busy} onClick={add}>Add</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => { setAdding(false); setPick(''); }}>Cancel</Button>
+        </div>
+      ) : blocked ? (
+        <div className="room-wake-add-blocked" style={small}>{blocked}</div>
+      ) : st && (
+        <div>
+          <Button variant="ghost" icon="plus" disabled={busy} onClick={() => setAdding(true)}
+                  title="optional: most rooms need only one">Add another wake word</Button>
+        </div>
+      )}
+      {(words.length > 1 || adding) && <div className="room-wake-note" style={small}>{WAKE_EXTRA_NOTE}</div>}
+      {changed && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <Button variant="primary" disabled={busy || tooMany} onClick={save}>{busy ? 'Saving…' : 'Save'}</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => setDraft(null)}>Cancel</Button>
+          <span style={small}>the room restarts to load {words.length === 1 ? 'it' : 'them'}</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const SatCard = ({ s, onOpen, tick, coreDown = false }) => {
   const online = s.status === 'online' && !coreDown;
   const np = s.now_playing;
-  const playing = np?.state === 'play' && np.song;
+  // An offline room hears nothing, whatever its player on the server still
+  // runs: no song and no counting bar for it (S2-14), as on Home.
+  const playing = online && np?.state === 'play' && np.song;
+  const unheard = !online && np?.state === 'play' && !!np.song;
   const songDur = np?.song?.duration_sec ?? 0;
-  const elapsed = playing ? (np.elapsed_sec ?? 0) + tick : 0;
+  const ran = playing ? (np.elapsed_sec ?? 0) + tick : 0;
+  const elapsed = songDur ? Math.min(ran, songDur) : ran;
   const progress = playing && songDur ? Math.min(100, (elapsed / songDur) * 100) : 0;
   const wTone = wifiTone(s.wifi);
   const wCol  = wifiColor(wTone);
@@ -200,6 +369,10 @@ const SatCard = ({ s, onOpen, tick, coreDown = false }) => {
               </span>
             </div>
           </>
+        ) : unheard ? (
+          <div className="sat-card-unheard" style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+            offline · its music isn’t reaching it
+          </div>
         ) : (
           <div style={{ fontSize: 12, color: 'var(--fg-faint)' }}>no music</div>
         )}
@@ -353,7 +526,9 @@ const useSatPendingRefresh = (items, refresh) => {
   }, [pending, refresh]);
 };
 
-const SatConversationTurn = ({ c }) => {
+/* More than one wake word woke this room in its history (V063). */
+const severalWakeWords = (convos) => new Set((convos || []).map(c => c && c.wake_word).filter(Boolean)).size > 1;
+const SatConversationTurn = ({ c, showWake = false }) => {
   const long = (c.assistant_text || '').length > 140;
   const [more, setMore] = React.useState(false);
   const txt = c.assistant_text || '';
@@ -369,6 +544,13 @@ const SatConversationTurn = ({ c }) => {
             {TRIGGER_PILL[c.utterance_trigger].label}
           </Pill>
         )}
+        {showWake && c.wake_word && (
+          /* Which of the room's words woke it (V063). Shown once the room's
+           * history has turns from more than one word: it names the word
+           * behind a false wake. */
+          <span className="mono turn-wake-word" title="the wake word that woke the room"
+                style={{ fontSize: 11, color: 'var(--fg-faint)' }}>“{c.wake_word_name || c.wake_word}”</span>
+        )}
         <span className="mono" style={{ fontSize: 10, color: 'var(--fg-faint)', marginLeft: 'auto' }}>#{c.id}</span>
       </div>
       <SatTurnSaid c={c}/>
@@ -382,10 +564,22 @@ const SatConversationTurn = ({ c }) => {
           </button>
         )}</span>}
       </div>
+      {c.heard_by && <SatTurnHeardBy c={c}/>}
       <VoiceMatchLine vm={c.voice_match}/>
     </div>
   );
 };
+
+/* Rooms with several satellites (1.5.0): the room answered, and the turn was
+ * transcribed from the microphone that heard the person best. The server
+ * sets heard_by only when there was a choice (the room has several
+ * satellites, or another device's mic was used). */
+const satHeardByText = (c) => `Answered in the ${c.room_name || 'room'}. Heard best by ${c.heard_by}.`;
+const SatTurnHeardBy = ({ c }) => (
+  <div className="turn-heard-by" style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 4 }}>
+    {satHeardByText(c)}
+  </div>
+);
 
 /* ---- Health section + last outage (Settings tab) -------------- */
 // GET /api/satellites/{room}/health: the latest `health` sample the Pi
@@ -524,6 +718,17 @@ const SatNetStep = ({ step, hostname }) => {
  * the firmware lacks Microsoft's 2023 certificate the card says so plainly,
  * with how to update the firmware by hand. Any other satellite sends no
  * `boot` and shows nothing here. */
+/* A room missing system packages (satellite/base_packages.py reboot_note)
+ * says what its boot step found, in its own words: not the network
+ * settings' "reboot needed" text, which promised a fix it wasn't (S2-12). */
+const satPackagesNote = (s) => {
+  const note = s && typeof s.reboot_needed === 'string' ? s.reboot_needed : '';
+  if (!note.startsWith('system packages missing')) return null;
+  const text = note.charAt(0).toUpperCase() + note.slice(1).replace(/\.?$/, '.');
+  return note.includes("couldn't install")
+    ? `${text} Restarting the room tries again; its log (the >_ tab) has the installer's full answer.`
+    : text;
+};
 const satNeeds2023 = (b) => !!(b && b.firmware === 'uefi' && b.secure_boot === true && b.ca_2023 === false);
 const SatBootSecurity = ({ boot }) => {
   if (!boot || !boot.stick) return null;
@@ -568,7 +773,7 @@ const SatHealthCard = ({ room, online }) => {
     let alive = true;
     (async () => {
       try {
-        const d = await apiGet(`/api/satellites/${room}/health`);
+        const d = await apiGet(`/api/satellites/${encodeURIComponent(room)}/health`);
         if (alive) { setData(d); setError(null); }
       } catch (e) {
         if (alive) setError(e.message || String(e));
@@ -590,7 +795,7 @@ const SatHealthCard = ({ room, online }) => {
         {s && <Pill tone={satHealthAgeTone(ageSec)}>{ageSec == null ? 'sample' : ageSec < 90 ? 'live' : `last sample ${relTime(latest.received_at)}`}</Pill>}
         {s && !online && <Pill tone="idle">kept from before it went offline</Pill>}
         {s && s.reboot_needed &&
-          <Pill tone="warn" title={s.reboot_needed}>reboot needed</Pill>}
+          <Pill tone="warn" title={s.reboot_needed}>{satPackagesNote(s) ? 'system packages missing' : 'reboot needed'}</Pill>}
         {s && Array.isArray(s.settings_ignored) && s.settings_ignored.length > 0 &&
           <Pill tone="warn" title={s.settings_ignored.join('\n')}>settings ignored</Pill>}
         {s && s.wifi && s.wifi.mode === 'ap' &&
@@ -616,7 +821,12 @@ const SatHealthCard = ({ room, online }) => {
           It wakes at sensitivity {satWakeOverride(s).inUse}, not the {satWakeOverride(s).setting} in its settings below: a wake word pushed earlier left its own value behind. Setting the wake sensitivity again replaces it; updating the room device's software stops a push from doing this again.
         </div>
       )}
-      {s && s.reboot_needed && (
+      {s && s.reboot_needed && satPackagesNote(s) && (
+        <div className="sat-packages-note" style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 6 }}>
+          {satPackagesNote(s)}
+        </div>
+      )}
+      {s && s.reboot_needed && !satPackagesNote(s) && (
         <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 6 }}>
           {s.net_step && s.net_step.state === 'failed'
             ? 'Its network settings did not all apply at this boot (below); a reboot tries again.'
@@ -707,7 +917,7 @@ const VolumeControl = ({ s, fire }) => {
 
   const commit = async (level) => {
     try {
-      await apiPost(`/api/satellites/${s.room_id}/volume`, { level });
+      await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/volume`, { level });
       fire(`${s.room_id} volume set to ${level}%`);
     } catch (e) {
       reportMutationFailure(fire, 'volume', e);
@@ -766,7 +976,7 @@ const VideoControls = ({ s, fire }) => {
   const online = s.status === 'online';
   const sendDisplay = async (action) => {
     try {
-      await apiPost(`/api/satellites/${s.room_id}/display`, { action });
+      await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/display`, { action });
       fire(action === 'restart_kiosk'
         ? `restarting kiosk on ${s.room_id}…`
         : `screen ${action} sent to ${s.room_id}`);
@@ -774,8 +984,8 @@ const VideoControls = ({ s, fire }) => {
       reportMutationFailure(fire, 'display action', e);
     }
   };
-  const restartKiosk = () => {
-    if (!window.confirm(
+  const restartKiosk = async () => {
+    if (!await askConfirm(
       `Restart the kiosk browser on ${s.room_id}?\n\n` +
       `The screen goes blank for a few seconds while it relaunches.`
     )) return;
@@ -813,7 +1023,7 @@ const VideoControls = ({ s, fire }) => {
  * Off for every room until an admin turns it on here. While on, each
  * wake-word or follow-up command said to this satellite is kept on the
  * Domovoi server (audio + transcript) for tuning when Domovoi stops
- * listening; Settings → Voice history plays and labels them. Turning it off
+ * listening; Settings → Command recordings plays and labels them. Turning it off
  * deletes what was kept, so both directions confirm first. The server's
  * security tier decides every call; the admin check here only picks
  * which controls to show. */
@@ -837,7 +1047,7 @@ const SatCaptureControl = ({ s, fire, refresh }) => {
   const plural = (n) => `${n} recording${n === 1 ? '' : 's'}`;
 
   const turnOn = async () => {
-    if (!window.confirm(
+    if (!await askConfirm(
       `Record commands in ${s.room_id}?\n\n` +
       `Each command said in this room (after the wake word, or answering a ` +
       `follow-up question) is kept on the Domovoi server for ${days} days, the audio ` +
@@ -858,7 +1068,7 @@ const SatCaptureControl = ({ s, fire, refresh }) => {
   };
 
   const turnOff = async () => {
-    if (!window.confirm(
+    if (!await askConfirm(
       `Stop recording in ${s.room_id}?\n\n` +
       (kept ? `The ${plural(kept)} kept so far will be deleted now. This can't be undone.`
             : 'Nothing kept here yet, so nothing to delete.')
@@ -901,7 +1111,7 @@ const SatCaptureControl = ({ s, fire, refresh }) => {
       </div>
       <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', marginTop: 6 }}>
         {admin
-          ? `for tuning when domovoi stops listening · kept ${days} days · review in Settings → Voice history`
+          ? `for tuning when domovoi stops listening · kept ${days} days · review in Settings → Command recordings`
           : 'admins turn this on or off · sign in to change it'}
       </div>
     </div>
@@ -1076,7 +1286,7 @@ const RoomVoicePicker = ({ s, fire, refresh }) => {
     if (value === current) return;
     setBusy(true);
     try {
-      const res = await apiPost(`/api/satellites/${s.room_id}/voice`, { voice: value || null });
+      const res = await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/voice`, { voice: value || null });
       const spoken = res?.voice || serverLabel;
       fire(res?.kept_on === 'device'
         ? `${s.room_id} switches to ${spoken}: it says so in the new voice`
@@ -1113,7 +1323,11 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
   const [msg, setMsg] = React.useState('');
   const [peer, setPeer] = React.useState('');
   const np = s.now_playing;
-  const playing = np?.state === 'play' && np.song;
+  // Offline: nothing reaches the room, so no song is shown as playing in it
+  // (S2-14). Paused stays: the queue is where it was.
+  const roomOnline = s.status === 'online';
+  const playing = roomOnline && np?.state === 'play' && np.song;
+  const unheard = !roomOnline && np?.state === 'play' && !!np.song;
   const songDur = np?.song?.duration_sec ?? 0;
 
   // The server's current git SHA. A satellite whose last-synced SHA
@@ -1192,7 +1406,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
       // The server returns a 200 with `announced_to: []` when
       // the WS to this room is dead under the active-sessions map.
       // Inspect that to give an honest toast.
-      const result = await apiPost(`/api/satellites/${s.room_id}/announce`, { message: msg });
+      const result = await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/announce`, { message: msg });
       const delivered = Array.isArray(result?.announced_to) ? result.announced_to : [];
       if (delivered.includes(s.room_id)) {
         fire(`announced to ${s.room_id}`);
@@ -1208,9 +1422,9 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
   const restartSat = async () => {
     if (upgrading) { fire(`${s.room_id} is upgrading — it restarts itself when the new code is in`); return; }
     if (s.status !== 'online') { fire(`${s.room_id} is offline`); return; }
-    if (!window.confirm(`Restart the ${s.room_id} room? It'll drop offline for a few seconds while the service bounces.`)) return;
+    if (!await askConfirm(`Restart the ${s.room_id} room? It'll drop offline for a few seconds while the service bounces.`)) return;
     try {
-      await apiPost(`/api/satellites/${s.room_id}/restart`, {});
+      await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/restart`, {});
       fire(`restarting ${s.room_id}…`);
     } catch (e) {
       reportMutationFailure(fire, 'restart', e);
@@ -1220,7 +1434,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
   const upgradeSat = async () => {
     if (upgrading || asking) return;
     if (s.status !== 'online') { fire(`${s.room_id} is offline`); return; }
-    if (!window.confirm(
+    if (!await askConfirm(
       `Upgrade the ${s.room_id} room to ${coreSha || 'the latest domovoi code'}?\n\n` +
       `It pulls the new room software from the Domovoi server, backs up its current ` +
       `tree, and restarts — dropping offline for a few seconds. If the new code won't ` +
@@ -1231,7 +1445,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
     setUpgradeErr(null);
     setAsking(true);
     try {
-      const res = await apiPost(`/api/satellites/${s.room_id}/upgrade`, {});
+      const res = await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/upgrade`, {});
       // Locked from here until the satellite is back (satUpgradeView).
       const rec = res && res.upgrade;
       const startedMs = rec && rec.started_at ? Date.parse(rec.started_at) : NaN;
@@ -1258,7 +1472,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
   // moving a room to a new device (the old token no longer matches). Works
   // whether or not the room is online — the pairing lives in the DB.
   const resetPairing = async () => {
-    if (!window.confirm(
+    if (!await askConfirm(
       `Reset pairing for ${s.room_id}?\n\n` +
       `The next device that connects as this room will re-pair and take it ` +
       `over. Do this after re-flashing the Pi or moving the room to a new ` +
@@ -1266,7 +1480,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
       `the room.`
     )) return;
     try {
-      const r = await apiPost(`/api/satellites/${s.room_id}/pairing/reset`, {});
+      const r = await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/pairing/reset`, {});
       fire(r && r.reset ? `pairing reset for ${s.room_id}` : `${s.room_id} had no pairing to reset`);
     } catch (e) {
       reportMutationFailure(fire, 'reset pairing', e);
@@ -1284,7 +1498,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
     if (!peer) { fire('pick a room to drop in on'); return; }
     if (s.status !== 'online') { fire(`${s.room_id} is offline`); return; }
     try {
-      await apiPost(`/api/satellites/${s.room_id}/dropin/start`, { target_room: peer });
+      await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/dropin/start`, { target_room: peer });
       fire(`dropping in: ${s.room_id} → ${peer}`);
       setPeer('');
     } catch (e) {
@@ -1293,7 +1507,7 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
   };
   const hangUp = async () => {
     try {
-      await apiPost(`/api/satellites/${s.room_id}/dropin/end`, {});
+      await apiPost(`/api/satellites/${encodeURIComponent(s.room_id)}/dropin/end`, {});
       fire(`hung up ${s.room_id}`);
     } catch (e) {
       reportMutationFailure(fire, 'hang up', e);
@@ -1312,7 +1526,11 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
         </div>
         <div className="sat-nowplaying" style={{ padding: '14px 16px', minWidth: 0 }}>
           <div className="label">now playing</div>
-          {playing || (np?.state === 'pause' && np.song) ? (
+          {unheard ? (
+            <div className="sat-nowplaying-unheard" style={{ fontSize: 13, marginTop: 4, color: 'var(--fg-muted)' }}>
+              Nothing: the room is offline, so its music isn’t reaching it.
+            </div>
+          ) : playing || (np?.state === 'pause' && np.song) ? (
             <>
               <div style={{ fontSize: 13, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 <strong style={{ fontWeight: 500 }}>{np.song.title || np.song.file?.split('/').pop() || 'unknown'}</strong>
@@ -1321,22 +1539,27 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
               <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', marginTop: 2 }}>
                 {fmtDur(np.elapsed_sec)}{songDur ? ` / ${fmtDur(songDur)}` : ''}
               </div>
+              {/* The room's whole queue, a tap away (P5): the queue panel
+                  aimed at this room, or the Music page's Room queue. */}
+              <button type="button" className="q-link" onClick={() => satOpenQueue(s.room_id)}>
+                <Icon name="list-music" size={13}/> open queue
+              </button>
               {s.sat_type === 'video' && (
                 <div style={{ display: 'flex', gap: 2, marginTop: 4 }}>
                   <IconButton name={np.state === 'play' ? 'pause' : 'play'}
                               title={np.state === 'play' ? 'pause' : 'resume'}
                               onClick={async () => {
-                                try { await apiPost(`/api/music/${np.state === 'play' ? 'pause' : 'resume'}/${s.room_id}`); }
+                                try { await apiPost(`/api/music/${np.state === 'play' ? 'pause' : 'resume'}/${encodeURIComponent(s.room_id)}`); }
                                 catch (e) { reportMutationFailure(fire, np.state === 'play' ? 'pause' : 'resume', e); }
                               }}/>
                   <IconButton name="skip-forward" title="skip"
                               onClick={async () => {
-                                try { await apiPost(`/api/music/skip/${s.room_id}`); }
+                                try { await apiPost(`/api/music/skip/${encodeURIComponent(s.room_id)}`); }
                                 catch (e) { reportMutationFailure(fire, 'skip', e); }
                               }}/>
                   <IconButton name="square" title="stop"
                               onClick={async () => {
-                                try { await apiPost(`/api/music/stop/${s.room_id}`); }
+                                try { await apiPost(`/api/music/stop/${encodeURIComponent(s.room_id)}`); }
                                 catch (e) { reportMutationFailure(fire, 'stop', e); }
                               }}/>
                 </div>
@@ -1347,6 +1570,14 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
           )}
         </div>
       </div>
+
+      {/* What the room's Up next plays after this (P4): its next few picks,
+          why each was picked, tap to play one now; the whole queue is a tap
+          away. Nothing when the room has no Up next. */}
+      {(playing || (np?.state === 'pause' && np.song)) && typeof RoomUpNext === 'function' && (
+        <RoomUpNext roomId={s.room_id} limit={3} className="sat-upnext"
+                    onOpenQueue={() => satOpenQueue(s.room_id)}/>
+      )}
 
       <VolumeControl s={s} fire={fire}/>
 
@@ -1430,6 +1661,12 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
             </div>
           </>
         )}
+        {s.wakes_on && s.wakes_on.text && (
+          <>
+            <div className="label">{(s.wakes_on.words || []).length > 1 ? 'wake words' : 'wake word'}</div>
+            <RoomWakeWords s={s} fire={fire} refresh={refresh}/>
+          </>
+        )}
         <div className="label">voice</div>
         <RoomVoicePicker s={s} fire={fire} refresh={refresh}/>
         <div className="label">version</div>
@@ -1460,10 +1697,10 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
             {s.room_label || 'ungrouped'}
           </span>
           <IconButton name="pencil" title="edit room label" onClick={async () => {
-            const v = window.prompt('Room label (empty to clear):', s.room_label || '');
+            const v = await askPrompt('Room label (empty to clear):', { value: s.room_label || '', confirmLabel: 'Save' });
             if (v === null) return;
             try {
-              await apiPatch(`/api/satellites/${s.room_id}`, { room_label: v.trim() || null });
+              await apiPatch(`/api/satellites/${encodeURIComponent(s.room_id)}`, { room_label: v.trim() || null });
               fire(v.trim() ? `labeled ${s.room_id} as "${v.trim()}"` : `cleared ${s.room_id}'s room label`);
               refresh && refresh();
             } catch (e) {
@@ -1500,12 +1737,12 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
           </Button>
           {waiting && (
             <Button icon="trash-2" onClick={async () => {
-              if (!window.confirm(
+              if (!await askConfirm(
                 `Remove ${s.room_id}?\n\nThis deletes the adopted-but-never-connected room and its ` +
                 `preseeded pairing. Do this if the device was unplugged mid-setup or adopted by mistake.`
               )) return;
               try {
-                await apiDelete(`/api/satellites/${s.room_id}`);
+                await apiDelete(`/api/satellites/${encodeURIComponent(s.room_id)}`);
                 fire(`removed ${s.room_id}`);
                 onClose && onClose();
                 refresh && refresh();
@@ -1523,14 +1760,14 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
               refuses to retire a room out from under a live device. */}
           {!waiting && s.status !== 'online' && (
             <Button icon="trash-2" onClick={async () => {
-              if (!window.confirm(
+              if (!await askConfirm(
                 `Retire ${s.room_id}?\n\n` +
                 `Frees the name so a new room device can use it. Removes this room's ` +
                 `pairing, any pending approval, and its music instance.\n\n` +
                 `Saved playlists for the room and conversation history are kept.`
               )) return;
               try {
-                await apiDelete(`/api/satellites/${s.room_id}?purge=true`);
+                await apiDelete(`/api/satellites/${encodeURIComponent(s.room_id)}?purge=true`);
                 fire(`retired ${s.room_id} - the name is free again`);
                 onClose && onClose();
                 refresh && refresh();
@@ -1585,8 +1822,8 @@ const OverviewBody = ({ s, sats, fire, onClose, refresh }) => {
 };
 
 const RoomSessionsBody = ({ room }) => {
-  const { items: sessions, loading } = useApiList(`/api/satellites/${room}/sessions?limit=100`);
-  const { items: convos, reread } = useApiList(`/api/satellites/${room}/conversations?limit=300`);
+  const { items: sessions, loading } = useApiList(`/api/satellites/${encodeURIComponent(room)}/sessions?limit=100`);
+  const { items: convos, reread } = useApiList(`/api/satellites/${encodeURIComponent(room)}/conversations?limit=300`);
   useSatPendingRefresh(convos, reread);
   if (loading && sessions.length === 0)
     return <div style={{ padding: 40, textAlign: 'center', fontSize: 12, color: 'var(--fg-muted)' }}>loading sessions…</div>;
@@ -1598,9 +1835,10 @@ const RoomSessionsBody = ({ room }) => {
 
 const RoomConversationsBody = ({ room }) => {
   const [q, setQ] = React.useState('');
-  const { items: all, loading, error, reread } = useApiList(`/api/satellites/${room}/conversations?limit=300`);
+  const { items: all, loading, error, reread } = useApiList(`/api/satellites/${encodeURIComponent(room)}/conversations?limit=300`);
   useSatPendingRefresh(all, reread);
   const filtered = all.filter(c => !q || ((c.user_text || '') + ' ' + (c.assistant_text || '')).toLowerCase().includes(q.toLowerCase()));
+  const several = severalWakeWords(all);
   if (loading && all.length === 0)
     return <div style={{ padding: 40, textAlign: 'center', fontSize: 12, color: 'var(--fg-muted)' }}>loading conversations…</div>;
   if (error && error.deviceTokenRequired && all.length === 0)
@@ -1623,13 +1861,13 @@ const RoomConversationsBody = ({ room }) => {
       </div>
       {filtered.length === 0
         ? <Empty glyph="sleeping" title="nothing said in this room" sub={q ? `q = “${q}”` : 'the room has been quiet'}/>
-        : <div>{filtered.map(c => <SatConversationTurn key={c.id} c={c}/>)}</div>}
+        : <div>{filtered.map(c => <SatConversationTurn key={c.id} c={c} showWake={several}/>)}</div>}
     </>
   );
 };
 
 const RoomNotesBody = ({ room }) => {
-  const { items: notes, loading, error } = useApiList(`/api/satellites/${room}/notes`);
+  const { items: notes, loading, error } = useApiList(`/api/satellites/${encodeURIComponent(room)}/notes`);
   if (loading && notes.length === 0)
     return <div style={{ padding: 40, textAlign: 'center', fontSize: 12, color: 'var(--fg-muted)' }}>loading notes…</div>;
   if (error && error.deviceTokenRequired && notes.length === 0)
@@ -1705,7 +1943,7 @@ const RoomTimersBody = ({ room, fire }) => {
   const shared = useSharedScreen();
   // A reminder's words answer to a household credential (rule M1):
   // re-read when one arrives or goes.
-  const { items: rows, loading, refresh } = useApiList(`/api/satellites/${room}/timers`,
+  const { items: rows, loading, refresh } = useApiList(`/api/satellites/${encodeURIComponent(room)}/timers`,
                                                        { refetchOnAuth: true });
   // Tick state so the remaining-time column counts down between fetches.
   const [, setTick] = React.useState(0);
@@ -1716,7 +1954,7 @@ const RoomTimersBody = ({ room, fire }) => {
 
   const onCancel = async (t) => {
     try {
-      await apiDelete(`/api/satellites/${room}/timers/${t.id}`);
+      await apiDelete(`/api/satellites/${encodeURIComponent(room)}/timers/${t.id}`);
       fire(`cancelled ${t.is_reminder ? 'reminder' : 'timer'} #${t.id}`);
       refresh();
     } catch (e) {
@@ -1766,6 +2004,13 @@ const RoomTimersBody = ({ room, fire }) => {
   );
 };
 
+// A room's queue: the queue panel aimed at it (player.jsx openQueueFor),
+// else the Music page's Room queue (data.js openRoomQueue).
+const satOpenQueue = (room) => {
+  if (typeof openQueueFor === 'function') openQueueFor(room);
+  else if (typeof openRoomQueue === 'function') openRoomQueue(room);
+};
+
 // Source → pill tone for the recently-played table, served by
 // /api/capabilities (design §8): handler/source names map to tone slugs
 // (media/device/info/comms/neutral) which render as pill tones here.
@@ -1788,7 +2033,7 @@ const useSourceTones = () => {
 };
 
 const RoomRecentlyPlayedBody = ({ room, fire }) => {
-  const { items: rows, loading, refresh } = useApiList(`/api/satellites/${room}/recently-played?limit=100`);
+  const { items: rows, loading, refresh } = useApiList(`/api/satellites/${encodeURIComponent(room)}/recently-played?limit=100`);
   const sourceTones = useSourceTones();
   // Fulfiller availability gates the "+ add" affordance (design §10.1:
   // the button appears while a media-acquisition-fulfiller capability
@@ -1845,6 +2090,9 @@ const RoomRecentlyPlayedBody = ({ room, fire }) => {
                 {sub && <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>{sub}</div>}
               </td>
               <td className="actions">
+                {r.track_id != null && typeof SongRowMenu === 'function' && (
+                  <SongRowMenu track={{ id: r.track_id, title: r.title }} room={room} fire={fire}/>
+                )}
                 {r.can_add && !fulfillerKnownAbsent && (
                   queued.has(r.id)
                     ? <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>queued</span>
@@ -2006,11 +2254,102 @@ const RoomQuietHoursSettings = ({ room, fire }) => {
   );
 };
 
+/* ---- Microphone DSP presets (1.4.1, domovoi/mic_dsp.py) --------------
+ * An XVF3800 satellite that declared mic_dsp, admins only: pick a preset by
+ * name (the satellite applies it from its fixed table, at runtime only),
+ * see what the chip read back, and stamp a test marker into the
+ * satellite's and the server's logs. Nothing here for any other device.
+ * One block per XVF3800 (1.5.0): a shared room lists each of its devices
+ * that declared mic_dsp (s.mic_dsp_satellites), addressed by satellite id. */
+const SAT_MIC_DSP_MARK_MAX = 120;
+const satMicDspTargets = (s) => {
+  const ids = Array.isArray(s.mic_dsp_satellites) ? s.mic_dsp_satellites : [];
+  if (ids.length) return ids;
+  return s.mic_dsp ? [s.room_id] : [];  // an older server: the room's speaker
+};
+const SatMicDspControl = ({ s, satId, fire }) => {
+  const room = satId || s.room_id;
+  const named = room !== s.room_id;  // a device of a shared room: say which
+  const path = `/api/satellites/${encodeURIComponent(room)}/mic_dsp`;
+  const { data, error, refresh } = useApiObject(path, { quiet: true });
+  const [busy, setBusy] = React.useState(false);
+  const [mark, setMark] = React.useState('');
+  const state = data && data.state;
+  const presets = (data && data.presets) || [];
+  const fmt = (v) => (Array.isArray(v) ? v.join(', ') : '?');
+
+  // The satellite answers in a second or two: read again until it has.
+  const settle = () => { [1500, 4000, 8000].forEach((ms) => setTimeout(() => refresh && refresh(), ms)); };
+
+  const pick = async (preset) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await apiFetch(path, { method: 'POST', body: JSON.stringify({ preset }) });
+      fire(`${room}: mic preset ${preset} sent`);
+      settle();
+    } catch (err) {
+      reportMutationFailure(fire, 'change the mic preset', err);
+    } finally { setBusy(false); }
+  };
+
+  const stamp = async (e) => {
+    e && e.preventDefault();
+    const text = mark.trim();
+    if (!text || busy) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch(`${path}/mark`, { method: 'POST', body: JSON.stringify({ text }) });
+      fire(`marked “${(res && res.text) || text}”`);
+      setMark('');
+    } catch (err) {
+      reportMutationFailure(fire, 'add the marker', err);
+    } finally { setBusy(false); }
+  };
+
+  const params = state ? Object.keys(state.readback || {}) : [];
+  return (
+    <div className="sat-mic-dsp" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+      <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--fg-muted)', fontWeight: 600, marginBottom: 6, overflowWrap: 'anywhere' }}>microphone dsp · admin{named && <> · <span className="mono" style={{ textTransform: 'none' }}>{room}</span></>}</div>
+      {error && !data && <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginBottom: 6 }}>couldn’t read the mic preset: {error}</div>}
+      {presets.map((p) => (
+        <label key={p.name} className="sat-timer-scope" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13,
+                                                                 cursor: busy ? 'default' : 'pointer', padding: '3px 0' }}>
+          <input type="radio" name={`micdsp-${room}`} value={p.name}
+                 checked={!!state && state.preset === p.name} disabled={busy} onChange={() => pick(p.name)}/>
+          {p.label}
+        </label>
+      ))}
+      {state ? (
+        <div className="mono" style={{ fontSize: 11, color: 'var(--fg-muted)', marginTop: 6 }}>
+          {state.ok ? 'read back' : `not applied: ${state.error || 'unknown error'}`}
+          {state.at && <> · {relTime(state.at)}</>}
+          {params.map((k) => (
+            <div key={k}>{k} = {fmt(state.readback[k])}</div>
+          ))}
+        </div>
+      ) : data && (
+        <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', marginTop: 6 }}>waiting for the satellite to report its values…</div>
+      )}
+      <form onSubmit={stamp} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+        <input type="text" aria-label="test marker" placeholder="marker, e.g. block 2, 1m"
+               value={mark} maxLength={SAT_MIC_DSP_MARK_MAX} onChange={(e) => setMark(e.target.value)}
+               style={{ flex: '1 1 160px', font: 'inherit', fontSize: 13, padding: '4px 6px', borderRadius: 'var(--r-sm)',
+                        border: '1px solid var(--border)', background: 'var(--card)', color: 'var(--fg)' }}/>
+        <Button type="submit" disabled={busy || !mark.trim()}>Mark</Button>
+      </form>
+      <div className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', marginTop: 6 }}>
+        runtime only · unplugging the array restores its own settings · the marker goes into this satellite’s log and the server’s
+      </div>
+    </div>
+  );
+};
+
 // Per-satellite config editor. Reuses the global ConfigField + _groupBy
 // from components.jsx (same field UI as the server gear). Saving
 // pushes edits to the Pi, which rewrites config.toml and restarts.
 const RoomSettingsBody = ({ room, fire }) => {
-  const { data, loading } = useApiObject(`/api/satellites/${room}/config`);
+  const { data, loading } = useApiObject(`/api/satellites/${encodeURIComponent(room)}/config`);
   const fields = (data && data.fields) || [];
   const reported = data && data.reported;
   const [edits, setEdits] = React.useState({});
@@ -2030,10 +2369,10 @@ const RoomSettingsBody = ({ room, fire }) => {
 
   const save = async () => {
     if (dirtyCount === 0 || badEdits.length > 0) return;
-    if (!window.confirm(`Save and restart the ${room} room? It'll drop offline for a few seconds while it applies the change.`)) return;
+    if (!await askConfirm(`Save and restart the ${room} room? It'll drop offline for a few seconds while it applies the change.`)) return;
     setSaving(true); setResult(null);
     try {
-      const res = await apiPatch(`/api/satellites/${room}/config`, { changes: edits });
+      const res = await apiPatch(`/api/satellites/${encodeURIComponent(room)}/config`, { changes: edits });
       setResult(res);
       const rejected = (res && res.rejected) || {};
       setEdits(prev => { const n = {}; Object.keys(prev).forEach(k => { if (k in rejected) n[k] = prev[k]; }); return n; });
@@ -2129,7 +2468,7 @@ const RoomLogsBody = ({ room, online }) => {
   const load = React.useCallback(async () => {
     setLoading(true); setError(null);
     try {
-      setData(await apiGet(`/api/satellites/${room}/logs?max_bytes=${LOG_VIEW_BYTES}`));
+      setData(await apiGet(`/api/satellites/${encodeURIComponent(room)}/logs?max_bytes=${LOG_VIEW_BYTES}`));
       setRefusal(null);
     } catch (e) {
       setError(e.message || String(e));
@@ -2214,10 +2553,140 @@ const RoomLogsBody = ({ room, online }) => {
   );
 };
 
+/* ---- Diagnostics tab ---------------------------------------- */
+/* Read-only probes (1.5.0, owner decision 2026-11-22): what an admin would
+ * otherwise SSH in for, from a fixed list of named probes the room device
+ * runs as its own account — no command input of any kind. The tab is only
+ * there for a device that declared `diagnostics` in its hello (s.diagnostics).
+ * Each answer is capped and scrubbed on the device and again on the server. */
+const satDiagStamp = (at) => (typeof at === 'number' ? new Date(at * 1000).toLocaleString() : '');
+
+const RoomDiagnosticsBody = ({ room, fire }) => {
+  const [results, setResults] = React.useState({});   // probe -> result
+  const [order, setOrder] = React.useState([]);        // [[probe, label]]
+  const [busy, setBusy] = React.useState(null);        // 'all' | probe name
+  const [error, setError] = React.useState(null);
+  React.useEffect(() => { setResults({}); setOrder([]); setError(null); }, [room]);
+
+  const run = async (probe) => {
+    setBusy(probe || 'all'); setError(null);
+    try {
+      const path = `/api/satellites/${encodeURIComponent(room)}/diagnostics${probe ? `/${encodeURIComponent(probe)}` : ''}`;
+      const d = await apiPost(path);
+      if (d && d.probes) setOrder(Object.entries(d.probes));
+      setResults((prev) => {
+        const next = { ...prev };
+        for (const r of (d && d.results) || []) next[r.probe] = r;
+        return next;
+      });
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally { setBusy(null); }
+  };
+
+  const copyAll = async () => {
+    const text = order.filter(([p]) => results[p]).map(([p, label]) => {
+      const r = results[p];
+      return `## ${label} (${p}) · ${r.ok ? 'ok' : 'failed'} · ${satDiagStamp(r.at)}\n${r.text}`;
+    }).join('\n\n');
+    const ok = await copyToClipboard(`Diagnostics for ${room}\n\n${text}`);
+    fire(ok ? 'diagnostics copied' : 'couldn’t copy: select the text instead');
+  };
+  const any = order.some(([p]) => results[p]);
+
+  return (
+    <div style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <Button variant="primary" icon="stethoscope" disabled={!!busy} onClick={() => run(null)}>
+          {busy === 'all' ? 'Running…' : 'Run all'}
+        </Button>
+        {any && <Button icon="copy" disabled={!!busy} onClick={copyAll}>Copy</Button>}
+        <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--fg-muted)' }}>
+          read-only checks · secrets taken out
+        </span>
+      </div>
+      {error && <div style={{ fontSize: 12, color: 'var(--err-ink)' }}>{error}</div>}
+      {!any && !error && (
+        <Empty glyph="sleeping" title="nothing run yet"
+               sub="Run all checks the logs, network, disk and memory, audio devices, versions and restarts on the device itself"/>
+      )}
+      {order.map(([probe, label]) => {
+        const r = results[probe];
+        if (!r) return null;
+        return (
+          <div key={probe} style={{ border: '1px solid var(--border-soft)', borderRadius: 'var(--r-md)', overflow: 'hidden' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px',
+                          borderBottom: '1px solid var(--border-soft)', flexWrap: 'wrap' }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{label}</div>
+              <Pill tone={r.ok ? 'ok' : 'err'}>{r.ok ? 'ok' : 'failed'}</Pill>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>{satDiagStamp(r.at)}</span>
+              <div style={{ marginLeft: 'auto' }}>
+                <Button icon="rotate-cw" disabled={!!busy} onClick={() => run(probe)}>
+                  {busy === probe ? 'Running…' : 'Run again'}
+                </Button>
+              </div>
+            </div>
+            <pre className="mono" style={{ margin: 0, padding: '10px 12px', background: 'var(--sunken)',
+                                           color: 'var(--fg-muted)', fontSize: 11, lineHeight: 1.55,
+                                           whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 320, overflow: 'auto' }}>{r.text}</pre>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+/* ---- Device picker (1.5.0) ------------------------------------
+ * A room may hold several satellites (s.devices, by satellite id). Its
+ * Diagnostics checks and support session are per device: with more than one
+ * device the drawer shows a picker, and every check, the support switch and
+ * the support session are addressed to the chosen satellite. From an older
+ * server (no s.devices) everything is about the room's speaker, as before. */
+const satPickDevice = (s, chosen) => {
+  const devs = Array.isArray(s && s.devices) ? s.devices : [];
+  if (devs.length < 2) return null;
+  return devs.find((d) => d.satellite_id === chosen)
+    || devs.find((d) => d.connected && d.diagnostics)
+    || devs.find((d) => d.connected)
+    || devs[0];
+};
+// The drawer's row with the chosen device's own facts in place of the
+// room's: what the Diagnostics body and the support control read.
+const satDeviceView = (s, dev) => (!dev ? s : {
+  ...s,
+  room_id: dev.satellite_id,
+  status: dev.connected ? 'online' : 'offline',
+  diagnostics: !!dev.diagnostics,
+  support_allowed: !!dev.support_allowed,
+  support_shell: !!dev.support_shell,
+  support_key_pinned: !!dev.support_key_pinned,
+  support_key_changed: !!dev.support_key_changed,
+});
+const SatDevicePicker = ({ s, dev, onPick }) => {
+  if (!dev) return null;
+  return (
+    <div style={{ padding: '12px 16px 0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
+      <label htmlFor={`satdev-${s.room_id}`} style={{ color: 'var(--fg-muted)' }}>Device</label>
+      <select id={`satdev-${s.room_id}`} value={dev.satellite_id} onChange={(e) => onPick(e.target.value)}
+              style={{ flex: '1 1 200px', minWidth: 0, maxWidth: '100%', font: 'inherit', fontSize: 13, padding: '4px 6px',
+                       borderRadius: 'var(--r-sm)', border: '1px solid var(--border)', background: 'var(--card)', color: 'var(--fg)' }}>
+        {s.devices.map((d) => (
+          <option key={d.satellite_id} value={d.satellite_id}>
+            {(d.name || d.satellite_id) + (d.connected ? '' : ' (offline)')}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+};
+
 /* ---- Drawer ----------------------------------------------- */
 const SatDrawer = ({ s, sats, onClose, fire, refresh }) => {
   const [tab, setTab] = React.useState('overview');
-  React.useEffect(() => { setTab('overview'); }, [s?.room_id]);
+  const [deviceId, setDeviceId] = React.useState(null);
+  // The mic DSP block is admin-only: hidden without the sign-in.
+  const adminSignedIn = useAdminSignedIn();
+  React.useEffect(() => { setTab('overview'); setDeviceId(null); }, [s?.room_id]);
   React.useEffect(() => {
     if (!s) return;
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
@@ -2225,6 +2694,8 @@ const SatDrawer = ({ s, sats, onClose, fire, refresh }) => {
     return () => window.removeEventListener('keydown', onKey);
   }, [s, onClose]);
   if (!s) return null;
+  const dev = satPickDevice(s, deviceId);
+  const target = satDeviceView(s, dev);
 
   // Icon-only tabs (label shows as a hover tooltip) — 7 text labels
   // overflowed the 560px drawer and clipped "Settings".
@@ -2236,6 +2707,8 @@ const SatDrawer = ({ s, sats, onClose, fire, refresh }) => {
     { id: 'notes',         label: 'Notes',           icon: 'sticky-note' },
     { id: 'timers',        label: 'Timers',          icon: 'timer' },
     { id: 'logs',          label: 'Logs',            icon: 'terminal' },
+    // Only for a connected device that declared it (no misleading controls).
+    ...(s.diagnostics ? [{ id: 'diagnostics', label: 'Diagnostics', icon: 'stethoscope' }] : []),
     { id: 'settings',      label: 'Settings',        icon: 'settings' },
   ];
 
@@ -2267,9 +2740,15 @@ const SatDrawer = ({ s, sats, onClose, fire, refresh }) => {
           {tab === 'notes'         && <RoomNotesBody room={s.room_id}/>}
           {tab === 'timers'        && <RoomTimersBody room={s.room_id} fire={fire}/>}
           {tab === 'logs'          && <RoomLogsBody room={s.room_id} online={s.status === 'online'}/>}
+          {tab === 'diagnostics'   && s.diagnostics && <SatDevicePicker s={s} dev={dev} onPick={setDeviceId}/>}
+          {tab === 'diagnostics'   && s.diagnostics && (target.diagnostics
+            ? <RoomDiagnosticsBody room={target.room_id} fire={fire}/>
+            : <Empty glyph="sleeping" title="no checks for this device"
+                     sub={target.status === 'online' ? 'this device didn’t offer diagnostics' : 'this device isn’t connected'}/>)}
           {tab === 'settings'      && <SatHealthCard room={s.room_id} online={s.status === 'online'}/>}
           {tab === 'settings'      && <RoomQuietHoursSettings room={s.room_id} fire={fire}/>}
           {tab === 'settings'      && s.board === 'android_room' && <RoomBatterySettings room={s.room_id} fire={fire}/>}
+          {tab === 'settings'      && s.status === 'online' && adminSignedIn && satMicDspTargets(s).map((id) => <SatMicDspControl key={id} s={s} satId={id} fire={fire}/>)}
           {tab === 'settings'      && (satCan(s, 'config')
             ? <RoomSettingsBody room={s.room_id} fire={fire}/>
             : s.board === 'android_room'
@@ -2279,6 +2758,9 @@ const SatDrawer = ({ s, sats, onClose, fire, refresh }) => {
               : <Empty glyph="sleeping" title="settings stay on the device"
                        sub={`${satBoardLabel(s) ? `this ${satBoardLabel(s)}` : 'this device'} didn't offer remote settings — change them on the device itself`}/>)}
           {tab === 'settings'      && <SatCaptureControl s={s} fire={fire} refresh={refresh}/>}
+          {/* support_session.jsx (1.5.0); a page that didn't load it has no control. */}
+          {tab === 'settings'      && typeof SatSupportControl !== 'undefined' && <SatDevicePicker s={s} dev={dev} onPick={setDeviceId}/>}
+          {tab === 'settings'      && typeof SatSupportControl !== 'undefined' && <SatSupportControl s={target} fire={fire} refresh={refresh}/>}
         </div>
       </aside>
     </>
@@ -2377,6 +2859,143 @@ const Broadcast = ({ onlineCount, fire, compact = false }) => {
   );
 };
 
+/* ---- Groups (V060) ------------------------------------------------
+ * Named sets of rooms the household makes ("upstairs", "the north wing"),
+ * so "play jazz upstairs" plays in all of them at once: one shared queue,
+ * the same music in each. Made, renamed, re-roomed and deleted here (no
+ * screen of its own). "Everywhere" needs no group. */
+
+const groupInputStyle = {
+  width: '100%', font: 'inherit', fontSize: 13, height: 32, padding: '0 10px',
+  borderRadius: 'var(--r-sm)', border: '1px solid var(--border)',
+  background: 'var(--card)', color: 'var(--fg)', boxShadow: 'var(--inner-highlight)',
+  boxSizing: 'border-box',
+};
+
+const MusicGroupForm = ({ initial, roomIds, busy, onSave, onCancel }) => {
+  const [name, setName] = React.useState(initial ? initial.name : '');
+  const [picked, setPicked] = React.useState(() => new Set(initial ? initial.rooms : []));
+  const toggle = (r) => setPicked((p) => {
+    const next = new Set(p);
+    if (next.has(r)) next.delete(r); else next.add(r);
+    return next;
+  });
+  const ready = name.trim().length > 0 && picked.size >= 2 && !busy;
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); if (ready) onSave(name.trim(), [...picked]); }}
+          style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 16px',
+                   background: 'var(--sunken)', borderBottom: '1px solid var(--border-soft)' }}>
+      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--fg-muted)' }}>
+        name
+        <input value={name} maxLength={40} onChange={(e) => setName(e.target.value)}
+               placeholder="upstairs" aria-label="group name" style={groupInputStyle}/>
+      </label>
+      <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
+        <legend style={{ fontSize: 12, color: 'var(--fg-muted)', marginBottom: 6 }}>rooms (two or more)</legend>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          {roomIds.map((r) => (
+            <label key={r} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13,
+                                    padding: '6px 10px', borderRadius: 'var(--r-sm)', minHeight: 32,
+                                    border: '1px solid var(--border)', background: 'var(--card)' }}>
+              <input type="checkbox" checked={picked.has(r)} onChange={() => toggle(r)}/>
+              {r}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Button type="button" onClick={onCancel} disabled={busy}>cancel</Button>
+        <Button type="submit" variant="primary" icon="check" disabled={!ready}>save</Button>
+      </div>
+    </form>
+  );
+};
+
+const MusicGroupsCard = ({ sats, fire }) => {
+  const { data, error, refresh } = useApiObject('/api/music/groups',
+                                                { eventTypes: ['music.now_playing.changed'], quiet: true });
+  const [editing, setEditing] = React.useState(null);   // 'new' | group id | null
+  const [busy, setBusy] = React.useState(false);
+  const groups = (data && data.groups) || [];
+  const roomIds = [...new Set(sats.map((s) => s.room_id))].sort();
+  if (error && error.status === 401) return null;   // not the household's view
+
+  const save = async (name, rooms) => {
+    setBusy(true);
+    try {
+      if (editing === 'new') await apiPost('/api/music/groups', { name, rooms });
+      else await apiPatch(`/api/music/groups/${editing}`, { name, rooms });
+      fire(editing === 'new' ? `group ${name} made` : `group ${name} saved`);
+      setEditing(null);
+    } catch (e) {
+      // The server says why a name can't be used, in words.
+      if (e && e.status === 400) fire(apiErrorText(e));
+      else reportMutationFailure(fire, 'save the group', e);
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  const remove = async (g) => {
+    if (!await askConfirm(`Delete the group ${g.name}?\n\nMusic playing in its rooms keeps playing.`)) return;
+    setBusy(true);
+    try {
+      await apiDelete(`/api/music/groups/${g.id}`);
+      fire(`group ${g.name} deleted`);
+    } catch (e) {
+      reportMutationFailure(fire, 'delete the group', e);
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  return (
+    <Card>
+      <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border-soft)',
+                    display: 'flex', alignItems: 'center', gap: 10 }}>
+        <Icon name="speaker" size={15}/>
+        <div style={{ fontSize: 14, fontWeight: 600 }}>Groups</div>
+        <span style={{ flex: 1 }}/>
+        {editing === null && roomIds.length >= 2 && (
+          <Button icon="plus" disabled={busy} onClick={() => setEditing('new')}>new group</Button>
+        )}
+      </div>
+      <div style={{ padding: '10px 16px', fontSize: 12, color: 'var(--fg-muted)',
+                    borderBottom: '1px solid var(--border-soft)' }}>
+        Rooms in a group play the same music together: say "play jazz upstairs", or use a room's
+        share button on Home. "Everywhere" needs no group. Each room keeps its own volume. Speakers
+        you can hear from the same spot may sound a little out of step.
+      </div>
+      {editing === 'new' && (
+        <MusicGroupForm roomIds={roomIds} busy={busy} onSave={save} onCancel={() => setEditing(null)}/>
+      )}
+      {groups.length === 0 && editing !== 'new' && (
+        <div style={{ padding: '14px 16px', fontSize: 13, color: 'var(--fg-faint)' }}>
+          {roomIds.length >= 2 ? 'no groups yet' : 'set up two rooms to make a group'}
+        </div>
+      )}
+      {groups.map((g) => (editing === g.id ? (
+        <MusicGroupForm key={g.id} initial={g} roomIds={[...new Set([...roomIds, ...g.rooms])].sort()}
+                        busy={busy} onSave={save} onCancel={() => setEditing(null)}/>
+      ) : (
+        <div key={g.id} className="music-group-row"
+             style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px',
+                      borderBottom: '1px solid var(--border-soft)', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 14, fontWeight: 500 }}>{g.name}</span>
+            <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>{g.rooms.join(', ')}</span>
+          </div>
+          <IconButton name="pencil" title={`rename ${g.name} or pick its rooms`} aria-label={`edit ${g.name}`}
+                      disabled={busy || editing !== null} onClick={() => setEditing(g.id)}/>
+          <IconButton name="trash-2" title={`delete ${g.name}`} aria-label={`delete ${g.name}`}
+                      disabled={busy || editing !== null} onClick={() => remove(g)}/>
+        </div>
+      )))}
+    </Card>
+  );
+};
+
 /* ---- Page ------------------------------------------------- */
 /* ---- USB adoption: pending devices + adopt modal -------------------
  * An unprovisioned satellite plugged into the server's USB port shows up
@@ -2420,7 +3039,7 @@ const AdoptModal = ({ pending, sats, force, onClose, onAdopted, fire }) => {
     setBusy(true);
     setErr(null);
     try {
-      await apiPost(`/api/satellites/pending/${pending.pending_id}/adopt`, {
+      await apiPost(`/api/satellites/pending/${encodeURIComponent(pending.pending_id)}/adopt`, {
         room_id: roomId,
         room_label: roomLabel.trim() || null,
         wifi_ssid: ssid.trim(),
@@ -2585,10 +3204,17 @@ const approvalFieldError = (e) => {
   return { ...shape, text: apiErrorText(e, 0) };
 };
 
-const ApprovalCard = ({ a, busy, error, onApprove, onReject, onClearError }) => {
+const ApprovalCard = ({ a, rooms = [], busy, error, onApprove, onReject, onClearError }) => {
   const [code, setCode] = React.useState('');
-  const ready = code.length >= 4 && !busy;
-  const submit = () => { if (ready) onApprove(a, code); };
+  // Which room is it in? The room the device asked for when that room has a
+  // name here; otherwise a room of its own, as before 1.5.0 (or a new one).
+  const asked = a.requested_room && a.requested_room_name
+    && rooms.some(r => r.room_id === a.requested_room) ? a.requested_room : '';
+  const [roomPick, setRoomPick] = React.useState(asked);
+  const [roomName, setRoomName] = React.useState('');
+  const roomOk = roomChoiceReady(roomPick, roomName, true);
+  const ready = code.length >= 4 && !busy && roomOk;
+  const submit = () => { if (ready) onApprove(a, code, roomChoiceBody(roomPick, roomName)); };
   // Typing is the operator answering the message, so it goes. The digits
   // stay: fixing the one that was wrong beats retyping all six, and the
   // budget is five tries.
@@ -2601,7 +3227,7 @@ const ApprovalCard = ({ a, busy, error, onApprove, onReject, onClearError }) => 
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '12px 16px',
                     flexWrap: 'wrap' }}>
         <div style={{ flex: 1, minWidth: 200 }}>
-          <div style={{ fontWeight: 600 }}>{a.room_id}</div>
+          <div style={{ fontWeight: 600 }}>{a.satellite_id || a.room_id}</div>
           <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
             {(a.board && (SAT_BOARD_LABELS[a.board] || a.board)) || 'unknown board'}
             {a.mac ? ` · ${a.mac.slice(-8)}` : ''}
@@ -2617,6 +3243,12 @@ const ApprovalCard = ({ a, busy, error, onApprove, onReject, onClearError }) => 
                 </span>
               : null}
           </div>
+        </div>
+        <div style={{ flexBasis: '100%', order: 5 }}>
+          <div className="label" style={{ marginBottom: 4 }}>Which room is it in?</div>
+          <RoomPicker rooms={rooms} value={roomPick} onChange={setRoomPick}
+                      newName={roomName} onNewName={setRoomName}
+                      none="A room of its own" label="which room is it in"/>
         </div>
         <input value={code}
                onChange={e => retype(e.target.value.replace(/\D/g, '').slice(0, 10))}
@@ -2643,6 +3275,16 @@ const ApprovalCard = ({ a, busy, error, onApprove, onReject, onClearError }) => 
              style={{ padding: '0 16px 10px', fontSize: 12, lineHeight: 1.5,
                       color: error.tone === 'wait' ? 'var(--warn-ink)' : 'var(--err-ink)' }}>
           {error.text}
+        </div>
+      )}
+      {!error && a.waiting_for_device && (
+        <div style={{ padding: '0 16px 10px', fontSize: 12, lineHeight: 1.5, color: 'var(--fg-muted)' }}>
+          Code sent. Waiting for the room device to check it — it does on its next visit, within seconds.
+        </div>
+      )}
+      {!error && !a.waiting_for_device && a.code_rejected && (
+        <div role="alert" style={{ padding: '0 16px 10px', fontSize: 12, lineHeight: 1.5, color: 'var(--err-ink)' }}>
+          The room device didn’t accept the last code typed here. Check the digits it’s saying and type them again.
         </div>
       )}
       <div style={{ padding: '0 16px 12px', fontSize: 12, color: 'var(--fg-muted)' }}>
@@ -2686,8 +3328,8 @@ const PendingSatCard = ({ p, adopted, onAdopt }) => {
       ) : failed ? (
         <Button variant="primary" icon="wifi" onClick={() => onAdopt(p, true)}>Re-enter Wi-Fi</Button>
       ) : readopt ? (
-        <Button icon="rotate-cw" onClick={() => {
-          if (window.confirm(`Re-provision this device as "${p.already_adopted_as}"? Its pairing token is rotated — the previous device for that room stops matching.`)) onAdopt(p, true);
+        <Button icon="rotate-cw" onClick={async () => {
+          if (await askConfirm(`Re-provision this device as "${p.already_adopted_as}"? Its pairing token is rotated — the previous device for that room stops matching.`)) onAdopt(p, true);
         }}>Re-provision</Button>
       ) : (
         <Button variant="primary" icon="plug" onClick={() => onAdopt(p, false)}>Adopt</Button>
@@ -2821,8 +3463,8 @@ const SpareWindowsSetupOffer = ({ st, running, fetching, onGet }) => {
   if (!st.fetchable) {
     return (
       <div className="spare-windows-setup-offer" style={note}>
-        {st.internet_off
-          ? 'Internet access is off (Settings → Internet), so this server can’t get the double-click Setup; the command above does the same.'
+        {st.kit_note ? st.kit_note : st.internet_off
+          ? 'Internet access is off (Settings → Privacy → Internet), so this server can’t get the double-click Setup; the command above does the same.'
           : 'A double-click Setup will be offered here once a Domovoi release carries it; until then, the command above does the same.'}
       </div>
     );
@@ -2936,6 +3578,7 @@ const SpareWindows = ({ res, fire }) => {
                 itself.{' '}
                 {rt.fetch && rt.fetch.ok === false && rt.fetch.message
                   ? <span style={{ color: 'var(--err-ink)' }}>Last try: {rt.fetch.message}</span> : null}</>}
+          {!rt.ready && rt.kit_note && <div className="spare-kit-note" style={{ marginTop: 6 }}>{rt.kit_note}</div>}
           {!rt.ready && (
             <div style={{ marginTop: 6 }}>
               <Button icon="download" disabled={running || fetching} onClick={getFiles}>
@@ -2958,11 +3601,15 @@ const SpareWindows = ({ res, fire }) => {
 /* The Android app on this server (2026-10-15, domovoi/android_app.py), the
  * admin's side, shared by Settings → Rooms → add a spare device and
  * Settings → Phones & browsers → get the Domovoi app. The release android/release.json
- * pins comes from the project's GitHub release ONLY when an admin presses
- * "Download the app to this server" (owner decision 2026-10-15: never by
- * itself; after an update brought a newer release the server may refresh
- * it, android_app.auto_refresh), or as an APK an admin uploads (internet
- * access off). The server
+ * pins comes from the project's GitHub release at install, with the other
+ * install-time downloads (owner decision 2026-11-15: scripts/linux/provision.sh,
+ * the phone-app step), else when an admin presses "Download the app to this
+ * server" (after an update brought a newer release the server may refresh
+ * it by itself, android_app.auto_refresh), or as an APK an admin uploads
+ * (internet access off). Until the app is here (the install couldn't
+ * download it, or a server set up by hand) the card says so: the server
+ * needs the internet once, at some point, to download it, or its files are
+ * uploaded. The server
  * keeps a file only when it is one the release names, signed by the release
  * key. Progress while it downloads; a failure stays on the card until the
  * next try. No release yet: said plainly, no buttons. `app` is the admin
@@ -3063,9 +3710,22 @@ const AppOnServer = ({ app: initial, onReady, onChange }) => {
   // A tab without the admin sign-in (a reload past its window): the
   // server would refuse the download, so say whose step it is.
   const adminNeeded = needAdmin || !adminState.signedIn;
+  // The reminder (owner decision 2026-11-15): the install puts the app here,
+  // so this shows only when it couldn't (no internet then) or on a server
+  // set up by hand, and stays until the app is here. The way it names is
+  // one this card offers: the download, or the upload when internet access
+  // is off; without the admin sign-in, an admin's step (said below).
+  const how = adminNeeded ? '. An admin does that.'
+    : app.internet_off ? ', or upload its files.'
+    : ': press “Download the app to this server”, or upload its files.';
   return (
     <div className={`spare-app ${app.ready ? 'spare-app-older' : 'spare-app-missing'}`}
          style={{ ...note, display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {!app.ready && !running && (
+        <div role="note" className="spare-app-reminder" style={{ color: 'var(--warn-ink)' }}>
+          {`The phone app isn’t on this server. To give it to phones that have no internet, this server needs the internet once, at some point, to download it (about ${spareMb(remaining)})${how}`}
+        </div>
+      )}
       {app.ready && (
         <div className="spare-app-older-line">
           Phones get Domovoi {v} from this server ({sizes}) until Domovoi {want}, which this server’s
@@ -3081,12 +3741,13 @@ const AppOnServer = ({ app: initial, onReady, onChange }) => {
           </div>
         </div>
       ) : app.internet_off ? (
-        <div className="spare-app-offline">Internet access is turned off for this box (Settings → Internet), so
+        <div className="spare-app-offline">Internet access is turned off for this box (Settings → Privacy → Internet), so
           this server can’t download Domovoi {want}. Upload its APKs ({missing}) from the release on GitHub
           instead: download them on a computer that has internet, then choose them here.</div>
       ) : app.ready ? null : (
         <div>Domovoi {want} for phones: {spareMb(app.bytes_total)} from the project’s GitHub release, checked
-          against the release key before this server keeps it.</div>
+          against the release key before this server keeps it.{failed ? null : <> No internet here? Download its
+          APKs ({missing}) on a computer that has internet, then choose them with “upload an APK”.</>}</div>
       )}
       {failed && (
         <div role="alert" className="spare-app-error" style={{ color: 'var(--err-ink)' }}>
@@ -3221,6 +3882,7 @@ const SpareLinuxPython = ({ res, fire }) => {
             Get it now, or the laptop downloads the same pinned file from GitHub itself.{' '}
             {rt.fetch && rt.fetch.ok === false && rt.fetch.message
               ? <span style={{ color: 'var(--err-ink)' }}>Last try: {rt.fetch.message}</span> : null}</>}
+      {!rt.ready && rt.kit_note && <div className="spare-kit-note" style={{ marginTop: 6 }}>{rt.kit_note}</div>}
       {!rt.ready && (
         <div style={{ marginTop: 6 }}>
           <Button icon="download" disabled={running || fetching} onClick={getIt}>
@@ -3308,7 +3970,7 @@ const SpareUsbStick = ({ res, body, fire }) => {
         An old 64-bit PC or laptop, or an Intel Mac from 2012 to 2017, becomes this room: the stick
         installs a fresh system on it (Debian) and the room software, with no terminal and no password. It
         <b> erases that computer’s disk</b>, and asks first, on the computer itself, naming the disk.
-        Like the other spare devices, the stick is a preview: so far it has been tried in virtual
+        The stick is a preview: so far it has been tried in virtual
         machines; real computers are next.
       </div>
       <ul className="spare-stick-needs" style={{ ...note, margin: 0, paddingLeft: 18 }}>
@@ -3412,22 +4074,25 @@ const SpareUsbStick = ({ res, body, fire }) => {
   );
 };
 
-const SpareDeviceCard = ({ fire }) => {
+const SpareDeviceCard = ({ fire, target = null }) => {
   const admin = useAdminSignedIn();
   const [open, setOpen] = React.useState(false);
   const [room, setRoom] = React.useState('');
+  // "Add a satellite to the Kitchen" (1.5.0): the room drawer hands over an
+  // existing room; the server names the device ("Kitchen 2") and the code
+  // carries `in=kitchen`, so its approval card pre-selects the Kitchen.
+  const [inRoom, setInRoom] = React.useState(null);   // {room_id, name}
+  const cardRef = React.useRef(null);
   const [core, setCore] = React.useState('');
   const [editCore, setEditCore] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [res, setRes] = React.useState(null);
   const [err, setErr] = React.useState(null);
-  if (!admin) return null;
-
-  const make = async () => {
-    if (!room.trim() || busy) return;
+  const make = async (into = inRoom) => {
+    if ((!into && !room.trim()) || busy) return;
     setBusy(true); setErr(null);
     try {
-      const body = { room: room.trim() };
+      const body = into ? { in_room: into.room_id } : { room: room.trim() };
       if (editCore && core.trim()) body.core = core.trim();
       const r = await apiPost('/api/satellites/enrolment', body);
       setRes(r);
@@ -3439,6 +4104,18 @@ const SpareDeviceCard = ({ fire }) => {
       setBusy(false);
     }
   };
+  React.useEffect(() => {
+    if (!target || !admin) return;
+    const into = { room_id: target.room_id, name: target.name };
+    setInRoom(into); setRes(null); setOpen(true);
+    make(into);
+    const el = cardRef.current;
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target]);
+  if (!admin) return null;
+  const leaveRoom = () => { setInRoom(null); setRes(null); setErr(null); };
+
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(res.command);
@@ -3449,7 +4126,7 @@ const SpareDeviceCard = ({ fire }) => {
   };
 
   return (
-    <div className="spare-device-card"
+    <div className="spare-device-card" ref={cardRef}
          style={{ background: 'var(--card)', border: '1px solid var(--border)',
                   borderRadius: 'var(--r-md)', boxShadow: 'var(--inner-highlight)' }}>
       <button onClick={() => setOpen(o => !o)}
@@ -3458,7 +4135,6 @@ const SpareDeviceCard = ({ fire }) => {
                        display: 'flex', alignItems: 'center', gap: 10, color: 'var(--fg)' }}>
         <Icon name="laptop" size={16}/>
         <span style={{ fontSize: 14, fontWeight: 600 }}>add a spare device</span>
-        <PreviewTag/>
         <span style={{ flex: 1 }}/>
         <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>
           a laptop or PC (Linux, Windows, or an old one from a USB stick), or a phone
@@ -3470,15 +4146,22 @@ const SpareDeviceCard = ({ fire }) => {
           <div style={{ fontSize: 12, color: 'var(--fg-muted)', lineHeight: 1.5 }}>
             Name the room the device will be. It joins like a Pi: it waits above for its
             approval code, and nothing in this command or code is a password. Spare computers
-            (old ones from a USB stick too) and phones as rooms are a preview: they work, but
-            have been tried on fewer devices than a Pi.
+            and phones work as rooms the same way. (The USB stick is a preview: see its column below.)
           </div>
+          {inRoom ? (
+            <div className="spare-in-room" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ fontSize: 13, flex: 1, minWidth: 200 }}>
+                Adding a satellite to the {inRoom.name}.
+              </div>
+              <Button variant="ghost" disabled={busy} onClick={leaveRoom}>Make a new room instead</Button>
+            </div>
+          ) : (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <input value={room} onChange={e => setRoom(e.target.value)} maxLength={64}
                    onKeyDown={e => { if (e.key === 'Enter') make(); }}
                    placeholder="room name, e.g. Kid's Room" aria-label="room name"
                    style={{ ...smInput, minWidth: 220 }}/>
-            <Button variant="primary" icon="qr-code" disabled={!room.trim() || busy} onClick={make}>
+            <Button variant="primary" icon="qr-code" disabled={!room.trim() || busy} onClick={() => make()}>
               {busy ? 'making…' : 'make the code'}
             </Button>
             <label style={{ fontSize: 12, color: 'var(--fg-muted)', display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -3491,6 +4174,7 @@ const SpareDeviceCard = ({ fire }) => {
                      style={{ ...smInput, minWidth: 220 }}/>
             )}
           </div>
+          )}
           {err && (
             <div role="alert" style={{ fontSize: 12, color: 'var(--err-ink)' }}>
               {err}{/home network/.test(err) && !editCore
@@ -3500,7 +4184,10 @@ const SpareDeviceCard = ({ fire }) => {
           {res && (
             <>
               <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
-                It connects as <span className="mono">{res.room_id}</span> to{' '}
+                {res.in_room && inRoom
+                  ? `It joins the ${inRoom.name} as ${res.room}. It connects as `
+                  : 'It connects as '}
+                <span className="mono">{res.room_id}</span> to{' '}
                 <span className="mono">{res.core}</span>.
               </div>
               {res.conflict && <div role="alert" style={{ fontSize: 12, color: 'var(--warn-ink)' }}>{res.conflict}</div>}
@@ -3531,7 +4218,9 @@ const SpareDeviceCard = ({ fire }) => {
               </div>
               {res.command_windows && <SpareWindows res={res} fire={fire}/>}
               <SpareUsbStick res={res} fire={fire}
-                             body={editCore && core.trim() ? { room: res.room, core: core.trim() } : { room: res.room }}/>
+                             body={{ room: res.room,
+                                     ...(res.in_room ? { in_room: res.in_room } : {}),
+                                     ...(editCore && core.trim() ? { core: core.trim() } : {}) }}/>
             </>
           )}
         </div>
@@ -3547,6 +4236,502 @@ const SpareDeviceCard = ({ fire }) => {
  * read, action and auth tier is the same either way. */
 // How often the page asks whether the core answers (the web pings it).
 const SAT_HEALTH_POLL_MS = 10000;
+
+/* ---- Rooms and their satellites (1.5.0) ---------------------------------
+ *
+ * A room is a place; a satellite is a device in one room. The page's cards
+ * stay one per device (their drawers hold the per-satellite tabs); this
+ * block is the room view on top: each room with the satellites in it, and
+ * the admin's way to rename, move, create, delete and merge. Reads are the
+ * household's (GET /api/rooms); every change is the admin's, so the
+ * controls only show to a signed-in admin. A merge is OFFERED from the
+ * server's merge_offers and only ever runs from the admin's own click
+ * (owner Q11). Words: "satellite" lives here on the admin page; a device
+ * with no name of its own reads "Satellite for the Kitchen".
+ */
+const ROOM_NEW = '__new__';
+
+const roomSatName = (sat, room) => sat.name || `Satellite for the ${room.name}`;
+const roomSatIsPhone = (sat) => sat.board === 'android_room' || sat.board === 'ios_room';
+
+const roomsErrText = (e, what) => {
+  if (e && e.status === 409) return `${what}: that conflicts with how the room is set up now.`;
+  if (e && e.status === 404) return `${what}: it was already changed. Refresh and try again.`;
+  return mutationErrorText(e, what, { kept: false });
+};
+
+/* Which room: an existing one, or a new one by name. `none` is the extra
+ * first choice for the approval's "a room of its own". */
+const RoomPicker = ({ rooms, value, onChange, newName, onNewName, exclude, none, label }) => (
+  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+    <select value={value} aria-label={label} onChange={e => onChange(e.target.value)}
+            style={{ ...adoptInputStyle, height: 34, width: 'auto', minWidth: 150 }}>
+      {none ? <option value="">{none}</option> : <option value="" disabled>choose a room</option>}
+      {rooms.filter(r => r.room_id !== exclude)
+            .map(r => <option key={r.room_id} value={r.room_id}>{r.name}</option>)}
+      <option value={ROOM_NEW}>a new room…</option>
+    </select>
+    {value === ROOM_NEW && (
+      <input value={newName} onChange={e => onNewName(e.target.value)} aria-label="new room name"
+             placeholder="Den" maxLength={120}
+             style={{ ...adoptInputStyle, width: 150 }}/>
+    )}
+  </div>
+);
+
+/* A room choice as the API takes it: exactly one key, or none. */
+const roomChoiceBody = (value, newName) =>
+  value === ROOM_NEW ? { new_room_name: newName.trim() }
+    : value ? { room_id: value } : {};
+
+const roomChoiceReady = (value, newName, noneOk) =>
+  value === ROOM_NEW ? newName.trim().length > 0 : (noneOk || !!value);
+
+const RoomSatelliteRow = ({ room, sat, rooms, admin, canOpen, onOpen, fire, refresh }) => {
+  const [mode, setMode] = React.useState(null);        // null | 'rename' | 'move'
+  const [name, setName] = React.useState(sat.name || '');
+  const [dest, setDest] = React.useState('');
+  const [destName, setDestName] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const id = encodeURIComponent(sat.satellite_id);
+  const done = () => { setMode(null); setBusy(false); refresh(); };
+  const saveName = async () => {
+    setBusy(true);
+    try {
+      await apiPatch(`/api/satellites/${id}/name`, { name: name.trim() || null });
+      fire(name.trim() ? 'Satellite renamed' : 'Satellite name cleared');
+      done();
+    } catch (e) { setBusy(false); const t = roomsErrText(e, 'rename'); if (t) fire(t); }
+  };
+  const move = async () => {
+    setBusy(true);
+    try {
+      const r = await apiPost(`/api/satellites/${id}/room`, roomChoiceBody(dest, destName));
+      fire(r && r.moved === false ? 'It is already there'
+        : r && r.learned_samples_dropped
+          ? `Moved. ${r.learned_samples_dropped} learned voice samples were left behind`
+          : 'Moved');
+      done();
+    } catch (e) { setBusy(false); const t = roomsErrText(e, 'move'); if (t) fire(t); }
+  };
+  return (
+    <div className="room-sat-row" style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <StatusDot tone={sat.connected ? 'ok' : 'idle'} live={!!sat.connected}/>
+        <div style={{ fontWeight: 600, flex: 1, minWidth: 140 }}>{roomSatName(sat, room)}</div>
+        {sat.speaks_for_room && <Pill tone="live">speaks for the room</Pill>}
+        <Pill tone={sat.connected ? 'live' : 'idle'}>{sat.connected ? 'connected' : 'not connected'}</Pill>
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--fg-muted)', margin: '2px 0 0 18px' }}>
+        {(sat.board && (SAT_BOARD_LABELS[sat.board] || sat.board)) || 'Raspberry Pi'}
+        {' · '}{sat.sat_type || 'voice'}
+        {sat.paired === false ? ' · not paired' : ''}
+        {sat.output_latency_us != null ? ` · speaker tuned (${(sat.output_latency_us / 1000).toFixed(1)} ms)` : ''}
+      </div>
+      {sat.needs_update && (
+        /* Owner answer Q6: an older app (or image) still works here, but it
+         * can't share a wake word with the room's other satellites, so its
+         * duplicate turns are dropped. Words only: the update happens on
+         * the device. */
+        <div className="room-sat-update" style={{ fontSize: 12, color: 'var(--warn-ink)', margin: '4px 0 0 18px' }}>
+          {roomSatIsPhone(sat) ? 'Update the app on this phone.' : 'Update the software on this satellite.'}
+        </div>
+      )}
+      {mode === 'rename' && admin && (
+        <div style={{ display: 'flex', gap: 6, marginTop: 8, marginLeft: 18 }}>
+          <input value={name} onChange={e => setName(e.target.value)} aria-label="satellite name"
+                 placeholder={`Satellite for the ${room.name}`} maxLength={120}
+                 onKeyDown={e => { if (e.key === 'Enter') saveName(); }}
+                 style={{ ...adoptInputStyle, flex: 1 }}/>
+          <Button variant="primary" disabled={busy} onClick={saveName}>Save</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => setMode(null)}>Cancel</Button>
+        </div>
+      )}
+      {mode === 'move' && admin && (
+        <div style={{ display: 'flex', gap: 6, marginTop: 8, marginLeft: 18, flexWrap: 'wrap', alignItems: 'center' }}>
+          <RoomPicker rooms={rooms} exclude={room.room_id} value={dest} onChange={setDest}
+                      newName={destName} onNewName={setDestName} label="move to room"/>
+          <Button variant="primary" disabled={busy || !roomChoiceReady(dest, destName, false)}
+                  onClick={move}>Move</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => setMode(null)}>Cancel</Button>
+          <div style={{ fontSize: 12, color: 'var(--fg-muted)', flexBasis: '100%' }}>
+            Moving keeps its history with this room, forgets the voices it learned here, and
+            clears its speaker tuning. Voices you enrolled stay.
+          </div>
+        </div>
+      )}
+      {mode === null && (
+        <div style={{ display: 'flex', gap: 6, marginTop: 8, marginLeft: 18, flexWrap: 'wrap' }}>
+          {canOpen && <Button variant="ghost" icon="info" onClick={() => onOpen(sat.satellite_id)}>Details</Button>}
+          {admin && <Button variant="ghost" icon="pencil" onClick={() => { setName(sat.name || ''); setMode('rename'); }}>Rename</Button>}
+          {admin && <Button variant="ghost" icon="arrow-right" onClick={() => setMode('move')}>Move to another room</Button>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* "Tune the speakers" (1.5.0): each speaker of the room plays a chirp in
+ * turn while the others listen, so the room's speakers line up in the air,
+ * not just at the audio API. POST /api/rooms/{room}/calibrate (admin); the
+ * answer, and the last run's outcome from GET /api/rooms, say plainly what
+ * was tuned and what kept its old setting. A room with one speaker that can
+ * take part has nothing to tune against: no button, a line saying so. */
+const RoomTuning = ({ room, admin, refresh }) => {
+  const [busy, setBusy] = React.useState(false);
+  const [note, setNote] = React.useState(null);   // {tone, text}
+  React.useEffect(() => { setNote(null); }, [room.room_id]);
+  const last = room.calibration || null;
+  const able = (room.tunable_speakers || 0) >= 2;
+  const tune = async () => {
+    setBusy(true); setNote(null);
+    try {
+      const r = await apiPost(`/api/rooms/${encodeURIComponent(room.room_id)}/calibrate`, {});
+      setNote({ tone: r && r.status === 'done' ? 'ok' : 'warn', text: (r && r.message) || 'Done' });
+      refresh();
+    } catch (e) {
+      const d = e && e.detail && e.detail.detail;
+      setNote({ tone: 'warn', text: typeof d === 'string' ? d : (roomsErrText(e, 'tune the speakers') || 'Could not tune the speakers') });
+    } finally { setBusy(false); }
+  };
+  const shown = note || (last ? { tone: last.status === 'done' ? 'ok' : 'warn', text: last.message } : null);
+  return (
+    <div className="room-tuning" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-soft)',
+                                          display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ fontWeight: 600, flex: 1, minWidth: 140 }}>Speaker tuning</div>
+        {admin && able && (
+          <Button variant="ghost" icon="volume-2" disabled={busy} onClick={tune}>
+            {busy ? 'Tuning…' : 'Tune the speakers'}
+          </Button>
+        )}
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+        {able
+          ? 'Each speaker plays a short chirp while the others listen, so they all sound at the same moment.'
+          : 'Tuning needs two connected speakers in this room that can take part.'}
+      </div>
+      {shown && (
+        <div role="status" style={{ fontSize: 13, color: shown.tone === 'ok' ? 'var(--fg)' : 'var(--warn-ink)' }}>
+          {shown.text}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* "Rooms that can hear this one" (1.5.0, owner answer Q3): rooms linked
+ * here share one turn per wake word, answered by the satellite that heard
+ * it best, instead of each answering. Off unless an admin links them (the
+ * Rooms page suggests a link when two rooms keep waking together).
+ * POST /api/rooms/{room}/links, DELETE /api/rooms/{room}/links/{other}. */
+const RoomHearLinks = ({ room, rooms, admin, fire, refresh }) => {
+  const [adding, setAdding] = React.useState(false);
+  const [pick, setPick] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => { setAdding(false); setPick(''); }, [room.room_id]);
+  const rid = encodeURIComponent(room.room_id);
+  const linked = room.linked_rooms || [];
+  const nameOf = (id) => (rooms.find(r => r.room_id === id) || {}).name || id;
+  const choices = rooms.filter(r => r.room_id !== room.room_id && !linked.includes(r.room_id));
+  const add = async () => {
+    if (!pick) return;
+    setBusy(true);
+    try {
+      await apiPost(`/api/rooms/${rid}/links`, { room_id: pick });
+      fire(`The ${room.name} and the ${nameOf(pick)} now share one answer`);
+      setAdding(false); setPick(''); refresh();
+    } catch (e) { const t = roomsErrText(e, 'link rooms'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  const remove = async (other) => {
+    if (!await askConfirm(
+      `Stop treating the ${nameOf(other)} as hearing the ${room.name}?\n\n` +
+      `A wake word heard in both rooms will be answered in each of them again.`)) return;
+    setBusy(true);
+    try {
+      await apiDelete(`/api/rooms/${rid}/links/${encodeURIComponent(other)}`);
+      fire('Rooms unlinked');
+      refresh();
+    } catch (e) { const t = roomsErrText(e, 'unlink rooms'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  if (!admin && linked.length === 0) return null;
+  return (
+    <div className="room-hear-links" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border-soft)',
+                                              display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ fontWeight: 600, flex: 1, minWidth: 140 }}>Rooms that can hear this one</div>
+        {admin && !adding && choices.length > 0 && (
+          <Button variant="ghost" icon="plus" disabled={busy} onClick={() => setAdding(true)}>Add a room</Button>
+        )}
+      </div>
+      <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+        One wake word heard here and in a room listed here gets one answer, from the satellite that heard it best.
+      </div>
+      {linked.length === 0
+        ? <div style={{ fontSize: 12, color: 'var(--fg-faint)' }}>none</div>
+        : linked.map(other => (
+          <div key={other} className="room-hear-link" style={{ display: 'flex', alignItems: 'center', gap: 8, minHeight: 32 }}>
+            <span style={{ flex: 1 }}>{nameOf(other)}</span>
+            {admin && <IconButton name="x" title={`Remove the ${nameOf(other)}`} onClick={() => remove(other)}/>}
+          </div>
+        ))}
+      {admin && adding && (
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select value={pick} aria-label="room that can hear this one" onChange={e => setPick(e.target.value)}
+                  style={{ ...adoptInputStyle, height: 34, width: 'auto', minWidth: 150, maxWidth: '100%' }}>
+            <option value="" disabled>choose a room</option>
+            {choices.map(r => <option key={r.room_id} value={r.room_id}>{r.name}</option>)}
+          </select>
+          <Button variant="primary" disabled={busy || !pick} onClick={add}>Link</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => { setAdding(false); setPick(''); }}>Cancel</Button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* The room's latest turn, when it had a choice of microphones: "Answered in
+ * the Kitchen. Heard best by Kitchen phone." (design §3.2 item 10). */
+const RoomLastTurn = ({ room }) => {
+  const { items } = useApiList(`/api/satellites/${encodeURIComponent(room.room_id)}/conversations?limit=1`, { quiet: true });
+  const c = (items || [])[0];
+  if (!c || !c.heard_by) return null;
+  return (
+    <div className="room-last-turn" style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-soft)',
+                                             fontSize: 12, color: 'var(--fg-muted)' }}>
+      <span className="mono" style={{ fontSize: 11, color: 'var(--fg-faint)', marginRight: 8 }}>{relTime(c.at)}</span>
+      {satHeardByText(c)}
+    </div>
+  );
+};
+
+const RoomDrawer = ({ room, rooms, sats, admin, onClose, onOpenSatellite, onAddSatellite, fire, refresh }) => {
+  const [renaming, setRenaming] = React.useState(false);
+  const [name, setName] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => { setRenaming(false); }, [room && room.room_id]);
+  React.useEffect(() => {
+    if (!room) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [room, onClose]);
+  if (!room) return null;
+  const rid = encodeURIComponent(room.room_id);
+  const rename = async () => {
+    if (!name.trim()) return;
+    setBusy(true);
+    try {
+      await apiPatch(`/api/rooms/${rid}`, { name: name.trim() });
+      fire('Room renamed');
+      setRenaming(false); refresh();
+    } catch (e) { const t = roomsErrText(e, 'rename'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  const remove = async () => {
+    if (!await askConfirm(`Delete the ${room.name}?\n\nOnly an empty room can go. Its history is kept.`)) return;
+    setBusy(true);
+    try {
+      await apiDelete(`/api/rooms/${rid}`);
+      fire('Room deleted');
+      onClose(); refresh();
+    } catch (e) { const t = roomsErrText(e, 'delete'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  const list = room.satellites || [];
+  const known = new Set(sats.map(s => s.room_id));
+  return (
+    <>
+      <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'oklch(0 0 0 / 0.18)', backdropFilter: 'blur(2px)', zIndex: 60 }}/>
+      <aside aria-label={`${room.name} satellites`}
+             style={{ position: 'fixed', top: 0, right: 0, height: 'var(--app-h)', width: 560, maxWidth: '100%',
+                      background: 'var(--card)', borderLeft: '1px solid var(--border)',
+                      boxShadow: 'var(--shadow-md)', zIndex: 61, display: 'flex', flexDirection: 'column' }}>
+        <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border-soft)',
+                      display: 'flex', alignItems: 'center', gap: 10 }}>
+          {renaming ? (
+            <>
+              <input value={name} onChange={e => setName(e.target.value)} aria-label="room name" autoFocus
+                     maxLength={120} onKeyDown={e => { if (e.key === 'Enter') rename(); }}
+                     style={{ ...adoptInputStyle, flex: 1 }}/>
+              <Button variant="primary" disabled={busy || !name.trim()} onClick={rename}>Save</Button>
+              <Button variant="ghost" onClick={() => setRenaming(false)}>Cancel</Button>
+            </>
+          ) : (
+            <>
+              <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-0.01em' }}>{room.name}</div>
+              <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                {list.length === 1 ? '1 satellite' : `${list.length} satellites`}
+              </span>
+              {admin && <IconButton name="pencil" title="Rename room"
+                                    onClick={() => { setName(room.name); setRenaming(true); }}/>}
+              <div style={{ marginLeft: 'auto' }}><IconButton name="x" onClick={onClose}/></div>
+            </>
+          )}
+        </div>
+        <div style={{ flex: 1, overflow: 'auto' }}>
+          {list.length === 0 ? (
+            <Empty glyph="sleeping" title="no satellites here yet"
+                   sub="move one in from another room, or approve a new one into this room"/>
+          ) : list.map(sat => (
+            <RoomSatelliteRow key={sat.satellite_id} room={room} sat={sat} rooms={rooms} admin={admin}
+                              canOpen={known.has(sat.satellite_id)} onOpen={onOpenSatellite}
+                              fire={fire} refresh={refresh}/>
+          ))}
+          {admin && onAddSatellite && (
+            <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+              <Button variant="ghost" icon="plus" onClick={() => onAddSatellite(room)}>
+                Add a satellite to the {room.name}
+              </Button>
+            </div>
+          )}
+          {list.length > 1 && <RoomLastTurn room={room}/>}
+          {list.length > 1 && <RoomTuning room={room} admin={admin} refresh={refresh}/>}
+          <RoomHearLinks room={room} rooms={rooms} admin={admin} fire={fire} refresh={refresh}/>
+          {admin && list.length === 0 && (
+            <div style={{ padding: 16 }}>
+              <Button variant="ghost" icon="trash-2" disabled={busy} onClick={remove}>Delete this room</Button>
+            </div>
+          )}
+          {admin && list.length > 0 && (
+            <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--fg-muted)' }}>
+              A room can be deleted once its satellites are moved out.
+            </div>
+          )}
+        </div>
+      </aside>
+    </>
+  );
+};
+
+/* The suggestion to link two rooms (owner answer Q3): one "hey Domovoi"
+ * keeps waking satellites in both at once (the server counts these and
+ * offers the pair from a few in a fortnight). Linking makes it one turn,
+ * answered by the satellite that heard it best; "Keep them separate" is remembered and
+ * the pair is never offered again (it can still be linked in the drawer). */
+const RoomLinkOffer = ({ offer, rooms, fire, refresh }) => {
+  const [busy, setBusy] = React.useState(false);
+  const [a, b] = offer.rooms;
+  const nameOf = (id) => (rooms.find(r => r.room_id === id) || {}).name || id;
+  const link = async () => {
+    setBusy(true);
+    try {
+      await apiPost(`/api/rooms/${encodeURIComponent(a)}/links`, { room_id: b });
+      fire(`The ${nameOf(a)} and the ${nameOf(b)} now share one answer`);
+      refresh();
+    } catch (e) { const t = roomsErrText(e, 'link rooms'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  const dismiss = async () => {
+    setBusy(true);
+    try {
+      await apiPost(`/api/rooms/${encodeURIComponent(a)}/links/${encodeURIComponent(b)}/dismiss`, {});
+      fire('Suggestion dismissed');
+      refresh();
+    } catch (e) { const t = roomsErrText(e, 'dismiss'); if (t) fire(t); }
+    finally { setBusy(false); }
+  };
+  return (
+    <Card>
+      <div className="room-link-offer" style={{ display: 'flex', alignItems: 'center', gap: 10,
+                                                 padding: '10px 16px', flexWrap: 'wrap' }}>
+        <div style={{ flex: 1, minWidth: 200, fontSize: 13, lineHeight: 1.5 }}>
+          The {nameOf(a)} and the {nameOf(b)} often both answer the same wake word.
+          Link them so one satellite answers?
+        </div>
+        <Button icon="link" disabled={busy} onClick={link}>Link them</Button>
+        <Button variant="ghost" disabled={busy} onClick={dismiss}>Keep them separate</Button>
+      </div>
+    </Card>
+  );
+};
+
+const RoomsCard = ({ rooms, merge, links = [], admin, onOpenRoom, fire, refresh }) => {
+  const [adding, setAdding] = React.useState(false);
+  const [name, setName] = React.useState('');
+  const [busy, setBusy] = React.useState('');
+  const create = async () => {
+    if (!name.trim()) return;
+    setBusy('create');
+    try {
+      await apiPost('/api/rooms', { name: name.trim() });
+      fire('Room added');
+      setName(''); setAdding(false); refresh();
+    } catch (e) { const t = roomsErrText(e, 'add room'); if (t) fire(t); }
+    finally { setBusy(''); }
+  };
+  // Only the admin's click merges; the server never does it on its own.
+  const doMerge = async (offer) => {
+    const [keep, ...rest] = offer.rooms;
+    if (!await askConfirm(
+      `Merge the ${offer.rooms.length} rooms called ${offer.name} into one?\n\n` +
+      `Their satellites all move into it. Voices a satellite learned in its old room are ` +
+      `forgotten, and speaker tuning is cleared.`)) return;
+    setBusy(keep);
+    try {
+      await apiPost(`/api/rooms/${encodeURIComponent(keep)}/merge`, { rooms: rest });
+      fire(`Merged into one ${offer.name}`);
+      refresh();
+    } catch (e) { const t = roomsErrText(e, 'merge'); if (t) fire(t); }
+    finally { setBusy(''); }
+  };
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div className="label" style={{ flex: 1 }}>rooms and their satellites</div>
+        {admin && !adding && <Button variant="ghost" icon="plus" onClick={() => setAdding(true)}>Add a room</Button>}
+      </div>
+      {admin && adding && (
+        <Card>
+          <div style={{ display: 'flex', gap: 6, padding: '10px 16px' }}>
+            <input value={name} onChange={e => setName(e.target.value)} aria-label="new room name"
+                   placeholder="Porch" maxLength={120} autoFocus
+                   onKeyDown={e => { if (e.key === 'Enter') create(); }}
+                   style={{ ...adoptInputStyle, flex: 1 }}/>
+            <Button variant="primary" disabled={busy === 'create' || !name.trim()} onClick={create}>Add</Button>
+            <Button variant="ghost" onClick={() => { setAdding(false); setName(''); }}>Cancel</Button>
+          </div>
+        </Card>
+      )}
+      {admin && links.map(offer => (
+        <RoomLinkOffer key={offer.rooms.join(',')} offer={offer} rooms={rooms} fire={fire} refresh={refresh}/>
+      ))}
+      {admin && merge.map(offer => (
+        <Card key={offer.rooms.join(',')}>
+          <div className="room-merge-offer" style={{ display: 'flex', alignItems: 'center', gap: 10,
+                                                      padding: '10px 16px', flexWrap: 'wrap' }}>
+            <div style={{ flex: 1, minWidth: 200, fontSize: 13, lineHeight: 1.5 }}>
+              {offer.rooms.length} rooms are all called {offer.name}. Are they the same room?
+            </div>
+            <Button icon="merge" disabled={!!busy} onClick={() => doMerge(offer)}>Merge into one</Button>
+          </div>
+        </Card>
+      ))}
+      <Card>
+        {rooms.length === 0 ? (
+          <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--fg-muted)' }}>no rooms yet</div>
+        ) : rooms.map(r => {
+          const n = (r.satellites || []).length;
+          const live = (r.satellites || []).filter(x => x.connected).length;
+          return (
+            <button key={r.room_id} type="button" className="room-row" onClick={() => onOpenRoom(r.room_id)}
+                    style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left',
+                             padding: '10px 16px', background: 'none', border: 0, font: 'inherit',
+                             color: 'var(--fg)', cursor: 'pointer', borderBottom: '1px solid var(--border-soft)' }}>
+              <StatusDot tone={live ? 'ok' : 'idle'} live={live > 0}/>
+              <span style={{ fontWeight: 600, flex: 1 }}>{r.name}</span>
+              <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                {n === 0 ? 'empty' : n === 1 ? '1 satellite' : `${n} satellites`}
+              </span>
+            </button>
+          );
+        })}
+      </Card>
+    </div>
+  );
+};
 
 const SatellitesPage = ({ embedded = false } = {}) => {
   const [openRoom, setOpenRoom] = React.useState(null);
@@ -3578,6 +4763,22 @@ const SatellitesPage = ({ embedded = false } = {}) => {
     wasDown.current = coreDown;
   }, [coreDown, refresh]);
   const { items: approvals, refresh: refreshApprovals } = useApiList('/api/satellites/approvals');
+  // Rooms and the satellites in them (1.5.0); a household read, the
+  // changes on it are the admin's.
+  const adminIn = useAdminSignedIn();
+  const { data: roomsDoc, refresh: refreshRoomsDoc } = useApiObject('/api/rooms', { quiet: true });
+  const roomList = (roomsDoc && Array.isArray(roomsDoc.rooms)) ? roomsDoc.rooms : [];
+  const mergeOffers = (roomsDoc && Array.isArray(roomsDoc.merge_offers)) ? roomsDoc.merge_offers : [];
+  const linkOffers = (roomsDoc && Array.isArray(roomsDoc.link_suggestions)) ? roomsDoc.link_suggestions : [];
+  const [openRoomId, setOpenRoomId] = React.useState(null);
+  const [spareTarget, setSpareTarget] = React.useState(null);
+  const refreshRooms = React.useCallback(() => { refreshRoomsDoc(); refresh(); }, [refreshRoomsDoc, refresh]);
+  React.useEffect(() => { refreshRoomsDoc(); }, [sats.length, approvals.length, refreshRoomsDoc]);
+  // Why a room couldn't join, when only the server knows (a dialled
+  // address it can't prove is its own, a room paired with another device):
+  // otherwise the room's ring just stays red. Admin read, like approvals.
+  const { data: joinDoc, refresh: refreshJoin } = useApiObject('/api/satellites/join-problems', { quiet: true });
+  const joinProblems = (joinDoc && Array.isArray(joinDoc.problems)) ? joinDoc.problems : [];
   const [approvalBusy, setApprovalBusy] = React.useState('');
   // {room_id, tone, text} — the refusal that belongs beside THAT room's
   // code box. One at a time: the operator is standing at one satellite.
@@ -3586,12 +4787,12 @@ const SatellitesPage = ({ embedded = false } = {}) => {
   // The satellite retries on its own, so this list settles without a push
   // channel; poll while the page is open.
   React.useEffect(() => {
-    const t = setInterval(refreshApprovals, 5000);
+    const t = setInterval(() => { refreshApprovals(); refreshJoin(); }, 5000);
     return () => clearInterval(t);
-  }, [refreshApprovals]);
+  }, [refreshApprovals, refreshJoin]);
 
-  const decide = async (a, action, code) => {
-    if (action === 'reject' && !window.confirm(
+  const decide = async (a, action, code, roomChoice) => {
+    if (action === 'reject' && !await askConfirm(
       `Reject ${a.room_id}?\n\nThe room device keeps retrying until it is ` +
       `approved or powered off — this clears the request, it doesn't ban the device.`
     )) return;
@@ -3600,9 +4801,14 @@ const SatellitesPage = ({ embedded = false } = {}) => {
     try {
       // The code rides with the approval: the server compares it before it
       // binds the room to that device, so an approve without one is refused.
-      await apiPost(`/api/satellites/approvals/${a.room_id}/${action}`,
-                    action === 'approve' ? { code } : {});
-      fire(action === 'approve' ? `${a.room_id} approved` : `${a.room_id} rejected`);
+      const r = await apiPost(`/api/satellites/approvals/${encodeURIComponent(a.satellite_id || a.room_id)}/${action}`,
+                              action === 'approve' ? { code, ...(roomChoice || {}) } : {});
+      // A room device that checks the code itself (1.4.0) hasn't said yes
+      // yet: it confirms on its next visit, within seconds. Don't call it
+      // approved before it is.
+      fire(action !== 'approve' ? `${a.room_id} rejected`
+        : r && r.waiting_for_device ? `Code sent — ${a.room_id} finishes joining when it checks in`
+          : `${a.room_id} approved`);
       refreshApprovals();
     } catch (e) {
       // A refusal about the code stays on the card the operator is
@@ -3629,6 +4835,10 @@ const SatellitesPage = ({ embedded = false } = {}) => {
   // the Wi-Fi setup route instead of the USB port.
   const { data: caps } = useApiObject('/api/capabilities');
   const onWsl = caps?.host_kind === 'wsl';
+  // The Mac installer's VM: no USB adoption either; its menu-bar icon
+  // writes the card when the Mac side says it can.
+  const onMac = caps?.host_kind === 'mac';
+  const macHelper = onMac && caps?.mac_card_helper === true;
   const [adoptTarget, setAdoptTarget] = React.useState(null);   // {pending, force}
   const [adoptedIds, setAdoptedIds] = React.useState({});       // pending_id → room
 
@@ -3685,15 +4895,34 @@ const SatellitesPage = ({ embedded = false } = {}) => {
           </div>
         </Card>
       )}
+      {joinProblems.length > 0 && (
+        <Card>
+          <div style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="label">couldn’t join</div>
+            {joinProblems.map(p => (
+              <div key={`${p.kind}:${p.subject}`} style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+                <StatusDot tone="warn"/>
+                <span style={{ fontSize: 13, lineHeight: 1.5 }}>
+                  {p.text}
+                  <span style={{ color: 'var(--fg-muted)', fontSize: 12 }}>
+                    {' '}· {p.at ? new Date(p.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                    {p.count > 1 ? ` · ${p.count} times` : ''}
+                  </span>
+                </span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
       {approvals.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="label">waiting for approval</div>
           {approvals.map(a => (
-            <ApprovalCard key={a.room_id} a={a} busy={approvalBusy === a.room_id}
+            <ApprovalCard key={a.room_id} a={a} rooms={roomList} busy={approvalBusy === a.room_id}
                           error={approvalError && approvalError.room_id === a.room_id
                                  ? approvalError : null}
                           onClearError={() => setApprovalError(null)}
-                          onApprove={(x, code) => decide(x, 'approve', code)}
+                          onApprove={(x, code, choice) => decide(x, 'approve', code, choice)}
                           onReject={x => decide(x, 'reject')}/>
           ))}
         </div>
@@ -3716,7 +4945,14 @@ const SatellitesPage = ({ embedded = false } = {}) => {
         <Card><Empty glyph="sleeping" title="no rooms set up yet"
                      sub={onWsl
                        ? "build the card's files below, write them with the tray icon's card helper, then set the room up from a phone — no USB adoption while Domovoi runs inside WSL on Windows"
-                       : "plug a room device into this machine's USB port to adopt it — or set one up by hand"}/></Card>
+                       : macHelper
+                       ? "build the card's files below, write them with the menu-bar icon's Prepare an SD card..., then set the room up from a phone"
+                       : onMac
+                       ? "build the card's files below, copy them onto the card in Finder (the zip's README.txt has the steps), then set the room up from a phone"
+                       : "plug a room device into this machine's USB port to adopt it — or set one up by hand"}
+                     action={<Button icon="disc-3" onClick={() => window.openPrepareMediaCard()}>
+                       prepare a room's SD card
+                     </Button>}/></Card>
       ) : labels.length === 0 ? (
         grid(sats)
       ) : (
@@ -3736,12 +4972,24 @@ const SatellitesPage = ({ embedded = false } = {}) => {
         </div>
       )}
 
+      {roomList.length > 0 && (
+        <RoomsCard rooms={roomList} merge={mergeOffers} links={linkOffers} admin={adminIn}
+                   onOpenRoom={setOpenRoomId} fire={fire} refresh={refreshRooms}/>
+      )}
+
       <Broadcast onlineCount={onlineCount} fire={fire}/>
+
+      <MusicGroupsCard sats={sats} fire={fire}/>
 
       <PrepareMediaCard fire={fire}/>
 
-      <SpareDeviceCard fire={fire}/>
+      <SpareDeviceCard fire={fire} target={spareTarget}/>
 
+      <RoomDrawer room={roomList.find(r => r.room_id === openRoomId) || null} rooms={roomList}
+                  sats={sats} admin={adminIn} onClose={() => setOpenRoomId(null)}
+                  onOpenSatellite={(id) => { setOpenRoomId(null); setOpenRoom(id); }}
+                  onAddSatellite={(r) => { setOpenRoomId(null); setSpareTarget({ room_id: r.room_id, name: r.name, at: Date.now() }); }}
+                  fire={fire} refresh={refreshRooms}/>
       <SatDrawer s={open} sats={sats} onClose={() => setOpenRoom(null)} fire={fire} refresh={refresh}/>
       {adoptTarget && (
         <AdoptModal pending={adoptTarget.pending} sats={sats} force={adoptTarget.force}

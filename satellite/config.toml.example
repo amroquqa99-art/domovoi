@@ -151,10 +151,17 @@ permissions = "automatic"
 # kiosk_watch_interval_sec = 30
 
 [wake]
-# openWakeWord built-ins: hey_jarvis | alexa | hey_mycroft | hey_rhasspy | timer | weather
-# Once a custom "Hey Domovoi" model is trained (see scripts/wake_word/README.md),
-# uncomment `wake_word_model_path` to use it. The `wake_word` value must match
-# the model file's stem (e.g. "hey_domovoi" for hey_domovoi.onnx).
+# The BOOT word: what this room wakes on before it has reached its server,
+# from openWakeWord's stock files (hey_jarvis | alexa | hey_mycroft |
+# hey_rhasspy | timer | weather). The first time a new room connects, the
+# server gives it the household's wake word ("Domovoi", domovoi_v1, on a new
+# install) the same way a dashboard push does (the sidecar below); a room
+# that existed before keeps its word (domovoi/wake_default.py). Settings →
+# Voice → Wake words shows each room's word and sets the household's.
+#
+# A model file of your own: uncomment `wake_word_model_path`. The
+# `wake_word` value must match the model file's stem (e.g. "hey_domovoi"
+# for hey_domovoi.onnx).
 #
 # Easier path (Feature #5): a custom wake word can be recorded + trained +
 # pushed entirely from the dashboard's Settings > Wake words tab — record the
@@ -166,17 +173,19 @@ permissions = "automatic"
 wake_word = "hey_jarvis"
 # wake_word_model_path = "~/.domovoi/hey_domovoi.onnx"
 
-# Detection threshold (0–1). Lower = more sensitive, more false positives.
-threshold = 0.5
+# Detection threshold (0–1), the dashboard's Wake sensitivity. Lower = more
+# sensitive, more false positives. Default 0.7 (it was 0.5 before 2026-11-14).
+threshold = 0.7
 
 # How many 80 ms chunks in a row the score must stay up (above
 # max(0.3, threshold x 0.6)) and reach the threshold on at least one, before
-# the room wakes (1-5). 1, the default, wakes on the first chunk over the
-# threshold. 2 or 3 (each adds 80 ms) ignore one-chunk blips from a TV or a
-# phone, but a voice across the room can then need saying twice. A wake word
-# that interrupts a reply (barge-in) or comes during a drop-in call always
-# counts on one chunk.
-# patience_frames = 1
+# the room wakes (1-5), the dashboard's Wake confirmation. 2, the default
+# (it was 1 before 2026-11-14), ignores one-chunk blips from a TV or a phone
+# for 80 ms more; 1 wakes on the first chunk over the threshold, for a room
+# where a voice across the room has to say it twice. A wake word that
+# interrupts a reply (barge-in) or comes during a drop-in call always counts
+# on one chunk.
+# patience_frames = 2
 
 # Seconds the wake word is ignored after a turn that went wrong (0-10, 0 =
 # off): one the server ignored as background talk, one cut off at
@@ -335,6 +344,13 @@ early_commit = true
 # which costs the core a transcript it throws away. Whole 30 ms steps,
 # 90-600.
 # speech_pause_ms = 240
+
+# Each command gets its own speech gate, set from how loud the room was just
+# before the wake word (+6 dB), then from the speaker's own level: at a
+# party the chatter counts as silence, so the command still ends when you
+# stop talking instead of running to max_record_seconds. false: the fixed
+# [noise_gate] dbfs alone, as before.
+adaptive_gate = true
 
 # Seconds to wait, after you stop talking, for the server's first answer
 # (what it heard, the reply, or an error). If nothing at all comes back in

@@ -45,8 +45,10 @@ def _load():
 fr = _load()
 
 FAKE_GH = textwrap.dedent('''\
-    """A stand-in for gh release view/upload/edit, kept in the JSON file $FAKE_GH_STATE."""
-    import hashlib, json, os, subprocess, sys
+    """A stand-in for gh release view/create/upload/edit/download and gh api
+    .../releases/latest, kept in the JSON file $FAKE_GH_STATE (each
+    release's files under state["blobs"]/<tag>/)."""
+    import hashlib, json, os, shutil, subprocess, sys
     path = os.environ["FAKE_GH_STATE"]
     state = json.load(open(path, encoding="utf-8"))
     args = sys.argv[1:]
@@ -57,13 +59,35 @@ FAKE_GH = textwrap.dedent('''\
         json.dump(state, open(path, "w", encoding="utf-8"), indent=1)
     def opt(name):
         return args[args.index(name) + 1] if name in args else None
+    if args[:1] == ["api"]:
+        save()
+        if args[1].endswith("/releases/latest"):
+            if not state.get("latest"):
+                print("Not Found", file=sys.stderr); sys.exit(1)
+            print(state["latest"]); sys.exit(0)
+        print("unknown api", file=sys.stderr); sys.exit(2)
     tag = args[2] if len(args) > 2 else None
     rel = state["releases"].get(tag)
+    def blob(t, name):
+        return os.path.join(state["blobs"], t, name)
     if args[:2] == ["release", "view"]:
         save()
         if rel is None:
             print("release not found", file=sys.stderr); sys.exit(1)
         print(json.dumps({k: rel[k] for k in opt("--json").split(",") if k in rel})); sys.exit(0)
+    if args[:2] == ["release", "create"]:
+        if rel is not None:
+            save(); print("release exists", file=sys.stderr); sys.exit(1)
+        on_origin = subprocess.run(["git", "--git-dir", state["origin"], "rev-parse", "--verify", "--quiet",
+                                    f"refs/tags/{tag}"], capture_output=True, text=True).returncode == 0
+        if "--verify-tag" not in args or not on_origin:
+            save(); print("tag not on the remote", file=sys.stderr); sys.exit(1)
+        rel = state["releases"][tag] = {"tagName": tag, "name": opt("--title"), "isDraft": False,
+                                        "isPrerelease": "--prerelease" in args, "url": "https://example.invalid/n",
+                                        "assets": [], "body": open(opt("--notes-file"), encoding="utf-8").read()}
+        if "--latest" in args or state.get("create_marks_latest"):
+            state["latest"] = tag
+        args = ["release", "upload", tag] + args[3:args.index("--repo")] + ["--clobber"]
     if rel is None:
         save(); print("release not found", file=sys.stderr); sys.exit(1)
     if args[:2] == ["release", "upload"]:
@@ -83,6 +107,14 @@ FAKE_GH = textwrap.dedent('''\
                 asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
             rel["assets"].append(asset)
             state["files"][name] = hashlib.sha256(data).hexdigest()
+            os.makedirs(os.path.dirname(blob(tag, name)), exist_ok=True)
+            shutil.copyfile(f, blob(tag, name))
+        save(); sys.exit(0)
+    if args[:2] == ["release", "download"]:
+        name, out = opt("--pattern"), opt("--output")
+        if not any(a["name"] == name for a in rel["assets"]) or not os.path.isfile(blob(tag, name)):
+            save(); print(f"no asset {name}", file=sys.stderr); sys.exit(1)
+        shutil.copyfile(blob(tag, name), out)
         save(); sys.exit(0)
     if args[:2] == ["release", "edit"]:
         rel["name"] = opt("--title")
@@ -91,7 +123,7 @@ FAKE_GH = textwrap.dedent('''\
             rel["isPrerelease"] = True
         if "--latest" in args:
             rel["isPrerelease"] = False
-            rel["latest"] = True
+            state["latest"] = tag
         save(); sys.exit(0)
     save(); print("unknown command", file=sys.stderr); sys.exit(2)
 ''')
@@ -142,9 +174,9 @@ def _write(root: Path, rel: str, data: str | bytes) -> None:
     p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
 
 
-def _manifest(version: str, apks: list[dict], commit: str) -> str:
+def _manifest(version: str, apks: list[dict], commit: str, version_code: int = 26101602) -> str:
     return json.dumps({"manifest_version": 1, "release": {
-        "package": "com.domovoi.app", "version_name": version, "version_code": 26101602,
+        "package": "com.domovoi.app", "version_name": version, "version_code": version_code,
         "tag": f"v{version}", "commit": commit, "published": "2026-10-16", "cert_sha256": CERT, "apks": apks,
     }}, indent=2) + "\n"
 
@@ -166,7 +198,7 @@ class World:
 
     def __init__(self, tmp_path: Path, monkeypatch, version: str = "1.0.0-rc2", stable: str | None = None,
                  hand_notes: str | None = None, github_prerelease: bool = False, annotated: bool = False,
-                 release_key: bytes | None = None):
+                 release_key: bytes | None = None, per_abi_codes: bool = False):
         self.tmp = tmp_path
         self.version = version
         self.tag = f"v{version}"
@@ -200,6 +232,7 @@ class World:
             _write(w, f"docs/release/{self.tag}.md", hand_notes)
         if release_key is not None:
             _write(w, "windows/installer/release-signing.pub", release_key)
+        _write(w, f"android/play/WHATS-NEW-v{version}.txt", f"Domovoi {version}\n\n- Something new\n")
         _git(w, "add", "-A"); _git(w, "commit", "--quiet", "-m", "release: Domovoi")
         self.build = _git(w, "rev-parse", "HEAD")
         # The release commit: android/release.json naming its own APKs, on the build commit, tagged.
@@ -208,7 +241,13 @@ class World:
                       "url": f"https://github.com/coders-farm-official/domovoi/releases/download/v{version}/domovoi-{version}-{abi}.apk",
                       "sha256": hashlib.sha256(f"apk {abi}".encode()).hexdigest(), "size": len(f"apk {abi}".encode())}
                      for abi in ("arm64-v8a", "armeabi-v7a")]
-        _write(w, "android/release.json", _manifest(version, self.apks, self.build))
+        # Per-ABI versionCodes (since 2026-11-14): each APK base*10 + its
+        # ABI's digit, the release's code base*10; the base is 26101602.
+        if per_abi_codes:
+            for e in self.apks:
+                e["version_code"] = 261016020 + {"armeabi-v7a": 1, "arm64-v8a": 2}[e["abi"]]
+        _write(w, "android/release.json", _manifest(version, self.apks, self.build,
+                                                     261016020 if per_abi_codes else 26101602))
         _git(w, "commit", "--quiet", "-am", "android: release")
         if annotated:
             _git(w, "tag", "-a", "-m", "a signed release, one day", self.tag)
@@ -219,6 +258,9 @@ class World:
         _write(w, "windows/installer/pins.iss", _pins(self.tag_commit, hashlib.sha256(PROVISION).hexdigest()))
         _git(w, "commit", "--quiet", "-am", "windows: Setup installs it")
         self.head = _git(w, "rev-parse", "HEAD")
+        # release.ps1's app tag: lightweight, on the commit the APKs were built from.
+        self.app_tag = f"app-{version}"
+        _git(w, "tag", self.app_tag, self.build)
         _git(w, "push", "--quiet", "origin", "main", "--tags")
         if stable:
             _git(w, "push", "--quiet", "origin", f"{stable}^{{commit}}:refs/heads/stable")
@@ -233,7 +275,11 @@ class World:
         assets.append({"name": "SHA256SUMS", "size": len(sums), "url": "https://example.invalid/SHA256SUMS",
                        "digest": "sha256:" + hashlib.sha256(sums).hexdigest()})
         self.state_file = tmp_path / "gh-state.json"
-        self.state = {"origin": str(self.origin), "calls": [], "files": {},
+        self.blobs = tmp_path / "gh-blobs"
+        for name, data in self.apk_bytes.items():
+            _write(self.blobs / self.tag, name, data)
+        _write(self.blobs / self.tag, "SHA256SUMS", sums)
+        self.state = {"origin": str(self.origin), "calls": [], "files": {}, "blobs": str(self.blobs),
                       "releases": {self.tag: {"tagName": self.tag, "name": f"Domovoi {self.tag}", "isDraft": False,
                                               "isPrerelease": github_prerelease, "url": "https://example.invalid/r",
                                               "assets": assets}}}
@@ -253,7 +299,23 @@ class World:
         return self.state
 
     def tools(self, cls=None):
-        return (cls or fr.Tools)(self.work, self.gh, self.said.append)
+        return (cls or self.Served)(self.work, self.gh, self.said.append)
+
+    @property
+    def Served(self):
+        """Tools whose downloads come from the fake GitHub's files, by
+        release and name (the URL F-Droid uses)."""
+        blobs = self.blobs
+
+        class Served(fr.Tools):
+            fetched: list[str] = []
+
+            def download_sha256(self, url):
+                tag, name = url.rsplit("/", 2)[1:]
+                Served.fetched.append(f"{tag}/{name}")
+                return hashlib.sha256((blobs / tag / name).read_bytes()).hexdigest()
+
+        return Served
 
     def run(self, *extra: str, cls=None) -> int:
         return fr.run(["--setup", str(self.setup), *extra], tools=self.tools(cls), repo=self.work)
@@ -423,7 +485,7 @@ def test_the_tray_the_build_makes_is_attached_and_summed(tmp_path, monkeypatch):
     assert [Path(a).name for a in upload[3:6]] == ["DomovoiSetup.exe", "DomovoiTray.exe", "SHA256SUMS"]
     assert w.load()["files"]["DomovoiTray.exe"] == tray_sha
     notes = w.state["releases"][w.tag]["body"]
-    assert f"| DomovoiTray.exe |" in notes and tray_sha in notes and "from before the tray icon" in notes
+    assert "| DomovoiTray.exe |" in notes and tray_sha in notes and "from before the tray icon" in notes
 
 
 @requires_git
@@ -660,7 +722,7 @@ def test_stable_goes_to_the_commit_checked_even_if_the_tag_moves_here(tmp_path, 
     unreviewed = _git(w.work, "rev-parse", "HEAD")
     _git(w.work, "push", "--quiet", "origin", "main")
 
-    class Racy(fr.Tools):
+    class Racy(w.Served):
         def git(self, *args, check=True):
             if args[:1] == ("push",):
                 _git(w.work, "tag", "-f", w.tag, unreviewed)
@@ -674,7 +736,7 @@ def test_stable_goes_to_the_commit_checked_even_if_the_tag_moves_here(tmp_path, 
 def test_stable_stays_if_the_tag_on_github_moves_before_the_push(tmp_path, monkeypatch):
     w = World(tmp_path, monkeypatch, version="1.0.0", stable="v1.0.0-rc1")
 
-    class Moved(fr.Tools):
+    class Moved(w.Served):
         def gh(self, *args, check=True):
             if args[:2] == ("release", "edit"):
                 subprocess.run(["git", "--git-dir", str(w.origin), "update-ref", f"refs/tags/{w.tag}", w.rc1], check=True)
@@ -758,7 +820,8 @@ def test_without_github_digests_each_file_is_downloaded_and_checked(tmp_path, mo
             return files.get(name) or known[name]
 
     assert w.run(cls=Downloads) == 0
-    assert sorted(fetched) == sorted([*w.apk_bytes, "DomovoiSetup.exe", "SHA256SUMS"])
+    # The release's files, then the app release's APKs, each downloaded back.
+    assert sorted(fetched) == sorted([*w.apk_bytes, *w.apk_bytes, "DomovoiSetup.exe", "SHA256SUMS"])
 
     class Tampered(Downloads):
         def download_sha256(self, url):
@@ -769,11 +832,167 @@ def test_without_github_digests_each_file_is_downloaded_and_checked(tmp_path, mo
 
 
 @requires_git
-def test_docs_release_at_the_tag_is_the_summary(tmp_path, monkeypatch):
-    w = World(tmp_path, monkeypatch, hand_notes="## Hand-written\n\nThe summary for this release.\n")
+def test_docs_release_at_the_tag_is_the_full_notes_and_its_glance_the_page(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, hand_notes=FULL_NOTES)
     assert w.run("--no-publish") == 0
     notes = (w.stage / "NOTES.md").read_text(encoding="utf-8")
-    assert "The summary for this release." in notes and "What's new since" not in notes
+    assert "- **A highlight**, in a line." in notes and "## Security fixes\n" in notes
+    assert "The long intro" not in notes and "The long story" not in notes, "the full notes stay in the file"
+    assert "# Domovoi" not in notes.replace("## ", "")
+    blob = f"https://github.com/coders-farm-official/domovoi/blob/{w.tag}"
+    assert (f"## What's new since 1.0.0-rc1\n\n**More detail:** [the full 1.0.0-rc2 release notes]"
+            f"({blob}/docs/release/{w.tag}.md) and [every change in 1.0.0-rc2]({blob}/docs/RELEASE_NOTES.md).") in notes
+    # The house order: the lead (a candidate's), Download, What's new, the glance, the files last.
+    order = [notes.index(s) for s in ("is a candidate for", "## Download", "## What's new", "**More detail:**",
+                                      "A highlight", "## Security fixes", "## Files and checksums",
+                                      "| DomovoiSetup.exe |")]
+    assert order == sorted(order)
+
+
+FULL_NOTES = """# Domovoi 1.0.0-rc2
+
+The long intro of the full notes.
+
+## At a glance
+
+- **A highlight**, in a line.
+- Another.
+
+### Security fixes
+
+- **package 1.2.3:** one line.
+
+```
+### not a heading: code
+```
+
+## What is new since 1.0.0-rc1
+
+The long story.
+"""
+
+
+@requires_git
+@pytest.mark.parametrize("hand, why", [
+    ("# Domovoi 1.0.0\n\nOnly the long form.\n", "needs exactly one \"## At a glance\" section (it has 0)"),
+    ("## At a glance\n\n- x\n\n## At a glance\n\n- y\n", "(it has 2)"),
+    ("## At a glance\n\nProse first.\n\n- x\n", "must start with the highlights"),
+    ("## At a glance\n\n- x\n\n### Download\n\n- y\n", "has a \"Download\" heading"),
+    ("## At a glance\n\n- x\n\n### Files\n\n- y\n", "has a \"Files\" heading"),
+    ("## At a glance\n\n- x\n\n### What's new in rooms\n\n- y\n", "has a \"What's new in rooms\" heading"),
+])
+def test_a_docs_release_not_in_the_house_style_is_refused(tmp_path, monkeypatch, hand, why):
+    w = World(tmp_path, monkeypatch, hand_notes=hand)
+    with pytest.raises(fr.Refused, match=re.escape(why)):
+        w.run("--no-publish")
+    assert w.calls("edit") == [] and w.calls("upload") == []
+
+
+def test_the_house_style_check_takes_full_notes_with_a_glance():
+    assert fr.release_doc_problems(FULL_NOTES) == []
+    assert fr.release_doc_problems(FULL_NOTES.replace("\n", "\r\n")) == []
+    page = fr.glance_notes(FULL_NOTES, since="v1.0.0-rc1")
+    assert page.startswith("## What's new since 1.0.0-rc1\n\n- **A highlight**")
+    assert "\n## Security fixes\n" in page and "\n### not a heading: code\n" in page, "code stays as it is"
+    assert "long" not in page
+
+
+def test_more_detail_links_the_full_notes_and_the_release_s_dated_section():
+    """The real 1.3.0 notes: the anchor GitHub gives ``## 2026-11-16 — 1.3.0``
+    (the line the live 1.3.0 page carries)."""
+    text = (REPO / "docs" / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+    assert fr.notes_anchor(text, "1.3.0") == "2026-11-16--130"
+    assert fr.notes_anchor(text, "9.9.9") is None
+    rel = _release(tag="v1.3.0", version="1.3.0", full_notes=True, notes_anchor="2026-11-16--130",
+                   notes="## What's new since 1.2.1\n\n- A highlight.\n")
+    line = ("**More detail:** [the full 1.3.0 release notes](https://github.com/coders-farm-official/domovoi/blob/"
+            "v1.3.0/docs/release/v1.3.0.md) and [every change in 1.3.0](https://github.com/coders-farm-official/"
+            "domovoi/blob/v1.3.0/docs/RELEASE_NOTES.md#2026-11-16--130).")
+    assert fr.more_detail(rel) == line
+    assert f"## What's new since 1.2.1\n\n{line}\n\n- A highlight.\n" in fr.body(rel)
+    # Without docs/release/<tag>.md (a summary of RELEASE_NOTES.md), only the dated section.
+    rel.full_notes = False
+    assert fr.more_detail(rel) == ("**More detail:** [every change in 1.3.0](https://github.com/coders-farm-official/"
+                                   "domovoi/blob/v1.3.0/docs/RELEASE_NOTES.md#2026-11-16--130).")
+
+
+@requires_git
+def test_a_summary_release_gets_the_more_detail_line_under_what_s_new(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    assert w.run("--no-publish") == 0
+    notes = (w.stage / "NOTES.md").read_text(encoding="utf-8")
+    assert "## What's new since v1.0.0-rc1\n\n**More detail:** [every change in 1.0.0-rc2](" in notes
+    assert "docs/release/" not in notes
+
+
+def _release(**kw) -> "fr.Release":
+    base = dict(tag="v2.0.0", version="2.0.0", prerelease=False, tag_commit="a" * 40, cert=CERT,
+                apks=[{"abi": "arm64-v8a", "file": "domovoi-2.0.0-arm64-v8a.apk", "sha256": "1" * 64},
+                      {"abi": "armeabi-v7a", "file": "domovoi-2.0.0-armeabi-v7a.apk", "sha256": "2" * 64}],
+                setup_sha256="3" * 64, satellite_setup_sha256="4" * 64, tray_sha256="5" * 64,
+                linux_install="curl -fsSL https://example.invalid/scripts/linux/install.sh | sudo bash",
+                notes="## What's new\n\n- Something.\n")
+    base.update(kw)
+    return fr.Release(**base)
+
+
+def test_download_comes_first_with_a_direct_link_to_each_file():
+    text = fr.body(_release())
+    assert text.startswith("## Download\n"), "right under the title: no lead for a plain release"
+    dl = text[:text.index("## What's new")]
+    get = "https://github.com/coders-farm-official/domovoi/releases/download/v2.0.0/"
+    for name in ("DomovoiSetup.exe", "domovoi-2.0.0-arm64-v8a.apk", "domovoi-2.0.0-armeabi-v7a.apk",
+                 "DomovoiSatelliteSetup.exe"):
+        assert f"[{name}]({get}{name})" in dl
+    assert "Windows 11 PC — the server" in dl and "Which one?" in dl and fr.PLAY_URL in dl
+    assert "  curl -fsSL https://example.invalid/scripts/linux/install.sh | sudo bash\n" in dl
+    assert fr.UPDATE_LINE in dl and "Raspberry Pi room" in dl
+    assert "Windows protected your PC" in dl
+    # Everything else comes after the summary: the checks, then the files.
+    assert text.index("## What's new") < text.index("## Files and checksums") < text.index("| DomovoiSetup.exe |")
+    assert "<summary>Every file, with its SHA-256</summary>\n\n|" in text, "a blank line, or GitHub shows raw Markdown"
+
+
+def test_download_without_a_room_setup_or_a_linux_line_still_says_where():
+    text = fr.body(_release(satellite_setup_sha256=None, linux_install=None))
+    dl = text[:text.index("## What's new")]
+    assert "DomovoiSatelliteSetup.exe" not in dl and "Raspberry Pi room" in dl
+    assert "curl" not in dl and "/blob/v2.0.0/docs/LINUX_HOST.md#one-command" in dl
+    assert "The Windows Setup is not code-signed" in dl
+
+
+def test_a_server_only_release_links_the_apks_on_the_release_that_holds_them():
+    app_from = {"version_name": "1.9.0", "version_code": 26101602, "tag": "v1.9.0",
+                "apks": [{"abi": "arm64-v8a", "file": "domovoi-1.9.0-arm64-v8a.apk"},
+                         {"abi": "armeabi-v7a", "file": "domovoi-1.9.0-armeabi-v7a.apk"}]}
+    text = "\n".join(fr.download(_release(apks=[], app_from=app_from)))
+    assert "/releases/download/v1.9.0/domovoi-1.9.0-arm64-v8a.apk" in text
+    assert "/releases/download/v1.9.0/domovoi-1.9.0-armeabi-v7a.apk" in text
+    assert "/releases/download/v2.0.0/domovoi-" not in text
+
+
+def test_the_linux_line_is_copied_from_linux_host_md_not_retyped():
+    doc = (REPO / "docs" / "LINUX_HOST.md").read_text(encoding="utf-8")
+    line = fr.linux_install_line(doc)
+    assert line and line in doc.splitlines() and line.endswith("install.sh | sudo bash")
+    assert fr.linux_install_line("no command here") is None
+
+
+@pytest.mark.parametrize("doc", [fr.LINUX_DOC, fr.PI_ROOM_DOC])
+def test_the_docs_the_download_links_have_their_headings(doc):
+    path, heading = doc
+    text = (REPO / path).read_text(encoding="utf-8")
+    assert heading in [fr._heading_text(h) for _, _, h in fr._headings(text)], f"{path} has no heading {heading!r}"
+
+
+def test_release_docs_after_1_3_0_are_in_the_house_style():
+    """docs/release/v<version>.md after 1.3.0 (1.3.0 and before are the full
+    notes their tags hold, from before the glance; their pages are set)."""
+    for p in sorted((REPO / "docs" / "release").glob("v*.md")):
+        v = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(-.*)?", p.stem)
+        if v and tuple(int(x) for x in v.groups()[:3]) > (1, 3, 0):
+            # With its version: from 1.5.0 the Highlights are required too.
+            assert fr.release_doc_problems(p.read_text(encoding="utf-8"), p.stem[1:]) == [], p.name
 
 
 # ─── the notes, piece by piece ───────────────────────────────────────────
@@ -863,7 +1082,7 @@ def test_the_wrappers_run_the_python_and_are_lf_ascii():
         text = (folder / name).read_text(encoding="ascii")
         assert "finish_release.py" in text, name
     ps1 = (folder / "finish-release.ps1").read_text(encoding="ascii")
-    for flag in ("--tag", "--no-publish", "--setup", "--since"):
+    for flag in ("--tag", "--no-publish", "--prerelease", "--setup", "--since"):
         assert f"'{flag}'" in ps1, flag
 
 
@@ -978,7 +1197,12 @@ def test_a_tag_that_pins_the_key_is_refused_without_it_or_with_another(tmp_path,
     w = World(tmp_path, monkeypatch, version="1.0.0", release_key=public)
     monkeypatch.delenv("DOMOVOI_RELEASE_SIGNING_KEY", raising=False)
     with pytest.raises(fr.Refused, match="must be signed: pass --signing-key"):
-        w.run("--no-publish")
+        w.run()
+    assert w.calls("upload") == [] and w.calls("edit") == [] and w.stable() == "", "refused before GitHub"
+    # A dry run without the key goes on, says so, and signs nothing.
+    assert w.run("--no-publish") == 0
+    assert not (w.stage / "DomovoiSetup.exe.sig").exists()
+    assert any("no signing key" in m for m in w.said)
     with pytest.raises(fr.Refused, match="doesn't verify against the tag's windows/installer/release-signing.pub"):
         w.run("--no-publish", "--signing-key", str(other))
     with pytest.raises(fr.Refused, match="no release key at"):
@@ -1010,3 +1234,924 @@ def test_the_signature_files_are_known_to_the_release_check():
                                              "DomovoiSetup.manifest.json.sig")]}
     with pytest.raises(fr.Refused, match="has no a.apk"):
         fr._check_published_apks(rel, [{"file": "a.apk", "size": 1, "sha256": "1" * 64}])
+
+
+# ─── a release that doesn't change the app (path b) ──────────────────────
+
+def _server_only(w: World, version: str = "1.0.1", *, gradle: str | None = None, manifest: str | None = None,
+                 push: bool = True, whats_new: bool = True) -> str:
+    """On top of World's app release (v1.0.0, its APKs on GitHub): the
+    server-only release commit, pyproject at ``version``, the app and
+    android/release.json as v1.0.0 left them. Pushed to main unless not."""
+    _write(w.work, "pyproject.toml", _pyproject(version))
+    _write(w.work, "android/app/build.gradle.kts",
+           gradle if gradle is not None else '        versionCode = 26101602\n        versionName = "1.0.0"\n')
+    if manifest is not None:
+        _write(w.work, "android/release.json", manifest)
+    if whats_new and gradle is not None:
+        # An app change brings its "What's new" (the app release's notes).
+        app = re.search(r'versionName = "([^"]+)"', gradle)
+        if app:
+            _write(w.work, f"android/play/WHATS-NEW-v{app.group(1)}.txt", f"Domovoi {app.group(1)}\n")
+            _git(w.work, "add", "-A")
+    _git(w.work, "commit", "--quiet", "-am", f"Release {version}")
+    head = _git(w.work, "rev-parse", "HEAD")
+    if push:
+        _git(w.work, "push", "--quiet", "origin", "main")
+        _git(w.work, "fetch", "--quiet", "origin")
+    w.tag = f"v{version}"
+    return head
+
+
+def _local_tag(w: World, tag: str) -> str:
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"], cwd=w.work,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _origin_has_tag(w: World, tag: str) -> bool:
+    return subprocess.run(["git", "--git-dir", str(w.origin), "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+                          capture_output=True).returncode == 0
+
+
+@requires_git
+def test_a_server_only_dry_run_tags_nothing_and_ships_no_apks(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    head = _server_only(w)
+    before = (w.work / "android" / "release.json").read_bytes()
+    assert w.run("--no-publish") == 0, "the tag is v + pyproject's version"
+    assert _local_tag(w, "v1.0.1") == "", "the tag made for the build is gone again"
+    assert not _origin_has_tag(w, "v1.0.1")
+    assert w.calls("create") == [] and w.calls("upload") == [] and w.calls("edit") == []
+    sums = (w.stage / "SHA256SUMS").read_text(encoding="ascii")
+    assert ".apk" not in sums and "DomovoiSetup.exe" in sums
+    notes = (w.stage / "NOTES.md").read_text(encoding="utf-8")
+    assert head in notes and "still 1.0.0 (versionCode 26101602)" in notes and "releases/tag/v1.0.0" in notes
+    assert ".apk |" not in notes
+    assert "(https://github.com/coders-farm-official/domovoi/releases/download/v1.0.0/domovoi-1.0.0-arm64-v8a.apk)" \
+        in notes, "Download links the app's APKs on the release that holds them"
+    assert (w.work / "android" / "release.json").read_bytes() == before
+    assert any("the app is unchanged" in m for m in w.said)
+
+
+@requires_git
+def test_a_server_only_release_tags_head_creates_the_release_and_moves_stable(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    head = _server_only(w)
+    assert w.run() == 0
+    origin_tag = subprocess.run(["git", "--git-dir", str(w.origin), "rev-parse", "refs/tags/v1.0.1^{commit}"],
+                                capture_output=True, text=True).stdout.strip()
+    assert origin_tag == head and _local_tag(w, "v1.0.1") == head
+    rel = w.load()["releases"]["v1.0.1"]
+    assert sorted(a["name"] for a in rel["assets"]) == ["DomovoiSetup.exe", "SHA256SUMS"]
+    assert rel["name"] == "Domovoi v1.0.1" and rel["isPrerelease"] is False
+    assert w.stable() == head
+    assert w.load()["releases"]["v1.0.0"]["assets"][0]["name"].endswith(".apk"), "the app's release untouched"
+    # The manifest the server reads still fetches from v1.0.0.
+    shown = json.loads(_git(w.work, "show", "v1.0.1:android/release.json"))
+    assert {e["url"].split("/download/")[1].split("/")[0] for e in shown["release"]["apks"]} == {"v1.0.0"}
+    # A second run finds the tag and the release, and replaces the files.
+    assert w.run() == 0
+    assert len(w.calls("create")) == 1 and w.calls("upload")
+
+
+@requires_git
+def test_a_server_only_pre_release_is_marked_and_leaves_stable(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0", stable="v1.0.0")
+    _server_only(w)
+    assert w.run("--prerelease") == 0
+    assert w.load()["releases"]["v1.0.1"]["isPrerelease"] is True
+    assert w.stable() == w.tag_commit
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"gradle": '        versionCode = 26101701\n        versionName = "1.0.1"\n'}, "the app changed"),
+    ({"manifest": '{"manifest_version": 1, "release": null}\n'}, "names no release"),
+    ({"push": False}, "not on origin/main"),
+])
+@requires_git
+def test_a_server_only_release_that_is_not_one_is_refused_before_github(tmp_path, monkeypatch, change, why):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w, **change)
+    with pytest.raises(fr.Refused, match=why):
+        w.run()
+    assert _local_tag(w, "v1.0.1") == "", "no tag left behind"
+    assert w.calls("create") == [] and w.calls("upload") == [] and w.stable() == ""
+    assert not _origin_has_tag(w, "v1.0.1")
+
+
+@requires_git
+def test_a_manifest_that_differs_from_the_app_release_s_is_refused(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    doc = json.loads((w.work / "android" / "release.json").read_text(encoding="utf-8"))
+    doc["release"]["published"] = "2026-11-14"
+    _server_only(w, manifest=json.dumps(doc, indent=2) + "\n")
+    with pytest.raises(fr.Refused, match="is not the one v1.0.0 released"):
+        w.run("--no-publish")
+
+
+@requires_git
+def test_a_server_only_release_whose_app_release_lacks_its_apks_is_refused(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w)
+    w.state["releases"]["v1.0.0"]["assets"] = [a for a in w.state["releases"]["v1.0.0"]["assets"]
+                                              if "arm64" not in a["name"]]
+    w.save()
+    with pytest.raises(fr.Refused, match="has no domovoi-1.0.0-arm64-v8a.apk"):
+        w.run()
+    assert _local_tag(w, "v1.0.1") == ""
+
+
+@requires_git
+def test_a_tag_already_on_github_elsewhere_never_moves(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w)
+    _git(w.work, "push", "--quiet", "origin", f"{w.tag_commit}:refs/tags/v1.0.1")
+    with pytest.raises(fr.Refused):
+        w.run()
+    assert w.calls("create") == []
+
+
+@requires_git
+def test_path_a_still_needs_release_ps1_s_tag(tmp_path, monkeypatch):
+    """A HEAD whose manifest names the tag being cut: release.ps1 makes it."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _git(w.work, "tag", "-d", "v1.0.0")
+    _git(w.work, "push", "--quiet", "origin", ":refs/tags/v1.0.0")
+    with pytest.raises(fr.Refused, match="android/scripts/release.ps1 publishes the release and makes the tag"):
+        w.run("--no-publish")
+
+
+def test_the_default_tag_is_pyproject_s(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.2.1"\n', encoding="utf-8")
+    assert fr._default_tag(tmp_path) == "v1.2.1"
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.0.0rc2"\n', encoding="utf-8")
+    assert fr._default_tag(tmp_path) == "v1.0.0-rc2"
+    for v in ("1.0.0", "1.0.0-rc2", "2.0.0-alpha1", "2.0.0-beta3"):
+        assert fr.semver(fr.pep440(v)) == v
+
+
+# ─── the release workflow: --signing-agent and --plan ────────────────────
+
+def _agent_tools() -> Path | None:
+    """A folder holding ssh-agent, ssh-add and ssh-keygen of one OpenSSH
+    whose ssh-agent runs on its own (``-s``): Git for Windows' or a POSIX
+    one. Windows' own OpenSSH runs its agent as a service, so it is passed
+    over."""
+    exe = ".exe" if os.name == "nt" else ""
+    dirs = []
+    if shutil.which("ssh-agent"):
+        dirs.append(Path(shutil.which("ssh-agent")).parent)
+    if os.name == "nt" and GIT:
+        dirs.append(Path(GIT).resolve().parents[1] / "usr" / "bin")
+    for d in dirs:
+        if "system32" in str(d).lower():
+            continue
+        if all((d / (n + exe)).is_file() for n in ("ssh-agent", "ssh-add", "ssh-keygen")):
+            return d
+    return None
+
+
+AGENT_DIR = _agent_tools()
+requires_agent = pytest.mark.skipif(AGENT_DIR is None, reason="no ssh-agent that runs on its own")
+
+ASKPASS = b"#!/bin/sh\nprintf '%s\\n' \"$THROWAWAY_PASSPHRASE\"\n"
+
+
+@pytest.fixture
+def agent(tmp_path, monkeypatch):
+    """A throwaway, passphrase-protected ed25519 key, loaded into a private
+    ssh-agent the way the release workflow does it (the key text on
+    ssh-add's stdin, the passphrase from SSH_ASKPASS with
+    SSH_ASKPASS_REQUIRE=force, no terminal), then its file deleted: the
+    agent is the only place the private half is. Yields its public line."""
+    d = tmp_path / "agent-keys"
+    d.mkdir()
+    keygen = str(AGENT_DIR / "ssh-keygen")
+    passphrase = "throwaway passphrase, test only"
+    subprocess.run([keygen, "-q", "-t", "ed25519", "-N", passphrase, "-C", "throwaway", "-f", str(d / "k")], check=True)
+    key_text = (d / "k").read_bytes()
+    (d / "k").unlink()
+    public = (d / "k.pub").read_bytes()
+    out = subprocess.run([str(AGENT_DIR / "ssh-agent"), "-s"], capture_output=True, text=True, check=True).stdout
+    env = dict(re.findall(r"(SSH_AUTH_SOCK|SSH_AGENT_PID)=([^;]+);", out))
+    askpass = d / "askpass.sh"
+    askpass.write_bytes(ASKPASS)
+    askpass.chmod(0o700)
+    add_env = {**os.environ, **env, "SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force",
+               "THROWAWAY_PASSPHRASE": passphrase}
+    add_env.pop("DISPLAY", None)
+    try:
+        subprocess.run([str(AGENT_DIR / "ssh-add"), "-q", "-"], input=key_text, env=add_env, check=True,
+                       capture_output=True)
+        listed = subprocess.run([str(AGENT_DIR / "ssh-add"), "-L"], env={**os.environ, **env},
+                                capture_output=True, text=True).stdout
+        assert public.decode().split()[1] in listed
+        monkeypatch.setenv("SSH_AUTH_SOCK", env["SSH_AUTH_SOCK"])
+        monkeypatch.delenv("DOMOVOI_RELEASE_SIGNING_KEY", raising=False)
+        # finish-release finds ssh-keygen on PATH: the agent's own first.
+        monkeypatch.setenv("PATH", str(AGENT_DIR) + os.pathsep + os.environ.get("PATH", ""))
+        yield public
+    finally:
+        subprocess.run([str(AGENT_DIR / "ssh-agent"), "-k"], env={**os.environ, **env}, capture_output=True)
+
+
+@requires_git
+@requires_agent
+def test_signing_agent_signs_with_the_agent_s_key_without_a_prompt_or_a_key_file(tmp_path, monkeypatch, agent):
+    public = agent
+    w = World(tmp_path, monkeypatch, version="1.0.0", release_key=public)
+    assert w.run("--signing-agent") == 0
+    stage = w.stage
+    assert _verify(stage / "DomovoiSetup.exe.sig", stage / "DomovoiSetup.exe", public, "domovoi-windows-setup", tmp_path)
+    assert _verify(stage / "DomovoiSetup.manifest.json.sig", stage / "DomovoiSetup.manifest.json", public,
+                   "domovoi-windows-setup-manifest", tmp_path)
+    assert not (stage / ".release-signing.pub").exists() and not (stage / ".allowed_signers").exists()
+    assert not (tmp_path / "agent-keys" / "k").exists(), "no private key file anywhere"
+    (upload,) = w.calls("upload")
+    assert "DomovoiSetup.manifest.json.sig" in [Path(a).name for a in upload]
+
+
+@requires_git
+@requires_agent
+def test_signing_agent_refuses_an_agent_without_the_tag_s_key(tmp_path, monkeypatch, agent):
+    _, other = _keypair(tmp_path, "other")
+    w = World(tmp_path, monkeypatch, version="1.0.0", release_key=other)
+    with pytest.raises(fr.Refused, match="does the agent hold the private half"):
+        w.run("--signing-agent")
+    assert w.calls("upload") == [] and w.stable() == ""
+
+
+@requires_git
+def test_signing_agent_needs_an_agent_and_a_pinned_key_and_not_a_key_file(tmp_path, monkeypatch):
+    w = World(tmp_path / "p", monkeypatch, version="1.0.0",
+              release_key=b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA x\n")
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    with pytest.raises(fr.Refused, match="no SSH_AUTH_SOCK"):
+        w.run("--signing-agent")
+    with pytest.raises(fr.Refused, match="not both"):
+        w.run("--signing-agent", "--signing-key", str(tmp_path / "k"))
+    assert w.calls("upload") == []
+    (tmp_path / "u").mkdir()
+    unpinned = World(tmp_path / "u", monkeypatch, version="1.0.0")
+    with pytest.raises(fr.Refused, match="--signing-agent given, but the tag pins no release key"):
+        unpinned.run("--signing-agent")
+
+
+def _plan(w: World, *extra: str) -> dict:
+    out = w.tmp / "plan.json"
+    out.unlink(missing_ok=True)
+    assert fr.run(["--plan", str(out), *extra], tools=w.tools(), repo=w.work) == 0
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def _app_release_commit(w: World, head: str, tag: str) -> str:
+    """What release.ps1 makes: android/release.json naming ``tag``, on HEAD."""
+    doc = json.loads((w.work / "android" / "release.json").read_text(encoding="utf-8"))
+    doc["release"].update(tag=tag, commit=head, version_name="1.0.1", version_code=26101701)
+    _write(w.work, "android/release.json", json.dumps(doc, indent=2) + "\n")
+    _git(w.work, "commit", "--quiet", "-am", "android: release 1.0.1")
+    return _git(w.work, "rev-parse", "HEAD")
+
+
+APP_1_0_1 = '        versionCode = 26101701\n        versionName = "1.0.1"\n'
+
+
+@requires_git
+def test_plan_a_server_only_release_finishes_at_head(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    head = _server_only(w)
+    doc = _plan(w)
+    assert doc == {"tag": "v1.0.1", "version": "1.0.1", "head": head, "path": "server", "sign_app": False,
+                   "finish_at": head}
+    assert _local_tag(w, "v1.0.1") == "" and not _origin_has_tag(w, "v1.0.1"), "a plan changes nothing"
+    assert w.load()["calls"] == [], "nor reads GitHub's releases"
+
+
+@requires_git
+def test_plan_refuses_a_release_doc_not_in_the_house_style(tmp_path, monkeypatch):
+    """Before anyone approves the run: the page part of the full notes is checked."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _write(w.work, "docs/release/v1.0.1.md", "# Domovoi 1.0.1\n\nIntro.\n")
+    _git(w.work, "add", "docs/release/v1.0.1.md")
+    _server_only(w)
+    with pytest.raises(fr.Refused, match="docs/release/v1.0.1.md: it needs exactly one"):
+        _plan(w)
+
+
+@requires_git
+def test_plan_an_app_release_signs_it_first(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    head = _server_only(w, gradle=APP_1_0_1)
+    doc = _plan(w)
+    assert doc["path"] == "app" and doc["sign_app"] is True and doc["finish_at"] == head
+    assert doc["app"] == {"version_name": "1.0.1", "version_code": 26101701}
+
+
+@pytest.mark.parametrize("gradle, path", [
+    ('        versionCode = 26101602\n        versionName = "1.0.0"\n', "server"),
+    (APP_1_0_1, "app"),
+])
+@requires_git
+def test_plan_reads_a_per_abi_manifest_by_its_base(tmp_path, monkeypatch, gradle, path):
+    """A manifest with per-ABI versionCodes names base*10 at the top: the app
+    is unchanged when build.gradle.kts still says that base."""
+    w = World(tmp_path, monkeypatch, version="1.0.0", per_abi_codes=True)
+    _server_only(w, gradle=gradle)
+    assert _plan(w)["path"] == path
+    assert fr._released_base({"version_code": 261016020, "apks": w.apks}) == 26101602
+    assert fr._released_base({"version_code": 26101602, "apks": [{"abi": "arm64-v8a"}]}) == 26101602
+
+
+@requires_git
+def test_a_server_only_release_after_a_per_abi_app_release_finishes(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0", per_abi_codes=True)
+    _server_only(w)
+    assert w.run() == 0
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"push": False}, "not origin/main's tip"),
+    ({"gradle": '        versionCode = 26101501\n        versionName = "1.0.1"\n'}, "not above the last release's"),
+    ({"manifest": '{"manifest_version": 1, "release": null}\n'}, "only android/scripts/release.ps1 writes it"),
+])
+@requires_git
+def test_plan_refuses_what_is_not_a_release_to_make(tmp_path, monkeypatch, change, why):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w, **change)
+    with pytest.raises(fr.Refused, match=why):
+        _plan(w)
+
+
+@requires_git
+def test_plan_needs_main_s_tip_to_be_the_release_commit(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w, push=False)
+    _write(w.work, "README.md", "after the release commit\n")
+    _git(w.work, "add", "-A"); _git(w.work, "commit", "--quiet", "-m", "later")
+    _git(w.work, "push", "--quiet", "origin", "main")
+    with pytest.raises(fr.Refused, match="not a release commit"):
+        _plan(w)
+
+
+@requires_git
+def test_plan_resumes_a_run_that_stopped_after_tagging(tmp_path, monkeypatch):
+    (tmp_path / "b").mkdir()
+    w = World(tmp_path / "b", monkeypatch, version="1.0.0")
+    head = _server_only(w)
+    # Path b: finish-release pushed the tag, then stopped.
+    _git(w.work, "push", "--quiet", "origin", f"{head}:refs/tags/v1.0.1")
+    doc = _plan(w)
+    assert doc["path"] == "server" and doc["sign_app"] is False and doc["finish_at"] == head
+    # Path a, its release commit published by an earlier attempt of the run
+    # (re-run on the commit it was dispatched on): finish at that commit.
+    (tmp_path / "a").mkdir()
+    w2 = World(tmp_path / "a", monkeypatch, version="1.0.0")
+    head2 = _server_only(w2, gradle=APP_1_0_1)
+    release_commit = _app_release_commit(w2, head2, "v1.0.1")
+    _git(w2.work, "push", "--quiet", "origin", f"{release_commit}:refs/tags/v1.0.1", f"{release_commit}:refs/heads/main")
+    _git(w2.work, "reset", "--quiet", "--hard", head2)
+    doc = _plan(w2)
+    assert doc["path"] == "app" and doc["sign_app"] is False and doc["finish_at"] == release_commit
+    # Dispatched again on main, now the release commit: finish there.
+    _git(w2.work, "reset", "--quiet", "--hard", release_commit)
+    doc = _plan(w2)
+    assert doc["path"] == "app" and doc["sign_app"] is False and doc["finish_at"] == release_commit
+
+
+@requires_git
+def test_plan_refuses_a_tag_on_github_elsewhere_or_a_finished_release(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    # main's tip after v1.0.0, no new version: v1.0.0 is on GitHub, before HEAD.
+    with pytest.raises(fr.Refused, match="neither HEAD"):
+        _plan(w)
+    _server_only(w)
+    _git(w.work, "push", "--quiet", "origin", f"{w.tag_commit}:refs/tags/v1.0.1")
+    with pytest.raises(fr.Refused, match="neither HEAD"):
+        _plan(w)
+
+
+# ─── the SBOMs (--sbom-dir) and the provenance line (--provenance) ───────
+
+def _sboms(d: Path, version: str, app: str | None = None, *, extra: dict[str, bytes] | None = None) -> Path:
+    """What release.yml's sbom job hands finish-release: CycloneDX JSON
+    naming the release (the app's: its versionName)."""
+    d.mkdir(parents=True, exist_ok=True)
+    named = {fr.SERVER_SBOM_ASSET: version, fr.WEB_SBOM_ASSET: version}
+    if app is not None:
+        named[fr.ANDROID_SBOM_ASSET] = app
+    for name, v in named.items():
+        doc = {"bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": {"component": {"name": name, "version": v}}}
+        (d / name).write_text(json.dumps(doc) + "\n", encoding="utf-8")
+    for name, data in (extra or {}).items():
+        (d / name).write_bytes(data)
+    return d
+
+
+@requires_git
+def test_the_sboms_are_attached_summed_and_listed(tmp_path, monkeypatch):
+    """Path a: the server's, the web's and the app's SBOM go up before
+    SHA256SUMS, which lists them; the notes name them and, with
+    --provenance, how to check where a file was built. A re-run finds them
+    on the release and takes them as its own."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    d = _sboms(tmp_path / "sboms", "1.0.0", app="1.0.0")
+    assert w.run("--sbom-dir", str(d), "--provenance") == 0
+    sha = {n: hashlib.sha256((d / n).read_bytes()).hexdigest() for n in fr.SBOM_ASSETS}
+    sums = (w.stage / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+    assert sums[-3:] == [f"{sha[n]}  {n}" for n in fr.SBOM_ASSETS]
+    (upload,) = w.calls("upload")
+    assert [Path(a).name for a in upload[3:8]] == ["DomovoiSetup.exe", *fr.SBOM_ASSETS, "SHA256SUMS"]
+    rel = w.load()["releases"][w.tag]
+    assert set(fr.SBOM_ASSETS) <= {a["name"] for a in rel["assets"]}
+    for n in fr.SBOM_ASSETS:
+        assert f"| {n} |" in rel["body"] and sha[n] in rel["body"]
+    # OPS-22: the strict form only; the loose one passes any workflow's attestation.
+    strict = ("`gh attestation verify <file> -R coders-farm-official/domovoi "
+              "--signer-workflow coders-farm-official/domovoi/.github/workflows/release.yml "
+              "--source-ref refs/heads/main`")
+    assert strict in rel["body"]
+    assert "`gh attestation verify <file> -R coders-farm-official/domovoi`" not in rel["body"]
+    assert "SECURITY.md#verifying-a-release" in rel["body"]
+    assert w.run("--sbom-dir", str(d), "--provenance") == 0
+
+
+@requires_git
+def test_without_provenance_the_notes_promise_none(tmp_path, monkeypatch):
+    """A local run (the fallback) makes no attestation, so its notes don't
+    say there is one, and it has no SBOMs to attach."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    assert w.run() == 0
+    rel = w.load()["releases"][w.tag]
+    assert "gh attestation" not in rel["body"] and ".cdx.json" not in rel["body"]
+    assert not any(n.endswith(".cdx.json") for n in (w.stage / "SHA256SUMS").read_text(encoding="ascii").split())
+
+
+@requires_git
+def test_a_server_only_release_takes_the_server_and_web_sboms_only(tmp_path, monkeypatch):
+    """Path b carries no APKs, so no app SBOM: its APKs' release has it."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _server_only(w)
+    with pytest.raises(fr.Refused, match="carries no APKs, so no app SBOM"):
+        w.run("--sbom-dir", str(_sboms(tmp_path / "three", "1.0.1", app="1.0.0")))
+    assert w.calls("create") == [] and w.calls("upload") == []
+    assert w.run("--sbom-dir", str(_sboms(tmp_path / "two", "1.0.1"))) == 0
+    rel = w.load()["releases"]["v1.0.1"]
+    assert sorted(a["name"] for a in rel["assets"]) == sorted(
+        ["DomovoiSetup.exe", "SHA256SUMS", fr.SERVER_SBOM_ASSET, fr.WEB_SBOM_ASSET])
+
+
+@pytest.mark.parametrize("make, why", [
+    (lambda d: _sboms(d, "1.0.0"), "takes exactly"),                                   # no app SBOM on path a
+    (lambda d: _sboms(d, "1.0.0", app="1.0.0", extra={"x.json": b"{}"}), "takes exactly"),
+    (lambda d: _sboms(d, "0.9.9", app="1.0.0"), "another release"),
+    (lambda d: _sboms(d, "1.0.0", app="0.9.9"), "another release"),
+    (lambda d: _sboms(d, "1.0.0", app="1.0.0", extra={fr.WEB_SBOM_ASSET: b"not json"}), "is not JSON"),
+    (lambda d: _sboms(d, "1.0.0", app="1.0.0", extra={fr.WEB_SBOM_ASSET: b'{"spdxVersion": "SPDX-2.3"}'}),
+     "not a CycloneDX SBOM"),
+])
+@requires_git
+def test_sboms_that_are_not_this_release_s_are_refused_before_github(tmp_path, monkeypatch, make, why):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    with pytest.raises(fr.Refused, match=why):
+        w.run("--sbom-dir", str(make(tmp_path / "sboms")))
+    assert w.calls("upload") == [] and w.calls("edit") == []
+    with pytest.raises(fr.Refused, match="no folder"):
+        w.run("--sbom-dir", str(tmp_path / "missing"))
+
+
+def test_the_sboms_are_known_to_the_release_check_the_app_s_only_with_apks():
+    apk = [{"file": "a.apk", "size": 1, "sha256": "1" * 64}]
+    both = {"assets": [{"name": n} for n in (fr.SERVER_SBOM_ASSET, fr.WEB_SBOM_ASSET, fr.ANDROID_SBOM_ASSET)]}
+    with pytest.raises(fr.Refused, match="has no a.apk"):
+        fr._check_published_apks(both, apk)
+    with pytest.raises(fr.Refused, match="doesn't know: domovoi-android.cdx.json"):
+        fr._check_published_apks(both, [])
+
+
+def test_the_sbom_names_are_the_generator_s():
+    spec = importlib.util.spec_from_file_location("release_sbom", REPO / "scripts" / "release" / "sbom.py")
+    sbom = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sbom)
+    assert (sbom.ASSET_NAMES["server"], sbom.ASSET_NAMES["web"], sbom.ASSET_NAMES["android"]) == fr.SBOM_ASSETS
+
+
+@pytest.mark.parametrize("script", ["android/scripts/release.ps1", "android/scripts/release.sh"])
+def test_a_failed_signing_tool_shows_its_whole_error_without_secrets(script):
+    """A failed apksigner prints a headline and then its whole output (stdout
+    and stderr, the last 60 lines), not one matching line: the 1.3.0 release
+    hid "does not contain a key" and "Failed to load signer" that way. Any
+    secret's value is masked before it is shown."""
+    text = (REPO / script).read_text(encoding="utf-8")
+    for name in ("DOMOVOI_RELEASE_KS_PASS", "DOMOVOI_RELEASE_KEY_PASS", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_PASSWORD"):
+        assert name in text.split("signing", 1)[0] or name in text, name
+    assert "***" in text and "60" in text
+    if script.endswith(".ps1"):
+        assert "Select-Object -Last $max" in text and "function Hide-Secrets" in text
+        assert "Select-Object -First 1\n    if ($why) { Write-Host \"  $why\" }\n}" not in text
+    else:
+        assert "show_tool_error()" in text
+        assert text.count('show_tool_error "$') == 2, "signing and verifying both show the whole output"
+        assert "2>&1 >/dev/null" not in text, "signing's stdout is kept too"
+
+
+# ─── the macOS installer (--mac-pkg; mac-installer PLAN 4.12) ────────────
+
+
+def _mac_pkg(w: "World", *, tag: str | None = None, commit: str | None = None, sha: str | None = None,
+             where: Path | None = None, ref: str | None = None) -> Path:
+    """A DomovoiSetup-mac.pkg as the Mac build leaves it: the package and
+    its build record beside it."""
+    d = where or (w.tmp / "mac-build")
+    d.mkdir(parents=True, exist_ok=True)
+    pkg = d / "DomovoiSetup-mac.pkg"
+    pkg.write_bytes(b"xar! not really a package")
+    rec = {"kind": "domovoi-mac-setup-build", "schema": 1, "tag": tag or w.tag, "commit": commit or w.tag_commit,
+           "file": "DomovoiSetup-mac.pkg", "size": pkg.stat().st_size,
+           "sha256": sha or hashlib.sha256(pkg.read_bytes()).hexdigest()}
+    if ref is not None:
+        rec["ref"] = ref
+    (d / "DomovoiSetup-mac.build.json").write_text(json.dumps(rec), encoding="utf-8")
+    return pkg
+
+
+@requires_git
+def test_a_release_without_the_mac_package_is_unchanged(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    assert w.run("--no-publish") == 0
+    assert not (w.stage / "DomovoiSetup-mac.pkg").exists()
+    sums = (w.stage / "SHA256SUMS").read_text(encoding="ascii")
+    notes = (w.stage / "NOTES.md").read_text(encoding="utf-8")
+    assert "mac" not in sums.lower() and "DomovoiSetup-mac" not in notes and "Mac (preview)" not in notes
+
+
+@requires_git
+def test_the_mac_package_is_attached_summed_and_noted(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    pkg = _mac_pkg(w)
+    assert w.run("--mac-pkg", str(pkg)) == 0
+    staged = w.stage / "DomovoiSetup-mac.pkg"
+    assert staged.read_bytes() == pkg.read_bytes()
+    sha = hashlib.sha256(pkg.read_bytes()).hexdigest()
+    lines = (w.stage / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+    assert f"{sha}  DomovoiSetup-mac.pkg" in lines
+    (upload,) = w.calls("upload")
+    names = [Path(a).name for a in upload[3:upload.index("--repo")]]
+    assert "DomovoiSetup-mac.pkg" in names and names[-1] == "SHA256SUMS"
+    notes = w.state["releases"][w.tag]["body"]
+    assert "| DomovoiSetup-mac.pkg |" in notes and sha in notes and "**Mac (Apple silicon, macOS 26 or later) — the server:**" in notes
+    assert "/releases/download/" + w.tag + "/DomovoiSetup-mac.pkg" in notes, "the Download section links it"
+    rel = w.load()["releases"][w.tag]
+    assert "DomovoiSetup-mac.pkg" in [a["name"] for a in rel["assets"]]
+    # A second run (the package already on GitHub) is known to the release check.
+    assert w.run("--mac-pkg", str(pkg)) == 0
+
+
+@requires_git
+@pytest.mark.parametrize("bad, why", [
+    ({"tag": "v0.9.0"}, "built from v0.9.0"),
+    ({"commit": "1" * 40}, "built from"),
+    ({"sha": "0" * 64}, "describes another package"),
+])
+def test_a_mac_package_not_built_from_the_tag_is_refused(tmp_path, monkeypatch, bad, why):
+    w = World(tmp_path, monkeypatch)
+    pkg = _mac_pkg(w, **bad)
+    with pytest.raises(fr.Refused, match=why):
+        w.run("--no-publish", "--mac-pkg", str(pkg))
+    assert w.calls("upload") == []
+
+
+@requires_git
+def test_the_release_page_says_how_to_open_the_ad_hoc_signed_mac_package(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    assert w.run("--mac-pkg", str(_mac_pkg(w))) == 0
+    notes = w.load()["releases"][w.tag]["body"]
+    dl = notes[:notes.index("## Files and checksums")]
+    assert fr.MAC_GATEKEEPER_LINE in dl
+    assert "Privacy & Security" in dl and "**Open Anyway**" in dl
+    assert "Windows protected your PC" in dl, "beside the Windows line"
+    assert "signed ad hoc" in notes
+
+
+@requires_git
+def test_an_app_releases_mac_package_may_come_from_the_commit_under_the_tag(tmp_path, monkeypatch):
+    """The workflow builds it from the dispatched commit (w.build), which the
+    app release's tag (w.tag_commit) adds android/release.json to; it must
+    install the tag itself."""
+    w = World(tmp_path, monkeypatch)
+    assert _git(w.work, "rev-parse", f"{w.tag_commit}^") == w.build
+    assert w.run("--no-publish", "--mac-pkg", str(_mac_pkg(w, commit=w.build, ref=w.tag))) == 0
+    with pytest.raises(fr.Refused, match=f"build it with --ref {w.tag}"):
+        w.run("--no-publish", "--mac-pkg", str(_mac_pkg(w, commit=w.build, ref=w.build)))
+    with pytest.raises(fr.Refused, match="built from"):
+        w.run("--no-publish", "--mac-pkg", str(_mac_pkg(w, commit=w.rc1, ref=w.tag)))
+
+
+@requires_git
+def test_a_wrong_mac_package_stops_the_run_before_the_windows_build(tmp_path, monkeypatch):
+    """The Mac check runs first (a wrong package costs seconds, not the
+    Setup build), and against the copy in the staging folder, the file that
+    gets signed and attached."""
+    w = World(tmp_path, monkeypatch)
+    built = []
+
+    def builder(src, tag, repo):
+        built.append(tag)
+        return w.pin_build(src, tag, repo)
+
+    pkg = _mac_pkg(w, sha="0" * 64)
+    with pytest.raises(fr.Refused, match="describes another package"):
+        w.run_built("--no-publish", "--mac-pkg", str(pkg), builder=builder)
+    assert built == [], "the Windows Setup was built before the Mac package was checked"
+    assert (w.stage / "DomovoiSetup-mac.pkg").is_file(), "the check ran against the staged copy"
+
+
+@requires_git
+def test_a_mac_package_without_its_record_or_file_is_refused(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    pkg = _mac_pkg(w)
+    (pkg.parent / "DomovoiSetup-mac.build.json").unlink()
+    with pytest.raises(fr.Refused, match="no readable Mac build record"):
+        w.run("--no-publish", "--mac-pkg", str(pkg))
+    with pytest.raises(fr.Refused, match="no Mac package at"):
+        w.run("--no-publish", "--mac-pkg", str(tmp_path / "missing.pkg"))
+    with pytest.raises(fr.Refused, match="--mac-build-record goes with --mac-pkg"):
+        w.run("--no-publish", "--mac-build-record", str(tmp_path / "x.json"))
+    # A record elsewhere, named.
+    other = _mac_pkg(w, where=tmp_path / "elsewhere")
+    shutil.move(str(other.parent / "DomovoiSetup-mac.build.json"), str(tmp_path / "record.json"))
+    assert w.run("--no-publish", "--mac-pkg", str(other), "--mac-build-record", str(tmp_path / "record.json")) == 0
+    (tmp_path / "record.json").write_text('{"kind": "something-else", "schema": 1}', encoding="utf-8")
+    with pytest.raises(fr.Refused, match="is not a Mac build record"):
+        w.run("--no-publish", "--mac-pkg", str(other), "--mac-build-record", str(tmp_path / "record.json"))
+
+
+@requires_git
+@requires_ssh_keygen
+def test_a_tag_that_pins_the_key_gets_the_mac_package_signed_under_its_own_namespaces(tmp_path, monkeypatch):
+    key, public = _keypair(tmp_path, "release")
+    w = World(tmp_path, monkeypatch, version="1.0.0", release_key=public)
+    pkg = _mac_pkg(w)
+    assert w.run("--signing-key", str(key), "--mac-pkg", str(pkg)) == 0
+    stage = w.stage
+    staged = stage / "DomovoiSetup-mac.pkg"
+    manifest = json.loads((stage / "DomovoiSetup-mac.manifest.json").read_bytes())
+    assert manifest == {"kind": "domovoi-mac-setup", "schema": 1, "tag": w.tag, "version": "1.0.0",
+                        "commit": w.tag_commit, "file": "DomovoiSetup-mac.pkg", "size": staged.stat().st_size,
+                        "sha256": hashlib.sha256(staged.read_bytes()).hexdigest()}
+    assert _verify(stage / "DomovoiSetup-mac.pkg.sig", staged, public, "domovoi-mac-setup", tmp_path)
+    assert _verify(stage / "DomovoiSetup-mac.manifest.json.sig", stage / "DomovoiSetup-mac.manifest.json", public,
+                   "domovoi-mac-setup-manifest", tmp_path)
+    assert not _verify(stage / "DomovoiSetup-mac.pkg.sig", staged, public, "domovoi-windows-setup", tmp_path), \
+        "a Mac signature is no Windows Setup's"
+    assert not _verify(stage / "DomovoiSetup.exe.sig", stage / "DomovoiSetup.exe", public, "domovoi-mac-setup", tmp_path)
+    names = [line.split("  ", 1)[1] for line in (stage / "SHA256SUMS").read_text(encoding="ascii").splitlines()]
+    assert names[-4:] == ["DomovoiSetup-mac.pkg", "DomovoiSetup-mac.pkg.sig", "DomovoiSetup-mac.manifest.json",
+                          "DomovoiSetup-mac.manifest.json.sig"]
+    (upload,) = w.calls("upload")
+    uploaded = [Path(a).name for a in upload[3:upload.index("--repo")]]
+    for n in ("DomovoiSetup-mac.pkg", "DomovoiSetup-mac.pkg.sig", "DomovoiSetup-mac.manifest.json",
+              "DomovoiSetup-mac.manifest.json.sig"):
+        assert n in uploaded, n
+    # The Windows files are as they were.
+    win = json.loads((stage / "DomovoiSetup.manifest.json").read_bytes())
+    assert win["kind"] == "domovoi-windows-setup" and win["file"] == "DomovoiSetup.exe"
+    assert not (stage / ".allowed_signers").exists()
+
+
+def test_the_mac_files_are_known_to_the_release_check():
+    rel = {"assets": [{"name": n} for n in ("DomovoiSetup-mac.pkg", "DomovoiSetup-mac.pkg.sig",
+                                             "DomovoiSetup-mac.manifest.json", "DomovoiSetup-mac.manifest.json.sig")]}
+    with pytest.raises(fr.Refused, match="has no a.apk"):
+        fr._check_published_apks(rel, [{"file": "a.apk", "size": 1, "sha256": "1" * 64}])
+
+
+def test_the_powershell_wrapper_passes_the_mac_package():
+    ps1 = (REPO / "scripts" / "release" / "finish-release.ps1").read_text(encoding="ascii")
+    assert "'--mac-pkg'" in ps1 and "'--mac-build-record'" in ps1 and "[string]$MacPkg" in ps1
+
+
+# ─── the app tag's own release, app-<versionName> (for F-Droid) ─────────
+
+def _app_calls(w: World, verb: str) -> list[list[str]]:
+    return [c for c in w.calls(verb) if c[2] == w.app_tag]
+
+
+@requires_git
+def test_an_app_release_also_publishes_the_app_tag_s_release_never_latest(tmp_path, monkeypatch):
+    """Path a (the release carries the APKs): after the release's own files,
+    the release of the app tag release.ps1 pushed, at that tag, with the
+    same APKs under the same names, never Latest and never a pre-release;
+    the server release stays Latest."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    assert w.run() == 0
+    (create,) = _app_calls(w, "create")
+    assert "--verify-tag" in create and "--latest=false" in create
+    assert "--latest" not in create and "--prerelease" not in create
+    assert "--clobber" not in create and "--target" not in create
+    assert create[create.index("--title") + 1] == "Domovoi for Android 1.0.0"
+    names = [Path(a).name for a in create[3:create.index("--repo")]]
+    assert sorted(names) == sorted(e["file"] for e in w.apks)
+    state = w.load()
+    app = state["releases"][w.app_tag]
+    assert app["isPrerelease"] is False and app["isDraft"] is False
+    assert sorted(a["name"] for a in app["assets"]) == sorted(e["file"] for e in w.apks)
+    for e in w.apks:  # byte for byte the files android/release.json pins, as on the server release
+        assert (w.blobs / w.app_tag / e["file"]).read_bytes() == w.apk_bytes[e["file"]]
+        assert (w.blobs / w.app_tag / e["file"]).read_bytes() == (w.blobs / w.tag / e["file"]).read_bytes()
+    assert state["latest"] == w.tag
+    assert app["body"] == ("Domovoi 1.0.0\n\n- Something new\n\nPart of [Domovoi 1.0.0]"
+                           "(https://github.com/coders-farm-official/domovoi/releases/tag/v1.0.0).\n")
+    # After the server release's own files, before stable moves.
+    order = [(c["args"][:3], c["stable"]) for c in state["calls"] if c["args"][:2] != ["release", "view"]]
+    assert order.index((["release", "edit", w.tag], "")) < order.index((["release", "create", w.app_tag], ""))
+    assert w.stable() == w.tag_commit
+    # The app tag is where release.ps1 put it: nothing moved it.
+    assert _git(w.work, "ls-remote", str(w.origin), f"refs/tags/{w.app_tag}").split()[0] == w.build
+    assert any(f"{w.app_tag} holds" in s and "still Latest" in s for s in w.said)
+
+
+@requires_git
+def test_a_server_only_release_makes_no_app_release(tmp_path, monkeypatch):
+    """The app unchanged (the plan's sign_app false, path b): no app release."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    assert w.run() == 0
+    _server_only(w)
+    before = len(w.calls("create"))
+    assert w.run() == 0
+    assert [c[2] for c in w.calls("create")[before:]] == ["v1.0.1"]
+    assert sorted(w.load()["releases"]) == ["app-1.0.0", "v1.0.0", "v1.0.1"]
+
+
+@requires_git
+def test_the_finish_path_creates_the_app_release_when_missing_and_a_rerun_changes_nothing(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    assert w.app_tag not in w.state["releases"]
+    assert w.run() == 0
+    assert w.app_tag in w.load()["releases"]
+    # Finished already: a second run leaves the app release alone.
+    assert w.run() == 0
+    assert len(_app_calls(w, "create")) == 1 and _app_calls(w, "upload") == []
+    assert any(f"{w.app_tag} already has both APKs" in s for s in w.said)
+    # One APK gone from it: only that one goes up, never with --clobber.
+    gone = w.apks[0]["file"]
+    w.load()
+    w.state["releases"][w.app_tag]["assets"] = [a for a in w.state["releases"][w.app_tag]["assets"]
+                                                if a["name"] != gone]
+    w.save()
+    assert w.run() == 0
+    (upload,) = _app_calls(w, "upload")
+    assert [Path(a).name for a in upload[3:upload.index("--repo")]] == [gone]
+    assert "--clobber" not in upload
+    assert len(_app_calls(w, "create")) == 1
+    assert sorted(a["name"] for a in w.load()["releases"][w.app_tag]["assets"]) == sorted(e["file"] for e in w.apks)
+
+
+@pytest.mark.parametrize("change", [{"digest": "sha256:" + "0" * 64}, {"size": 1}])
+@requires_git
+def test_a_different_file_on_the_app_release_is_never_replaced(tmp_path, monkeypatch, change):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    e = w.apks[0]
+    asset = {"name": e["file"], "url": "https://example.invalid/" + e["file"], "size": e["size"],
+             "digest": "sha256:" + e["sha256"]}
+    asset.update(change)
+    w.state["releases"][w.app_tag] = {"tagName": w.app_tag, "name": "Domovoi for Android 1.0.0", "isDraft": False,
+                                      "isPrerelease": False, "url": "https://example.invalid/a", "assets": [asset]}
+    w.save()
+    with pytest.raises(fr.Refused, match="not replacing it"):
+        w.run()
+    # Refused before anything changed on GitHub.
+    assert w.calls("upload") == [] and w.calls("edit") == [] and w.stable() == ""
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"isPrerelease": True}, "marked a pre-release"),
+    ({"isDraft": True}, "is a draft"),
+    ({"assets": [{"name": "notes.txt", "size": 1, "url": "https://example.invalid/notes.txt"}]}, "not the app's APKs"),
+])
+@requires_git
+def test_an_app_release_that_is_not_one_is_refused_before_anything_changes(tmp_path, monkeypatch, change, why):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    w.state["releases"][w.app_tag] = {"tagName": w.app_tag, "name": "x", "isDraft": False, "isPrerelease": False,
+                                      "url": "https://example.invalid/a", "assets": [], **change}
+    w.save()
+    with pytest.raises(fr.Refused, match=why):
+        w.run()
+    assert w.calls("upload") == [] and w.calls("edit") == []
+
+
+@requires_git
+def test_the_app_release_s_files_are_checked_against_the_manifest_both_ways(tmp_path, monkeypatch):
+    """What goes up is checked against android/release.json first (taken
+    from the server release), and each file is downloaded back from the app
+    release by the URL F-Droid uses and checked again."""
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    _write(w.blobs / w.tag, w.apks[0]["file"], b"not the signed APK")
+    with pytest.raises(fr.Refused, match=f"{w.apks[0]['file']} downloaded from {w.tag} is not the file"):
+        w.run()
+    assert _app_calls(w, "create") == []
+
+    (tmp_path / "b").mkdir()
+    w2 = World(tmp_path / "b", monkeypatch, version="1.0.0")
+    fetched = []
+    blobs = w2.blobs
+
+    class Tampered(fr.Tools):
+        def download_sha256(self, url):
+            fetched.append(url)
+            tag, name = url.rsplit("/", 2)[1:]
+            if tag.startswith("app-") and name.endswith("armeabi-v7a.apk"):
+                return "0" * 64
+            return hashlib.sha256((blobs / tag / name).read_bytes()).hexdigest()
+
+    with pytest.raises(fr.Refused, match=r"armeabi-v7a\.apk on app-1\.0\.0 is not the file android/release\.json "
+                                         r"pins \(downloaded"):
+        w2.run(cls=Tampered)
+    base = "https://github.com/coders-farm-official/domovoi/releases/download/app-1.0.0/"
+    assert base + "domovoi-1.0.0-arm64-v8a.apk" in fetched
+    assert w2.stable() == ""
+
+
+@requires_git
+def test_the_server_release_must_still_be_latest_after_the_app_release(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    w.state["create_marks_latest"] = True   # a gh that ignored --latest=false
+    w.save()
+    with pytest.raises(fr.Refused, match="the Latest release on GitHub is app-1.0.0, not v1.0.0"):
+        w.run()
+    assert w.stable() == ""
+
+
+@requires_git
+def test_a_pre_release_s_app_release_is_still_a_full_one_and_latest_is_left_alone(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0", github_prerelease=True)
+    assert w.run() == 0
+    (create,) = _app_calls(w, "create")
+    assert "--latest=false" in create and "--prerelease" not in create
+    assert w.load()["releases"][w.app_tag]["isPrerelease"] is False
+    assert "latest" not in w.state
+
+
+@pytest.mark.parametrize("where", ["missing", "elsewhere"])
+@requires_git
+def test_the_app_tag_must_be_release_ps1_s_and_is_never_made_here(tmp_path, monkeypatch, where):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    if where == "missing":
+        _git(w.work, "push", "--quiet", "origin", f":refs/tags/{w.app_tag}")
+    else:
+        # Moved on GitHub (and fetched here: a tag that differs here and on
+        # GitHub stops the fetch anyway).
+        _git(w.work, "push", "--quiet", "--force", "origin", f"{w.tag_commit}:refs/tags/{w.app_tag}")
+        _git(w.work, "tag", "-d", w.app_tag)
+    with pytest.raises(fr.Refused, match=f"the app tag {w.app_tag} (here|on GitHub) is"):
+        w.run()
+    assert w.calls("upload") == [] and w.calls("create") == []
+    on_origin = subprocess.run(["git", "--git-dir", str(w.origin), "rev-parse", "--verify", "--quiet",
+                                f"refs/tags/{w.app_tag}"], capture_output=True, text=True).stdout.strip()
+    assert on_origin == ("" if where == "missing" else w.tag_commit)
+
+
+@requires_git
+def test_an_app_release_without_its_whats_new_is_refused_and_the_plan_says_so_first(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    # The release commit made without the file: android/release.json on a build commit lacking it.
+    _git(w.work, "checkout", "--quiet", "--detach", w.build)
+    _git(w.work, "rm", "--quiet", "android/play/WHATS-NEW-v1.0.0.txt")
+    _git(w.work, "commit", "--quiet", "-m", "no notes")
+    build = _git(w.work, "rev-parse", "HEAD")
+    _write(w.work, "android/release.json", _manifest(w.version, w.apks, build))
+    _git(w.work, "commit", "--quiet", "-am", "android: release")
+    _git(w.work, "tag", "-f", w.tag)
+    _git(w.work, "tag", "-f", w.app_tag, build)
+    _git(w.work, "push", "--quiet", "--force", "origin", f"refs/tags/{w.tag}", f"refs/tags/{w.app_tag}")
+    with pytest.raises(fr.Refused, match="has no android/play/WHATS-NEW-v1.0.0.txt"):
+        w.run("--no-publish")
+    (tmp_path / "p").mkdir()
+    w2 = World(tmp_path / "p", monkeypatch, version="1.0.0")
+    _server_only(w2, gradle=APP_1_0_1, whats_new=False)
+    with pytest.raises(fr.Refused, match="HEAD has no android/play/WHATS-NEW-v1.0.1.txt"):
+        _plan(w2)
+
+
+@requires_git
+def test_a_dry_run_says_what_the_app_release_would_be_and_makes_none(tmp_path, monkeypatch, capsys):
+    w = World(tmp_path, monkeypatch, version="1.0.0")
+    assert w.run("--no-publish") == 0
+    assert _app_calls(w, "create") == [] and _app_calls(w, "upload") == []
+    out = capsys.readouterr().out
+    assert f"gh release create {w.app_tag}" in out and "--verify-tag" in out and "--latest=false" in out
+    assert (w.stage / "APP-NOTES.md").read_text(encoding="utf-8").endswith(
+        "Part of [Domovoi 1.0.0](https://github.com/coders-farm-official/domovoi/releases/tag/v1.0.0).\n")
+
+
+def test_the_app_tag_and_its_notes_file_are_the_manifest_s_version_name():
+    assert fr.app_tag_of({"version_name": "1.4.0"}) == "app-1.4.0"
+    assert fr.whats_new_path("1.4.0") == "android/play/WHATS-NEW-v1.4.0.txt"
+    for bad in (None, "", "1.4.0 beta", "../x", "-1"):
+        with pytest.raises(fr.Refused, match="no usable versionName"):
+            fr.app_tag_of({"version_name": bad})
+    # The real manifest: its app release has its WHATS-NEW file, and its
+    # APK names are the ones the app release takes over.
+    rel = json.loads((REPO / "android" / "release.json").read_text(encoding="utf-8"))["release"]
+    assert (REPO / fr.whats_new_path(rel["version_name"])).is_file()
+    assert sorted(e["file"] for e in rel["apks"]) == sorted(
+        f"domovoi-{rel['version_name']}-{abi}.apk" for abi in ("arm64-v8a", "armeabi-v7a"))

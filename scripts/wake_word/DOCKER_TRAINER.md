@@ -32,12 +32,13 @@ domovoi worker  --shells out-->  train_wake_word.py  --docker run-->  container
 | File | Role |
 |---|---|
 | `scripts/wake_word/train_wake_word.py` | **Host wrapper**: what `wake_word_train_command` runs. Stdlib-only (the host may not have torch). Senses Docker and the GPU, removes a leftover training container, builds the `docker run` with its resource caps, streams the output, stops the container at its deadline or when told to stop, and returns the container's exit code unchanged. `--stop` removes every training container. With `WAKE_SYNTHETIC_ONLY=1` (a synthetic-voices-only word) it mounts no clips folder at all. `--preview --phrase P --out DIR [--count N]` ("Hear the training voices") runs the image's preview mode in its own container (`domovoi-wake-preview`, label `org.domovoi.wake-preview`, so a training's clean-up never touches it): CPU, two CPUs and 4 GB at most, `--network none`, no cache volume, no clips; `--stop-preview` removes it. |
-| `scripts/wake_word/docker/Dockerfile` | **One image**, GPU or CPU. Base pinned by digest, the two upstream repositories by commit, every pip install held by `constraints.txt`; bakes the Piper generator checkpoint and the two feature models (SHA-256 checked). The ~18 GB training data is **not** baked: it lives in a named cache volume. |
-| `scripts/wake_word/docker/constraints.txt` | The version of every Python package the image's pip installs bring in (`PIP_CONSTRAINT`). |
+| `scripts/wake_word/docker/Dockerfile` | **One image**, GPU or CPU. Base pinned by digest, the two upstream repositories by commit, every pip install pinned by hash (`requirements.lock`, `--require-hashes`); bakes the Piper generator checkpoint and the two feature models (SHA-256 checked). The ~18 GB training data is **not** baked: it lives in a named cache volume. |
+| `scripts/wake_word/docker/requirements.lock` | Every Python package the image's pip installs bring in, by version and SHA-256 (`pip install --require-hashes`). |
+| `scripts/wake_word/docker/torch-cpu.lock` | torch and torchaudio for the CPU/arm `BASE` build-arg only, by version and SHA-256. |
 | `scripts/wake_word/docker/entrypoint.py` | **Container entrypoint**: lowers its own priority, detects GPU/CPU, downloads the data once, generates synthetic positives, injects the recorded clips, trains, writes `/data/models/<slug>.onnx`, exits non-zero on any failure. `--warm` downloads the data and exits. `WAKE_SYNTHETIC_ONLY=1` uses no recorded clip even if `/data/clips` is mounted. A run whose phrase (or the household's pronunciation) changed since the last run of that word drops the old synthetic clips first, so a respelling is really spoken. `--preview` writes `WAKE_PREVIEW_COUNT` clips (default 4) of `WAKE_PHRASE` to `/data/preview` with the generator, settings and pronunciations the training positives use, from speaker pairs the training itself walks, and exits (about 17 s on two CPU cores, measured 2026-11-11). |
 | `scripts/wake_word/docker/train_runner.py` | Runs `train.py` after giving every word of the phrase a pronunciation (the core's first, espeak-ng's for the rest). |
 | `scripts/wake_word/docker/train_config.template.yaml` | openWakeWord training config, rendered per run from env. |
-| `scripts/wake_word/docker/requirements.txt` | Readable list of what the Dockerfile installs and why (the versions are in `constraints.txt`). |
+| `scripts/wake_word/docker/requirements.txt` | Readable list of what the Dockerfile installs and why (the versions and hashes are in `requirements.lock`). |
 
 ---
 
@@ -114,7 +115,7 @@ override the base (there is no arm64 CUDA image; the constraints were
 resolved on the default base, so expect to adjust them):
 ```bash
 docker build \
-  --build-arg BASE=python:3.11-slim \
+  --build-arg BASE=python:3.12-slim \
   --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu \
   -t domovoi-wake-trainer:latest scripts/wake_word/docker
 ```
@@ -123,10 +124,10 @@ docker build \
 
 | Input | Pinned how |
 |---|---|
-| Base image `pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime` (Docker Hub) | By digest, `sha256:0a3b9fedefe1f61ac4d5a9de9015c0863db27ca0fde2d4e37e6268147980b726` (`ARG BASE`). |
+| Base image `pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime` (Docker Hub) | By digest, `sha256:1262abc856a428933c0477b4be87079173a0b087b7691c47fcb396b7b5775c56` (`ARG BASE`). |
 | openWakeWord (`github.com/dscripka/openWakeWord`) | By commit, `OWW_REF` = `368c037` (the full SHA is in the Dockerfile). |
 | piper-sample-generator (`github.com/dscripka/piper-sample-generator`) | By commit, `PSG_REF` = `f1988a4`. |
-| Every Python package the pip installs bring in (PyPI) | `constraints.txt` through `PIP_CONSTRAINT`: the `pip freeze` of the image the 2026-10-13 spike trained with, less what the base ships; a rebuild's freeze is identical. |
+| Every Python package the pip installs bring in (PyPI) | By version and SHA-256: `requirements.lock`, installed with `pip install --require-hashes` (openWakeWord itself then with `--no-deps`): what pip installs on the pinned base, at the versions the 2026-10-13 spike trained with. |
 | `en-us-libritts-high.pt` (Piper generator v1.0.0, GitHub release asset, ~255 MB) | SHA-256 checked at build. |
 | `melspectrogram.onnx`, `embedding_model.onnx` (openWakeWord v0.5.1 release assets) | SHA-256 checked at build. |
 | The apt packages (`espeak-ng`, `ffmpeg`, `build-essential`, ...) | Not pinned: whatever the base's Ubuntu archive serves that day, checked by apt against the archive's signature. |
@@ -173,10 +174,10 @@ training** always builds from the checkout, under the configured name.
 
 openWakeWord's *training* path (`openwakeword/train.py` + `openwakeword/data.py`)
 pulls a much larger stack than the inference install, and the upstream notebook
-pins **2022-era versions that do not install on py3.11 / torch 2.4**. The image
+pins **2022-era versions that do not install on py3.12 / torch 2.14**. The image
 installs these **modern, verified-working** versions instead (in a late
-Dockerfile layer so the slow base layers stay cached; `constraints.txt`
-holds the rest of the tree):
+Dockerfile layer so the slow base layers stay cached; `requirements.lock`
+holds them and the rest of the tree, hash-pinned):
 
 | Package | Version | Needed by |
 |---|---|---|
@@ -187,10 +188,9 @@ holds the rest of the tree):
 | `speechbrain` | 1.1.0 | `data.py` (`read_audio`, `reverberate` — 1.1.0 keeps the `.dataio`/`.processing` import paths the trainer uses) |
 | `torch-audiomentations` | 0.12.0 | `data.py` (GPU augmentation) |
 | `acoustics` | 0.2.6 | `data.py` (`acoustics.generator.noise`) |
-| `datasets` | **3.6.0** | entrypoint RIR download |
 | `scipy` | **<1.15** (1.14.x) | pin reason below |
 
-Two non-obvious pins and the patches below make it work — keep these if you bump
+Two non-obvious notes and the patches below make it work — keep these if you bump
 anything:
 
 1. **`scipy<1.15`** — `acoustics 0.2.6` (newest on PyPI) imports
@@ -198,10 +198,13 @@ anything:
    still ships it and keeps `librosa`/`numba` happy. (We never use the
    `acoustics.directivity` submodule that needs it — only `generator.noise` —
    but the top-level `import acoustics` fails regardless.)
-2. **`datasets==3.6.0`** — `datasets` **4.x/5.x** moved `Audio` decoding to
-   `torchcodec` (needs a torch-matched FFmpeg build); streaming the MIT RIRs
-   then raises *"please install 'torchcodec'"*. 3.6.0 decodes via `soundfile`
-   and co-exists with the image's `huggingface_hub` 1.x.
+2. **No `datasets` package.** `datasets` **4.x/5.x** decode audio through
+   `torchcodec` (a torch-matched FFmpeg build; even iterating the rows raises
+   *"please install 'torchcodec'"*), and 3.6.0, the last version that did not,
+   has an advisory fixed only in 5.0.1 (GHSA-379c-qx7v-6h59). So the entrypoint
+   downloads the MIT RIRs' WAV files at the pinned commit with
+   `huggingface_hub` and reads them with `soundfile`; nothing else in the image
+   uses `datasets`.
 3. **piper-sample-generator = the `dscripka` FORK, not `rhasspy` upstream.**
    `train.py` does `from generate_samples import generate_samples` and calls it
    with `auto_reduce_batch_size=...` and no `model=`. Only the dscripka fork has
@@ -274,6 +277,19 @@ anything:
    recordings of somebody's voice) and made again by the next run, and every
    run starts by removing any an earlier, killed run left. Synthetic clips
    stay cached.
+9. **torch 2.14 / torchaudio 2.11** (2026-11-20: torch 2.4.1 had open
+   advisories; 2.13 is the first release with none). Three small build-time
+   patches keep the 2022-era trainer code working on it, without new
+   packages: piper-sample-generator's `torch.load` of the v1.0.0 checkpoint
+   passes `weights_only=False` (torch 2.6+ loads weights only by default;
+   the file is SHA-256 checked first); `train.py`'s three
+   `torch.onnx.export` calls pass `dynamo=False` (the dynamo exporter,
+   default since 2.9, needs `onnxscript`); and `data.py` plus
+   torch-audiomentations' file loader read audio with speechbrain's
+   soundfile-based `audio_io.info`/`audio_io.load` instead of
+   `torchaudio.info` (gone in 2.9) and `torchaudio.load` (needs
+   `torchcodec` since 2.9). The base's Python is Ubuntu's, so the image
+   sets `PIP_BREAK_SYSTEM_PACKAGES=1` (PEP 668).
 
 **`--shm-size`.** The training DataLoader's worker processes pass batches through
 `/dev/shm`; Docker's 64 MB default overflows mid-train
@@ -614,5 +630,6 @@ worker marks the row `ready`, the model serves over `/v1/wake-models/<slug>.onnx
 and the dashboard's **Push to …** control pushes it to satellites. The Pi's
 effective wake word, the served filename, and the openWakeWord prediction-dict
 key all equal `<slug>` — the container writes exactly `<slug>.onnx`, never a
-renamed file. The model is for this household only: its training data's
-licences don't allow sharing it ([README.md, section 5](README.md#5-licence-a-model-trained-here-is-for-this-household)).
+renamed file. To share it, use the dashboard's **Download**: the model may
+be shared under CC BY-NC-SA 4.0 with the notice that zip includes
+([README.md, section 5](README.md#5-licence-sharing-a-model-trained-here)).

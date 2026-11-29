@@ -158,8 +158,8 @@ async def test_alarms_and_asked_for_speech_ring_in_quiet_hours(monkeypatch, kind
 @pytest.mark.asyncio
 async def test_outside_quiet_hours_a_notice_is_spoken(monkeypatch):
     sess, spoken = _session(monkeypatch, quiet=False)
-    await _say(sess, "Pako's battery is low.")
-    assert spoken == ["Pako's battery is low."]
+    await _say(sess, "Den's battery is low.")
+    assert spoken == ["Den's battery is low."]
 
 
 @pytest.mark.asyncio
@@ -290,11 +290,18 @@ def test_the_dashboards_broadcast_and_a_picked_voice_are_never_held_back():
 def test_answers_never_pass_the_gate():
     """A reply is streamed by the turn, not announced: only announce()
     consults quiet hours."""
-    from domovoi import streaming
+    import ast
 
     src = (REPO / "domovoi/streaming.py").read_text(encoding="utf-8")
     assert src.count("quiet_hours.holds_back(") == 1
-    assert "quiet_hours.holds_back(" in inspect.getsource(streaming.StreamSession._announce)
+    # Read from the file, not the live class: another test in the same
+    # worker may have swapped StreamSession._announce for a stand-in, and
+    # inspect.getsource then answers with the stand-in's source.
+    cls = next(n for n in ast.parse(src).body
+               if isinstance(n, ast.ClassDef) and n.name == "StreamSession")
+    fn = next(n for n in cls.body
+              if isinstance(n, ast.AsyncFunctionDef | ast.FunctionDef) and n.name == "_announce")
+    assert "quiet_hours.holds_back(" in ast.get_source_segment(src, fn)
 
 
 def test_the_unprompted_ones_are_notices():
@@ -348,3 +355,40 @@ async def test_an_unreadable_choice_is_the_houses():
 
     assert await qh.is_quiet("kitchen", now=at(23), settings=HOUSE, scope=Boom)
     assert not await qh.is_quiet("kitchen", now=at(12), settings=HOUSE, scope=Boom)
+
+
+# ─── quiet_now: what a page says about quiet hours right now ─────────────
+
+
+def _rooms_scope(choices: dict[str, qh.RoomChoice], monkeypatch):
+    """A scope whose rooms have ``choices`` (no database)."""
+    import contextlib
+
+    async def choice(_s, room):
+        return choices.get(room, qh.RoomChoice())
+
+    monkeypatch.setattr(qh, "room_choice", choice)
+
+    @contextlib.asynccontextmanager
+    async def scope():
+        yield None
+
+    return scope
+
+
+async def test_quiet_now_says_all_some_or_none(monkeypatch) -> None:
+    on = SimpleNamespace(quiet_hours_enabled=True, quiet_hours_start="22:00", quiet_hours_end="07:00")
+    night, noon = datetime(2026, 11, 22, 23, 34), datetime(2026, 11, 22, 12, 0)
+    scope = _rooms_scope({"study": qh.RoomChoice("off"),
+                          "den": qh.RoomChoice("custom", "21:00", "06:30")}, monkeypatch)
+    # No room connected: the house's own hours.
+    assert await qh.quiet_now([], now=night, settings=on) == {"rooms": "all", "until": "07:00"}
+    assert await qh.quiet_now([], now=noon, settings=on) is None
+    assert await qh.quiet_now([], now=night, settings=SimpleNamespace(quiet_hours_enabled=False)) is None
+    # Every room quiet: until the first one may speak again.
+    assert await qh.quiet_now(["kitchen", "den"], now=night, settings=on, scope=scope) == {
+        "rooms": "all", "until": "06:30"}
+    # One room never quiet: some, until the last quiet one ends.
+    assert await qh.quiet_now(["kitchen", "den", "study"], now=night, settings=on, scope=scope) == {
+        "rooms": "some", "until": "07:00"}
+    assert await qh.quiet_now(["kitchen", "study"], now=noon, settings=on, scope=scope) is None

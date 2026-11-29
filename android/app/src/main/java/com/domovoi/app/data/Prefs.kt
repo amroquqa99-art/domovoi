@@ -6,8 +6,14 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.domovoi.app.listens.ListenerPicks
+import com.domovoi.app.net.AdminSessions
+import com.domovoi.app.net.ClaimBook
+import com.domovoi.app.net.DeviceKeyBook
+import com.domovoi.app.net.DeviceOwner
 import com.domovoi.app.net.IdentityGate
 import com.domovoi.app.net.ServerIdentity
+import com.domovoi.app.net.newDeviceId
 import com.domovoi.app.net.TokenHealth
 import com.domovoi.app.player.LyricsNudge
 import com.domovoi.app.ui.shell.PhoneBar
@@ -48,7 +54,30 @@ data class KnownServer(val url: String, val name: String? = null)
 class Prefs(
     private val context: Context,
     private val vault: TokenVault = TokenVault(PrefsVaultStore(context), KeystoreSealer()) { Log.w(TAG, it) },
-) : IdentityGate.PinStore, DeveloperOptions.Store, TokenHealth.RejectedBook {
+    /** The claim keys ("this is me", net/DeviceRegistry.kt), per server:
+     *  sealed like the tokens, under a Keystore key of their own, in a file
+     *  of their own (excluded from every backup and transfer). */
+    private val claimVault: TokenVault = TokenVault(
+        PrefsVaultStore(context, CLAIM_KEYS_FILE),
+        KeystoreSealer(CLAIM_KEYS_ALIAS, CLAIM_KEYS_AAD),
+    ) { Log.w(TAG, it.replace("token", "claim key")) },
+    /** The calendar keys (calendarshare/: the key a server hands this phone
+     *  with its first calendar snapshot, sent on every later one), per
+     *  server: sealed under a Keystore key of their own, in a file of their
+     *  own, outside every backup and transfer like everything here. */
+    private val calendarKeyVault: TokenVault = TokenVault(
+        PrefsVaultStore(context, CALENDAR_KEYS_FILE),
+        KeystoreSealer(CALENDAR_KEYS_ALIAS, CALENDAR_KEYS_AAD),
+    ) { Log.w(TAG, it.replace("token", "calendar key")) },
+    /** The device keys (private chats, 1.5.0; net/DeviceKey.kt), per
+     *  server: sealed under a Keystore key of their own, in a file of their
+     *  own, outside every backup and transfer like the tokens. */
+    private val deviceKeyVault: TokenVault = TokenVault(
+        PrefsVaultStore(context, DEVICE_KEYS_FILE),
+        KeystoreSealer(DEVICE_KEYS_ALIAS, DEVICE_KEYS_AAD),
+    ) { Log.w(TAG, it.replace("token", "device key")) },
+) : IdentityGate.PinStore, DeveloperOptions.Store, TokenHealth.RejectedBook, ClaimBook,
+    com.domovoi.app.calendarshare.CalendarKeys, com.domovoi.app.net.GrantShelf, DeviceKeyBook {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val kServer = stringPreferencesKey("server_url")
@@ -57,6 +86,10 @@ class Prefs(
     /** The pre-vault home of the tokens; read once at start and removed. */
     private val kDeviceTokens = stringPreferencesKey("device_tokens")
     private val kIdentityPins = stringPreferencesKey("identity_pins")
+    /** Today's admin grant (net/AdminGrant.kt): ciphertext under a
+     *  biometric-gated Keystore key, with the server and identity it is
+     *  bound to. Never the grant itself, a Bearer or the password. */
+    private val kAdminGrant = stringPreferencesKey("admin_grant")
     /** Servers (by pin key) whose trust decision was taken with the identity
      *  in view — pinned from the dialog, or recorded as offering none. */
     private val kTrustDecided = stringPreferencesKey("trust_decisions")
@@ -66,18 +99,32 @@ class Prefs(
     private val kRejectedTokens = stringPreferencesKey("rejected_tokens")
     private val kTheme = stringPreferencesKey("theme_mode")
     private val kDeviceId = stringPreferencesKey("client_id")
+    /** The device id per server where it is not [kDeviceId]: a server whose
+     *  device key this phone lost gets a new one (net/DeviceKey.kt). Not a
+     *  secret: the id is sent on every queue add. */
+    private val kDeviceIds = stringPreferencesKey("device_ids")
+    /** The one "listening as" pick from before 2026-11-12 (all servers);
+     *  moved into [kListenerPicks] for the active server at start. */
     private val kListener = stringPreferencesKey("listener_person")
+    /** "Listening as", per server: a person id, "none" (the household on
+     *  purpose), or absent (follow whose the phone is). */
+    private val kListenerPicks = stringPreferencesKey("listener_picks")
     private val kOwners = stringPreferencesKey("owner_people")
+    /** Whose the phone is, per server, as the server last answered
+     *  (net/DeviceRegistry.kt): id, name, when it claimed. */
+    private val kDeviceOwners = stringPreferencesKey("device_owners")
     private val kSharedScreens = stringPreferencesKey("shared_screens")
     private val kLyricsPanelOpen = booleanPreferencesKey("lyrics_panel_open")
     private val kLyricsSheetOpen = booleanPreferencesKey("lyrics_sheet_open")
     private val kLyricsRoomNudge = stringPreferencesKey("lyrics_room_nudge")
     private val kPreferLocal = booleanPreferencesKey("prefer_local")
+    private val kUpNextAutoplay = booleanPreferencesKey("up_next_autoplay")
     private val kPhoneFolders = stringPreferencesKey("phone_folders")
     private val kPhoneBar = stringPreferencesKey("phone_bar")
     private val kNavGroupsOpen = stringPreferencesKey("nav_groups_open")
     private val kChatPlace = stringPreferencesKey("chat_place")
     private val kChatServerShareSeen = booleanPreferencesKey("chat_server_share_seen")
+    private val kChatPrivateNoteSeen = booleanPreferencesKey("chat_private_note_seen")
     private val kChatPins = stringPreferencesKey("chat_pins")
     private val kVoiceChoice = stringPreferencesKey("voice_choice")
     private val kVoiceInfo = stringPreferencesKey("voice_server_info")
@@ -113,8 +160,48 @@ class Prefs(
     private val _themeMode = MutableStateFlow(ThemeMode.System)
     val themeMode: StateFlow<ThemeMode> = _themeMode
 
+    /** Who the phone listens as on the ACTIVE server (podcast and book
+     *  places, listening history): the pick there, else whose the phone is
+     *  (unless it is a shared screen); null = the household. Worked out from
+     *  [listenerPicks], [deviceOwners] and [sharedScreens]
+     *  ([ListenerPicks.effective], web player.jsx SpokenAudio.getPerson). */
     private val _listenerPersonId = MutableStateFlow<String?>(null)
     val listenerPersonId: StateFlow<String?> = _listenerPersonId
+
+    /** The "listening as" pick per server (normalised address -> a person
+     *  id or [ListenerPicks.HOUSEHOLD]); absent: follow the phone. */
+    private val _listenerPicks = MutableStateFlow<Map<String, String>>(emptyMap())
+    val listenerPicks: StateFlow<Map<String, String>> = _listenerPicks
+
+    /** Whose the phone is per server, as each server last said. */
+    private val _deviceOwners = MutableStateFlow<Map<String, DeviceOwner>>(emptyMap())
+    val deviceOwners: StateFlow<Map<String, DeviceOwner>> = _deviceOwners
+
+    /** The claim key held per server (never logged, never shown). */
+    @Volatile
+    private var claimKeys: Map<String, String> = emptyMap()
+
+    /** The calendar key held per server (never logged, never shown). */
+    @Volatile
+    private var calendarKeys: Map<String, String> = emptyMap()
+
+    /** The device key held per server (never logged, never shown). */
+    @Volatile
+    private var deviceKeys: Map<String, String> = emptyMap()
+
+    /** Bumped whenever a device key comes or goes, so Chat redraws what it
+     *  says about privacy. Carries no key. */
+    private val _deviceKeysChanged = MutableStateFlow(0)
+    val deviceKeysChanged: StateFlow<Int> = _deviceKeysChanged
+
+    /** Device ids by server, where one differs from [baseDeviceId]. */
+    @Volatile
+    private var deviceIds: Map<String, String> = emptyMap()
+
+    /** Bumped whenever a claim key comes or goes, so a screen that shows
+     *  "can't prove it yet" follows. Carries no key. */
+    private val _claimKeysChanged = MutableStateFlow(0)
+    val claimKeysChanged: StateFlow<Int> = _claimKeysChanged
 
     /** "This phone belongs to", per server (normalised address -> that
      *  server's `people.id`): who usually talks from this phone. Voice ID
@@ -156,6 +243,17 @@ class Prefs(
     private val _preferLocal = MutableStateFlow(false)
     val preferLocal: StateFlow<Boolean> = _preferLocal
 
+    /** Up next's Autoplay on THIS phone (the web's localStorage
+     *  `domovoi-upnext-autoplay`): null until the person flips the switch
+     *  here, then what they chose. While null nothing is sent, so a start,
+     *  cast or room play takes the household's Music mix default (1.3.0);
+     *  once set it goes with every one. The key is written only by a flip
+     *  ([setUpNextAutoplay]), so a phone switched before 1.3.0 keeps its
+     *  choice. What the switch shows while null:
+     *  [com.domovoi.app.mix.effectiveAutoplay]. */
+    private val _upNextAutoplay = MutableStateFlow<Boolean?>(null)
+    val upNextAutoplay: StateFlow<Boolean?> = _upNextAutoplay
+
     /** Folders added to the phone's Files tab (data/PhoneFolders.kt). */
     private val _phoneFolders = MutableStateFlow<List<PhoneFolder>>(emptyList())
     val phoneFolders: StateFlow<List<PhoneFolder>> = _phoneFolders
@@ -184,6 +282,11 @@ class Prefs(
     private val _chatServerShareSeen = MutableStateFlow(false)
     val chatServerShareSeen: StateFlow<Boolean> = _chatServerShareSeen
 
+    /** The private-chats note pointing at the phone's own chat was shown
+     *  once (ui/screens/chat/ChatPrivacy.kt). */
+    private val _chatPrivateNoteSeen = MutableStateFlow(false)
+    val chatPrivateNoteSeen: StateFlow<Boolean> = _chatPrivateNoteSeen
+
     /** The chats pinned on this phone, both kinds (ChatPlace.kt pinKey):
      *  kept here, never on the server, so one person's pins don't move the
      *  household's list. */
@@ -205,8 +308,12 @@ class Prefs(
     private var developerOptions: Boolean? = null
 
     /** Stable per-install client id, e.g. "android-4f21" (web: "browser-xxxx"). */
-    var deviceId: String = ""
-        private set
+    private var baseDeviceId: String = ""
+
+    /** This phone's id at the ACTIVE server: the install's id, unless that
+     *  server's device key was lost and the phone started over there under a
+     *  new one ([deviceIdFor]). */
+    val deviceId: String get() = deviceIdFor(serverUrl.value)
 
     init {
         // Small blocking read at process start keeps everything downstream simple.
@@ -245,16 +352,39 @@ class Prefs(
             }
             _deviceToken.value = ServerCredentials.tokenFor(deviceTokens, _serverUrl.value)
             _identityPins.value = ServerIdentity.decodePins(p[kIdentityPins])
+            adminGrant = p[kAdminGrant]?.let { runCatching { Json.decodeFromString(com.domovoi.app.net.StoredGrant.serializer(), it) }.getOrNull() }
             trustDecided = ServerCredentials.decodeTrusted(p[kTrustDecided])
             _rejectedTokens.value = ServerCredentials.decodeTrusted(p[kRejectedTokens])
             _themeMode.value = runCatching { ThemeMode.valueOf(p[kTheme] ?: "System") }.getOrDefault(ThemeMode.System)
-            _listenerPersonId.value = p[kListener]
             _owners.value = ServerCredentials.decodeOwners(p[kOwners])
             _sharedScreens.value = ServerCredentials.decodeSharedAnswers(p[kSharedScreens])
+            _deviceOwners.value = decodeDeviceOwners(p[kDeviceOwners])
+            claimKeys = claimVault.read()
+            calendarKeys = calendarKeyVault.read()
+            deviceKeys = deviceKeyVault.read()
+            deviceIds = ServerCredentials.decodeOwners(p[kDeviceIds])
+            var picks = ServerCredentials.decodeOwners(p[kListenerPicks])
+            val legacyPick = p[kListener]
+            if (legacyPick != null) {
+                // The pick from before it was per server belongs to the server
+                // the phone was on.
+                val active = ServerCredentials.normalize(_serverUrl.value)
+                if (active.isNotBlank() && active !in picks) picks = picks + (active to legacyPick)
+                val moved = picks
+                scope.launch {
+                    context.dataStore.edit {
+                        it[kListenerPicks] = ServerCredentials.encodeOwners(moved)
+                        it.remove(kListener)
+                    }
+                }
+            }
+            _listenerPicks.value = picks
+            recomputeListener()
             _lyricsPanelOpen.value = p[kLyricsPanelOpen] ?: true
             _lyricsSheetOpen.value = p[kLyricsSheetOpen] ?: false
             _lyricsRoomNudge.value = LyricsNudge.decode(p[kLyricsRoomNudge])
             _preferLocal.value = p[kPreferLocal] ?: false
+            _upNextAutoplay.value = p[kUpNextAutoplay]
             _phoneFolders.value = PhoneFolders.decode(p[kPhoneFolders])
             // The retired Assistant tab moves to Chat, written back once
             // (PhoneBar.migrate).
@@ -265,11 +395,12 @@ class Prefs(
             _navGroupsOpen.value = p[kNavGroupsOpen]
             _chatPlace.value = p[kChatPlace]
             _chatServerShareSeen.value = p[kChatServerShareSeen] ?: false
+            _chatPrivateNoteSeen.value = p[kChatPrivateNoteSeen] ?: false
             _chatPins.value = ServerCredentials.decodeTrusted(p[kChatPins])
             _voiceChoice.value = p[kVoiceChoice] ?: "server"
             voiceInfo = decodeVoiceInfo(p[kVoiceInfo])
             developerOptions = p[kDeveloperOptions]
-            deviceId = p[kDeviceId] ?: ("android-" + Random.nextInt(0x10000).toString(16).padStart(4, '0')).also { id ->
+            baseDeviceId = p[kDeviceId] ?: ("android-" + Random.nextInt(0x10000).toString(16).padStart(4, '0')).also { id ->
                 scope.launch { context.dataStore.edit { it[kDeviceId] = id } }
             }
         }
@@ -292,8 +423,12 @@ class Prefs(
     fun setServerUrl(url: String): Boolean {
         val clean = ServerCredentials.normalize(url)
         if (clean.isNotBlank() && !isTrusted(clean)) return false
+        val switched = clean != _serverUrl.value
         _serverUrl.value = clean
+        // L57: an admin sign-in belongs to the server it was made on.
+        if (switched) AdminSessions.forgetAll()
         _deviceToken.value = ServerCredentials.tokenFor(deviceTokens, clean)
+        recomputeListener()
         scope.launch { context.dataStore.edit { it[kServer] = clean } }
         ServerCredentials.orphanTrust(_trustedServers.value, _knownServers.value.map { it.url }, clean)
             .forEach { untrustServer(it) }
@@ -379,6 +514,23 @@ class Prefs(
      *  needs a screen lock: roommode/RoomLockRules.kt). */
     fun holdsHouseholdToken(): Boolean = deviceTokens.values.any { it.isNotBlank() }
 
+    // ── Today's admin grant (net.GrantShelf) ───────────────────────────
+
+    @Volatile
+    private var adminGrant: com.domovoi.app.net.StoredGrant? = null
+
+    override fun readGrant(): com.domovoi.app.net.StoredGrant? = adminGrant
+
+    override fun writeGrant(grant: com.domovoi.app.net.StoredGrant?) {
+        adminGrant = grant
+        scope.launch {
+            context.dataStore.edit {
+                if (grant == null) it.remove(kAdminGrant)
+                else it[kAdminGrant] = Json.encodeToString(com.domovoi.app.net.StoredGrant.serializer(), grant)
+            }
+        }
+    }
+
     // ── Server identity pins (IdentityGate.PinStore) ───────────────────
 
     override fun pinFor(key: String): ServerIdentity.Pin? = _identityPins.value[key]
@@ -410,6 +562,9 @@ class Prefs(
     fun replacePin(url: String, pin: ServerIdentity.Pin) {
         val key = IdentityGate.pinKey(url) ?: return
         setDeviceTokenFor(url, null)
+        // The device key too: it was issued by the identity the person just
+        // replaced, and must not go to whatever holds the new one.
+        forgetDeviceKey(url)
         pin(key, pin)
         setTrustDecided(trustDecided + key)
     }
@@ -420,7 +575,11 @@ class Prefs(
     }
 
     private fun setPins(next: Map<String, ServerIdentity.Pin>) {
+        // L57: an admin sign-in is bound to the identity proved then; a new
+        // or dropped pin ends it here at once.
+        val changed = next != _identityPins.value
         _identityPins.value = next
+        if (changed) AdminSessions.forgetAll(dropGrants = true)
         scope.launch { context.dataStore.edit { it[kIdentityPins] = ServerIdentity.encodePins(next) } }
     }
 
@@ -455,6 +614,7 @@ class Prefs(
     fun forgetActiveServer(): String? {
         val url = _serverUrl.value.takeIf { it.isNotBlank() } ?: return null
         _serverUrl.value = ""
+        AdminSessions.forgetAll()
         _deviceToken.value = null
         scope.launch { context.dataStore.edit { it[kServer] = "" } }
         removeKnownServer(url)
@@ -473,20 +633,31 @@ class Prefs(
         }
         setSharedAnswers(_sharedScreens.value - ServerCredentials.normalize(url))
         setOwners(ServerCredentials.withOwner(_owners.value, url, null))
+        rememberDeviceOwner(url, null, null)
+        setListenerPicks(ServerCredentials.withOwner(_listenerPicks.value, url, null))
+        setCalendarKey(url, null)
+        // The device key and any id this phone started over under there: a
+        // forgotten server is a new start (it never gets a key it can't
+        // tell from a new one).
+        forgetDeviceKey(url)
     }
 
     // ── Shared screen ──────────────────────────────────────────────────
 
     /** Record [url]'s answer; a no-op when it has not changed, because the
      *  shell re-asks every couple of minutes and the answer rarely moves. */
-    fun setSharedScreen(url: String, shared: Boolean) {
+    override fun setSharedScreen(url: String, shared: Boolean) {
         val clean = ServerCredentials.normalize(url)
         if (clean.isBlank() || _sharedScreens.value[clean] == shared) return
         setSharedAnswers(_sharedScreens.value + (clean to shared))
+        // Marked a shared screen: a "listening as" pick saved for it goes
+        // (web player.jsx: SpokenAudio.forgetPick).
+        if (shared) setListenerPicks(_listenerPicks.value - clean)
     }
 
     private fun setSharedAnswers(next: Map<String, Boolean>) {
         _sharedScreens.value = next
+        recomputeListener()
         scope.launch {
             context.dataStore.edit { it[kSharedScreens] = ServerCredentials.encodeSharedAnswers(next) }
         }
@@ -519,6 +690,12 @@ class Prefs(
         if (_preferLocal.value == local) return
         _preferLocal.value = local
         scope.launch { context.dataStore.edit { it[kPreferLocal] = local } }
+    }
+
+    fun setUpNextAutoplay(on: Boolean) {
+        if (_upNextAutoplay.value == on) return
+        _upNextAutoplay.value = on
+        scope.launch { context.dataStore.edit { it[kUpNextAutoplay] = on } }
     }
 
     fun setPhoneFolders(list: List<PhoneFolder>) {
@@ -559,6 +736,13 @@ class Prefs(
         scope.launch { context.dataStore.edit { it[kChatPins] = ServerCredentials.encodeTrusted(next) } }
     }
 
+    /** Private chats' first-use note ("Want it truly private?…") was shown. */
+    fun setChatPrivateNoteSeen() {
+        if (_chatPrivateNoteSeen.value) return
+        _chatPrivateNoteSeen.value = true
+        scope.launch { context.dataStore.edit { it[kChatPrivateNoteSeen] = true } }
+    }
+
     fun setChatServerShareSeen() {
         if (_chatServerShareSeen.value) return
         _chatServerShareSeen.value = true
@@ -583,24 +767,147 @@ class Prefs(
         scope.launch { context.dataStore.edit { it[kVoiceInfo] = encodeVoiceInfo(next) } }
     }
 
-    /** Who this phone belongs to on the server at [url]; null: nobody. */
-    fun setOwnerPersonId(url: String, id: String?) {
-        setOwners(ServerCredentials.withOwner(_owners.value, url, id))
-    }
-
     private fun setOwners(next: Map<String, String>) {
         if (next == _owners.value) return
         _owners.value = next
         scope.launch { context.dataStore.edit { it[kOwners] = ServerCredentials.encodeOwners(next) } }
     }
 
-    fun setListenerPersonId(id: String?) {
-        _listenerPersonId.value = id
-        scope.launch {
-            context.dataStore.edit {
-                if (id == null) it.remove(kListener) else it[kListener] = id
-            }
+    // ── Whose the phone is, and its claim key (ClaimBook) ──────────────
+
+    override fun deviceOwnerFor(server: String): DeviceOwner? =
+        _deviceOwners.value[ServerCredentials.normalize(server)]
+
+    override fun claimKeyFor(server: String): String? =
+        claimKeys[ServerCredentials.normalize(server)]?.takeIf { it.isNotBlank() }
+
+    /** What a server said about whose this phone is (net/DeviceRegistry.kt
+     *  rememberDeviceAnswer): the owner, mirrored into [owners] (help
+     *  alerts and the chat mic read it), and the claim key held there. */
+    override fun rememberDeviceOwner(server: String, owner: DeviceOwner?, claimKey: String?) {
+        val clean = ServerCredentials.normalize(server)
+        if (clean.isBlank()) return
+        val owners = if (owner == null) _deviceOwners.value - clean else _deviceOwners.value + (clean to owner)
+        if (owners != _deviceOwners.value) {
+            _deviceOwners.value = owners
+            scope.launch { context.dataStore.edit { it[kDeviceOwners] = encodeDeviceOwners(owners) } }
         }
+        setOwners(ServerCredentials.withOwner(_owners.value, clean, owner?.id?.toString()))
+        val keys = ServerCredentials.withToken(claimKeys, clean, claimKey)
+        if (keys != claimKeys) {
+            claimKeys = keys
+            _claimKeysChanged.value += 1
+            scope.launch { claimVault.write(keys) }
+        }
+        recomputeListener()
+    }
+
+    // ── The calendar key (calendarshare/CalendarKeys) ───────────────────
+
+    override fun calendarKeyFor(server: String): String? =
+        calendarKeys[ServerCredentials.normalize(server)]?.takeIf { it.isNotBlank() }
+
+    @Synchronized
+    override fun setCalendarKey(server: String, key: String?) {
+        val clean = ServerCredentials.normalize(server)
+        if (clean.isBlank()) return
+        val next = ServerCredentials.withToken(calendarKeys, clean, key)
+        if (next == calendarKeys) return
+        calendarKeys = next
+        // The map as it is when the write runs: two quick changes never
+        // leave the older one on disk.
+        scope.launch { calendarKeyVault.write(calendarKeys) }
+    }
+
+    // ── The device key and the device id per server (DeviceKeyBook) ─────
+
+    override fun deviceKeyFor(server: String): String? =
+        deviceKeys[ServerCredentials.normalize(server)]?.takeIf { it.isNotBlank() }
+
+    /** Whether this phone holds a device key for [server]. */
+    fun holdsDeviceKey(server: String): Boolean = deviceKeyFor(server) != null
+
+    /** Written at once (commit), not later: the key is answered once, and a
+     *  process killed before an asynchronous write would lose it. Callers
+     *  are on a background thread (DeviceRegistry). */
+    @Synchronized
+    override fun rememberDeviceKey(server: String, key: String?): Boolean {
+        val clean = ServerCredentials.normalize(server)
+        if (clean.isBlank()) return false
+        val next = ServerCredentials.withToken(deviceKeys, clean, key)
+        if (next == deviceKeys) return true
+        deviceKeys = next
+        _deviceKeysChanged.value += 1
+        return deviceKeyVault.write(next)
+    }
+
+    override fun deviceIdFor(server: String): String =
+        deviceIds[ServerCredentials.normalize(server)]?.takeIf { it.isNotBlank() } ?: baseDeviceId
+
+    @Synchronized
+    override fun startOverAt(server: String): String {
+        val clean = ServerCredentials.normalize(server)
+        rememberDeviceKey(clean, null)
+        val id = newDeviceId()
+        if (clean.isBlank()) return id
+        setDeviceIds(deviceIds + (clean to id))
+        Log.i(TAG, "device key lost at a server: registering there under a new device id")
+        // A grant kept there was issued to the old id: it goes with it.
+        AdminSessions.startedOver(clean)
+        return id
+    }
+
+    @Synchronized
+    private fun forgetDeviceKey(url: String) {
+        val clean = ServerCredentials.normalize(url)
+        if (clean.isBlank()) return
+        if (deviceKeys.containsKey(clean)) {
+            deviceKeys = deviceKeys - clean
+            _deviceKeysChanged.value += 1
+            val snapshot = deviceKeys
+            scope.launch { deviceKeyVault.write(snapshot) }
+        }
+        if (clean in deviceIds) setDeviceIds(deviceIds - clean)
+    }
+
+    private fun setDeviceIds(next: Map<String, String>) {
+        deviceIds = next
+        scope.launch { context.dataStore.edit { it[kDeviceIds] = ServerCredentials.encodeOwners(next) } }
+    }
+
+    // ── "Listening as" ────────────────────────────────────────────────
+
+    /** Pick who the phone listens as on the active server: a person id, or
+     *  null for the household. Picking whose the phone is goes back to
+     *  following the phone (web player.jsx SpokenAudio.setPerson). */
+    fun setListenerPersonId(id: String?) {
+        val server = ServerCredentials.normalize(_serverUrl.value)
+        if (server.isBlank()) return
+        val stored = ListenerPicks.toStore(id, deviceOwnerFor(server)?.id, sharedHere(server))
+        setListenerPicks(ServerCredentials.withOwner(_listenerPicks.value, server, stored))
+    }
+
+    /** The raw pick for [server]: a person id, [ListenerPicks.HOUSEHOLD], or
+     *  null (follow the phone). What a listening-history row is sent with. */
+    fun listenerPickFor(server: String): String? = _listenerPicks.value[ServerCredentials.normalize(server)]
+
+    /** Whether [server] last said this phone is a shared screen. */
+    fun sharedHere(server: String): Boolean =
+        ServerCredentials.sharedAnswerFor(_sharedScreens.value, server) == true
+
+    private fun setListenerPicks(next: Map<String, String>) {
+        if (next != _listenerPicks.value) {
+            _listenerPicks.value = next
+            scope.launch { context.dataStore.edit { it[kListenerPicks] = ServerCredentials.encodeOwners(next) } }
+        }
+        recomputeListener()
+    }
+
+    private fun recomputeListener() {
+        val server = ServerCredentials.normalize(_serverUrl.value)
+        _listenerPersonId.value = ListenerPicks.effective(
+            _listenerPicks.value[server], deviceOwnerFor(server)?.id, sharedHere(server),
+        )
     }
 
     // ── Lyrics ─────────────────────────────────────────────────────────
@@ -634,6 +941,22 @@ class Prefs(
 
     private companion object {
         const val TAG = "Prefs"
+        const val CLAIM_KEYS_FILE = "domovoi-claim-keys"
+        const val CLAIM_KEYS_ALIAS = "domovoi-claim-keys"
+        val CLAIM_KEYS_AAD: ByteArray = "domovoi-claim-keys-v1".toByteArray(Charsets.UTF_8)
+        const val CALENDAR_KEYS_FILE = "domovoi-calendar-keys"
+        const val CALENDAR_KEYS_ALIAS = "domovoi-calendar-keys"
+        val CALENDAR_KEYS_AAD: ByteArray = "domovoi-calendar-keys-v1".toByteArray(Charsets.UTF_8)
+        const val DEVICE_KEYS_FILE = "domovoi-device-keys"
+        const val DEVICE_KEYS_ALIAS = "domovoi-device-keys"
+        val DEVICE_KEYS_AAD: ByteArray = "domovoi-device-keys-v1".toByteArray(Charsets.UTF_8)
+
+        private val deviceOwnersSerializer = MapSerializer(String.serializer(), DeviceOwner.serializer())
+
+        fun decodeDeviceOwners(raw: String?): Map<String, DeviceOwner> =
+            raw?.let { runCatching { Json.decodeFromString(deviceOwnersSerializer, it) }.getOrNull() } ?: emptyMap()
+
+        fun encodeDeviceOwners(map: Map<String, DeviceOwner>): String = Json.encodeToString(deviceOwnersSerializer, map)
 
         private val voiceInfoSerializer = MapSerializer(String.serializer(), String.serializer())
 

@@ -9,7 +9,7 @@
  * When that model isn't installed (/api/chat/models `vision_installed:
  * false`) the paperclip says so instead of opening the picker, and a
  * reply's error reads as a plain sentence (ChatDetails.errorView), with
- * Settings → Models one press away for an admin.
+ * Settings → Chat & AI → Models one press away for an admin.
  *
  * Documents (PDF, Word, OpenDocument, Excel, CSV, text, markdown) ride the
  * same paperclip to /api/chat/documents (chat_documents.jsx, ChatDocs); a
@@ -20,6 +20,15 @@
  * its progress with stop while the send streams; a thread opened while one
  * runs shows it from the message list's `jobs`, polled until it ends; a
  * stopped summary offers "carry on".
+ *
+ * Photo and video results (chat_media.jsx, ChatMedia): a reply that found
+ * the household's photos or videos carries `media`; its cards are drawn
+ * under the reply (optional here, like ChatVideos).
+ * Videos (chat_videos.jsx, ChatVideos): one short video a message rides
+ * the same paperclip when the server can watch one; the attachment shows
+ * "Watching your video… about N minutes left" (the thread's `videos`,
+ * polled while live), and Domovoi's summary arrives in the chat when it's
+ * done. Optional here (window.ChatVideos): the page works without it.
  *
  * Lookups (chat_lookups.jsx, ChatLookups): a reply that would look
  * something up online arrives as a permission card (Allow once / Allow
@@ -37,9 +46,17 @@
  * the URL carries the household token as ?device_token= (withDeviceToken,
  * data.js) — the query the server accepts on reads and nowhere else. */
 const chatUploadUrl = (token) => withDeviceToken(`${API_BASE}/api/chat/uploads/${token}`);
+// A reply carrying photo and video results (chat_media.jsx).
+const hasMediaCards = (m) => !!(m && m.media && Array.isArray(m.media.items) && m.media.items.length);
 
-/* What a send says when the household's AI features are off. */
+/* What a send says when the household's AI features are off and the
+ * server's refusal carries no sentence of its own. */
 const CHAT_AI_OFF_TEXT = 'AI chat is turned off on your home server';
+/* The notice at the top of every chat view while AI is off (house
+ * commands still work: web/backend/api/chat.py send_message). The same
+ * sentence as the server's CHAT_AI_OFF_TEXT, which a new chat's first
+ * reply also starts with (the apps read it from the stored row). */
+const CHAT_AI_OFF_NOTICE = 'AI is off on this house, so I can only do house commands, like timers, music and announcements.';
 
 /* SSE reader for the send endpoint: fetch + ReadableStream, calling
  * onDelta(text) per chunk and resolving with the final done payload. A
@@ -56,11 +73,17 @@ const chatSendStream = async (threadId, body, onDelta, onStatus, onJob, opts = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  // The household turned AI chat off (Settings → Models): the server
-  // answers 409 with X-Domovoi-Refusal: ai-off before any reply; say so
-  // plainly instead of "409 Conflict" or an empty bubble.
+  // The household turned AI off (Settings → Chat & AI → Models) and only
+  // the chat model could answer this: the server answers 409 with
+  // X-Domovoi-Refusal: ai-off and its own sentence, before any reply and
+  // with nothing stored. The error carries that sentence (`aiOff`), which
+  // the page shows as the reply, never "409 Conflict" or a red line.
   if (r.status === 409 && r.headers && r.headers.get && r.headers.get('X-Domovoi-Refusal') === 'ai-off') {
-    throw new Error(CHAT_AI_OFF_TEXT);
+    let detail = null;
+    try { detail = (await r.json()).detail; } catch { /* not JSON */ }
+    const err = new Error(typeof detail === 'string' && detail ? detail : CHAT_AI_OFF_TEXT);
+    err.aiOff = true;
+    throw err;
   }
   // A refusal before any reply (a lookup card already answered): its words.
   if (!r.ok) {
@@ -111,10 +134,10 @@ const chatSendStream = async (threadId, body, onDelta, onStatus, onJob, opts = {
   return { done, errorDetail, errorCode, errorModel };
 };
 
-/* "open Settings → Models", for an admin, where a model is the fix. */
+/* "open Settings → Chat & AI → Models", for an admin, where a model is the fix. */
 const ChatModelsLink = () => (
   <a href="#settings/models" className="chat-note-link">
-    open Settings → Models
+    open Settings → Chat & AI → Models
   </a>
 );
 
@@ -138,7 +161,7 @@ const ChatReplyError = ({ m, admin }) => {
 };
 
 /* The composer's note when a picture can't be read here: why, what chat
- * takes, and Settings → Models for an admin. */
+ * takes, and Settings → Chat & AI → Models for an admin. */
 const ChatPictureNote = ({ model, admin, onClose }) => (
   <div className="chat-note info" role="note">
     <div className="chat-note-row">
@@ -174,7 +197,7 @@ const ChatThreadRow = ({ t, active, onSelect, onDelete, onRename, onArchive }) =
         </div>
         <div style={{ fontSize: 11, color: active ? 'var(--fg-muted)' : 'var(--fg-faint)', overflow: 'hidden',
                       textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {t.archived ? 'archived · ' : ''}{snippet}
+          {t.archived ? 'archived · ' : ''}{t.owner_name && !t.mine ? `${t.owner_name} · ` : ''}{snippet}
         </div>
       </div>
       <span className="mono" style={{ fontSize: 10, color: active ? 'var(--fg-muted)' : 'var(--fg-faint)', flexShrink: 0 }}>
@@ -185,17 +208,63 @@ const ChatThreadRow = ({ t, active, onSelect, onDelete, onRename, onArchive }) =
                   title={t.archived ? 'move back to chats' : 'archive chat'}
                   aria-label={t.archived ? 'move back to chats' : 'archive chat'}
                   onClick={stop(onArchive)}/>
-      <IconButton name="trash-2" title="delete chat" aria-label="delete chat" onClick={stop(onDelete)}/>
+      {t.can_delete !== false && (
+        <IconButton name="trash-2" title="delete chat" aria-label="delete chat" onClick={stop(onDelete)}/>
+      )}
     </div>
   );
 };
 
+/* Private chats (1.5.0, design-notes PRIVATE-CHATS.md §2.5): who can see
+ * the open chat, and the "Share with household" switch for the device
+ * that started it (or an admin). A thread from before the server knew
+ * about sharing carries no `shared` field: nothing is said then. */
+const CHAT_PRIVATE_LINE = 'Private · only this device and the house\'s admins can see it';
+const CHAT_SHARED_LINE = 'Shared with the household';
+const CHAT_SHARED_SCREEN_LINE = 'Shared · chats on this screen are shared with the household';
+const CHAT_SHARE_HELP = "Everyone's phones and browsers in the house can read and add to it.";
+const CHAT_UNSHARE_ASK = "Stop sharing? Other phones and browsers won't see this chat any more, "
+  + 'including anything they wrote in it.';
+const CHAT_GONE_LINE = "This chat isn't shared with this device any more.";
+const CHAT_SAVE_PRIVATE_ASK = 'Saves a copy to Documents, where the household can see it.';
+
+const ChatPrivacy = ({ thread, sharedScreen, onShare }) => {
+  if (!thread || typeof thread.shared !== 'boolean') return null;
+  const line = sharedScreen ? CHAT_SHARED_SCREEN_LINE : thread.shared ? CHAT_SHARED_LINE : CHAT_PRIVATE_LINE;
+  return (
+    <span className="chat-privacy">
+      <span className="chat-privacy-chip" title={line}>
+        <Icon name={thread.shared ? 'users' : 'lock'} size={12}/>
+        <span className="chat-privacy-text">{line}</span>
+      </span>
+      {!sharedScreen && thread.can_share && (
+        <label className="chat-privacy-switch" title={CHAT_SHARE_HELP}>
+          <input type="checkbox" checked={!!thread.shared} aria-label="Share with household"
+                 onChange={(e) => onShare(e.target.checked)}/>
+          <span className="chat-privacy-switch-long">Share with household</span>
+          <span className="chat-privacy-switch-short" aria-hidden="true">Share</span>
+        </label>
+      )}
+    </span>
+  );
+};
+
+/* An admin reading another device's private chat: what they may do. */
+const ChatAdminBanner = ({ thread }) => (thread && thread.admin_view ? (
+  <div className="chat-note info" role="note">
+    You're reading {thread.owner_name || 'another device'}'s private chat as an admin. You can share it or
+    delete it, not write in it.
+  </div>
+) : null);
+
 /* What the rail lists: a search across every chat (archived ones too),
  * the archived chats, or the chats. */
-const chatRailPath = (q, archived) => {
+const chatRailPath = (q, archived, all = false) => {
   const query = (q || '').trim();
-  if (query) return `/api/chat/threads?q=${encodeURIComponent(query)}`;
-  return archived ? '/api/chat/threads?archived=true' : '/api/chat/threads';
+  const scope = all ? 'scope=all' : '';
+  if (query) return `/api/chat/threads?q=${encodeURIComponent(query)}${scope ? '&' + scope : ''}`;
+  if (archived) return `/api/chat/threads?archived=true${scope ? '&' + scope : ''}`;
+  return scope ? `/api/chat/threads?${scope}` : '/api/chat/threads';
 };
 
 /* ─── Messages ──────────────────────────────────────────────────────────── */
@@ -225,8 +294,8 @@ const chatCopyText = async (text) => {
 /* Who sent a user message, as the details show it. */
 const chatDeviceLabel = (m) => {
   if (m.device) return m.device;
-  const mine = typeof DeviceIdentity !== 'undefined' && m.device_id && m.device_id === DeviceIdentity.id();
-  return mine ? 'this browser' : (m.device_name || m.device_id || null);
+  // `mine`: the server compared the row with this browser's X-Device-Id.
+  return m.mine ? 'this browser' : (m.device_name || null);
 };
 
 /* The copy / details menu, at the pointer (right-click or long press) or
@@ -305,7 +374,8 @@ const ChatDetailsDialog = ({ m, threadId, onCopy, onClose }) => {
 // A touch held this long opens the menu (iOS fires no contextmenu event).
 const CHAT_LONG_PRESS_MS = 500;
 
-const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, stoppedJob, onCarryOn, draftHooks = null }) => {
+const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, stoppedJob, onCarryOn, draftHooks = null,
+                       videoJobs = null, onStopVideo = null }) => {
   const isUser = m.role === 'user';
   const [menuAt, setMenuAt] = React.useState(null);
   const [details, setDetails] = React.useState(false);
@@ -369,7 +439,14 @@ const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, st
       {(m.documents || []).map((d) => (
         <ChatDocs.DocChip key={d.token} doc={d} mine={isUser}/>
       ))}
-      {isUser && !m.content && (m.documents || []).length > 0 ? null : isUser ? (
+      {window.ChatVideos && (m.videos_staged || []).map((v) => (
+        <window.ChatVideos.StagedChip key={v.token} item={v}/>
+      ))}
+      {window.ChatVideos && (videoJobs || []).map((j) => (
+        <window.ChatVideos.JobChip key={j.id} job={j} onStop={onStopVideo}/>
+      ))}
+      {isUser && !m.content && ((m.documents || []).length > 0 || (m.videos_staged || []).length > 0
+        || (videoJobs || []).length > 0) ? null : isUser ? (
         <div {...bubbleEvents}
              style={{ maxWidth: '76%', padding: '9px 13px', fontSize: 13, lineHeight: 1.55,
                       background: 'var(--card)', border: '1px solid var(--border)',
@@ -382,12 +459,14 @@ const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, st
           <span style={{ flexShrink: 0, marginTop: 3 }}><DomovoiGlyph size={14}/></span>
           <div {...bubbleEvents}
                style={{ fontSize: 13, lineHeight: 1.6, overflowWrap: 'break-word', minWidth: 0,
-                        flex: m.draft && !m.pending ? 1 : undefined }}>
+                        flex: (m.draft || m.print_attachment || hasMediaCards(m)) && !m.pending ? 1 : undefined }}>
             {headsUp ? (
               // A heads-up card is the reply until an option is picked
               // (documents plan D3): its own sentence and buttons.
               <ChatDocs.HeadsUpCard card={headsUp} busy={busy}
                                     onPick={onHeadsUp ? (option) => onHeadsUp(m, option) : null}/>
+            ) : m.print_attachment && !m.pending && window.ChatDrafts && draftHooks ? (
+              <window.ChatDrafts.AttachmentCard m={m} onPrint={draftHooks.printAttachment} canPrint={draftHooks.canPrint}/>
             ) : m.draft && !m.pending && window.ChatDrafts && draftHooks ? (
               // A draft (chat_drafts.jsx): the card, not the text.
               <window.ChatDrafts.DraftCard m={m} latest={draftHooks.latest[m.draft.id] || null}
@@ -397,6 +476,10 @@ const ChatMessage = ({ m, threadId, onCopy, admin, onLookup, onHeadsUp, busy, st
             ) : m.stats && m.stats.lookup_card
               ? <ChatLookups.Card m={m} busy={busy} onDecide={onLookup}/>
               : <div className="chat-md" dangerouslySetInnerHTML={{ __html: window.chatMarkdownHtml(m.content || '') }}/>}
+            {!m.pending && m.media && window.ChatMedia && <window.ChatMedia.Cards media={m.media}/>}
+            {m.pending && m.status === 'waiting_for_voice' && !m.content && (
+              <span className="mono chat-doc-checking">a spoken answer goes first…</span>
+            )}
             {m.pending && m.status === 'drafting' && (
               <span className="mono chat-doc-checking">writing the draft…</span>
             )}
@@ -488,46 +571,28 @@ const useChatNarrow = (ref) => {
   return narrow;
 };
 
-/* Chat while the household's AI features are off (Settings → Models): the
- * page is off every launcher then (navItemsFor), and a link or an old
- * bookmark that still lands here says why instead of offering a composer
- * whose every send would be refused. */
-const ChatAiOff = () => {
-  // Drafts written before AI was turned off can still be saved, downloaded
-  // and printed (no drafting: chat_drafts.jsx's list, then its panel).
-  const Drafts = window.ChatDrafts || null;
-  const [open, setOpen] = React.useState(null);
-  const [fire, toastNode] = useToast();
-  const printing = (typeof usePrintingAvailability === 'function' ? usePrintingAvailability : () => ({}))();
-  const [printDraft, setPrintDraft] = React.useState(null);
-  return (
-    <div style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <Empty title="chat is off"
-             sub="AI chat and questions are turned off for this home. Voice commands still work. An admin can turn AI on in Settings → Models."
-             action={<a href="#settings/models" className="home-link">Settings → Models</a>}/>
-      {Drafts && !open && <Drafts.List onOpen={(id) => setOpen(id)}/>}
-      {Drafts && open && (
-        <Drafts.Canvas draftId={open} reloadKey={0} wide={false} fire={fire}
-                       canPrint={!!printing.hasPrinter} onClose={() => setOpen(null)}
-                       onPrint={(id, version) => setPrintDraft({ id, version })}/>
-      )}
-      {printDraft && typeof PrintDialog === 'function' && (
-        <PrintDialog name="draft" fire={fire} target={{ version: printDraft.version }}
-                     previewPath={`/api/chat/drafts/${printDraft.id}/print/preview`}
-                     submitPath={`/api/chat/drafts/${printDraft.id}/print/jobs`}
-                     onClose={() => setPrintDraft(null)}/>
-      )}
-      {toastNode}
-    </div>
-  );
-};
+/* Chat while the household's AI features are off (Settings → Chat & AI →
+ * Models): the same page, with a notice at the top of the thread view
+ * (every chat, new or old; once, not again by the composer), because house
+ * commands still work (web/backend/api/chat.py send_message, owner
+ * 2026-11-28). The controls only the model can answer are hidden (no
+ * misleading controls): the paperclip and a pasted picture, a draft's
+ * Revise box, a lookup card's answers, a heads-up card's picks and a
+ * stopped summary's "carry on". A message only the model could answer gets
+ * the server's sentence as its reply. */
+const ChatAiOffNotice = () => (
+  <div className="chat-ai-off-notice" role="note">
+    <Icon name="info" size={14}/>
+    <span className="chat-ai-off-notice-text">{CHAT_AI_OFF_NOTICE}</span>
+  </div>
+);
 
 const ChatPage = () => {
   const ai = useAiFeatures();
-  return ai ? <ChatPageMain/> : <ChatAiOff/>;
+  return <ChatPageMain ai={ai}/>;
 };
 
-const ChatPageMain = () => {
+const ChatPageMain = ({ ai = true }) => {
   const [fire, toastNode] = useToast();
   const copyMessage = async (text) => fire((await chatCopyText(text || '')) ? 'copied' : 'copy failed');
   const { items: threads, error: threadsError, refresh: refreshThreads } =
@@ -536,12 +601,18 @@ const ChatPageMain = () => {
   const [railQuery, setRailQuery] = React.useState('');
   const [showArchived, setShowArchived] = React.useState(false);
   const railQ = useDebouncedValue(railQuery, 250);
-  const railPath = chatRailPath(railQ, showArchived);
+  const admin = useAdminSignedIn();
+  // An admin's list filter: "My chats" (this device's and the shared ones)
+  // or "All chats in the house".
+  const [allChats, setAllChats] = React.useState(false);
+  const railPath = chatRailPath(railQ, showArchived, admin && allChats);
   const railList = useApiList(railPath, { pickItems: (x) => x.threads, eventTypes: ['chat.changed'] });
   const railItems = railPath === '/api/chat/threads' ? threads : railList.items;
   const refreshAll = () => { refreshThreads(); railList.refresh(); };
   const { data: modelsInfo, refresh: refreshModels } = useApiObject('/api/chat/models');
-  const admin = useAdminSignedIn();
+  const sharedScreen = (typeof useSharedScreen === 'function' ? useSharedScreen : () => false)();
+  // The open thread as the server last described it (its access fields).
+  const [openThread, setOpenThread] = React.useState(null);
   // Pictures can't be read here (the vision model isn't installed): the
   // paperclip opens this note instead of the picker.
   const visionMissing = ChatDetails.visionMissing(modelsInfo);
@@ -554,6 +625,11 @@ const ChatPageMain = () => {
   // Documents staged for the next message (chat_documents.jsx): their metadata.
   const [docAttachments, setDocAttachments] = React.useState([]);
   const [docBusy, setDocBusy] = React.useState(0);
+  // A video staged for the next message (chat_videos.jsx): {token, name,
+  // duration_s, size, estimate_text}, or {uploading, pct, name, abort}.
+  const Videos = window.ChatVideos || null;
+  const [videoStaged, setVideoStaged] = React.useState(null);
+  const videoOffered = !!(Videos && Videos.available(modelsInfo));
   const [sending, setSending] = React.useState(false);
   const pageRef = React.useRef(null);
   const narrow = useChatNarrow(pageRef);
@@ -594,15 +670,23 @@ const ChatPageMain = () => {
   // The thread's long-document jobs (chat_doc_jobs.py): running ones show
   // their progress, stopped ones let their reply carry on.
   const [jobs, setJobs] = React.useState([]);
+  // The thread's videos (chat_videos.py): each one's progress or result.
+  const [videos, setVideos] = React.useState([]);
   const loadMessages = async (id) => {
     try {
-      const r = await apiGet(`/api/chat/threads/${id}/messages`);
+      const r = await apiGet(`/api/chat/threads/${id}/messages`, { headers: callerDeviceHeaders() });
       setMessages(r.messages || []);
       setJobs(r.jobs || []);
+      setVideos(r.videos || []);
+      setOpenThread(r.thread || null);
       setMessagesRefusal(null);
     } catch (e) {
       setMessages([]);
       setJobs([]);
+      setVideos([]);
+      setOpenThread(null);
+      // Unshared (or deleted) while it was open: say so and close it.
+      if (e && e.status === 404) { setThreadId(null); fire(CHAT_GONE_LINE); }
       setMessagesRefusal(e && (e.status === 401 || e.status === 403
         || (e.status === 429 && e.deviceTokenWait)) ? e : null);
     }
@@ -642,6 +726,36 @@ const ChatPageMain = () => {
     const v = await ChatDocs.resumeJob(job);
     setJobs((cur) => [...cur.filter((j) => j.id !== v.id), v]);
   };
+  // A video being watched (chat_videos.py): its progress, read every
+  // three seconds until it ends, then the thread again (the summary is in).
+  const liveVideos = Videos ? videos.filter((v) => Videos.isLive(v)) : [];
+  const liveVideoKey = liveVideos.map((v) => v.id).join(',');
+  React.useEffect(() => {
+    if (!liveVideoKey || threadId == null || !Videos) return undefined;
+    let gone = false;
+    const tick = async () => {
+      const next = [];
+      let ended = false;
+      for (const v of liveVideos) {
+        try {
+          const n = await Videos.getJob(v.id);
+          next.push(n);
+          if (!Videos.isLive(n)) ended = true;
+        } catch { ended = true; }
+      }
+      if (gone) return;
+      if (ended) { if (!sendingRef.current) loadMessages(threadId); return; }
+      setVideos((cur) => cur.map((v) => next.find((n) => n.id === v.id) || v));
+    };
+    const timer = setInterval(tick, 3000);
+    return () => { gone = true; clearInterval(timer); };
+  }, [liveVideoKey, threadId]);
+  const stopVideo = async (job) => {
+    const v = await Videos.stopJob(job);
+    setVideos((cur) => cur.map((x) => (x.id === v.id ? v : x)));
+  };
+  const videosByMessage = {};
+  videos.forEach((v) => { (videosByMessage[v.message_id] = videosByMessage[v.message_id] || []).push(v); });
   const stoppedJobs = jobs.filter((j) => j.state === 'stopped' || j.state === 'failed');
   // The newest reply of a stopped job is the one that offers carry on.
   const carryOnAt = {};
@@ -674,6 +788,7 @@ const ChatPageMain = () => {
   };
   const selectThread = (t) => {
     setThreadId(t.id);
+    setOpenThread(t && typeof t.shared === 'boolean' ? t : null);
     loadMessages(t.id);
     hideRailOnPhone();
     if (t.id !== threadId) setCanvas(null);
@@ -704,7 +819,10 @@ const ChatPageMain = () => {
     },
     print: (id, version) => setPrintDraft({ id, version,
       title: ((draftLatest[id] || {}).title) || 'draft' }),
+    printAttachment: (attachment) => setPrintDraft({ attachment, title: attachment.name }),
     save: async (id, version) => {
+      if (openThread && openThread.shared === false
+          && !await askConfirm(CHAT_SAVE_PRIVATE_ASK, { confirmLabel: 'Save' })) return;
       try {
         const r = await Drafts.api.save(id, version, null);
         fire(`saved ${r.rel_path} · ${r.check ? r.check.line : ''}`);
@@ -765,15 +883,19 @@ const ChatPageMain = () => {
       const t = await apiPost('/api/chat/threads', {});
       refreshThreads();
       setThreadId(t.id);
+      setOpenThread(t);
       setMessages([]);
       hideRailOnPhone();
     } catch { fire('could not create chat'); }
   };
 
-  // The household's chats: a delete is for everyone (the app says the same).
+  // A shared chat's delete is for everyone in the house; a private one's
+  // is this device's (and the admins' view of it).
   const deleteThread = async (t) => {
-    if (!window.confirm(`Delete "${t.title || 'new chat'}"? Deletes it for everyone in the house. `
-      + "This can't be undone.")) return;
+    const ask = t.shared === false
+      ? `Delete "${t.title || 'new chat'}"? This can't be undone.`
+      : `Delete "${t.title || 'new chat'}"? Deletes it for everyone in the house. This can't be undone.`;
+    if (!await askConfirm(ask)) return;
     try {
       await apiDelete(`/api/chat/threads/${t.id}`);
       if (t.id === threadId) { setThreadId(null); setMessages([]); }
@@ -783,7 +905,7 @@ const ChatPageMain = () => {
 
   // A name set here is the person's: the model's title never replaces it.
   const renameThread = async (t) => {
-    const name = window.prompt('rename chat', t.title || '');
+    const name = await askPrompt('Rename chat', { value: t.title || '', confirmLabel: 'Rename' });
     if (name == null) return;
     const title = name.trim();
     if (!title || title === t.title) return;
@@ -801,10 +923,37 @@ const ChatPageMain = () => {
     } catch { fire(t.archived ? 'could not move it back' : 'archive failed'); }
   };
 
+  // One video a message (chat_videos.jsx): its length is checked here
+  // before anything is sent, then it goes up with a progress bar.
+  const attachVideo = async (f) => {
+    if (!videoOffered) { fire("videos can't be attached on this server"); return; }
+    if (videoStaged) { fire('one video a message'); return; }
+    const max = (modelsInfo.video && modelsInfo.video.max_seconds) || 180;
+    const maxMb = (modelsInfo.video && modelsInfo.video.max_mb) || 2048;
+    if (f.size > maxMb * 1024 * 1024) { fire('Videos up to 2 GB can be attached.'); return; }
+    const secs = await Videos.durationOf(f);
+    if (secs != null && secs > max + 0.5) {
+      fire(`Videos up to 3 minutes can be attached. This one is ${Videos.clock(secs)} long.`);
+      return;
+    }
+    const up = Videos.upload(f, (pct) => setVideoStaged((cur) => (cur && cur.uploading ? { ...cur, pct } : cur)));
+    setVideoStaged({ token: `up-${Date.now()}`, name: f.name, uploading: true, pct: 0, abort: up.abort });
+    try {
+      const meta = await up.promise;
+      setVideoStaged(meta);
+    } catch (e) {
+      setVideoStaged(null);
+      if (!e.aborted) fire(Videos.refusalText(e));
+    }
+  };
+
   const attach = async (files) => {
     const all = Array.from(files);
-    const pictures = all.filter((f) => ChatDocs.isPicture(f));
-    const documents = all.filter((f) => !ChatDocs.isPicture(f));
+    const videoFiles = Videos ? all.filter((f) => Videos.isVideo(f)) : [];
+    if (videoFiles.length) attachVideo(videoFiles[0]);
+    const rest = all.filter((f) => !videoFiles.includes(f));
+    const pictures = rest.filter((f) => ChatDocs.isPicture(f));
+    const documents = rest.filter((f) => !ChatDocs.isPicture(f));
     // A picture with no vision model to read it: the note says why.
     if (pictures.length && visionMissing) {
       setPictureNote(true);
@@ -836,6 +985,18 @@ const ChatPageMain = () => {
   };
 
   const [internetInfo] = ChatLookups.useInternet();
+  // "Share with household" on or off (the owning device or an admin).
+  const setShared = async (shared) => {
+    if (threadId == null) return;
+    if (!shared && !await askConfirm(CHAT_UNSHARE_ASK, { confirmLabel: 'Stop sharing' })) return;
+    try {
+      const t = await apiPatch(`/api/chat/threads/${threadId}`, { shared });
+      if (t && typeof t.shared === 'boolean') setOpenThread(t);
+      fire(shared ? 'shared with the household' : 'private to this device again');
+      refreshAll();
+    } catch (e) { fire((typeof apiErrorText === 'function' && apiErrorText(e, 0)) || 'could not change it'); }
+  };
+
   const setChatInternet = async (allowed) => {
     try {
       await apiPatch(`/api/chat/threads/${threadId}`, { internet_allowed: allowed });
@@ -879,13 +1040,16 @@ const ChatPageMain = () => {
   const send = async (revise = null) => {
     const content = revise ? revise.text : draft.trim();
     const docs = revise ? [] : docAttachments;
-    if ((!content && docs.length === 0) || sending || docBusy) return;
+    const video = !revise && videoStaged && !videoStaged.uploading ? videoStaged : null;
+    if ((!content && docs.length === 0 && !video) || sending || docBusy || (videoStaged && videoStaged.uploading)) return;
     let id = threadId;
+    const madeThread = id == null;
     if (id == null) {
       try {
         const t = await apiPost('/api/chat/threads', {});
         id = t.id;
         setThreadId(id);
+        setOpenThread(t);
       } catch { fire('could not create chat'); return; }
     }
     const images = revise ? [] : attachments;
@@ -893,12 +1057,14 @@ const ChatPageMain = () => {
       setDraft('');
       setAttachments([]);
       setDocAttachments([]);
+      setVideoStaged(null);
     }
     setSending(true);
     sendingRef.current = true;
     setMessages((cur) => [
       ...cur,
       { id: `u-${Date.now()}`, role: 'user', content, images, documents: docs,
+        videos_staged: video ? [video] : [],
         created_at: new Date().toISOString(), device: 'this browser' },
       { id: 'pending', role: 'assistant', content: '', pending: true },
     ]);
@@ -908,6 +1074,7 @@ const ChatPageMain = () => {
       const body = { content, images, documents: docs.map((d) => ({ token: d.token })),
                      device_id: DeviceIdentity.id(), heads_up: ChatDocs.headsUpPrefs() };
       if (revise) body.revise_draft = revise.draftId;
+      if (video) body.videos = [{ token: video.token }];
       const { done, errorDetail, errorCode, errorModel } = await chatSendStream(id, body, (delta) => {
         setMessages((cur) => cur.map((m) =>
           m.id === 'pending' ? { ...m, content: m.content + delta } : m));
@@ -937,14 +1104,33 @@ const ChatPageMain = () => {
       const code = (done && done.stats && done.stats.error_code) || errorCode;
       if (code === 'vision_model_missing') refreshModels();
     } catch (e) {
+      if (e && e.aiOff) {
+        // Only the model could answer it and AI is off: the server's
+        // sentence is the reply, said here (the server stored neither
+        // message). A chat made for it is empty, so it goes too.
+        setMessages((cur) => cur.map((m) =>
+          m.id === 'pending' ? { ...m, id: `ai-off-${Date.now()}`, pending: false, content: e.message, ai_off: true } : m));
+        setSending(false);
+        sendingRef.current = false;
+        if (madeThread) {
+          try { await apiDelete(`/api/chat/threads/${id}`); } catch { /* left empty */ }
+          setThreadId(null);
+          setOpenThread(null);
+          refreshAll();
+        }
+        return;
+      }
       setMessages((cur) => cur.map((m) =>
         m.id === 'pending' ? { ...m, pending: false, error: String(e.message || e) } : m));
     }
     setSending(false);
     sendingRef.current = false;
-    // A stopped summary can carry on: the thread's jobs, read again.
+    // A stopped summary can carry on: the thread's jobs, read again; a
+    // video sent is being watched now: the thread again, for its chip.
     if (id != null) {
-      try { setJobs((await apiGet(`/api/chat/threads/${id}/messages`)).jobs || []); } catch { /* next open */ }
+      if (video) { loadMessages(id); } else {
+        try { setJobs((await apiGet(`/api/chat/threads/${id}/messages`)).jobs || []); } catch { /* next open */ }
+      }
     }
   };
 
@@ -994,7 +1180,7 @@ const ChatPageMain = () => {
   const onPaste = (e) => {
     const files = Array.from((e.clipboardData && e.clipboardData.files) || [])
       .filter((f) => /^image\//.test(f.type));
-    if (!files.length) return;
+    if (!files.length || !ai) return;
     e.preventDefault();
     if (visionMissing) { setPictureNote(true); refreshModels(); return; }
     attach(files);
@@ -1034,13 +1220,15 @@ const ChatPageMain = () => {
     <IconButton name="paperclip"
                 title={visionMissing
                   ? "attach documents (pictures need the vision model, which isn't installed)"
-                  : 'attach pictures or documents (up to 4 of each)'}
+                  : videoOffered ? 'attach pictures or documents (up to 4 of each), or one short video'
+                    : 'attach pictures or documents (up to 4 of each)'}
                 aria-label="attach pictures or documents"
                 onClick={pickPictures}/>
   );
   const sendButton = (
     <Button variant="primary" icon="send" className="btn btn-primary chat-send" onClick={() => send()}
-            disabled={sending || docBusy > 0 || (!draft.trim() && docAttachments.length === 0)}
+            disabled={sending || docBusy > 0 || !!(videoStaged && videoStaged.uploading)
+                      || (!draft.trim() && docAttachments.length === 0 && !videoStaged)}
             aria-label={sending ? 'thinking…' : 'send'}
             title={narrow ? (sending ? 'thinking…' : 'send') : undefined}>
       <span className="chat-send-label">{sending ? 'thinking…' : 'send'}</span>
@@ -1066,6 +1254,14 @@ const ChatPageMain = () => {
                    placeholder="search chats…" aria-label="search chats" maxLength={200}/>
             <span className="chat-rail-search-icon"><Icon name="search" size={13}/></span>
           </div>
+          {admin && (
+            <div className="chat-rail-scope" role="group" aria-label="which chats">
+              <button type="button" className={allChats ? '' : 'on'} aria-pressed={!allChats}
+                      onClick={() => setAllChats(false)}>My chats</button>
+              <button type="button" className={allChats ? 'on' : ''} aria-pressed={allChats}
+                      onClick={() => setAllChats(true)}>All chats in the house</button>
+            </div>
+          )}
           {showArchived && !railQ.trim() && (
             <div className="chat-rail-head">
               <IconButton name="arrow-left" title="back to chats" aria-label="back to chats"
@@ -1104,8 +1300,11 @@ const ChatPageMain = () => {
                       aria-label={railOpen ? 'hide chats' : 'show chats'}
                       onClick={() => setRailOpen(!railOpen)}/>
           <div className="chat-head-title">
-            {(threads.find((t) => t.id === threadId) || {}).title || 'new chat'}
+            {(threads.find((t) => t.id === threadId) || railItems.find((t) => t.id === threadId)
+              || openThread || {}).title || 'new chat'}
           </div>
+          <ChatPrivacy thread={threadId != null ? openThread : null} sharedScreen={!!sharedScreen}
+                       onShare={setShared}/>
           <ChatLookups.Chip info={internetInfo} thread={threads.find((t) => t.id === threadId)}
                             onToggle={setChatInternet}/>
           {modelsInfo && (
@@ -1118,9 +1317,22 @@ const ChatPageMain = () => {
                          fire={fire} canPrint={!!printing.hasPrinter} onClose={() => setCanvas(null)}
                          onPrint={draftHooks.print} onVersion={keepCanvasVersion}/>
         )}
+        {!ai && <ChatAiOffNotice/>}
         <div ref={scrollRef} className="chat-thread" onScroll={onThreadScroll}
              style={canvas && Drafts && !wideCanvas ? { display: 'none' } : undefined}>
-          {threadId == null && messages.length === 0 ? (
+          {threadId == null && messages.length === 0 && !ai ? (
+            <React.Fragment>
+              <Empty glyph="sleeping" title="house commands"
+                     sub="try “set a timer for 10 minutes”, “announce dinner is ready” or “play some jazz in the kitchen”"
+                     action={narrow && threads.length > 0
+                       ? <Button icon="panel-left-open" onClick={() => setRailOpen(true)}>
+                           your chats ({threads.length})
+                         </Button>
+                       : null}/>
+              {/* Drafts written while AI was on can still be saved and printed. */}
+              {Drafts && <Drafts.List onOpen={(id) => setCanvas({ id, version: null })}/>}
+            </React.Fragment>
+          ) : threadId == null && messages.length === 0 ? (
             <Empty glyph="sleeping" title="ask anything"
                    sub="chats run on your own hardware — attach a document to ask about it, or an image for the vision model"
                    action={narrow && threads.length > 0
@@ -1130,15 +1342,17 @@ const ChatPageMain = () => {
                      : null}/>
           ) : messages.map((m) => (
             <ChatMessage key={m.id} m={m} threadId={threadId} onCopy={copyMessage} admin={admin}
-                         onLookup={decideLookup} onHeadsUp={pickHeadsUp} busy={sending}
+                         onLookup={ai ? decideLookup : null} onHeadsUp={ai ? pickHeadsUp : null} busy={sending}
                          stoppedJob={m.doc && m.doc.job && carryOnAt[m.doc.job.id] === m.id
                            ? stoppedJobs.find((j) => j.id === m.doc.job.id) : null}
-                         onCarryOn={carryOn} draftHooks={draftHooks}/>
+                         onCarryOn={ai ? carryOn : null}
+                         draftHooks={draftHooks && !ai ? { ...draftHooks, revise: null } : draftHooks}
+                         videoJobs={videosByMessage[m.id] || null} onStopVideo={Videos ? stopVideo : null}/>
           ))}
           {!sending && jobs.filter((j) => j.state === 'interrupted' || (j.line === 'stopped (AI is off)')).map((j) => (
             <div key={`int-${j.id}`} style={{ display: 'flex', gap: 10, maxWidth: '86%' }}>
               <span style={{ flexShrink: 0, marginTop: 3 }}><DomovoiGlyph size={14}/></span>
-              <ChatDocs.JobInterrupted job={j} onCarryOn={carryOn}/>
+              <ChatDocs.JobInterrupted job={j} onCarryOn={ai ? carryOn : null}/>
             </div>
           ))}
           {!sending && liveJobs.map((j) => (
@@ -1153,7 +1367,9 @@ const ChatPageMain = () => {
           ))}
         </div>
 
+        <ChatAdminBanner thread={threadId != null ? openThread : null}/>
         {/* composer */}
+        {!(threadId != null && openThread && openThread.can_write === false) && (
         <div className="chat-composer">
           {attachments.length > 0 && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1183,21 +1399,31 @@ const ChatPageMain = () => {
             <ChatPictureNote model={modelsInfo.vision_model} admin={admin}
                              onClose={() => setPictureNote(false)}/>
           )}
-          <input ref={fileRef} type="file" accept={ChatDocs.ACCEPT} multiple hidden
-                 onChange={(e) => { attach(e.target.files); e.target.value = ''; }}/>
+          {videoStaged && Videos && (
+            <div className="chat-doc-staged" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <Videos.StagedChip item={videoStaged} onRemove={() => {
+                if (videoStaged.uploading && videoStaged.abort) videoStaged.abort();
+                setVideoStaged(null);
+              }}/>
+            </div>
+          )}
+          {ai && <input ref={fileRef} type="file"
+                 accept={videoOffered ? `${ChatDocs.ACCEPT},${modelsInfo.video.accept}` : ChatDocs.ACCEPT} multiple hidden
+                 onChange={(e) => { attach(e.target.files); e.target.value = ''; }}/>}
           {narrow ? (
-            <div className="chat-composer-row">{clip}{textarea}{sendButton}</div>
+            <div className="chat-composer-row">{ai && clip}{textarea}{sendButton}</div>
           ) : (
             <React.Fragment>
               {textarea}
               <div className="chat-composer-row">
-                {clip}
+                {ai && clip}
                 <div style={{ flex: 1 }}/>
                 {sendButton}
               </div>
             </React.Fragment>
           )}
         </div>
+        )}
       </div>
       )}
       {canvas && Drafts && wideCanvas && (
@@ -1207,9 +1433,13 @@ const ChatPageMain = () => {
       )}
       {printDraft && typeof PrintDialog === 'function' && (
         <PrintDialog name={printDraft.title} fire={fire}
-                     target={{ version: printDraft.version }}
-                     previewPath={`/api/chat/drafts/${printDraft.id}/print/preview`}
-                     submitPath={`/api/chat/drafts/${printDraft.id}/print/jobs`}
+                     target={printDraft.attachment ? {} : { version: printDraft.version }}
+                     previewPath={printDraft.attachment
+                       ? `/api/chat/attachments/${printDraft.attachment.token}/print/preview`
+                       : `/api/chat/drafts/${printDraft.id}/print/preview`}
+                     submitPath={printDraft.attachment
+                       ? `/api/chat/attachments/${printDraft.attachment.token}/print/jobs`
+                       : `/api/chat/drafts/${printDraft.id}/print/jobs`}
                      onClose={() => setPrintDraft(null)}/>
       )}
       {toastNode}

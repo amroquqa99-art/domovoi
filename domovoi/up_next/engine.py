@@ -7,7 +7,10 @@ it changes only the session object it was given (the caller saves it).
 
 * ``list`` mode reads the list as it is now and draws the next part of
   the cycle (:func:`~.pick.list_batch`). Autoplay off still plays the
-  rest of the list, then ends.
+  rest of the list, then ends. With autoplay on, a list shorter than
+  ``list_repeat_min`` (50) plays through once, then the session switches
+  to ``continue`` for good (``sess.mode`` changes; the caller saves it)
+  instead of reshuffling the same few songs.
 * ``library`` and ``continue`` modes read the candidates near the drift
   seeds, a wildcard sample, the playlist and listening-session
   neighbours, the listener's stats and the hold-back, then fill by quota
@@ -31,6 +34,7 @@ from .pick import (
     drift_weights,
     library_batch,
     list_batch,
+    list_used_up,
 )
 from .session import UpNextSession
 
@@ -61,8 +65,21 @@ async def next_batch(
     scope = Scope(sess.target, sess.person_id)
     n = config.up_next_batch_size
 
+    members: list[Track] | None = None
     if sess.mode == "list":
         members = await library.list_members(sess.seed)
+        if sess.autoplay and list_used_up(members, sess.list_cycle, taste=sess.taste(), config=config):
+            # A list too short to repeat played through: carry on in the
+            # library like a list played on purpose that ended (below). The
+            # clicked song joins the no-repeat memory beside the list's picks.
+            sess.mode = "continue"
+            # The list's songs go to the newest end, so they are the last
+            # ones a short library's hold-back relaxing lets back in.
+            done = list(sess.list_cycle.done)
+            done_set = set(done)
+            sess.picked[:] = [i for i in sess.picked if i not in done_set] + done
+    if sess.mode == "list":
+        assert members is not None
         weights = drift_weights(sess.recent_listened, sess.seed.track_id)
         known = {t.id: t for t in members}
         missing = [tid for tid, _ in weights if tid not in known]
@@ -70,8 +87,10 @@ async def next_batch(
             known.update(await library.tracks(missing))
         seeds = [(known[tid], w) for tid, w in weights if tid in known]
         stats = await listens.stats(scope, [t.id for t in members], now=now)
+        popularity = await library.popularity([t.id for t in members])
         picks, cycle, ended = list_batch(
             n=n, rng=rng, members=members, state=sess.list_cycle, seeds=seeds, stats=stats,
+            popularity=popularity,
             taste=sess.taste(), autoplay=sess.autoplay, seed_track_id=sess.seed.track_id,
             prev_keys=prev_keys, config=config,
         )
@@ -82,7 +101,8 @@ async def next_batch(
     original = sess.seed.track_id
     context: list[Track] = []
     if sess.mode == "continue":
-        members = await library.list_members(sess.seed)
+        if members is None:
+            members = await library.list_members(sess.seed)
         if members:
             ordered = sorted(members, key=lambda t: t.id)
             context = rng.sample(ordered, min(CONTINUE_CONTEXT_SEEDS, len(ordered)))
@@ -99,7 +119,7 @@ async def next_batch(
     wild = await library.wildcards(salt=salt, rng=rng)
     pl_hits, pl_tracks = await library.playlist_together(seed_ids, salt=salt)
     ls_hits = await listens.together(scope, seed_ids, now=now)
-    similar = await library.similar(seed_tracks)
+    similar = await library.similar(seed_tracks, salt=salt)
 
     context_ids = {t.id for t in context}
     together: dict[int, dict[int, str]] = {}
@@ -117,13 +137,19 @@ async def next_batch(
     if need:
         cands.update(await library.tracks(need))
     stats = await listens.stats(scope, cands.keys(), now=now)
+    popularity = await library.popularity(cands.keys())
     heard = await listens.last_heard(scope, now=now, hours=config.up_next_hold_hours)
 
+    roles: dict[int, str] = {t.id: "list" for t in context}
+    for i, tid in enumerate(sess.recent_listened[:5]):
+        roles.setdefault(tid, "last" if i == 0 else "recent")
+    if original is not None:
+        roles.setdefault(original, "start")
     picks = library_batch(
         n=n, rng=rng, now=now, seeds=seeds, candidates=cands.values(),
         wildcard_ids={t.id for t in wild}, together=together, prefer_together_seeds=context_ids,
-        similar=similar, stats=stats, last_heard=heard, session_picked=sess.picked,
-        taste=sess.taste(), prev_keys=prev_keys, config=config,
+        similar=similar, stats=stats, popularity=popularity, last_heard=heard, session_picked=sess.picked,
+        taste=sess.taste(), prev_keys=prev_keys, seed_roles=roles, config=config,
     )
     sess.record_batch(picks, config=config)
     return Batch(batch_no, tuple(picks), not picks)

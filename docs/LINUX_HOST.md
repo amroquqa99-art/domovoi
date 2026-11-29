@@ -29,7 +29,7 @@ the ledger flips:
 | **CUDA DLL preloading** | `domovoi/bootstrap.py` preloads cuBLAS/cuDNN by hand because the Windows loader ignores `add_dll_directory()` for dependent DLLs. The plugin loader asserts it ran. | The whole module is `if sys.platform != "win32": return ()`. Dead code. It's the single biggest piece of Windows-specific engineering in the repo, and you skip it. |
 | **Wake-word training** | openWakeWord's training pipeline (piper-sample-generator) is Linux-only, so it runs in a Linux container under Docker Desktop. | On the server itself, in a container on its own Docker Engine, switched on from the dashboard (Settings → Voice → Wake words); an NVIDIA GPU gets its container runtime from the install and the update unit. See [Wake-word training](#wake-word-training). |
 | **External binaries** (`ffmpeg`, `fpcalc`/Chromaprint, `mpg123`) | Download, unzip, put on PATH by hand. | `apt install`. |
-| **`faster-whisper` and `resemblyzer` install** | `pip install --no-deps -r requirements-no-deps.in`: without the dependencies they declare (PyAV, librosa, webrtcvad), which Domovoi doesn't use. | The same, from the hash-pinned `requirements-linux-py314-no-deps.lock`. |
+| **`faster-whisper` install** | `pip install --no-deps -r requirements-no-deps.in`: without the dependencies it declares (PyAV), which Domovoi doesn't use. | The same, from the hash-pinned `requirements-linux-py314-no-deps.lock`. |
 | **Docker** | Docker Desktop — a whole application, its own RAM overhead, its own licensing question. | Native Docker Engine. The core drives containers through the `docker` CLI (`mpd_provisioner.py`), so nothing else changes. |
 | **Autostart** | Scheduled task at boot, or a service wrapper. Fiddly. | systemd. Units below. |
 | **Ollama on an AMD/Intel iGPU** | ROCm support on Windows is thin. | Better supported, if you ever want to experiment. Still optional — see [CPU_HOST.md](CPU_HOST.md#what-about-the-integrated-gpu). |
@@ -40,9 +40,9 @@ nothing in the left column applies to it.
 
 ## What to know going in
 
-Four differences. Two need something from you; two are already handled
-in-repo and are listed so you know why you don't have to think about
-them.
+Five differences. The first three may need something from you; the last
+two are already handled and are listed so you know why you don't have to
+think about them.
 
 ### 1. The system-voice fallback is optional on Linux
 
@@ -51,9 +51,9 @@ OS's own synthesizer — pyttsx3/SAPI on Windows, `say` on macOS, and on
 Linux **`espeak-ng` if you install it**. It's robotic, and it is only the
 floor beneath the Piper voice for when that voice is missing or broken.
 
-Domovoi no longer installs `espeak-ng` (since 2026-10): its voices are
-spoken by its own text-to-phoneme converter on ONNX Runtime, with no
-espeak-ng anywhere, and espeak-ng is GPL. Without a system synthesizer
+Domovoi doesn't install `espeak-ng`: its voices are spoken by its own
+text-to-phoneme converter on ONNX Runtime, and espeak-ng is GPL. Without
+a system synthesizer
 the chain simply ends at Piper. If you want the floor anyway:
 
 ```bash
@@ -87,7 +87,7 @@ or point the scanner at a fixed mountpoint:
 export SATELLITE_ADOPTION_SCAN_DIRS=/media/domovoi/setup
 ```
 
-**My advice: don't start here.** USB adoption is the bench route. A new
+**You rarely need it.** USB adoption is the bench route. A new
 room's default is the Wi-Fi setup portal, which never touches the server's
 USB ports ([SATELLITE_HARDWARE.md](SATELLITE_HARDWARE.md)). And if the
 server can't mount the card, pick **download overlay zip** when you prepare
@@ -97,7 +97,7 @@ from another computer. USB adoption still has an open checklist of its own
 [`satellite/PROVISIONING.md`](../satellite/PROVISIONING.md) is the proven
 fallback.
 
-### 2b. Restart-from-the-dashboard needs one sudoers line
+### 3. Restart-from-the-dashboard needs one sudoers line
 
 The version panel's **Restart to apply changes** button bounces both
 services so pulled code actually loads, and **Restart Domovoi** (an admin's,
@@ -133,22 +133,20 @@ sudo -n -l /usr/bin/systemctl --no-block restart domovoi-core.service domovoi-we
 
 That's the same probe the server runs to decide whether to offer the
 button; `domovoi/self_restart.py` reports `restart_capable` from it. Skip
-this and nothing breaks — the panel shows the manual `systemctl` command
-instead of a button, which is exactly the pre-existing behaviour.
+this and nothing breaks: the panel shows the manual `systemctl` command
+instead of a button.
 
 > Both units are bounced together on purpose: a pull moves the whole
 > checkout, and core and web import from the same tree, so restarting one
 > would leave the other serving stale code — the confusion the version
 > panel exists to end.
 
-### 3. `host.docker.internal` doesn't exist (handled)
+### 4. `host.docker.internal` doesn't exist (handled)
 
 Chat mode's Letta container reaches the host's Ollama at
 `host.docker.internal`, which Docker Desktop provides and native Docker
 Engine does not. Affects `OLLAMA_BASE_URL` in the `letta` service and the
-`letta_tool_callback_url` setting.
-
-**This is now handled in-repo** — the `letta` service in
+`letta_tool_callback_url` setting. The `letta` service in
 `domovoi/docker-compose.yml` maps the name explicitly:
 
 ```yaml
@@ -160,7 +158,7 @@ Docker Desktop provides the name natively and ignores the mapping, so the
 one compose file works on both platforms. Nothing to do; noted here because
 any *new* container that needs to reach the host wants the same two lines.
 
-### 4. Cosmetic: no GPU readout (nothing to do)
+### 5. Cosmetic: no GPU readout without NVIDIA (nothing to do)
 
 The dashboard's Models page reads GPU stats from `nvidia-smi`. It's
 guarded by `shutil.which()`, so it degrades cleanly to blank rather than
@@ -170,98 +168,307 @@ erroring. CPU, RAM, and disk still come through via `psutil`.
 
 ## Which distro
 
-**Ubuntu Server 26.04 LTS** (verified against this stack, August 2026).
-Any current LTS works; the section below is really about *how to check*,
-because the answer changes with time.
+Domovoi's Linux install (the one command below, and `provision.sh`
+behind it) runs on these x86_64 systems:
 
-### The thing that actually decides it
+| System | Installed as | The venv's Python |
+|---|---|---|
+| **Ubuntu Server 26.04 LTS** | what Domovoi is made for (the Windows installer's distro is the same) | Ubuntu's own `python3`, 3.14 |
+| **Debian 13** (trixie) | Debian: Docker from Docker's Debian repository | Domovoi's own CPython 3.14 ([below](#the-python-the-venv-runs-on)) |
+| **Linux Mint 22.x**, **Pop!_OS 24.04** | the Ubuntu release they are built on (`UBUNTU_CODENAME` in `/etc/os-release`: 24.04, noble), Docker's noble packages | Domovoi's own CPython 3.14 |
 
-Ubuntu's system Python moves with the release — 24.04 ships 3.12, 26.04
-ships **3.14** (`python3 3.14.3-0ubuntu2`). That matters because this stack
-leans on compiled packages that ship wheels *per Python version*, and a
-brand-new CPython can go months without them. When a wheel is missing, pip
-falls back to building from source and you lose an evening to a compiler
-error that has nothing to do with Domovoi.
+- **Another Ubuntu** goes on with a warning (and, from a terminal, asks
+  first): Ubuntu 24.04 gets the noble packages above; a release the pins
+  don't cover gets 26.04's, as it always did, which may not install.
+- **Another Ubuntu derivative** (one whose `ID_LIKE` names `ubuntu`) on
+  24.04 or 26.04 goes on as that Ubuntu, with a warning that Domovoi
+  hasn't been tried on it; one built on another Ubuntu release stops.
+- **Debian other than 13** stops, and so does everything else: Fedora,
+  Arch, openSUSE and the rest are not supported yet. Their packages,
+  Docker's repositories and the paths the units rely on differ, and each
+  would need its own fresh-install test. To ask for one, open an issue:
+  <https://github.com/coders-farm-official/domovoi/issues>.
 
-So the rule is: **before committing to a release, check that this repo's
-compiled dependencies publish wheels for the Python it ships.** The
-long poles are `torch` and `ctranslate2` (the engine under
-`faster-whisper`); `numba`, the slowest of all to land, left with
-`librosa` on 2026-10-15, and the check below still lists it for older
-checkouts.
+The check is made twice, before anything is downloaded: `install.sh`'s
+gate and `provision.sh`'s first step (`preflight`), from `/etc/os-release`
+(`ID`, `VERSION_ID`, `ID_LIKE`, `UBUNTU_CODENAME`).
+
+Every system gets the same system packages: each name `provision.sh`
+installs (`python3`, `python3-venv`, `python3-dev`, `build-essential`,
+`pkg-config`, `libasound2-dev`, `git`, `ffmpeg`, `mpg123`,
+`libchromaprint-tools`, `xorriso`, `tesseract-ocr`, `tesseract-ocr-eng`, `zstd`, `ca-certificates`, `curl`,
+`gnupg`, `tzdata`, `sudo`) is a package of that name in Debian 13 and
+Ubuntu 24.04 too, so nothing is mapped. What differs is Docker:
+
+| System | Docker's repository | Suite | `docker-ce` pin |
+|---|---|---|---|
+| Ubuntu 26.04 | `https://download.docker.com/linux/ubuntu` | `resolute` | `5:29.8.1-1~ubuntu.26.04~resolute` |
+| Ubuntu 24.04, Mint 22, Pop!_OS 24.04 | `https://download.docker.com/linux/ubuntu` | `noble` | `5:29.8.1-1~ubuntu.24.04~noble` |
+| Debian 13 | `https://download.docker.com/linux/debian` | `trixie` | `5:29.8.1-1~debian.13~trixie` |
+
+The same release everywhere, and one signing key (Docker's Debian and
+Ubuntu key files are the same file), pinned by fingerprint in
+`scripts/linux/provision-manifest.conf` with every package's version.
+
+**Internet "never"** turns the system's own background jobs off on Debian
+as on Ubuntu ([Internet or not](#internet-or-not)): the units installed
+there are apt's two timers (which are what start Debian's unattended
+upgrades) and `unattended-upgrades.service`; Ubuntu's news, Pro, crash
+report and snap timers aren't there, so there is nothing else to mask.
+Debian's `popularity-contest` is a daily cron job that reports only when
+the administrator said yes to it at install (`PARTICIPATE="yes"` in
+`/etc/popularity-contest.conf`; the default is no): that is their answer,
+so it is left as it is, and the os-jobs step says so when it is on
+(`sudo dpkg-reconfigure popularity-contest` turns it off).
+
+A fresh install on Ubuntu 26.04 and on Debian 13, with an update and a
+rollback after it, runs every week and on every change to the Linux
+scripts: [The fresh-install test](CONTRIBUTING.md#the-fresh-install-test).
+
+### The Python the venv runs on
+
+Every Python package is installed hash-checked from
+`requirements-linux-py314.lock`, which is for one Python, CPython 3.14:
+Ubuntu 26.04's own (`python3 3.14.3-0ubuntu2`). Debian 13 ships 3.13 and
+Ubuntu 24.04 3.12, and a lock for each would be another set of wheels to
+check and keep. So on a system whose `python3` is not the lock's Python,
+`provision.sh` installs the CPython 3.14 the manifest pins and builds the
+venv from that instead (`scripts/linux/python-runtime.sh`):
+
+- **What:** CPython as [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+  builds it (the builds `uv` installs), `python_version` and
+  `python_build` in the manifest, installed by
+  [uv](https://github.com/astral-sh/uv) at `uv_version`. uv is MIT or
+  Apache-2.0, the build scripts MIT, CPython PSF-2.0.
+- **Checked:** both downloads by their SHA-256 in the manifest
+  (`uv_sha256`, `python_sha256`) before anything in them runs; uv then
+  installs CPython from that checked file (a local mirror, so it downloads
+  nothing itself) and checks the SHA-256 it carries for it, which is the
+  same one.
+- **Where:** `/usr/local/lib/domovoi-python/<build>/cpython-<version>-linux-x86_64-gnu/`,
+  root's and readable by everyone, which the units' sandbox
+  (`ProtectSystem=strict`) lets the services read. uv itself is not kept.
+  The venv names the interpreter (`home =` in
+  `/opt/domovoi/.venv/pyvenv.cfg`); everything else runs the venv's
+  `python` as on Ubuntu, so the units, the update unit and its re-sync
+  from the lock need nothing different.
+- **A new pin** (a later commit names another build) is installed beside
+  the old one, never over it, and the venv is moved onto it in place
+  (`python -m venv --upgrade`: the same 3.14, so every installed package
+  stays): by the next `provision.sh` run, or by the dashboard's update
+  that brings the commit ([step 4b](#updates-from-the-dashboard)), which
+  moves it back if the update rolls back. Under internet **No** an update
+  doesn't download a build: the venv stays where it is, and the update
+  says so. Builds no venv needs any more are removed at the end of a
+  successful update, never during one (a `python-cleanup` step): kept are
+  the build the venv runs on, the one before it, and any build a venv on
+  the box names. Each is about 100 MB.
+- **Ubuntu 26.04** never gets any of this: its `python3` is the lock's,
+  and the venv is made from it as it always was.
+
+### Checking a new Python release
+
+This only matters if you move the venv to a Python the lock doesn't cover.
+The stack leans on compiled packages that ship wheels *per Python
+version*, and a brand-new CPython can go months without them. When a wheel
+is missing, pip falls back to building from source and you lose an evening
+to a compiler error that has nothing to do with Domovoi. So **before moving
+to a new Python, check that the compiled dependencies publish wheels for
+it.** The long pole is `ctranslate2` (the engine under `faster-whisper`):
 
 ```bash
-python3 -c "import json,urllib.request as u,re; [print(p, sorted({m.group(1) for f in json.load(u.urlopen(f'https://pypi.org/pypi/{p}/json'))['urls'] for m in [re.search(r'-(cp3\d+)-',f['filename'])] if m and 'manylinux' in f['filename'] and 'x86_64' in f['filename']})) for p in ('numba','torch','ctranslate2','shazamio-core')]"
+python3 -c "import json,urllib.request as u,re; [print(p, sorted({m.group(1) for f in json.load(u.urlopen(f'https://pypi.org/pypi/{p}/json'))['urls'] for m in [re.search(r'-(cp3\d+)-',f['filename'])] if m and 'manylinux' in f['filename'] and 'x86_64' in f['filename']})) for p in ('ctranslate2','onnxruntime','numpy','scipy','asyncpg')]"
 ```
 
-If your target Python's tag is in all three lists, you're clear.
+If your target Python's tag is in every list, you're clear. Walk the
+*transitive* compiled dependencies too, not just the ones `pyproject.toml`
+names: a pure-Python wrapper can hide a compiled extension. Two packages
+compile from source today:
 
-### Where that stood in August 2026
+- **`metaphone`** publishes no wheels on any Python; it is small and
+  builds with `python3-dev` and `build-essential`.
+- **`shazamio-core`**, under the optional `shazam` extra (the song
+  recognizer's second stage; not installed by default), is a Rust
+  extension that binds ALSA. Without a prebuilt wheel for your Python, pip
+  compiles it, which needs `pkg-config`, `libasound2-dev` and a Rust
+  toolchain, and `pyproject.toml` explains why a source build may still
+  crash at import.
 
-Every compiled dependency had cp314 manylinux x86_64 wheels: `torch`
-2.13.0, `ctranslate2` 4.8.2, `numba` 0.67.0, `numpy` 2.5.2, `scipy`
-1.18.1, `asyncpg` 0.31.0, plus `pillow`, `psutil`, `sqlalchemy`,
-`miniaudio` and `lameenc` (until 2026-10), `soxr`, `llvmlite`. `piper-tts` (the voice engine
-until 2026-10) shipped `cp39-abi3`; its replacement, `onnxruntime`, has
-cp314 wheels. The NVIDIA
-CUDA wheels are `py3-none-manylinux` — no Python tag at all.
-
-Two dependencies still compile from source, and both are worth knowing
-about because **neither shows up if you only check the packages named in
-`pyproject.toml`** — they are transitive:
-
-- **`webrtcvad`** (via `resemblyzer`) — sdist-only on *every* Python
-  version. Since 2026-10-15 it isn't installed: `resemblyzer` goes in
-  without its dependencies (`requirements-no-deps.in`).
-- **`shazamio-core`** (via `shazamio`, the library-enricher fallback) — a
-  Rust/pyo3 extension binding ALSA. `shazamio` itself is pure Python, which
-  makes this easy to miss. When its prebuilt wheel is absent for your
-  Python, pip compiles it, and that needs `pkg-config` + `libasound2-dev`
-  from the prerequisites above plus a Rust toolchain (pip fetches one
-  automatically).
-
-The lesson generalizes: when checking wheel coverage for a new Python,
-walk the *transitive* compiled dependencies, not just the direct ones. A
-pure-Python wrapper can hide a Rust extension.
-
-Docker publishes native `resolute` packages, and Ollama's installer
-branches on kernel and architecture rather than Ubuntu release.
+The NVIDIA CUDA wheels are `py3-none-manylinux`, with no Python tag at all.
 
 ### If the wheels aren't there yet
 
-Don't fight the system Python — sidestep it:
+Don't fight the system Python; sidestep it (on Debian 13 and the Ubuntu
+24.04 systems `provision.sh` already does,
+[above](#the-python-the-venv-runs-on)):
 
 ```bash
 uv venv --python 3.13 .venv
 ```
 
 `uv` (or deadsnakes) installs its own interpreter, so the distro's version
-stops mattering and the systemd units below work unchanged — they already
-point at the venv's `python`. This is also the escape hatch if a future
-release jumps to a Python the ecosystem hasn't caught up with.
+stops mattering, and the systemd units below work unchanged: they already
+point at the venv's `python`. There is no hash-pinned lock for such a venv
+([No lock for your Python?](#by-hand)).
 
-Picking an older LTS isn't permanent either: LTS-to-LTS
-`do-release-upgrade` opens once the newer release reaches its `.1` point
-release.
-
-Use **Server, not Desktop.** A desktop environment costs you 1–2 GB of RAM
-that models want, and the server has no screen. (The one thing Desktop
-would buy you is USB auto-mounting for the adoption flow — see above, and
-you're not using that.)
+Use **Server, not Desktop**, where you choose. A desktop environment
+costs you 1–2 GB of RAM that models want, and the server has no screen.
+Linux Mint and Pop!_OS are desktops: that works, and costs that memory.
+The one thing a desktop adds is USB auto-mounting for the adoption flow
+above, which you rarely need.
 
 ---
 
 ## Install
 
-### Or let the script do it
+### One command
 
-On a fresh Ubuntu 26.04 box, `scripts/linux/provision.sh` runs this
+On a fresh x86_64 computer running Ubuntu 26.04, Debian 13, or Linux Mint
+22 / Pop!_OS 24.04 ([Which distro](#which-distro); other Ubuntu versions
+may work, and it says so), open a terminal and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/coders-farm-official/domovoi/stable/scripts/linux/install.sh | sudo bash
+```
+
+It asks two questions: **will this server have internet after setup**
+(yes always, sometimes, or no: [what each means](#will-your-domovoi-have-internet);
+you can change it later in Settings → Privacy → Internet), and its **time
+zone** (Enter keeps the one the computer already has). Then it downloads
+the latest release, checks it, shows what it is about to install and asks
+before it starts. The install itself is the script below, `provision.sh`,
+which asks one more question: whether to include AI chat. Expect half an
+hour or more, most of it downloads. At the end it prints the address to
+open from a phone or computer on your network, `http://<server>:6369`,
+and how to read the setup code to claim it with
+([SETUP_RUNBOOK.md, Step 3](SETUP_RUNBOOK.md#step-3--claim-admin-and-configure-for-your-hardware)),
+including the command that shows it as a QR code a phone can scan
+(`python -m domovoi.setup_qr`, as the service user, in a terminal).
+If it stops, run the same command again: finished steps are skipped.
+
+**How it checks the download, before running any of it.** The commit it
+downloaded must be the one GitHub names for the branch, and on `stable`
+it must be a signed release's: the release's
+`DomovoiSetup.manifest.json`, which names the release and its commit, must
+carry a valid signature by Domovoi's release key (the key the Windows
+programs pin, `windows/installer/release-signing.pub`, which the script
+carries too), and name that same commit. Only then does it run
+`provision.sh` from that download, telling it that exact commit, so the
+copy it installs into `/opt/domovoi` is the one that was checked. It never
+pipes anything else into a shell. `main` (`--channel main`, below) has no
+release signature, and it says so.
+
+**Read it before you run it.** Piping a script from the internet into
+`sudo bash` means trusting it unseen. To look first, download it, read it,
+then run your copy:
+
+```bash
+curl -fsSL -o install.sh https://raw.githubusercontent.com/coders-farm-official/domovoi/stable/scripts/linux/install.sh
+less install.sh
+sudo bash install.sh
+```
+
+**Without questions** (a script, or a session with no terminal), give the
+answers instead; `--yes` skips the questions and the "Start now?" check:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/coders-farm-official/domovoi/stable/scripts/linux/install.sh | sudo bash -s -- --internet never --timezone Europe/Berlin --yes
+```
+
+Every `provision.sh` option below passes through (`--no-ai-models`,
+`--media music=/srv/music`, `--dry-run` to see what it would do, ...).
+`--channel main` installs the newest code instead of the latest release.
+`--ref`, `--track-branch` and `--repo-url` are not accepted: the one
+command installs only what it has checked, so for anything else run the
+script yourself, next. With no terminal to ask at and no `--internet`, it
+stops and says what to add.
+
+### Installing without internet
+
+A house with no internet installs from an **offline kit**: a USB stick an
+online Domovoi server made ([OFFLINE_KIT.md](OFFLINE_KIT.md)). It holds
+everything the install would otherwise download, and nothing is
+downloaded. **Ubuntu 26.04 only** (the kit carries Ubuntu 26.04's
+packages); Debian 13, Linux Mint and Pop!_OS install with internet.
+
+1. Install Ubuntu 26.04 on the computer, from Ubuntu's own installer
+   stick.
+2. Plug in the kit. Ubuntu Desktop opens it by itself (it shows up as
+   `DOMOVOIKIT`); on Ubuntu Server, mount it:
+   `sudo mkdir -p /mnt/kit && sudo mount /dev/sdX1 /mnt/kit` (`lsblk`
+   shows which `sdX` it is).
+3. Run the installer on the stick:
+
+   ```bash
+   sudo bash /media/alex/DOMOVOIKIT/linux/install.sh --kit
+   ```
+
+   (`/mnt/kit/linux/install.sh --kit` on a server.) It asks the same two
+   questions; the internet one defaults to **No, keep everything in the
+   house**. Leave the stick in until it is done. Without questions:
+   `sudo bash .../linux/install.sh --kit --timezone Europe/Berlin --yes`
+   (and any `provision.sh` option, as above).
+
+**What it checks before it runs anything from the stick**, each step
+before the next:
+
+1. **Checksums.** `kit.json`, the release's signed manifest and Domovoi's
+   source (`source/domovoi.bundle`) against the stick's `SHA256SUMS`, so a
+   bad copy is caught at once ("This stick has a damaged file: ... Make
+   the stick again."). Checksums only catch damage; they are not trust.
+2. **The release signature.** `release/DomovoiSetup.manifest.json` must be
+   signed with Domovoi's release key (the one the script carries, as for
+   the online install) and name the release and commit `kit.json` names.
+3. **That commit.** The source is cloned from the bundle (git checks
+   every object) and checked out at exactly that commit. The `install.sh`
+   you ran must be that release's own.
+4. **The whole stick,** with the checker from that commit
+   (`domovoi/offline_kit`), never with code that is loose on the stick:
+   every file and every part of a split file, and nothing extra.
+5. **Every pin.** `provision.sh` from that commit runs with
+   `--offline-kit`, and each step checks the file it installs against the
+   same pin as online: apt against Ubuntu's and Docker's signed indexes,
+   the Python packages against the lock's hashes, Ollama and each AI
+   model, Whisper, the voices, the wake word, the phone app (with the
+   release key) and the database images (by digest).
+
+A kit that doesn't fit is refused in plain words, before anything is
+changed: one made by a newer Domovoi, one for a Mac only, one missing a
+part the install needs (Ollama is one, on every kit), `--ai-models` with
+a kit made without AI chat ("The kit has no AI models (it was made with
+"AI chat and questions" unticked), and --ai-models asks for them…"), an
+`install.sh` from another release, or a system other than Ubuntu 26.04.
+Without `--ai-models`, a kit made without AI chat installs with AI chat
+and questions off, without asking (Ollama is still installed and running).
+A computer that already runs Domovoi updates from a newer kit on the
+dashboard, not here.
+
+**What is different afterwards.** The search helper is not on a kit (it
+needs internet anyway), and neither is Docker's GPU runtime for the
+wake-word trainer: training uses the CPU until an update with internet
+adds it. The checkout's `origin` is still GitHub, so a house that later
+gets internet updates as usual.
+
+**The first hop is trust in the stick.** A changed stick could carry a
+changed `install.sh`, and nothing on the stick can prove otherwise: use a
+kit from a house you trust, and compare `install.sh`'s SHA-256 with the
+release page if you can.
+
+By hand, `provision.sh --offline-kit DIR` does the install from a kit at
+`DIR` (below); it checks every file against the pins but not the release
+signature, which is `install.sh --kit`'s job.
+
+### Or run the install script yourself
+
+On a fresh Ubuntu 26.04 box (or Debian 13, Mint 22, Pop!_OS 24.04:
+[Which distro](#which-distro)), `scripts/linux/provision.sh` runs this
 section, [Make it an appliance](#make-it-an-appliance) and the
 [update unit](#one-time-upgrade-for-existing-installs) for you,
 unattended (run from a terminal, it asks one question first: whether to
-include AI chat, below). It is the same script the Windows installer runs inside its
-WSL distro. Read it, or ask it what it would do, before it changes
-anything:
+include AI chat, below). It is what the one command runs, and the same
+script the Windows installer runs inside its WSL distro. Run it by hand to
+read the whole of it first, or to install something the one command
+doesn't (`--ref`). Ask it what it would do before it changes anything:
 
 ```bash
 git clone https://github.com/coders-farm-official/domovoi /tmp/domovoi
@@ -273,10 +480,7 @@ It clones the repository again into `/opt/domovoi` as the `domovoi` user
 (an account it creates with no password login; an existing `--user` is
 used as it is, and one in `sudo`, `admin` or `wheel` is refused), at the
 latest release, and the box then follows the `stable` channel: releases
-only ([Release channels](#release-channels)). Before the repository's first
-release there is no `stable` branch yet; the script then installs `main`,
-follows it, and says so, and the Version card says when the first release
-is out. `--ref` picks something else: a branch (`--ref main`), a release
+only ([Release channels](#release-channels)). `--ref` picks something else: a branch (`--ref main`), a release
 tag (`--ref v1.0.0`, read as a tag only, never a branch of that name; any
 other name is the tag of that name when there is one, `stable` and `main`
 always the branches) or a full commit SHA (that commit only); with a tag or a SHA, `--track-branch`
@@ -284,7 +488,15 @@ names the channel it follows (default `stable`). After the checkout, HEAD
 must be the commit `--ref` named, or nothing is installed. On top
 of the manual steps it pre-downloads what the core would otherwise fetch
 at its first boot: the Ollama models for the box's memory (`--tier`), the
-Whisper model, the Piper voice and the room image. The models include the
+Whisper model, the Piper voice and the room image; and the phone app
+(the Android app `android/release.json` names, about 100 MB, from the
+project's GitHub release), so the server can hand it to phones that have
+no internet. The phone app is fetched whatever `--internet` says, like the
+rest, but it never stops the install: without internet the run finishes,
+and its summary says "The phone app couldn't be downloaded: this server
+needs the internet once, at some point, to put it here (or upload it in
+Settings)"; a later run tries again, and Settings → Phones & browsers →
+**Get the Domovoi app** downloads or takes an upload. The models include the
 vision model that reads pictures in chat (`qwen3-vl:2b-instruct-q4_K_M` on
 both tiers, about 1.9 GB more to download); `--no-vision-model` leaves it
 out, and chat then says it isn't installed until an admin installs it from
@@ -319,7 +531,9 @@ models are downloaded only when it is on. What it checks:
   NVIDIA's apt key on a box with an NVIDIA GPU (checked the same way, for
   the NVIDIA Container Toolkit), the compose images and the room image's
   base (digests), each Ollama model (the manifest's digests), Whisper's
-  `model.bin` and the Piper voice (SHA-256).
+  `model.bin` and the Piper voice (SHA-256). The phone app's APKs are held
+  to `android/release.json` (size, SHA-256 and the release key's
+  signature); one that fails is not kept, with a warning, not a stop.
 - **Not hashed:** Ubuntu's own packages (apt checks them against Ubuntu's
   signed archive, at whatever version it serves that day), what
   `domovoi/Dockerfile.mpd` installs with apt inside the room image, and
@@ -377,28 +591,145 @@ is a warning, not a failure. `--help` lists the options (`--media`,
 The steps below are the same install by hand, without the pre-downloads.
 Follow them instead if you prefer, or to see what a step changed.
 
+### ARM and VMs
+
+`provision.sh` runs on **aarch64** (64-bit ARM: a Raspberry Pi 5, an ARM
+mini PC, the Ubuntu VM the planned macOS installer runs) as well as on
+x86_64. What that covers, and what it doesn't:
+
+| | aarch64 |
+|---|---|
+| Python packages | The hash-pinned lock carries aarch64 wheels and hashes for every pin (CPU torch, CTranslate2 included). Checked once on a real arm64 VM, October 2026; not yet a gate on every lock change. |
+| Docker Engine | docker-ce from Docker's repository; the apt source names the box's own architecture (`dpkg --print-architecture`), so arm64 packages at the same pinned versions. |
+| Containers | The compose images (Postgres, Flyway, the search helper, Letta) are multi-architecture; the room player (`domovoi-mpd`) builds on arm64. Plugin images are each plugin's own: check them before relying on one. |
+| Ollama | The same pinned release, its `ollama-linux-arm64.tar.zst` (`OLLAMA_SHA256_ARM64` above). On a CPU this small the models are slow: a Raspberry Pi answers questions, but in tens of seconds. `--no-ai-models` leaves AI chat out, or `--ollama-url` uses an Ollama on a faster machine. |
+| GPU for containers | Not set up: the NVIDIA Container Toolkit pins are x86_64 packages, so the `gpu-runtime` step skips itself (wake-word training runs on the CPU). |
+| Which system | Ubuntu 26.04 only: its `python3` is the lock's 3.14. On Debian 13 or an Ubuntu 24.04 derivative the venv step stops, since the CPython it installs there (`scripts/linux/python-runtime.sh`) is an x86_64 build. |
+| Not tested | 32-bit ARM (`armv7l`, refused), boards with less than 8 GB of memory. |
+
+**An Ollama somewhere else: `--ollama-url URL`.** The script then installs
+no Ollama: the `models` step pulls and checks the tier's models through
+`URL`, and `domovoi/.env` gets `OLLAMA_URL=URL`. That Ollama must be
+**0.12.7 or newer** (what the vision model needs): the script stops before
+pulling into an older one, and the dashboard's Models page says so in
+words when the configured Ollama is older. Two more keys go in `.env`:
+
+- `OLLAMA_KEEP_ALIVE`: how long that Ollama keeps the models loaded after
+  the last question. `30m` on the floor tier, where the models hold the
+  other machine's memory (about 5.3 GB on a 16 GB Mac); `24h`, the core's
+  own default, on the standard tier. A value set in Settings is kept.
+- `LETTA_OLLAMA_BASE_URL`: the same Ollama by IP address, with `/v1`, for
+  chat mode's Letta container: containers resolve names through Docker's
+  DNS, which doesn't read this box's `/etc/hosts`. Without `--ollama-url`
+  it isn't written, and Letta keeps `host.docker.internal:11434`.
+
+**A VM that shares its host's loopback: `--vm-guard CIDR`.** Lima's
+user-mode network gives the VM `host.lima.internal` (192.168.5.2), which is
+the Mac's own `127.0.0.1`: every service anyone runs on the Mac for
+themselves. `--vm-guard 192.168.5.0/24 --vm-guard-dns 192.168.5.3`
+writes `/etc/domovoi/vm-guard.nft`, an nftables table of its own
+(`inet domovoi_vm_guard`) that `domovoi-vm-guard.service` loads at every
+boot, before Docker. The VM and its containers then reach that network
+only at the `--ollama-url` address and port, and DNS on port 53; replies
+to connections the host opens (`limactl shell`, the port forwards) still
+pass. It needs `--ollama-url`, and is for that kind of VM only: on bare
+metal or WSL leave it out. Running the script later without the option
+leaves an installed guard in place; to remove it,
+`sudo systemctl disable --now domovoi-vm-guard && sudo nft delete table inet domovoi_vm_guard && sudo rm /etc/domovoi/vm-guard.nft`.
+
+**The household's way in: `--vm-guard-lan IFACE`.** On a Mac, phones and
+room speakers reach the Mac's own LAN address, and the Mac's packet filter
+redirects Domovoi's ports to the VM's address on Lima's vzNAT network
+(`lima0` in the VM), keeping each device's own address. With
+`--vm-guard-lan lima0` the same table gets a `lan_in` chain (prerouting,
+after connection tracking and before Docker's port mapping): connections
+arriving on that interface reach only TCP 80, 6369, 6370, 7676, 8050-8099,
+8096 and 9467 (the short address, the dashboard, the core, the rooms'
+streams and the plugin ports, the list the Windows installer's firewall
+rules use; the Mac redirects 80 only while nothing on the Mac itself uses
+it); replies, ICMP, DHCP
+and the host's own SSH pass, and anything else arriving there is dropped.
+Other interfaces are not touched. Without the option the file is exactly
+what it was.
+
+The guard **fails open**: if `domovoi-vm-guard.service` does not load the
+table at boot, Domovoi still starts (a household's music and rooms come
+first), and **Settings, System, Health** shows a *VM fence* warning
+("the VM fence isn't loaded") for as long as the unit isn't active. The
+check asks systemd about the unit; it does not list the nftables rules
+(the core has no right to), so a table flushed by hand after a good boot
+is not seen. A box provisioned without `--vm-guard` has no such row.
+
+**The guard is IPv4 only.** The table matches `ip daddr` and `--vm-guard`
+takes an IPv4 network, so it says nothing about IPv6. Whether the VM can
+reach the Mac over IPv6 (and so around the fence) has not been measured on
+the Mac yet; that check is pending (macOS installer spikes S3 and S4).
+Treat the fence as IPv4 protection until it is done.
+
+**What the host side must set up in the VM.** A host that runs this server
+in a VM (the macOS installer's Lima VM) talks to the core through files in
+`/var/lib/domovoi-mac/`, which the root helper on the host writes inside
+the VM: `side.json` (the host side's version and commit; the Version card's
+"Mac side"; `"updates": 1` when that Mac side can update itself from a
+signed release, so the card offers its step), `lan.json` (the host's LAN address, which the core hands to
+satellites; the host's helper rewrites it at every boot and whenever the
+host's address changes) and `lan_name.json` (the network-name report, the
+same schema as the Windows side's: the host's LAN addresses that forward
+to the core, which the core signs its identity for, and the state of the
+name the host announces, `domovoi.local`) and `short_address.json`
+(`{"schema": 1, "state": "on" | "taken" | "unchecked", "holder"}`: whether
+the Mac redirects its own port 80 into the VM; the Mac leaves 80 out while
+another program on the Mac serves it, and the dashboard's short address
+then reads `taken`, naming that program). With a Mac `side.json` the
+network name runs in host mode, as on Windows. The host's media watcher tells the core about
+files changed from the host side, which raise no inotify event in the VM:
+`POST /v1/host/media-changed`, answered over loopback only
+([API_REFERENCE.md](API_REFERENCE.md)). The core believes a file only while the folder is
+`root:root` with mode `0755` (nobody else can write it), and the file is
+root's too and not writable by group or others. A file that fails the test
+is ignored with a warning in the core's log, and the core falls back
+silently: the Version card shows no Mac side, and the satellites are given
+the VM's private address (which they cannot reach) instead of the host's.
+So if a Mac install's satellites cannot connect, check
+`ls -ld /var/lib/domovoi-mac /var/lib/domovoi-mac/*` first. This is a
+convention among root-owned processes, not a barrier: anyone in the
+`docker` group can mount the folder into a container and rewrite the files
+as root, so the container guard (which watches for unexpected containers
+and freezes risky operations) is the backstop. A household that adds
+people to the `docker` group has given them the VM.
+
+**Dropping `--ollama-url` later.** Running the script again without it
+puts back the two settings it wrote (`OLLAMA_KEEP_ALIVE` to the core's own
+`24h`, `LETTA_OLLAMA_BASE_URL` to blank), but only where `domovoi/.env`
+still holds exactly the value the script wrote; a value changed in
+Settings or by hand is left alone, and a box that never had the option is
+not touched. It does not remove an installed guard (above) or point the
+core at a local Ollama by itself.
+
 ### By hand
 
 Prerequisites:
 
 ```bash
-sudo apt update && sudo apt install -y python3 python3-venv python3-dev build-essential pkg-config libasound2-dev git ffmpeg mpg123 libchromaprint-tools xorriso
+sudo apt update && sudo apt install -y python3 python3-venv python3-dev build-essential pkg-config libasound2-dev git ffmpeg mpg123 libchromaprint-tools xorriso tesseract-ocr tesseract-ocr-eng
 ```
 
 `xorriso` is what the core runs to make an old computer's room stick
 (Settings → Household → Rooms → add a spare device → old computer; a GPL program
-run on its own, never bundled with Domovoi). `libchromaprint-tools`
+run on its own, never bundled with Domovoi). `tesseract-ocr` and its
+English data `tesseract-ocr-eng` (both Apache-2.0) read scanned pages for
+"What does it say?" (1.4.0); a box installed before then gets them at its
+next update or Restart. `libchromaprint-tools`
 provides `fpcalc` for library enrichment, and
 `python3-dev` + `build-essential` are what let the sdist-only pins
 (`metaphone`) compile. (No
 `espeak-ng`: see [the system-voice fallback](#1-the-system-voice-fallback-is-optional-on-linux).)
 
-`pkg-config` and `libasound2-dev` are there for **`shazamio-core`** — a
-Rust/pyo3 extension that binds ALSA. It's a transitive dependency of
-`shazamio` (the library-enricher fallback), and on any Python new enough
-to be missing its prebuilt wheel, pip compiles it from source. Without
-these two the build dies with *"The pkg-config command could not be
-found"* and takes the whole install down with it.
+`pkg-config` and `libasound2-dev` are only needed if you add the optional
+`shazam` extra: its compiled core, **`shazamio-core`**, binds ALSA, and on
+a Python without its prebuilt wheel pip builds it from source, which fails
+with *"The pkg-config command could not be found"* without them
+([Checking a new Python release](#checking-a-new-python-release)).
 
 Docker Engine — follow Docker's official apt-repository instructions for
 your release, then:
@@ -430,11 +761,13 @@ CPU-only x86_64 box, with the check added.)
 
 ```bash
 OLLAMA_VERSION=0.34.4
-# ollama-linux-amd64.tar.zst of that release (on arm64: ollama-linux-arm64.tar.zst,
-# 96f50a1192133028cf4e010d8c333f8af14b1505db6be7b2034c11487e7fd7e6)
+# ollama-linux-amd64.tar.zst of that release (x86_64)
 OLLAMA_SHA256=c238986e61d40c0cc5f4a9b9e40b9eea104350b77efa34741fc134e105cb9533
+# ollama-linux-arm64.tar.zst of the same release (aarch64: see "ARM and VMs")
+OLLAMA_SHA256_ARM64=96f50a1192133028cf4e010d8c333f8af14b1505db6be7b2034c11487e7fd7e6
+ARCH=amd64   # on aarch64: ARCH=arm64; OLLAMA_SHA256=$OLLAMA_SHA256_ARM64
 sudo apt install -y zstd
-curl -fL -o /tmp/ollama.tar.zst   "https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/ollama-linux-amd64.tar.zst"
+curl -fL -o /tmp/ollama.tar.zst   "https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/ollama-linux-$ARCH.tar.zst"
 echo "$OLLAMA_SHA256  /tmp/ollama.tar.zst" | sha256sum -c -   # must say OK; stop if not
 sudo rm -rf /usr/local/lib/ollama
 sudo tar --zstd -xf /tmp/ollama.tar.zst -C /usr/local       # bin/ollama and lib/ollama
@@ -460,6 +793,14 @@ RestartSec=3
 WantedBy=default.target
 ```
 
+On a box with 24 GB of memory or more, or NVIDIA GPUs with room to
+spare, the installer adds one line under `ExecStart=` so Ollama answers
+more than one request at once (a voice turn needn't wait behind a chat
+reply): `Environment=OLLAMA_NUM_PARALLEL=2` (3 from 48 GB, 4 with room
+on the GPUs). Each extra request costs about 1.2 GB of memory; see
+[CPU_HOST.md, "Answers at once"](CPU_HOST.md#answers-at-once) for the
+tiers and their cost.
+
 ```bash
 sudo systemctl daemon-reload && sudo systemctl enable --now ollama
 ```
@@ -482,13 +823,13 @@ python3 -m venv .venv && source .venv/bin/activate
 
 **Install from the hash-pinned lock.** `requirements-linux-py314.lock` at
 the repo root is the whole production set (the core, the dashboard, the
-`real-clients` and `voice-profile` extras, and CPU-only `torch` from
-PyTorch's CPU index), every package at an exact version with its
-SHA-256s, so a substituted or tampered download fails the install instead
-of running. Beside it, `requirements-linux-py314-no-deps.lock` pins and
-hashes `faster-whisper` and `resemblyzer`, which go in without the
-dependencies they declare (`requirements-no-deps.in` says why: PyAV and
-librosa carry LGPL libraries Domovoi doesn't use). They were compiled for
+`real-clients` and `voice-profile` extras; no torch), every
+package at an exact version with its SHA-256s, so a substituted or
+tampered download fails the install instead of running. Beside it,
+`requirements-linux-py314-no-deps.lock` pins and hashes `faster-whisper`,
+which goes in without the dependencies it declares
+(`requirements-no-deps.in` says why: PyAV carries LGPL libraries Domovoi
+doesn't use). They were compiled for
 CPython 3.14 on x86_64, which is what Ubuntu 26.04's `python3` is
 (`python3 --version`). Four installs, in this order:
 
@@ -515,26 +856,25 @@ is built here, with those checked tools rather than a fresh, unchecked
 `setuptools` that pip would otherwise download for each build (that is
 what `--no-build-isolation` is for, and why the `python3-dev` and
 `build-essential` prerequisites are there). The third installs
-`faster-whisper` and `resemblyzer` alone, hash-checked; everything they
-use is already in from the second. The fourth installs Domovoi itself and
+`faster-whisper` alone, hash-checked; everything it uses is already in
+from the second. The fourth installs Domovoi itself and
 nothing else. No `dev` extra: a server doesn't run the test suite.
 
-PyPI's default Linux `torch` build bundles its own CUDA runtime — cuBLAS,
-cuDNN, NCCL, cuFFT, cuSOLVER, Triton and friends, about **2.7 GB** of it.
-The lock pins the `+cpu` build from PyTorch's CPU index (it names that
-index itself), so none of that arrives. That is entirely separate from the
-`cuda` extra below, which only covers the wheels `ctranslate2` wants.
+Nothing in the lock is a CUDA runtime, and there is no torch at all. The
+`cuda` extra below only covers the wheels `ctranslate2` wants.
 
-Check speech recognition and the voice encoder load:
+Check speech recognition loads, and fetch voice ID's speaker model (a
+25 MB file the core would otherwise fetch on its first start; pinned by
+size and SHA-256, into the voice-models directory beside the Piper voices,
+and refused when internet access is turned off):
 
 ```bash
 python -c "from domovoi.clients.whisper import import_faster_whisper; import_faster_whisper()"
-python -c "from domovoi.clients.speaker_encoder import SpeakerEncoder; SpeakerEncoder()"
+python -c "from domovoi.clients.speaker_encoder import download_model, SpeakerEncoder; SpeakerEncoder(download_model())"
 ```
 
-Both print nothing when they work. (Not `from resemblyzer import
-VoiceEncoder`: that package imports librosa, which isn't installed;
-Domovoi runs Resemblyzer's network itself, `domovoi/clients/speaker_encoder.py`.)
+Both print nothing when they work. (`provision.sh` fetches the model in
+its `piper` step.)
 
 **No lock for your Python?** On anything but CPython 3.14 (the
 [`uv venv --python 3.13`](#if-the-wheels-arent-there-yet) route, an arm64
@@ -543,9 +883,8 @@ no hashes and installs whatever the index serves that day within the
 floors in `pyproject.toml`:
 
 ```bash
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -e ".[real-clients,voice-profile]"
-pip install --no-deps -r requirements-no-deps.in    # faster-whisper, resemblyzer
+pip install -e ".[real-clients]"
+pip install --no-deps -r requirements-no-deps.in    # faster-whisper
 ```
 
 The [update unit](#updates-from-the-dashboard) re-syncs this way too
@@ -558,9 +897,8 @@ bash scripts/linux/compile-linux-lock.sh` (pip-compile in a pinned
 machine with Docker, starting from the suite's tested versions) after any
 change to `pyproject.toml`, and commit both.
 
-> **CUDA wheels are opt-in.** They used to ride along with `real-clients`;
-> they now live in a separate `cuda` extra, so the lock pulls nothing
-> NVIDIA. On a machine that *does* have an NVIDIA GPU, add
+> **CUDA wheels are opt-in.** They live in a separate `cuda` extra, so the
+> lock pulls nothing NVIDIA. On a machine that *does* have an NVIDIA GPU, add
 > `pip install -e ".[cuda]"` (resolved from the index, not hash-checked:
 > the lock is the CPU set).
 
@@ -568,8 +906,8 @@ change to `pyproject.toml`, and commit both.
 > recognizer that follows each command while it is spoken; today it only
 > runs in *shadow* mode, logging what it would have done next to what
 > Whisper heard ([CPU_HOST.md](CPU_HOST.md#the-streaming-fast-lane)).
-> Domovoi does not install its recognizer, `sherpa-onnx`, any more
-> (2026-10): the `sherpa-onnx` wheels on PyPI compile in espeak-ng
+> Domovoi does not install its recognizer, `sherpa-onnx`: the
+> `sherpa-onnx` wheels on PyPI compile in espeak-ng
 > (GPL-3.0) for their own text to speech. To try the lane, install a
 > sherpa-onnx built with `SHERPA_ONNX_ENABLE_TTS=OFF`, or the PyPI wheel
 > knowing it carries that GPL code ([CPU_HOST.md](CPU_HOST.md#the-streaming-fast-lane)):
@@ -707,8 +1045,7 @@ Three details worth not skipping:
   `SHUTDOWN_DEADLINE_SEC` (20) after the signal it logs every thread's stack
   and exits — so `TimeoutStopSec` is only systemd's backstop, and it has to
   stay above that deadline or the journal gets a bare SIGKILL instead of
-  the stacks. Without it systemd waits 90 s. (Until 2026-09-30 the core
-  swallowed SIGTERM and every update and restart waited out exactly that.)
+  the stacks. Without it systemd waits 90 s.
 
   `control-group` is systemd's default, written out because `mixed` looks
   tempting and is worse here. The core's one long-lived child is Python's
@@ -731,6 +1068,14 @@ Three details worth not skipping:
   sudo systemctl daemon-reload
   systemctl show domovoi-core -p TimeoutStopUSec -p KillMode
   ```
+- **`OOMPolicy=continue`** on the core (1.4.0). The core runs ffmpeg,
+  ffprobe and tesseract on files somebody else made (a video sent to chat,
+  a scan); each runs under its own memory cap (`RLIMIT_AS`,
+  `domovoi/chat_video/media.py`), and should the kernel still end one for
+  want of memory, this keeps systemd from stopping the whole core with it
+  (a service's default `OOMPolicy` is `stop`). A unit you manage yourself
+  can take it from a drop-in the same way as above
+  (`printf '[Service]\nOOMPolicy=continue\n'`).
 
 Enable and start:
 
@@ -777,15 +1122,29 @@ Domovoi does; it bounds what a process gone wrong can reach directly:
   modules, logs and hostname off limits; no set-uid files, no realtime
   scheduling, no new namespaces, native system calls only, and sockets
   limited to local, IPv4, IPv6 and netlink. They run with
-  `NoNewPrivileges=yes` and no capabilities at all; `domovoi-db`, which
-  only drives the `docker` CLI, gives up devices, the clock and
-  writable-executable memory too.
+  `NoNewPrivileges=yes`. `domovoi-db` holds no capabilities at all, and,
+  since it only drives the `docker` CLI, gives up devices, the clock and
+  writable-executable memory too. `domovoi-web` holds exactly one,
+  `CAP_NET_BIND_SERVICE` (`AmbientCapabilities=` and
+  `CapabilityBoundingSet=` both name it and nothing else), so it can
+  listen on port 80 for the **short address**: `http://domovoi.local`
+  without `:6369`, a redirect to the dashboard and nothing more
+  ([SECURITY_PRIVACY.md, "The short address"](SECURITY_PRIVACY.md#the-short-address-port-80-a-redirect-and-nothing-else)).
+  The process clears its ambient set at start, so nothing it runs inherits
+  the capability. An install from before 1.4.0 gets it from its next
+  update, as the drop-in
+  `/etc/systemd/system/domovoi-web.service.d/50-domovoi-short-address.conf`.
+  A unit you wrote yourself needs those two lines to use port 80; without
+  them the dashboard runs on 6369 as before and Settings says the short
+  address is off. Something else on port 80 (a Pi-hole, nginx) keeps it:
+  Domovoi tries port 80 only when it is free, and an admin can switch the
+  short address off in Settings → System → Advanced.
 
 What is deliberately left out, and why:
 
 - **Everything that implies `NoNewPrivileges` on the core.** The version
   panel's Restart runs `sudo -n systemctl ...` from the core
-  ([2b](#2b-restart-from-the-dashboard-needs-one-sudoers-line)), and on a
+  ([Restart from the dashboard](#3-restart-from-the-dashboard-needs-one-sudoers-line)), and on a
   box with the [update unit](#updates-from-the-dashboard) that is
   `sudo -n systemctl start domovoi-update.service`, the box's only update
   path. sudo works only while its set-uid bit is honoured, and the kernel's
@@ -813,7 +1172,7 @@ What is deliberately left out, and why:
   They hide device nodes: a GPU, an SDR stick for the radio, the block
   devices the dashboard reads a satellite card's label from.
 - **`MemoryDenyWriteExecute` on core and web.** The speech and audio stack
-  (numba, torch, onnxruntime) compiles code at run time.
+  (onnxruntime) compiles code at run time.
 - **The Docker socket.** No unit setting can narrow it: the core needs it
   for the room players, and through it the service user can still do
   anything as root ([Install](#install)). The sandbox narrows the direct
@@ -829,10 +1188,9 @@ ReadWritePaths=/data/music
 ```
 
 **Check it** after `daemon-reload` and a restart: `systemd-analyze security
-domovoi-core` scores the exposure (the units this page listed before
-scored 9.0 "UNSAFE" each; the shipped ones score about 3.5 for the web and
-1.8 for `domovoi-db`, and the core, which keeps only the file-system part,
-scores higher than both), Settings → System → About & updates still offers
+domovoi-core` scores the exposure (the shipped units score about 3.5 for
+the web and 1.8 for `domovoi-db`; the core, which keeps only the
+file-system part, scores higher; unsandboxed units score 9.0 "UNSAFE"), Settings → System → About & updates still offers
 **Restart Domovoi** (its `sudo -n -l` probe runs inside the sandbox), a
 satellite turn answers, and a room's music starts (the core runs
 `docker`). The quick check for the sudo path on its own, as root:
@@ -855,13 +1213,11 @@ roll everything back ([Updates from the dashboard](#updates-from-the-dashboard))
 
 ### The loop watchdog
 
-On 2026-10-14 the core froze: port 6370 still took connections, nothing
-answered, every satellite went offline, and the dashboard's Restart could
-not help, because it asks the core to restart itself. It stayed that way
-until a power cycle, which also wiped the journal (that box kept it in RAM
-only). Two causes were found and fixed (the radio plugin decoding audio on
-the core's event loop, and database connects queuing behind a full thread
-pool); these pieces are for the next one.
+A core can freeze in a way that leaves port 6370 taking connections while
+nothing answers: every satellite goes offline, and the dashboard's Restart
+can't help, because it asks the core to restart itself. Without the pieces
+below that lasts until a power cycle, which on a box that keeps its journal
+in memory also wipes the record of what happened.
 
 **The core watches itself.** A thread outside the event loop
 (`domovoi/loop_watchdog.py`) checks a heartbeat the loop beats every
@@ -937,7 +1293,7 @@ truly stuck, never one that is busy, slow or missing its database:
   a core truly frozen has usually ended itself first. The page reads the
   status every 5 s while the core is silent, and that silence counts, so a
   press after a minute of watching acts at once; otherwise the button says
-  *making sure it's stuck* while it waits. Only silence somebody watched
+  *making sure it's stuck, then restarting* while it waits. Only silence somebody watched
   counts: more than 12 s between two silent reads (the page was closed;
   the core may have answered meanwhile) starts the count again.
 - **Not while it starts.** A core systemd reports as starting, one that
@@ -961,7 +1317,7 @@ it again. It needs no sudoers line: core and web run as the same user.
 Where it can't work (a unit systemd wouldn't restart, a core under another
 account, no systemd), the dashboard shows why and the command to run by
 hand. When the process can't be signalled but the web may use the core's
-[restart grant](#2b-restart-from-the-dashboard-needs-one-sudoers-line)
+[restart grant](#3-restart-from-the-dashboard-needs-one-sudoers-line)
 (a web unit you wrote without `NoNewPrivileges`), it runs that instead.
 
 **The journal is kept on disk.** Without that, the record of a freeze is
@@ -990,12 +1346,10 @@ sudo kill -USR1 "$(systemctl show -p MainPID --value domovoi-core)"   # every st
 
 ### The voice turn watchdog
 
-On 2026-11-09 speech recognition on the server wedged and every room sat
-in its yellow "thinking" ring for good: the satellite had sent its
-request, and the core never said what it heard, never answered and never
-sent an error. Nothing between the end of a request and its reply had a
-time limit, and a speech thread that never returns can't be stopped.
-Now every stage before the reply has one (`domovoi/turn_watchdog.py`):
+If speech recognition on the server wedges, a room would sit in its yellow
+"thinking" ring for good: a speech thread that never returns can't be
+stopped. So every stage between the end of a request and its reply has a
+time limit (`domovoi/turn_watchdog.py`):
 
 | Stage | Limit | Setting |
 |---|---|---|
@@ -1062,9 +1416,9 @@ too.
 Linux keeps every file it read in memory (the page cache) until a program
 needs the room. On a dedicated box that is free speed. Inside the Windows
 installer's WSL VM it isn't: the cache holds memory Windows wants back, and
-WSL returns it only once the VM is idle, which a house assistant rarely is
-(on 2026-11-10 a house had 51 GB of cache in a 63 GB VM next to 5 GB of
-programs, and Windows was compressing and paging around it).
+WSL returns it only once the VM is idle, which a house assistant rarely is (a
+63 GB VM has been seen holding 51 GB of cache next to 5 GB of programs,
+with Windows compressing and paging around it).
 
 So Domovoi trims it. `domovoi-cache-trim.timer` starts
 `domovoi-cache-trim.service` every 2 minutes, a oneshot that runs, as
@@ -1108,7 +1462,7 @@ root, `/usr/bin/python3 -I -S
 
 `provision.sh` (the units step) and every update run install the script
 and the two units, and enable the timer whenever it isn't enabled, so an
-install from before the trim gets it with its next update. There is no
+older install gets it with its next update. There is no
 dashboard setting: the defaults are meant to need none.
 
 **For an operator**, `/etc/domovoi/cache-trim.conf` (root's, not writable
@@ -1137,6 +1491,76 @@ journalctl -u domovoi-cache-trim --since today
 Windows-install setting, through DomovoiHost
 ([WINDOWS_HOST.md](WINDOWS_HOST.md#how-much-of-this-pc-domovoi-may-use)). A
 Linux server has no such ceiling in Domovoi.
+
+### Friend Houses' firewall
+
+Friend Houses (messages and shared lists with friends’ houses, house
+to house, with no company server in between) is off until an admin turns it on. When it runs, the core
+starts C tor in a container of its own, `domovoi-tor`, on a Docker network
+of its own: `domovoi-fh`, subnet `172.31.254.0/24`, bridge interface
+`domovoi-fh0`. Tor needs the internet, so that container can't go without
+a network. A container on an ordinary Docker bridge, though, can open
+connections to the host's own services (the dashboard, the core, Postgres,
+Ollama) and to the rest of the home network. A Tor daemon that someone
+broke into would then be inside the house. (Friend Houses' other
+container, `domovoi-fh-listener`, which reads what other houses send, has
+no network at all and needs no firewall.)
+
+So the installer fences that one network off. `domovoi-fh-firewall.service`
+runs, as root, `/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh`, a
+root-owned copy of [`scripts/linux/fh-firewall.sh`](../scripts/linux/fh-firewall.sh):
+`apply` before Docker starts, then `watch`. It adds these and nothing
+else:
+
+1. **`INPUT`:** nothing from `domovoi-fh0` reaches the host itself. That
+   traffic is the host's own, so Docker's `DOCKER-USER` chain never sees
+   it.
+2. **`DOCKER-USER` and `FORWARD`:** traffic from `172.31.254.0/24` goes
+   to a chain of its own, `DOMOVOI-FH`. That chain drops anything
+   addressed to private, shared, link-local, loopback or multicast ranges:
+   the home network, other containers, and the Windows or Mac host behind
+   a WSL or VM gateway. The jump is in `FORWARD` as well as `DOCKER-USER`,
+   so it holds where Docker hooks no `DOCKER-USER` (its nftables backend).
+3. **IPv6:** the network has no IPv6, so everything it sends over IPv6
+   is dropped, global addresses included. Without `ip6tables` there are
+   no IPv6 rules, and the state file says `ipv6=absent`.
+
+Tor relays have public addresses, so the internet still works. `apply`
+refills `DOMOVOI-FH` from scratch and inserts each jump only once, so
+running it again changes nothing. The unit is `Before=docker.service`,
+`PartOf=docker.service` and `WantedBy=docker.service`: the rules go in
+before Docker starts (so after a reboot no container Docker brings back is
+up without them), and again whenever Docker restarts. Its main process,
+`watch`, then checks every minute, puts back anything another tool
+flushed, and rewrites `/run/domovoi-fh-firewall/applied` with the time it
+last saw every rule in place.
+
+The core reads that file. If it is missing, or more than five minutes
+old, Settings → Household → Friend Houses says so plainly and the core
+does not start the Tor container (it stops one that is running).
+
+The installer puts the files in place, enables the unit and starts it,
+whether or not Friend Houses is ever turned on, so the fence is up before
+the network exists. The update unit does the same on an install made
+before the fence existed (`reconcile_fh_firewall`, step `fh-firewall`; not
+fatal if it fails). This covers every host kind:
+
+- **Native Linux:** as described above.
+- **Windows:** the WSL distro runs the same scripts.
+- **Mac:** the Lima VM runs the same scripts.
+
+To check it by hand:
+
+```bash
+sudo /usr/local/lib/domovoi-fh-firewall/fh-firewall.sh check && echo in place
+sudo iptables -S DOMOVOI-FH
+```
+
+`DOMOVOI_MANAGE_FH_FIREWALL=0` in `/etc/default/domovoi-update` leaves the
+script and unit to you, in the installer and in updates alike. If you use
+it, fence the network yourself before turning Friend Houses on, and set
+`DOMOVOI_MANAGE_FH_FIREWALL=0` in the core's environment too: without the
+state file the core otherwise refuses to start Tor.
 
 ### Internet or not
 
@@ -1346,22 +1770,20 @@ domovoi_oww_cache`, `docker builder prune`.
 
 ## Updates from the dashboard
 
-(The button was called **Pull the latest** until 2026-10-22. Where the
-update unit can restart unattended (`restart_mode` `update` and the
-sudoers grant), **Update Domovoi** is one press: the pull, then the
+The version panel's **Update Domovoi** fetches, verifies the fetched
+tip's signature (see [Signed updates](#signed-updates)), and fast-forwards
+to it. Where the update unit below can restart unattended (`restart_mode`
+`update` and the sudoers grant), that is one press: the pull, then the
 restart through the unit, asked once. Elsewhere it pulls, and **Restart to
 apply changes** follows. A press while an update is under way says
 **already updating** and follows it. On a Windows install the press also
 updates the Windows side:
-[WINDOWS_HOST.md](WINDOWS_HOST.md#update-domovoi-both-halves).)
+[WINDOWS_HOST.md](WINDOWS_HOST.md#update-domovoi-both-halves).
 
-The version panel's **Update Domovoi** (the pull) fetches, verifies the fetched tip's
-signature (see [Signed updates](#signed-updates)), and fast-forwards to
-it. A pull can bring new Python dependencies, a new Flyway migration or a
+A pull can bring new Python dependencies, a new Flyway migration or a
 new MPD image, and a bare restart of core and web applies none of them:
-`domovoi-db` runs Flyway only when *it* starts. A migration that never ran
-looks like a broken release (the V013 device-token table was the first
-time this bit).
+`domovoi-db` runs Flyway only when *it* starts, and a migration that never
+ran looks like a broken release.
 
 A fourth unit closes that gap. `domovoi-update.service` is a root oneshot
 that runs [`scripts/linux/apply-update.sh`](../scripts/linux/apply-update.sh),
@@ -1385,8 +1807,8 @@ does this:
    health-check them, usually in a few seconds. No backup, no dependency
    sync, no MPD rebuild, and `domovoi-db` is left alone, unless Postgres
    doesn't answer or its Flyway history is missing a migration the checkout
-   ships: then `domovoi-db` is restarted first (compose up plus Flyway),
-   as every plain restart did before 2026-10-05. While core and web are
+   ships: then `domovoi-db` is restarted first (compose up plus Flyway).
+   While core and web are
    stopped, Docker's GPU runtime is checked as in step 7 (and when that
    restarted Docker, `domovoi-db` is restarted too); a healthy plain
    restart ends with steps 11-13.
@@ -1420,12 +1842,29 @@ does this:
    detail says how long each unit took and how it ended, so a stop that
    needed a kill — systemd's after `TimeoutStopSec`, or this one — shows
    in the version panel instead of hiding in a slow step.
+4b. Where the venv runs on Domovoi's own CPython
+   ([The Python the venv runs on](#the-python-the-venv-runs-on): Debian 13,
+   Ubuntu 24.04 and its derivatives) and the commit's pin manifest names
+   another build of it: install that build beside the old one
+   (`scripts/linux/python-runtime.sh`, both downloads checked against their
+   SHA-256) and move the venv onto it in place (`python -m venv
+   --upgrade`), a `python` step. A failure there rolls the update back,
+   and a rollback for any reason moves the venv back onto the interpreter
+   it ran on (`rollback-python`). Under **No**, a build that is not
+   installed yet is not downloaded: the venv stays where it is (the same
+   Python version), a `python` `warn` says so, and the update goes on. A
+   venv on the system's `python3` (Ubuntu 26.04, the Windows installer's
+   distro) is never touched. At the end of a successful update (never
+   during one, never after a rollback) the builds no venv needs any more
+   are removed, a `python-cleanup` step: kept are the build the venv runs
+   on, the one before it (the one this update moved it from, else the
+   newest older one) and every build a venv on the box names.
 5. If `pyproject.toml`, a `requirements*.lock` or a bundled plugin's lock
    changed: re-sync the venv. A change to `pyproject.toml` that only moves
    `[project]`'s `version` line (every release's bump) is not a dependency
-   change: no re-sync, and a box answered **No** still takes the release. By default that is pip's resolver, as it
-   was before the lock existed: CPU torch first, then
-   `pip install -e ".[real-clients,voice-profile]"` from the index; when
+   change: no re-sync, and a box answered **No** still takes the release.
+   By default the re-sync is pip's resolver,
+   `pip install -e ".[real-clients]"` from the index; when
    the checkout has `requirements-linux-py314.lock`, the step's detail
    says it is there to opt into. With `DOMOVOI_USE_LOCK=1`
    ([The hash-pinned lock](#the-hash-pinned-lock)), and when the venv runs
@@ -1674,7 +2113,7 @@ runs: `sudo -u domovoi rm /opt/domovoi/.git/index.lock`.
 earlier update was interrupted; Domovoi cleaned up and is trying
 again").
 
-Before 2026-10-22, `docker-compose.yml` mounted the checkout's
+Older builds' `docker-compose.yml` mounted the checkout's
 `domovoi/searxng/` at `/etc/searxng` in the search helper's container,
 read-write. The SearXNG image's entrypoint runs as root and, unless
 `FORCE_OWNERSHIP` is off, chowns `/etc/searxng` to its own user (uid
@@ -1721,15 +2160,14 @@ Since the fix:
 
 [`scripts/linux/update-verifier.sh`](../scripts/linux/update-verifier.sh),
 installed root-owned as `/usr/local/lib/domovoi-update/verify-update.sh`,
-is the only way root takes code from the checkout (delta security review
-2026-10-16, S4). The checkout belongs to the service user, and so does
-everything running as that user: the core, the dashboard, every plugin. Code
-running there could edit the checkout, commit or not (an edit hidden from
-`git status` by `git update-index --skip-worktree` included), swap a file
-for a symbolic link, or plant a `refs/replace`, and before the verifier
-root ran `apply-update.sh`, `os-jobs.sh` and `gpu-runtime.sh` and copied
-the journald drop-in straight from that tree at the next Restart, signed
-updates or not. Now, before every run (`ExecStartPre`):
+is the only way root takes code from the checkout. The checkout belongs to
+the service user, and so does everything running as that user: the core,
+the dashboard, every plugin. Code running there could edit the checkout,
+commit or not (an edit hidden from `git status` by `git update-index
+--skip-worktree` included), swap a file for a symbolic link, or plant a
+`refs/replace`. So root never runs `apply-update.sh`, `os-jobs.sh`,
+`gpu-runtime.sh` or the journald drop-in from that tree. Before every run
+(`ExecStartPre`):
 
 1. HEAD is fetched into a bare mirror only root can write,
    `/var/lib/domovoi-update/mirror.git`, with `transfer.fsckObjects`: every
@@ -1827,13 +2265,14 @@ layout on this page, so you only need the file to change one:
 # Extras for the venv re-sync. The lock covers real-clients and voice-profile; any other
 # (an NVIDIA host's cuda, fastlane) is resolved from the index after it, without hash checks.
 # DOMOVOI_PIP_EXTRAS=real-clients,voice-profile
-# 1: the re-sync installs from the hash-pinned lock. Default: off, pip's resolver as before.
+# 1: the re-sync installs from the hash-pinned lock. Default: off, pip's resolver.
 # Re-seed the lock from this box's pip freeze first (The hash-pinned lock, below).
 # provision.sh sets it to 1 on the boxes it installs (they were installed from the lock).
 # DOMOVOI_USE_LOCK=1
 # The hash-pinned lock the re-sync installs from, relative to the checkout. Empty: never use one.
 # DOMOVOI_DEPS_LOCK=requirements-linux-py314.lock
-# CPU torch index, for the resolver path only (the lock names its own). Empty: skip that step.
+# PyTorch's CPU index: nothing 1.3.0 installs uses it; a rollback to an older release
+# restores that release's CPU torch from it. Empty: never ask it.
 # DOMOVOI_TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 # DOMOVOI_UPDATE_DIR=/var/lib/domovoi-update
 # DOMOVOI_UPDATE_KEEP_BACKUPS=5
@@ -1886,7 +2325,7 @@ layout on this page, so you only need the file to change one:
 ```
 
 **The sudoers grant.** The button needs one more single-command rule,
-alongside (not instead of) the restart rule in [2b](#2b-restart-from-the-dashboard-needs-one-sudoers-line):
+alongside (not instead of) the restart rule in [Restart from the dashboard](#3-restart-from-the-dashboard-needs-one-sudoers-line):
 
 ```bash
 sudo visudo -f /etc/sudoers.d/domovoi-update
@@ -1907,31 +2346,39 @@ How the core decides which restart to run: it looks for
 check, no sudo). Found, the button starts the unit, and only if the rule
 above exists. Without that rule the panel says so and shows the manual
 command; it does not fall back to a plain bounce, which would skip the
-migrations. Not found, the button bounces core and web exactly as before.
+migrations. Not found, the button bounces core and web.
 `systemctl mask domovoi-update.service` switches back to the plain bounce.
 
 ### Release channels
 
-One version for the whole project, one tag per release (`v1.0.0`,
-`v1.0.1`, `v1.1.0-rc1`), and two branches a box can follow for updates:
+One tag per release, `v` + Domovoi's own version (`v1.0.0`, `v1.0.1`,
+`v1.1.0-rc1`; the server and the Windows Setup share it, the Android app
+keeps its own: [android/README.md, "Publishing a release"](../android/README.md#publishing-a-release-the-app-every-domovoi-server-hands-out)),
+and two branches a box can follow for updates:
 
 | Channel | What it holds | Who follows it |
 |---|---|---|
 | `stable` | The latest release's commit, nothing else. It only ever fast-forwards, once a release is complete (`git push origin "v1.0.1^{commit}:refs/heads/stable"`), and never gets a release candidate. | New installs: `provision.sh`'s default, and a release build of the Windows installer. |
 | `main` | Every change, as it lands. Release candidates are tags on it. | Boxes installed before the channels, until someone switches them; whoever wants changes before they are released. |
 
-The channel is the branch the checkout tracks, so the check, **Pull the
-latest**, the rolled-back `bad_sha` and the update unit's pin all work as
-before. Settings → System → About & updates shows:
+The channel is the branch the checkout tracks, so the check, **Update
+Domovoi**, the rolled-back `bad_sha` and the update unit's pin all follow
+it. Settings → System → About & updates shows:
 
 - the release label of the code that runs: `1.0.0` on a release, `1.0.0 +
   14 (abc1234)` past one (`git describe --tags --match "v[0-9]*"`);
 - **updates**: the channel, and for an admin a choice between the two;
+- **Check for updates by itself** (ticked by default, an admin's): with the
+  internet answer **Yes**, the server checks once a day and at start, and a
+  newer **signed** release shows on Home and here with its three
+  highlights. Never under Sometimes or No. On `main`, new commits never
+  make a notice; the card says how many changes the box is past the latest
+  release instead;
 - after **Check for updates**, on `stable`: "Domovoi 1.0.1 is available",
   "the latest release", or, on a box that runs code newer than the latest
   release (switched from `main`), that updates resume with the next
-  release that includes it; on `main`: how many commits behind, and the
-  latest release.
+  release that includes it; on `main`: how many commits behind, and how
+  far past the latest release it is.
 
 **Switching** (an admin, security tier: `POST /api/config/version/channel`)
 makes the local branch of that name at the commit the box already runs and
@@ -1968,11 +2415,10 @@ The update unit can re-sync the venv from `requirements-linux-py314.lock`
 instead of pip's resolver, so that a substituted or tampered download
 fails the update and it rolls back. That is opt-in: until
 `/etc/default/domovoi-update` sets `DOMOVOI_USE_LOCK=1`, the re-sync
-resolves from the index exactly as it did before the lock existed, and
-its step says the lock is there. The reason is the first locked re-sync:
+resolves from the index, and its step says the lock is there. The reason is the first locked re-sync:
 it moves every package to the lock's version, and the lock in the
 repository is seeded from the test suite's set, not from what your box
-runs (torch, faster-whisper and the rest of the speech stack are the
+runs (faster-whisper and the rest of the speech stack are the
 newest that resolved).
 
 **A box `provision.sh` installed is opted in already.** It was installed
@@ -1982,8 +2428,7 @@ writes `DOMOVOI_USE_LOCK=1` into `/etc/default/domovoi-update` (a file
 that already sets `DOMOVOI_USE_LOCK`, to anything, is left as it is, with
 a warning when that is not `1`), and its updates install the way it was
 installed. Set it to `0` to go back to the resolver. A box set up by hand
-from the resolver, like the first Linux servers, keeps the default, off,
-until you opt it in.
+from the resolver keeps the default, off, until you opt it in.
 
 The locked re-sync installs the build tools the way the manual install
 does: the lock's own entries for `setuptools`, `wheel` and what they need
@@ -1991,8 +2436,7 @@ in the lock (found through its `# via` lines; today `packaging`), with
 their hashes, as a requirements file (`pip install --require-hashes -r`).
 Not `pip install --require-hashes -c <lock> setuptools wheel`: the pip in
 Ubuntu 26.04's venv (25.1) takes no hashes from a constraints file and
-refuses that, so before 2026-10-11 an opted-in Ubuntu 26.04 box rolled
-back every update that changed its dependencies.
+refuses that.
 
 To opt in a box you installed by hand from the resolver, re-seed the lock
 from it first:
@@ -2039,7 +2483,7 @@ from the lock, every package hash-checked ([step 5](#updates-from-the-dashboard)
 A package that does not match its hash fails the update, and it rolls
 back. If a later update can't use the lock at all (the venv moved to a
 newer Python, the lock was renamed, `DOMOVOI_DEPS_LOCK` was emptied), it
-does not stop: it resolves from the index as before, but its `sync-deps`
+does not stop: it resolves from the index, but its `sync-deps`
 step is a `warn`, the journal says WARNING, and Settings → System → About & updates shows
 **lock not applied: <reason>** under the last update until the next run.
 Re-seed and commit a lock for the new Python to go back to hash-checked
@@ -2108,7 +2552,7 @@ sudo -u domovoi git -C /opt/domovoi -c gpg.ssh.allowedSignersFile=/etc/domovoi/a
 ```
 
 (After a pull by hand, run `env_bootstrap --repair` before you restart
-anything yourself; see [Helper-container secrets](#two-more-linux-notes).)
+anything yourself; see [Helper-container secrets](#more-linux-notes).)
 
 With signing enforced and the verifier in the unit, that bound holds
 against code running as the service user too, as far as the update goes:
@@ -2205,11 +2649,10 @@ signature check always sees the commit HEAD names.
 Until signed updates are switched on, the pin catches a mistake (a
 checkout pointed at the wrong branch), not code on the box: the branches
 it checks HEAD against are the ones the checkout last fetched, copied into
-root's mirror from the checkout, and the service user can rewrite those
-(the review of the root verifier, case R4). With signing enforced it is
-the signature that bounds what runs. What signing doesn't block yet
-(planned with 1.1's signed releases): moving HEAD back to an older commit
-that was signed too.
+root's mirror from the checkout, and the service user can rewrite those.
+With signing enforced it is the signature that bounds what runs. What
+signing doesn't block yet: moving HEAD back to an older commit that was
+signed too.
 Keep the file readable by the service user (`0644`; it holds no secrets):
 the core reads the pin and the signers path from it, and while it can't,
 the dashboard offers no channel switch and says why. All four settings are optional and read from that
@@ -2337,8 +2780,7 @@ runs the whole pipeline, and **last update** in the version panel shows how
 it went. The old restart rule in `/etc/sudoers.d/domovoi-restart` can stay.
 It's used only if the unit is ever removed or masked.
 
-A box whose update unit predates the verifier (installed before
-2026-10-16) needs none of this again: its next **Restart to apply changes**
+A box whose update unit predates the verifier needs none of this again: its next **Restart to apply changes**
 moves it over by itself ([The update verifier](#the-update-verifier),
 "Existing installs").
 
@@ -2438,7 +2880,65 @@ in this order.
 
 ---
 
-## Two more Linux notes
+<a id="two-more-linux-notes"></a>
+
+## Uninstalling, and reinstalling without losing your rooms
+
+Every room is set up to trust this server's **identity**, a key in the
+service user's `~/.domovoi/server-identity.json` (mode 0600), made on the
+first start. A fresh install makes a new one, and the rooms then refuse
+it: they show a teal light and say "my server has changed" instead of
+connecting ([SECURITY_PRIVACY.md](SECURITY_PRIVACY.md#keeping-the-house-identity-across-a-reinstall)).
+Keep the identity and they reconnect by themselves.
+
+**Uninstall** (1.5.0):
+
+```bash
+sudo bash /opt/domovoi/scripts/linux/uninstall.sh                     # asks; keep data is the default
+sudo bash /opt/domovoi/scripts/linux/uninstall.sh --keep-data --yes   # unattended
+sudo bash /opt/domovoi/scripts/linux/uninstall.sh --remove-everything # asks you to type "remove everything"
+sudo bash /opt/domovoi/scripts/linux/uninstall.sh --dry-run           # says what it would do
+```
+
+- **Keep my data** (the default): Domovoi's services and timers are stopped
+  and disabled, their unit files, sudo grants (`domovoi-restart`,
+  `domovoi-update`) and helpers under `/usr/local/lib/domovoi-*` removed, and
+  its containers stopped. Kept where they are, and listed by the script with
+  their paths: the identity (its fingerprint is printed), the database (the
+  `domovoi_*` Docker volumes), the settings and secrets (`/opt/domovoi/domovoi/.env`,
+  `~/.domovoi`), the program folder, Domovoi's records in `/var/lib` and `/etc`,
+  and the service user. Running the install command again picks all of it
+  up: the database, the settings and the identity, so every room reconnects.
+- **Remove everything** also deletes the database volumes and containers,
+  `~/.domovoi` with the identity, the program folder and the records. Every
+  room must then be set up again after a new install. It asks you to type
+  `remove everything` (or `--yes`); with no terminal and no `--yes` it
+  changes nothing.
+
+Either way your media folders, Docker, Ollama and its models, other
+packages and the service account itself stay; the script's last lines say
+how to remove those by hand.
+
+**A new machine, or a fresh install: restore the identity from a backup.**
+Download it first, from the old install: Settings → System → About &
+updates → **Download house identity backup** (an admin, with the password
+again). The file is the server's private key: keep it like one. Then:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/coders-farm-official/domovoi/stable/scripts/linux/install.sh \
+  | sudo bash -s -- --restore-identity /home/alex/domovoi-house-identity.json
+```
+
+The backup is checked (its format, and that its keys belong together)
+before Domovoi first starts, and the install stops, changing nothing of
+the identity, if it isn't a usable one or if this computer already has a
+different identity (by hand: `cd /opt/domovoi && sudo -u domovoi .venv/bin/python
+-m domovoi.server_identity --restore-identity FILE --replace-existing`,
+which keeps the old key beside the new one). The rooms reconnect; the
+database starts fresh. Delete the backup from wherever you copied it once
+the install is done, or keep it somewhere only you can open.
+
+## More Linux notes
 
 **Firewall.** If `ufw` is on, satellites need `6370` and browsers need
 `6369` from the LAN:
@@ -2527,9 +3027,9 @@ alone.
 **Helper-container secrets.** `docker-compose.yml` takes the Letta server
 password from `LETTA_TOKEN` and SearXNG's signing key from `SEARXNG_SECRET`
 in `domovoi/.env`. `LETTA_TOKEN` is also what the core signs in to Letta
-with, so the two always match. There is no fallback: until October 2026
-an `.env` without them got values that were the same on every install,
-so compose now refuses every command (`domovoi-db`'s `compose up postgres`
+with, so the two always match. There is no fallback (older versions gave
+an `.env` without them values that were the same on every install), so
+compose refuses every command (`domovoi-db`'s `compose up postgres`
 included) while either is missing, and says how to add them. A fresh
 `.env` gets random values from `python -m domovoi.env_bootstrap`. An older
 one gets them from

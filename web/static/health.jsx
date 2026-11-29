@@ -26,6 +26,11 @@
 const HEALTH_DISK_WARN = 90;
 const HEALTH_DISK_ERR = 95;
 const HEALTH_POLL_MS = 60 * 1000;
+// The server rows (the core answering, the database, speech recognition)
+// come from /api/health, one cheap ping the core answers from memory: read
+// it more often than the rest, so a fall-back or a recovery shows on its
+// own instead of after a reload (sitting 2, S2-17).
+const HEALTH_SERVER_POLL_MS = 10 * 1000;
 
 // The parts of the page, in order, and what each is called.
 const HEALTH_PARTS = [
@@ -146,7 +151,7 @@ const healthGuardCheck = (guard) => {
  * problem (it ranks err → warn, then by it). `fix` is the page that fixes
  * it; `items` the rooms or plugins a row is about. */
 const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
-                        approvals, pending, version, hardware, config, internet, guard, memory }) => {
+                        approvals, pending, version, hardware, config, internet, guard, memory, phoneApp }) => {
   const v = viewer || {};
   const out = [];
   const add = (c) => out.push(c);
@@ -191,6 +196,9 @@ const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
     const c = { key: 'stt', part: 'server', label: 'speech recognition', scope: 'open', order: 4,
                 fix: '#settings/models', fixLabel: 'models' };
     const stt = health && health.stt;
+    // A Mac with the speech service (mac-installer PHASE8A-STT.md): say
+    // which one hears the turns. Absent everywhere else.
+    const eng = health && health.stt_engine;
     // The turn watchdog (core /v1/health `speech`, 2026-11-09): a speech
     // worker stuck on one request (only a restart frees it), or a request
     // that timed out lately.
@@ -202,6 +210,23 @@ const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
       const mins = Math.max(1, Math.round((speech.stuck_for_s || 0) / 60));
       add({ ...c, tone: 'err', fix: '#settings/about', fixLabel: 'restart',
             text: `speech recognition is stuck (for ${mins} min) · the rooms can't understand anyone until Domovoi restarts` });
+    } else if (eng && eng.active === 'host' && eng.use_host !== false) {
+      // Which one heard the latest request: on a Mac whose language models
+      // share the graphics chip, a request that comes while they are
+      // answering is heard on the processor instead (core
+      // whisper_remote_shares_gpu).
+      const last = eng.last_engine === 'local'
+        ? (eng.last_reason === 'gpu_shared_llm_busy'
+          ? ' · the last request was heard on the processor while the language model was busy'
+          : ' · the last request was heard on the processor')
+        : '';
+      add(stt === 'unavailable'
+        ? { ...c, tone: 'warn', text: "ready · on this Mac's graphics chip only · the processor's backup didn't load" }
+        : { ...c, tone: 'ok', text: "ready · on this Mac's graphics chip" + last });
+    } else if (eng && stt !== 'unavailable' && eng.use_host !== false && eng.host_state === 'down') {
+      add({ ...c, tone: 'warn', text: "working on the processor · the Mac's speech service isn't answering" });
+    } else if (eng && stt !== 'unavailable' && eng.host_state === 'refused') {
+      add({ ...c, tone: 'warn', text: 'working on the processor · the speech service address was refused' });
     } else if (stt === 'unavailable') {
       add({ ...c, tone: 'err', text: "speech recognition is off · the rooms can't understand anyone" });
     } else if (stt === 'fallback') {
@@ -233,6 +258,20 @@ const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
       if (disk.percent >= HEALTH_DISK_WARN) {
         add({ ...c, tone: disk.percent >= HEALTH_DISK_ERR ? 'err' : 'warn', text: `home disk is ${pct}% full` });
       } else add({ ...c, tone: 'ok', text: `home disk is ${pct}% full` });
+    }
+  }
+  // A VM install's fence (provision.sh --vm-guard): a row only on a box
+  // that has one, so no other house sees it. The server still runs without
+  // the fence; this says it is missing.
+  {
+    const guardState = hardware && hardware.vm_guard;
+    if (guardState && guardState.loaded !== null && guardState.loaded !== undefined) {
+      const c = { key: 'vmguard', part: 'server', label: 'VM fence', scope: 'admin', order: 16 };
+      if (guardState.loaded === false) {
+        add({ ...c, tone: 'warn',
+              text: "the VM fence isn't loaded · this machine can reach more of the host than it should · "
+                + `see ${guardState.unit || 'domovoi-vm-guard.service'} (systemctl status)` });
+      } else add({ ...c, tone: 'ok', text: "loaded · the host's other services are out of reach" });
     }
   }
   {
@@ -379,6 +418,27 @@ const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
             text: approvals.length === 1
               ? `${approvals[0].room_id} is waiting for approval`
               : `${approvals.length} rooms are waiting for approval` });
+    }
+  }
+  {
+    // The phone app on this server (GET /api/satellites/android-app, an
+    // admin read). The install puts it here with its other downloads
+    // (owner decision 2026-11-15, scripts/linux/provision.sh phone-app);
+    // when it couldn't, or on a server set up by hand, this stays a
+    // reminder that the server needs the internet once to download it. A
+    // server from before the app (no release) has nothing to say.
+    const c = { key: 'phoneapp', part: 'rooms', label: 'phone app', scope: 'admin', order: 11.5,
+                fix: '#settings/phones-and-browsers/get-the-app', fixLabel: 'get the app' };
+    const app = phoneApp;
+    if (waits) add(wait(c));
+    else if (!app) add(unread(c));
+    else if (!app.release) add({ ...c, tone: 'idle', text: 'no app release yet' });
+    else if (app.fetch && app.fetch.running) add({ ...c, tone: 'idle', text: 'downloading the phone app to this server…' });
+    else if (app.ready) {
+      add({ ...c, tone: 'ok', text: `on this server · phones can install Domovoi ${app.release.version_name} from here` });
+    } else {
+      add({ ...c, tone: 'warn',
+            text: "the phone app isn't on this server yet · it needs the internet once to download it" });
     }
   }
   {
@@ -739,6 +799,77 @@ const HealthLimitsCard = () => {
   );
 };
 
+/* Recent problems (admin only): the last warnings and errors the web and
+ * the core logged, newest first (GET /api/health/recent-problems,
+ * web/backend/api/recent_problems.py). A security-tier read: the admin's
+ * sign-in in this tab (the cookie alone gets 403), never before setup, so
+ * the panel isn't drawn on an unclaimed box. In memory only, redacted like the
+ * log file, forgotten on a restart. Copy writes them as plain text, one
+ * line each, for a forum post or a bug report. */
+const healthProblemsText = (lines) => (lines || [])
+  .map((l) => `${l.at} ${l.process} ${l.level} ${l.logger}: ${l.message}`).join('\n');
+
+const HEALTH_PROBLEM_LEVEL = { WARNING: 'warning', ERROR: 'error', CRITICAL: 'critical' };
+
+const HealthRecentProblems = () => {
+  const r = useApiObject('/api/health/recent-problems', HEALTH_QUIET);
+  const [copied, setCopied] = React.useState(null);
+  const lines = (r.data && Array.isArray(r.data.lines)) ? r.data.lines : [];
+  const copy = async () => {
+    const ok = await copyToClipboard(healthProblemsText(lines));
+    setCopied(ok ? 'copied' : 'copy failed · select the lines and copy them');
+  };
+  const refresh = () => { setCopied(null); r.refresh(); };
+  const coreMissing = r.data && r.data.core && r.data.core !== 'ok';
+  return (
+    <div data-settings-mark="problems" data-health-recent="card">
+      <Card title="Recent problems" sub="warnings and errors since Domovoi last started · newest first">
+        <div className="health-problems" data-health-problems={lines.length}>
+          <div className="health-problems-actions">
+            <Button type="button" icon="refresh-cw" onClick={refresh} disabled={r.loading}
+                    data-problems-action="refresh">refresh</Button>
+            {lines.length > 0 && (
+              <Button type="button" icon="copy" onClick={copy} data-problems-action="copy">copy</Button>
+            )}
+            {copied && <span className="health-mem-facts" role="status">{copied}</span>}
+          </div>
+          {coreMissing && (
+            <div className="health-mem-missing" data-problems-core={r.data.core}>
+              {r.data.core === 'unreachable'
+                ? 'the core isn’t answering · only the dashboard’s own lines are here'
+                : 'the core didn’t share its lines · only the dashboard’s own are here'}
+            </div>
+          )}
+          {r.data == null && r.error != null && !r.loading && (
+            <div className="health-mem-missing" data-problems-error={r.error.status || 1}>
+              {r.error.status === 401 || r.error.status === 403
+                ? 'sign in again in this tab to read them' : 'couldn’t read them'}
+            </div>
+          )}
+          {r.data != null && lines.length === 0 && (
+            <div className="health-mem-facts" data-problems-empty="1">nothing to show</div>
+          )}
+          {lines.length > 0 && (
+            <ul className="health-problems-list">
+              {lines.map((l, i) => (
+                <li key={`${l.at}-${l.process}-${i}`} className="health-problem" data-level={l.level}
+                    data-process={l.process}>
+                  <span className="health-problem-meta mono">
+                    <span title={l.at}>{relTime(l.at)}</span>
+                    {' · '}{l.process}
+                    {' · '}{HEALTH_PROBLEM_LEVEL[l.level] || String(l.level || '').toLowerCase()}
+                  </span>
+                  <span className="health-problem-msg mono">{l.logger}: {l.message}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+};
+
 const HealthRow = ({ c }) => {
   const problem = c.tone === 'err' || c.tone === 'warn';
   const [open, setOpen] = React.useState(false);
@@ -805,6 +936,7 @@ const HealthPanel = ({ marks = [] }) => {
   // Read once per visit, not polled: the core looks at Docker and every
   // process for it (bounded, cached 15 s there).
   const memory = useApiObject(admin ? '/api/models/memory' : null, HEALTH_QUIET);
+  const phoneApp = useApiObject(admin ? '/api/satellites/android-app' : null, HEALTH_QUIET);
   const m = useCtrModel();
 
   // Browser-side plugin errors (index.html's pipeline): re-render on news.
@@ -814,12 +946,20 @@ const HealthPanel = ({ marks = [] }) => {
     return pe.subscribe(force);
   }, []);
   React.useEffect(() => {
+    const hidden = () => { try { return document.hidden; } catch { return false; } };
     const t = setInterval(() => {
-      try { if (document.hidden) return; } catch { /* no document */ }
-      health.refresh(); cfg.refresh();
+      if (hidden()) return;
+      cfg.refresh();
       if (admin) { approvals.refresh(); version.refresh(); }
     }, HEALTH_POLL_MS);
-    return () => clearInterval(t);
+    const fast = setInterval(() => { if (!hidden()) health.refresh(); }, HEALTH_SERVER_POLL_MS);
+    // Back on the page (another tab, a phone waking): read the server rows now.
+    const onShow = () => { if (!hidden()) health.refresh(); };
+    try { document.addEventListener('visibilitychange', onShow); } catch { /* no document */ }
+    return () => {
+      clearInterval(t); clearInterval(fast);
+      try { document.removeEventListener('visibilitychange', onShow); } catch { /* no document */ }
+    };
   }, [admin]);
 
   const checks = healthChecks({
@@ -827,7 +967,7 @@ const HealthPanel = ({ marks = [] }) => {
     pluginErrors: (window.DomovoiPluginErrors && window.DomovoiPluginErrors._bySlug) || {},
     acq: acq.data, approvals: approvals.data, pending: pending.data,
     version: version.data, hardware: hardware.data, config: cfg.data, internet: internet.data,
-    guard: m.s, memory: memory.data,
+    guard: m.s, memory: memory.data, phoneApp: phoneApp.data,
   });
   const visibility = (cfg.data && cfg.data.home_problems_visibility) || 'everyone';
   const audience = (!admin && !cfg.data && !cfg.error) ? 'none' : healthAudience({ viewer, visibility, shared });
@@ -910,6 +1050,8 @@ const HealthPanel = ({ marks = [] }) => {
         );
       })}
       {admin && <HealthLimitsCard/>}
+      {/* Security tier (an admin's sign-in, 501 before setup): never before setup. */}
+      {admin && !viewer.unclaimed && <HealthRecentProblems/>}
       {m.toastNode}
     </div>
   );
@@ -921,4 +1063,4 @@ window.DomovoiSettingsSections = window.DomovoiSettingsSections || {};
 window.DomovoiSettingsSections.health = { Panel: HealthPanel };
 
 Object.assign(window, { healthChecks, healthProblems, healthAudience, healthViewer, healthSize, healthTrimWords,
-  healthLimitsWords, HealthPanel });
+  healthLimitsWords, healthProblemsText, HealthRecentProblems, HealthPanel });

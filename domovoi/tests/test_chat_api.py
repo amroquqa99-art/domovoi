@@ -15,10 +15,11 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 import web.backend.api.chat as chat_api
 from domovoi.clients import ollama as ollama_mod
+from domovoi.tests.chat_devices import DeviceTestClient, new_device_id
+from fastapi.testclient import TestClient
 from domovoi.tests.conftest import requires_db
 from web.backend.main import app
 
@@ -36,11 +37,14 @@ TINY_PNG = _tiny_png()
 
 # Nothing a user reads may carry these (the owner's 2026-10-11 report: a
 # raw httpx error naming http://localhost:11434/api/chat and a help URL).
-_LEAKS = ("localhost", "127.0.0.1", "11434", "http", "mozilla", "api/chat", "Client error")
+# The port with its colon: bare digits also turn up in timestamps
+# ("…28:44.114344"), which made this fail one run in a few hundred.
+_LEAKS = ("localhost", "127.0.0.1", ":11434", "http", "mozilla", "api/chat", "Client error")
 
 
 def _client():
-    return TestClient(app, headers={"X-Requested-With": "domovoi-tests"})
+    # A device of its own: its chats are private to it (chat_access, V086).
+    return DeviceTestClient(app)
 
 
 @pytest.fixture
@@ -166,11 +170,14 @@ def test_a_reply_keeps_its_stats_and_the_sender_its_device(monkeypatch):
             })
 
     monkeypatch.setattr(chat_api.ollama_client, "chat_stream", _stream)
-    with _client() as c:
-        assert c.post("/api/devices/register", json={"device_id": "chat-test-phone", "name": "Kitchen tablet"}).status_code == 200
+    phone = new_device_id("chat-test-phone")
+    with DeviceTestClient(app, device_id=phone) as c:
+        assert c.patch(f"/api/devices/{phone}", json={"name": "Kitchen tablet"}).status_code == 200
         t = c.post("/api/chat/threads", json={}).json()
+        # The body's device_id is self-asserted and ignored: the row gets
+        # the device the key resolved to (private chats, 1.5.0).
         r = c.post(f"/api/chat/threads/{t['id']}/messages",
-                   json={"content": "hello", "device_id": "chat-test-phone"})
+                   json={"content": "hello", "device_id": "chat-test-someone-else"})
         done = next(d for ev, d in _sse_events(r.text) if ev == "done")
         st = done["stats"]
         assert st["prompt_tokens"] == 50 and st["output_tokens"] == 20
@@ -183,27 +190,45 @@ def test_a_reply_keeps_its_stats_and_the_sender_its_device(monkeypatch):
         assert st["context_limit"] == chat_api._HISTORY_LIMIT
         assert st["first_token_ms"] >= 0 and st["wall_ms"] >= st["first_token_ms"]
 
-        msgs = c.get(f"/api/chat/threads/{t['id']}/messages").json()["messages"]
+        # L39 (1.5.0): reads carry no device ids — ``mine`` against the
+        # caller's own device (its key), and the device's name.
+        msgs = c.get(f"/api/chat/threads/{t['id']}/messages",
+                     headers={"X-Device-Id": "chat-test-other"}).json()["messages"]
         user, reply = msgs
-        assert user["device_id"] == "chat-test-phone"
+        assert "device_id" not in user and "device_id" not in reply
+        assert user["mine"] is True and reply["mine"] is False
         assert user["device_name"] == "Kitchen tablet"
         assert user["stats"] is None
-        assert reply["stats"] == st and reply["device_id"] is None
+        assert reply["stats"] == st
+        assert "device_id" not in done and done["mine"] is False
+        # Shared, so other devices read it: never theirs, even naming the
+        # phone's id.
+        assert c.patch(f"/api/chat/threads/{t['id']}", json={"shared": True}).status_code == 200
+        with DeviceTestClient(app) as o:
+            other = o.get(f"/api/chat/threads/{t['id']}/messages",
+                          headers={"X-Device-Id": phone}).json()["messages"]
+        assert [m["mine"] for m in other] == [False, False]
+        with TestClient(app, headers={"X-Requested-With": "domovoi-tests"}) as keyless:
+            bare = keyless.get(f"/api/chat/threads/{t['id']}/messages").json()["messages"]
+        assert [m["mine"] for m in bare] == [False, False]
+        assert all("device_id" not in m for m in other + bare)
+        assert phone not in c.get(f"/api/chat/threads/{t['id']}/messages").text
 
 
 @requires_db
 @pytest.mark.parametrize("bad", ["../../etc", "a b", "<img src=x>", "x"])
 def test_a_malformed_device_id_is_not_kept(stub_stream, bad):
     """Security review 2026-09-30: the id is self-asserted (like queue
-    provenance) and was stored as sent; now only a well-formed one is kept,
-    as every other route that reads a device id does."""
+    provenance) and was stored as sent. Since 1.5.0 the body's id is never
+    kept at all: the row records the device its key resolved to."""
     with _client() as c:
         t = c.post("/api/chat/threads", json={}).json()
         r = c.post(f"/api/chat/threads/{t['id']}/messages",
                    json={"content": "hello", "device_id": bad})
         assert r.status_code == 200
         user = c.get(f"/api/chat/threads/{t['id']}/messages").json()["messages"][0]
-        assert user["role"] == "user" and user["device_id"] is None
+        assert user["role"] == "user" and "device_id" not in user and user["mine"] is True
+        assert user["device_name"] == c.device_id
 
 
 def test_reply_stats_leave_out_what_is_unknown() -> None:
@@ -328,7 +353,7 @@ def test_a_picture_without_the_vision_model_is_refused_up_front(uploads_dir, stu
         assert err == {
             "code": "vision_model_missing", "model": "qwen2.5vl:7b",
             "detail": "Pictures need the vision model qwen2.5vl:7b, which isn't installed on this "
-                      "Domovoi. An admin can install it in Settings → Models, or pick another "
+                      "Domovoi. An admin can install it in Settings → Chat & AI → Models, or pick another "
                       "vision model there.",
         }
         done = dict(events)["done"]
@@ -576,3 +601,49 @@ def test_staged_pictures_never_sent_go_after_an_hour(uploads_dir, stub_stream, t
         # Deleting the chat removes the picture it carried.
         assert c.delete(f"/api/chat/threads/{t['id']}").status_code == 200
         assert not any(uploads_dir.glob(f"{sent}*"))
+
+
+# ─── Voice goes first (S3-7) ────────────────────────────────────────────────
+@requires_db
+def test_a_reply_waits_for_a_voice_turn_and_says_so(stub_stream, monkeypatch):
+    """While the core answers a voice turn, a typed reply first sends a
+    ``waiting_for_voice`` status, then waits, then streams."""
+    from web.backend.api import chat_doc_jobs as jobs_api
+
+    answers = iter([True, True, False])
+
+    async def _busy():
+        return next(answers, False)
+
+    monkeypatch.setattr(jobs_api, "voice_busy", _busy)
+    with _client() as c:
+        t = c.post("/api/chat/threads", json={}).json()
+        r = c.post(f"/api/chat/threads/{t['id']}/messages", json={"content": "hi"})
+        events = _sse_events(r.text)
+    assert events[0] == ("status", {"state": "waiting_for_voice"})
+    assert [d["text"] for ev, d in events if ev == "delta"] == ["Hello", " there"]
+
+
+@requires_db
+def test_a_refusal_never_asks_about_voice(uploads_dir, stub_stream, tags, monkeypatch):
+    """A refusal (a picture with no vision model set) is said at once,
+    voice or not: only a reply that asks the model waits."""
+    from web.backend.api import chat_doc_jobs as jobs_api
+
+    asked: list[int] = []
+
+    async def _busy():
+        asked.append(1)
+        return True
+
+    monkeypatch.setattr(jobs_api, "voice_busy", _busy)
+    monkeypatch.setattr(chat_api.core_settings, "ollama_vision_model", "")
+    with _client() as c:
+        token = _upload(c)
+        t = c.post("/api/chat/threads", json={}).json()
+        r = c.post(f"/api/chat/threads/{t['id']}/messages",
+                   json={"content": "and this?", "images": [{"token": token, "name": "x.png"}]})
+        events = _sse_events(r.text)
+    assert next(d for ev, d in events if ev == "error")["code"] == "vision_model_missing"
+    assert not any(ev == "status" for ev, _ in events)
+    assert asked == []

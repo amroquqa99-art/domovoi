@@ -37,7 +37,7 @@ The core's private key lives one filename away at
 developer machine, an all-in-one install, a container satellite beside a
 core) the two used to be the same path.
 
-Stdlib only (plus the optional ``cryptography`` speed-up), because
+Stdlib only (plus ``cryptography`` where the venv has it), because
 :mod:`satellite.provisioning_mode` runs before the venv has anything else.
 """
 
@@ -49,7 +49,9 @@ import json
 import logging
 import os
 import secrets
+import socket
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -66,6 +68,18 @@ HEALTH_CONTEXT = b"domovoi-health-v1"
 MANIFEST_CONTEXT = b"domovoi-manifest-v1"
 # The manifest signature that also covers the list's issue time and serial.
 MANIFEST_CONTEXT_V2 = b"domovoi-manifest-v2"
+# Support-session control frames (1.5.0, satellite/support_shell.py). The
+# core's domovoi/server_identity.py holds the same string.
+SUPPORT_CONTEXT = b"domovoi-support-v1"
+#: How far a signed support frame's issue time may be from this device's
+#: clock. The per-connection nonce is what stops a replay; this only refuses
+#: a frame signed long ago (the clock is the server's, set on every connect).
+SUPPORT_MAX_SKEW_SEC = 120
+#: The direction label in what a satellite signs about a support session
+#: (with its own support key, satellite/support_shell.py): the server's
+#: frames are the context then the document, the satellite's the context,
+#: this label, then the document, so neither can stand in for the other.
+SUPPORT_FROM_SATELLITE = b"satellite-to-server"
 
 CODE_CHANNEL = "satellite-code"
 PLUGIN_CHANNEL = "satellite-plugins"
@@ -113,16 +127,38 @@ PENDING_SERVER_SIDECAR = CONFIG_DIR / "pending-server.json"
 
 HTTP_TIMEOUT_SEC = 5.0
 _CHALLENGE_BYTES = 16
+#: The most of a /v1/health answer that is read. A real one is well under
+#: a kilobyte; anything past this is not a Domovoi server's.
+HEALTH_BODY_MAX_BYTES = 64 * 1024
 
 
 # ─── primitives ───────────────────────────────────────────────────────────
 
+_BACKEND_LOGGED = False
+
+
 def _backend() -> str:
+    """``"cryptography"`` when the venv has it, else ``"pure"``: the
+    vendored satellite/_ed25519.py, for a 32-bit Pi OS image with no wheel
+    for it. Said once per process in the log, so a unit on the fallback is
+    never one silently."""
+    global _BACKEND_LOGGED
     try:
         import cryptography.hazmat.primitives.asymmetric.ed25519  # noqa: F401
     except Exception:      # noqa: BLE001 — any import failure means "not available"
-        return "pure"
-    return "cryptography"
+        name = "pure"
+    else:
+        name = "cryptography"
+    if not _BACKEND_LOGGED:
+        _BACKEND_LOGGED = True
+        if name == "pure":
+            log.warning(
+                "cryptography is not installed: server signatures are checked "
+                "with the pure-Python fallback (satellite/_ed25519.py)"
+            )
+        else:
+            log.info("server signatures are checked with cryptography")
+    return name
 
 
 def verify(public: bytes, message: bytes, signature: bytes) -> bool:
@@ -130,8 +166,11 @@ def verify(public: bytes, message: bytes, signature: bytes) -> bool:
     Never raises: everything wrong is the same answer."""
     from satellite import _ed25519 as _pure
 
-    if _pure.small_order_part(public, signature):
-        return False   # a key or R of small order proves nothing, whichever backend
+    # A malformed or non-canonical encoding, a key or R of small order, S
+    # out of range: refused before either backend sees it, so OpenSSL and
+    # the fallback give the same answer to every input.
+    if not _pure.precheck(public, signature):
+        return False
     if _backend() == "cryptography":
         from cryptography.hazmat.primitives.asymmetric import ed25519
 
@@ -142,9 +181,7 @@ def verify(public: bytes, message: bytes, signature: bytes) -> bool:
             return True
         except Exception:      # noqa: BLE001
             return False
-    from satellite import _ed25519
-
-    return _ed25519.verify(public, message, signature)
+    return _pure.verify(public, message, signature)
 
 
 def unb64(value: object) -> bytes | None:
@@ -167,12 +204,17 @@ def canonical_json(doc: Any) -> bytes:
     ).encode("utf-8")
 
 
-def health_message(challenge: str, addr: str | None = None) -> bytes:
+def health_message(challenge: str, addr: str | None = None,
+                   pairing_proof: int | None = None) -> bytes:
     """What the core signs for a health challenge. With ``addr`` — the
-    ``host:port`` we dialed — the address is part of the message."""
+    ``host:port`` we dialed — the address is part of the message, and with
+    ``pairing_proof`` (only ever with an address) so is the version of the
+    approval exchange the server speaks: ``pairing_proof=N``, 0 for none."""
     message = HEALTH_CONTEXT + b"\n" + challenge.encode("utf-8")
     if addr is not None:
         message += b"\n" + addr.encode("utf-8")
+        if pairing_proof is not None:
+            message += b"\npairing_proof=" + str(int(pairing_proof)).encode("ascii")
     return message
 
 
@@ -198,12 +240,86 @@ def manifest_message_v2(
     return MANIFEST_CONTEXT_V2 + b"\n" + canonical_json(signed)
 
 
+def support_message(doc: Any) -> bytes:
+    """What the core signs for a support-session control frame."""
+    return SUPPORT_CONTEXT + b"\n" + canonical_json(doc)
+
+
+def support_reply_message(doc: Any) -> bytes:
+    """What this device signs for a support frame it sends: the context,
+    the direction label, then the canonical document."""
+    return SUPPORT_CONTEXT + b"\n" + SUPPORT_FROM_SATELLITE + b"\n" + canonical_json(doc)
+
+
+def verify_support(
+    envelope: Any, *, kind: str, expected_fingerprint: str | None,
+    satellite_id: str, nonce: str | None, now: float,
+    satellite_key: str | None = None,
+    max_skew: float = SUPPORT_MAX_SKEW_SEC,
+) -> dict[str, Any]:
+    """The signed document inside a support frame's ``signed`` field, or
+    :class:`IdentityError`.
+
+    Refused: no pinned fingerprint (nothing to check against), a missing or
+    malformed envelope, a key other than the pinned one, a bad signature, a
+    document for another kind of frame, another satellite or another
+    connection (``nonce``) or another device key (``satellite_key``: the
+    public half of this device's support key, which the server names in
+    every frame so a key swapped in the hello is caught here), and one
+    issued more than ``max_skew`` seconds from this device's clock."""
+    if not expected_fingerprint:
+        raise IdentityError("this device has no pinned server key")
+    if not satellite_key:
+        raise IdentityError("this device has no support key")
+    if not nonce:
+        raise IdentityError("no connection nonce")
+    if not isinstance(envelope, dict):
+        raise IdentityError("the frame is not signed")
+    if envelope.get("algorithm") != ALGORITHM:
+        raise IdentityError("unsupported signature algorithm")
+    public = unb64(envelope.get("public_key"))
+    signature = unb64(envelope.get("signature"))
+    doc = envelope.get("doc")
+    if public is None or signature is None or not isinstance(doc, dict):
+        raise IdentityError("the signature is malformed")
+    if fingerprint_for(public) != expected_fingerprint:
+        raise IdentityError("signed by a key other than this device's server")
+    if not verify(public, support_message(doc), signature):
+        raise IdentityError("the signature did not verify")
+    if doc.get("kind") != kind:
+        raise IdentityError("signed for another kind of frame")
+    if doc.get("satellite_id") != satellite_id:
+        raise IdentityError("signed for another satellite")
+    if doc.get("nonce") != nonce:
+        raise IdentityError("signed for another connection")
+    if doc.get("satellite_key") != satellite_key:
+        raise IdentityError("signed for another device key")
+    issued = doc.get("issued_at")
+    if not isinstance(issued, int) or isinstance(issued, bool) or abs(now - issued) > max_skew:
+        raise IdentityError("the signed frame is stale (check this device's clock)")
+    return doc
+
+
 def manifest_digest(manifest: Any) -> str:
     return hashlib.sha256(canonical_json(manifest)).hexdigest()
 
 
-def new_challenge() -> str:
-    return secrets.token_hex(_CHALLENGE_BYTES)
+#: A challenge that starts with this asks the server to SIGN whether it
+#: speaks the approval exchange (satellite/pairing_proof.py): a 1.4.0 core
+#: then adds ``pairing_proof=N`` to the signed message and to its answer.
+#: It rides in the challenge, not in a query flag of its own, because the
+#: challenge is the one thing a host in the middle cannot change without
+#: breaking the signature: stripping a flag AND the answer's field would
+#: otherwise pass a new server off as an old one — which a device asks the
+#: old way (its code in the hello, a bare ``ready`` believed). An older
+#: core signs such a challenge like any other, and an older device never
+#: sends one.
+PAIRING_PROOF_CHALLENGE_PREFIX = "pairing-proof."
+
+
+def new_challenge(*, pairing_proof: bool = False) -> str:
+    nonce = secrets.token_hex(_CHALLENGE_BYTES)
+    return PAIRING_PROOF_CHALLENGE_PREFIX + nonce if pairing_proof else nonce
 
 
 def dialed_address(http_base: str) -> str:
@@ -430,9 +546,49 @@ class IdentityUnavailable(IdentityError):
     outage."""
 
 
+class DifferentServer(IdentityError):
+    """The server answered with a complete, valid proof — a signature over
+    OUR nonce and the address we dialed — for a key that is not the one
+    this device is pinned to. A different Domovoi (another house, or this
+    one reinstalled with a new identity) at that address.
+
+    Told apart from the other refusals only so the room can SAY so
+    ("my server changed, set me up again") instead of the generic
+    no-server blink. It changes nothing about trust: the caller refuses it
+    exactly as before, records nothing and never re-pins. ``fingerprint``
+    is the other server's (public) one; ``addr`` the address dialed."""
+
+    def __init__(self, message: str, *, fingerprint: str, addr: str | None) -> None:
+        super().__init__(message)
+        self.fingerprint = fingerprint
+        self.addr = addr
+
+
+# The last DifferentServer any check in this process met: (monotonic time,
+# the address dialed, the other fingerprint). Read by the client to tell
+# the room; never used for any trust decision.
+_LAST_DIFFERENT: tuple[float, str | None, str] | None = None
+
+
+def _note_different(addr: str | None, fingerprint: str) -> None:
+    global _LAST_DIFFERENT
+    _LAST_DIFFERENT = (time.monotonic(), addr, fingerprint)
+
+
+def last_different_server() -> tuple[float, str | None, str] | None:
+    """``(monotonic time, address dialed, fingerprint)`` of the last valid
+    proof for a key other than the pin, or None."""
+    return _LAST_DIFFERENT
+
+
+def forget_different_server() -> None:
+    global _LAST_DIFFERENT
+    _LAST_DIFFERENT = None
+
+
 def verify_health_document(
     doc: Any, *, challenge: str, expected_fingerprint: str | None,
-    addr: str | None = None,
+    addr: str | None = None, pairing_proof: int | None = None,
 ) -> str:
     """The fingerprint the answer proved, or raise :class:`IdentityError`.
 
@@ -450,7 +606,11 @@ def verify_health_document(
     connection. Either way it is not proof that THIS host is the server.
     Unpinned, an unbound answer is still accepted and recorded — a device
     with nothing to compare against cannot tell a relay from a core by any
-    means, and refusing would only strand it against an older core."""
+    means, and refusing would only strand it against an older core.
+
+    ``pairing_proof`` is the approval-exchange version the answer says the
+    server speaks, checked as part of the signed message
+    (:func:`verify_health_proof`); only a bound answer can carry it."""
     if not isinstance(doc, dict):
         raise IdentityError("the server's answer was not a document")
     identity = doc.get("identity")
@@ -487,8 +647,12 @@ def verify_health_document(
                 f"the signed address {signed_addr} is not the one dialed "
                 f"({addr}): this answer was signed for a different connection"
             )
-        message = health_message(challenge, addr)
+        message = health_message(challenge, addr, pairing_proof)
     else:
+        if pairing_proof is not None:
+            raise IdentityError(
+                "the server's approval-proof advert is not bound to the address dialed"
+            )
         message = health_message(challenge)
     if not verify(public, message, signature):
         raise IdentityError("the server's signature did not verify")
@@ -497,11 +661,193 @@ def verify_health_document(
     if claimed and claimed != actual:
         raise IdentityError("the server's fingerprint does not match its key")
     if expected_fingerprint and actual != expected_fingerprint:
-        raise IdentityError(
+        # Only here, after the signature over our nonce (and, pinned, the
+        # dialed address) checked out: a host that merely says another key,
+        # or relays someone else's answer, never gets this far.
+        _note_different(addr, actual)
+        raise DifferentServer(
             f"this is a different server: {actual} is not the "
-            f"{expected_fingerprint} this device was prepared for"
+            f"{expected_fingerprint} this device was prepared for",
+            fingerprint=actual, addr=addr,
         )
     return actual
+
+
+def verify_health_proof(
+    doc: Any, *, challenge: str, expected_fingerprint: str | None, addr: str,
+) -> tuple[str, int]:
+    """The fingerprint an answer to a :data:`PAIRING_PROOF_CHALLENGE_PREFIX`
+    challenge proved, and the approval-exchange version the server SIGNED
+    (0: it speaks none — an older server signs no such line). Raise
+    :class:`IdentityError` otherwise.
+
+    A 1.4.0 server signs ``pairing_proof=N`` for such a challenge, so an
+    answer whose field was stripped or changed on the way fails here
+    instead of passing for an older server's."""
+    if not challenge.startswith(PAIRING_PROOF_CHALLENGE_PREFIX):
+        raise ValueError("not a pairing-proof challenge")
+    advert = doc.get("pairing_proof") if isinstance(doc, dict) else None
+    if advert is None:
+        fingerprint = verify_health_document(
+            doc, challenge=challenge, expected_fingerprint=expected_fingerprint, addr=addr,
+        )
+        return fingerprint, 0
+    if not (isinstance(advert, int) and not isinstance(advert, bool) and advert >= 0):
+        raise IdentityError("the server's approval-proof advert is malformed")
+    fingerprint = verify_health_document(
+        doc, challenge=challenge, expected_fingerprint=expected_fingerprint, addr=addr,
+        pairing_proof=advert,
+    )
+    return fingerprint, advert
+
+
+def read_health_body(r: Any, *, timeout: float,
+                     limit: int = HEALTH_BODY_MAX_BYTES) -> bytes:
+    """A /v1/health body, read under ONE deadline (``timeout``, at least a
+    second, from the first byte asked for) and at most ``limit`` bytes:
+    the socket timeout bounds each read, not a body that keeps trickling.
+    Raises :class:`IdentityError` past either. A response without
+    ``read1`` (not an HTTP one) is read whole and then held to ``limit``."""
+    read1 = getattr(r, "read1", None)
+    if read1 is None:
+        body = r.read()
+        if len(body) > limit:
+            raise IdentityError("the /v1/health answer is too large")
+        return body
+    deadline = time.monotonic() + max(float(timeout), 1.0)
+    buf = bytearray()
+    while True:
+        chunk = read1(min(16 * 1024, limit + 1 - len(buf)))
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > limit:
+            raise IdentityError("the /v1/health answer is too large")
+        if time.monotonic() > deadline:
+            raise IdentityError("the /v1/health answer took too long")
+
+
+class _DeadlineSocket(socket.socket):
+    """A socket whose every wait ends by one wall-clock deadline: each
+    receive, send and (as the TLS subclass below) handshake step is given
+    whatever is left of it, so an answer that arrives a byte at a time
+    stops when the deadline does, wherever it is in the answer."""
+
+    _deadline = 0.0
+    _per_op: float | None = None
+
+    def _arm(self) -> None:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the answer took too long")
+        per_op = self._per_op
+        socket.socket.settimeout(self, left if per_op is None else min(left, per_op))
+
+    def recv(self, *a: Any) -> bytes:
+        self._arm()
+        return super().recv(*a)
+
+    def recv_into(self, *a: Any) -> int:
+        self._arm()
+        return super().recv_into(*a)
+
+    def sendall(self, *a: Any) -> None:
+        self._arm()
+        return super().sendall(*a)
+
+
+def _deadline_tls_class(deadline: float, per_op: float) -> type:
+    import ssl
+
+    class _DeadlineTLS(ssl.SSLSocket):
+        _deadline = 0.0
+        _per_op: float | None = None
+        _arm = _DeadlineSocket._arm
+
+        def do_handshake(self, *a: Any) -> None:
+            self._arm()
+            return super().do_handshake(*a)
+
+        def read(self, *a: Any) -> Any:
+            self._arm()
+            return super().read(*a)
+
+        def recv(self, *a: Any) -> bytes:
+            self._arm()
+            return super().recv(*a)
+
+        def recv_into(self, *a: Any) -> int:
+            self._arm()
+            return super().recv_into(*a)
+
+        def sendall(self, *a: Any) -> None:
+            self._arm()
+            return super().sendall(*a)
+
+    _DeadlineTLS._deadline = deadline
+    _DeadlineTLS._per_op = per_op
+    return _DeadlineTLS
+
+
+def get_bounded(url: str, *, timeout: float, limit: int = HEALTH_BODY_MAX_BYTES) -> bytes:
+    """GET ``url`` (http or https) and return the body of a 2xx answer, the
+    WHOLE exchange under one deadline: ``timeout`` to connect, then at most
+    ``max(timeout, 1)`` more for the TLS handshake, status line, headers and
+    body together (each wait is still at most ``timeout``). A socket timeout
+    bounds one read, not an answer sent a byte at a time; this bounds the
+    answer. Any other status raises :class:`OSError`, as a transport
+    failure, the way ``urlopen`` raised one; past the deadline or ``limit``
+    raises too."""
+    import http.client
+
+    parts = urllib.parse.urlsplit(url)
+    https = parts.scheme == "https"
+    host = parts.hostname or ""
+    port = parts.port or (443 if https else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    timeout = float(timeout)
+    deadline = time.monotonic() + timeout + max(timeout, 1.0)
+
+    def connect(address: Any, conn_timeout: Any = None, source_address: Any = None) -> socket.socket:
+        raw = socket.create_connection(address, timeout, source_address)
+        sock = _DeadlineSocket(raw.family, raw.type, raw.proto, fileno=raw.detach())
+        sock._deadline, sock._per_op = deadline, timeout
+        return sock
+
+    if https:
+        import ssl
+
+        ctx = getattr(ssl, "_create_default_https_context", ssl.create_default_context)()
+        ctx.sslsocket_class = _deadline_tls_class(deadline, timeout)
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn._create_connection = connect  # type: ignore[attr-defined]
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json"})
+        r = conn.getresponse()
+        if not 200 <= r.status < 300:
+            raise OSError(f"HTTP Error {r.status}: {r.reason}")
+        if r.status != 200:
+            raise IdentityError("the server did not answer /v1/health")
+        return read_health_body(r, timeout=max(timeout, 1.0), limit=limit)
+    finally:
+        conn.close()
+
+
+def health_body(url: str, *, timeout: float, opener=None) -> bytes:
+    """A /v1/health answer's body: through ``opener`` when one is given (a
+    seam, held to the size and body-time limits of :func:`read_health_body`),
+    else by :func:`get_bounded`, under one deadline for the whole answer."""
+    if opener is None:
+        return get_bounded(url, timeout=timeout)
+    with opener(url, timeout=timeout) as r:
+        if getattr(r, "status", 200) != 200:
+            raise IdentityError("the server did not answer /v1/health")
+        return read_health_body(r, timeout=timeout)
 
 
 def fetch_health(
@@ -511,14 +857,10 @@ def fetch_health(
     """GET ``/v1/health?challenge=…[&addr=…]``. Both ride in the query so a
     core that predates them simply ignores what it does not know and
     answers as it always did."""
-    opener = opener or urllib.request.urlopen
     url = f"{http_base.rstrip('/')}/v1/health?challenge={challenge}"
     if addr is not None:
         url += "&addr=" + urllib.parse.quote(addr, safe="")
-    with opener(url, timeout=timeout) as r:
-        if getattr(r, "status", 200) != 200:
-            raise IdentityError("the server did not answer /v1/health")
-        return json.loads(r.read().decode("utf-8", "replace"))
+    return json.loads(health_body(url, timeout=timeout, opener=opener).decode("utf-8", "replace"))
 
 
 def verify_server(

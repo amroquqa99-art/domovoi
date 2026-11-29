@@ -64,7 +64,12 @@ const RECENT_MAX = 60;
 const absMedia = (p) => (p && p.startsWith('/') ? `${API_BASE}${p}` : p);
 const playerUrls = {
   audio: (trackId) => absMedia(`/api/music/library/${trackId}/audio`),
-  cover: (trackId) => absMedia(`/api/music/library/${trackId}/cover`),
+  // Versioned (?v=, V059) through the shared builder, so a cover the
+  // Cover Art Archive or an Undo changed is fetched anew (components.jsx).
+  // Unsized: one item is drawn at several sizes (the bar's 44px tile, the
+  // sheet's 200px one, the OS media controls), and each sizes it there
+  // with coverUrlAtSize.
+  cover: (trackId, coverV) => libraryCoverUrl(trackId, coverV),
 };
 
 /* ── Plugin player-source registry (design §5.2 step 4) ────────────────
@@ -116,7 +121,7 @@ const itemFromTrack = (t) => ({
   artist: t.artist || '',
   album: t.album || '',
   src: playerUrls.audio(t.id),
-  coverUrl: playerUrls.cover(t.id),
+  coverUrl: playerUrls.cover(t.id, t.cover_v),
   durationSec: t.duration_sec ?? null,
   seekable: true,
   cacheable: true,
@@ -132,6 +137,7 @@ const itemFromTrack = (t) => ({
  *                purpose) | 'auto' (an Up next pick)
  *   upNextSeq    the pick's number in its session
  *   reasonLabel  why it was picked ("same artist", "90s", "from road trip")
+ *   why          the same in a plain sentence, from the picker's real signals
  *   sessionId    the session the song belongs to (the listening history
  *                carries it back, which is how skips and finishes feed it)
  * The queue panels show auto items in their own "up next" section
@@ -152,16 +158,7 @@ const _upNextSetAutoplayPref = (on) => {
 const itemFromPick = (pick, sessionId) => Object.assign(
   itemFromTrack({ id: pick.track_id, title: pick.title, artist: pick.artist, album: pick.album,
                   duration_sec: pick.duration_sec }),
-  { origin: 'auto', upNextSeq: pick.seq, reasonLabel: pick.reason_label || '', sessionId });
-/* The Up next header's "why": what the mix is built from. */
-const upNextBasis = (u) => {
-  if (!u || !u.seed) return '';
-  const list = u.seed.list && u.seed.list.name;
-  if (u.mode === 'list' && list) return `shuffled from ${list}`;
-  if (u.mode === 'continue' && list) return `more like ${list}`;
-  if (u.seed.title) return `based on ${u.seed.title}`;
-  return '';
-};
+  { origin: 'auto', upNextSeq: pick.seq, reasonLabel: pick.reason_label || '', why: pick.why || '', sessionId });
 /* Up next's calls that nobody pressed a button for (the start that rides
  * on a play, a refill, a removed pick): `noPrompt`, so a refused sign-in
  * never opens a prompt over the music. */
@@ -179,6 +176,20 @@ const _upNextFrom = (s) => ({
   id: s.id, mode: s.mode, autoplay: !!s.autoplay, person: s.person || null, seed: s.seed || null,
   haveThrough: s.have_through_seq || 0, ended: !!s.ended, loading: false, offline: false,
 });
+/* Whose taste a new mix follows, as a start or a cast sends it: the
+ * "listening as" person picked here, "household" picked on purpose (or a
+ * shared screen with no pick), else nothing (the server uses this
+ * browser's claimed person). */
+const upNextListenerFields = () => {
+  let shared = false;
+  try { shared = !!(DeviceIdentity.sharedScreen && DeviceIdentity.sharedScreen() === true); } catch {}
+  let picked;
+  try { picked = SpokenAudio.explicitPerson(); } catch { picked = undefined; }
+  if (picked === 'none') return { as_household: true };
+  if (picked !== undefined && picked !== null) return { listener_person_id: picked };
+  return shared ? { as_household: true } : {};
+};
+
 /* Where an explicit "add to queue" lands: after the last song somebody
  * asked for, before the first Up next pick still to come. */
 const _upNextAddAt = (q, index) => {
@@ -396,8 +407,10 @@ const SpokenAudio = (() => {
  * Listening history (V051, Up next P1, 2026-11-12). Each LIBRARY song this
  * browser plays is one row on the server, written when it ends:
  *   track_id, this browser's id, when it started, how long it really
- *   played (wall clock while playing; a pause adds nothing), its length,
- *   and how it ended: `finished` at 90 % or more, else `skipped` (next,
+ *   played (wall clock while playing; a pause or a seek adds nothing, and
+ *   a song that runs to its end is NOT padded up to its length: owner
+ *   decision 2026-11-14, count real time), its length, and how it ended:
+ *   `finished` when it ran to its own end or at 90 % or more, else `skipped` (next,
  *   or a queue row picked) or `stopped` (stop, a new play, casting to a
  *   room, the page closed).
  * Whose it is: the "listening as" person when one was picked, "nobody" as
@@ -439,7 +452,8 @@ const ListenLog = (() => {
     save(load().filter((r) => !gone.has(r.uid)));
   };
   const newUid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const outcome = (played, duration, skipped) => {
+  const outcome = (played, duration, skipped, ended) => {
+    if (ended) return 'finished';
     if (duration > 0 && played >= FINISHED_SHARE * duration) return 'finished';
     return skipped ? 'skipped' : 'stopped';
   };
@@ -471,14 +485,15 @@ const ListenLog = (() => {
   // The song now playing has ended, however. `natural`: it ran to its end.
   const close = (natural = false) => {
     if (!cur) return;
+    // The time really heard: a natural end doesn't pad it up to the length
+    // (a seek to the last seconds isn't listening).
     let played = playedNow();
     const duration = cur.duration || 0;
-    if (natural && duration > 0) played = Math.max(played, duration);
     if (duration > 0) played = Math.min(played, duration);
     const row = {
       uid: newUid(),
       track_id: cur.trackId, device_id: DeviceIdentity.id(), started_at: cur.startedAt,
-      played_sec: Math.round(played), outcome: outcome(played, duration, cur.skipped && !natural),
+      played_sec: Math.round(played), outcome: outcome(played, duration, cur.skipped && !natural, natural),
     };
     if (duration > 0) row.duration_sec = Math.round(duration);
     // An Up next session's song: the server feeds it back to the session.
@@ -638,8 +653,28 @@ const _noop = () => {};
 const _castTrackIds = (items) => (items || [])
   .filter((it) => it && it.kind === 'library' && it.trackId != null)
   .map((it) => it.trackId);
+/* A plugin's live item (a radio station) its plugin can start in a room by
+ * itself: the source's `room_play_template` (SDK 1.10, seeded by index.html
+ * from the plugin manifest) with the item's id filled in. The room is sent
+ * that one item, by the plugin's own route, with `{ room_id }`. Null for
+ * anything else, so a library song still goes as track ids. */
+const _castRoomPlayPath = (item) => {
+  if (!item || item.kind === 'library' || item.itemId == null) return null;
+  const src = (window.DomovoiPlayerSources || {})[item.kind];
+  const tpl = src && src.room_play_template;
+  if (!tpl) return null;
+  const path = tpl.replace('{id}', encodeURIComponent(item.itemId));
+  // PLG-13: the filled-in path must be what the browser will POST to,
+  // under the plugin's own prefix (an id of ".." is a dot segment too).
+  // A browser resolves "." and ".." segments (and their %2e spellings), and
+  // treats a backslash as a slash: none may be in the path it POSTs to.
+  const own = `/api/plugins/${src.plugin}/`;
+  const bad = (seg) => seg === '.' || seg === '..' || /%2e/i.test(seg) || seg.includes('\\');
+  if (!path.startsWith(own) || /[#?]/.test(path) || path.split('/').some(bad)) return null;
+  return path;
+};
 const _castRefused = () => {
-  const e = new Error('only library songs can be cast to a room — nothing from here on is in the library');
+  const e = new Error('nothing from here on can play in a room — podcasts, audiobooks and files outside the library play in this browser only');
   e.castRefused = true;
   return e;
 };
@@ -669,7 +704,7 @@ const _castFollowRoom = (queue, index, np) => {
  * (before, a 200 carrying "I couldn't reach the music player.", which every
  * hand-off took for "paused"); a 2xx saying `ok: false` is refused too. */
 const _roomControl = async (verb, roomId) => {
-  const r = await apiPost(`/api/music/${verb}/${roomId}`);
+  const r = await apiPost(`/api/music/${verb}/${encodeURIComponent(roomId)}`);
   if (r && r.ok === false) throw new Error(`${verb} didn't happen in ${roomId}`);
   return r;
 };
@@ -942,6 +977,11 @@ const PlaybackProvider = ({ children }) => {
     } catch (e) {
       console.warn('play failed', e);
       setStatus('paused');
+      // A library song that won't load may have been deleted: then it
+      // leaves the queue instead of sitting in the bar (S2-18).
+      if (item.kind === 'library' && item.trackId != null && dropGoneRef.current) {
+        dropGoneRef.current.check([item.trackId]);
+      }
     }
   }, [buildGraph, playbackRate, pushRecent]);
 
@@ -1030,6 +1070,66 @@ const PlaybackProvider = ({ children }) => {
   const queueRef = React.useRef(queue); queueRef.current = queue;
   const indexRef = React.useRef(index); indexRef.current = index;
   const advanceRef = React.useRef(advanceTo); advanceRef.current = advanceTo;
+
+  /* A library song deleted while it plays or waits in the queue (S2-18,
+   * the owner's rule): it doesn't stay in the bar. It (every copy of it)
+   * leaves the queue; the song after it plays, or, with nothing after it,
+   * the player stops. Looked at on every library change (an upload, a
+   * rescan, a delete: `library.indexer.changed`) for the song playing and
+   * the next one, and when a library song fails to load. A room the
+   * browser casts to is the server's to fix (it skips or stops the room,
+   * web/backend/api/music.py delete_track). */
+  const [goneNotice, setGoneNotice] = React.useState(null);
+  const dropGoneRef = React.useRef(null);
+  const dropGoneTracks = (goneIds) => {
+    const gone = new Set(goneIds);
+    const q = queueRef.current;
+    const cur = indexRef.current;
+    const isGone = (it) => !!it && it.kind === 'library' && gone.has(it.trackId);
+    if (!q.some(isGone)) return;
+    const curItem = cur >= 0 && cur < q.length ? q[cur] : null;
+    const nq = q.filter((it) => !isGone(it));
+    // Where an old index lands once the gone songs are out.
+    const moved = (i) => q.slice(0, i).filter((it) => !isGone(it)).length;
+    let after = -1;
+    for (let i = cur + 1; i < q.length; i++) { if (!isGone(q[i])) { after = i; break; } }
+    setQueue(nq);
+    if (!isGone(curItem)) { setIndex(curItem ? moved(cur) : -1); return; }
+    const browser = target.kind === 'browser';
+    setGoneNotice({ title: curItem.title || null, skipped: after >= 0, at: Date.now() });
+    if (after >= 0) {
+      const ni = moved(after);
+      setIndex(ni);
+      if (browser) { ListenLog.skip(); loadAndPlay(nq[ni]); }
+    } else {
+      if (browser) stop();
+      setIndex(-1);
+    }
+  };
+  dropGoneRef.current = {
+    drop: dropGoneTracks,
+    // Which of these library songs are no longer in the library (a 404 on
+    // the song's own row; any other answer keeps it).
+    check: async (ids) => {
+      const unique = Array.from(new Set(ids.filter((id) => id != null)));
+      const gone = [];
+      await Promise.all(unique.map(async (id) => {
+        try { await apiGet(`/api/music/library/${id}`, { quiet: true }); }
+        catch (e) { if (e && e.status === 404) gone.push(id); }
+      }));
+      if (gone.length && dropGoneRef.current) dropGoneRef.current.drop(gone);
+    },
+  };
+  React.useEffect(() => {
+    if (typeof stateBus === 'undefined' || !stateBus.subscribe) return undefined;
+    return stateBus.subscribe((ev) => {
+      if (!ev || ev.type !== 'library.indexer.changed') return;
+      const q = queueRef.current;
+      const i = indexRef.current;
+      const near = [q[i], q[i + 1]].filter((it) => it && it.kind === 'library' && it.trackId != null);
+      if (near.length && dropGoneRef.current) dropGoneRef.current.check(near.map((it) => it.trackId));
+    });
+  }, []);
 
   // The listening history (ListenLog): the library song playing in THIS
   // browser, and whether it is playing. A new item closes the one before
@@ -1255,14 +1355,8 @@ const PlaybackProvider = ({ children }) => {
     if (!_upNextPaired()) return null;
     const gen = upNextGenRef.current;
     setUpNext({ loading: true, autoplay: autoplayPrefRef.current, mode: null, seed: null });
-    const body = { target: { kind: 'device', device_id: DeviceIdentity.id() }, start,
-                   autoplay: autoplayPrefRef.current };
-    let shared = false;
-    try { shared = !!(DeviceIdentity.sharedScreen && DeviceIdentity.sharedScreen() === true); } catch {}
-    const picked = SpokenAudio.explicitPerson();
-    if (picked === 'none') body.as_household = true;
-    else if (picked !== undefined) body.listener_person_id = picked;
-    else if (shared) body.as_household = true;
+    const body = Object.assign({ target: { kind: 'device', device_id: DeviceIdentity.id() }, start,
+                                 autoplay: autoplayPrefRef.current }, upNextListenerFields());
     return _upNextCall('POST', '/api/music/up-next/sessions', body).then((s) => {
       if (gen !== upNextGenRef.current || !s || !s.id) return;
       setUpNext(_upNextFrom(s));
@@ -1294,8 +1388,9 @@ const PlaybackProvider = ({ children }) => {
     return tracks.map((t) => Object.assign(itemFromTrack(t), { origin, upNextGen: gen }));
   };
   /* A song clicked inside a list (`tracks`, `at`): it plays here, and Up
-   * next goes on with the rest of the list (and round again while autoplay
-   * is on). `context` names the list: {kind, ref?, name}; an `ids` list
+   * next goes on with the rest of the list (with autoplay on: round again
+   * when the list has 50 songs or more, else similar songs from the
+   * library once it has played). `context` names the list: {kind, ref?, name}; an `ids` list
    * takes its songs from `tracks`. No context: the song on its own,
    * similar songs from the whole library. */
   const playFromList = (tracks, at = 0, context = null, opts = {}) => {
@@ -1352,9 +1447,11 @@ const PlaybackProvider = ({ children }) => {
         });
         // Nothing new and not over: ask again when the song changes, not in a loop.
         const idle = !picks.length && !r.ended;
+        // A short list played out goes on in the library: the mode moves on
+        // ('list' -> 'continue'), and the header with it ("more like …").
         setUpNext((x) => (x && x.id === u.id
           ? Object.assign({}, x, { haveThrough: top, ended: !!r.ended, offline: false,
-                                   failedAt: idle ? at : null }) : x));
+                                   failedAt: idle ? at : null, mode: r.mode || x.mode }) : x));
       })
       .catch(() => {
         if (gen !== upNextGenRef.current) return;
@@ -1439,17 +1536,20 @@ const PlaybackProvider = ({ children }) => {
   const jumpTo = React.useCallback((i) => {
     if (i < 0 || i >= queue.length) return;
     if (target.kind === 'browser') { ListenLog.skip(); setIndex(i); loadAndPlay(queue[i]); return; }
-    // While casting: the room restarts on that row. The highlight moves only
-    // once it has (a row a room can't play is refused and moves nothing).
+    // While casting: the room plays that row now — a real jump within the
+    // room's own queue (POST /api/music/queue/{room}/play, Up next P4),
+    // found by its library song; a row the room's queue doesn't hold any
+    // more is cast again from there, as before. The highlight moves only
+    // once the room has moved (a row a room can't play moves nothing).
     // In line with the casts (castTo): it waits for one still on its way,
-    // and a "play here" that comes meanwhile wins — the re-cast is not sent,
+    // and a "play here" that comes meanwhile wins — the jump is not sent,
     // or the room that took it is paused again.
     const gen = playHereGenRef.current;
     const run = castChainRef.current.then(async () => {
       // No longer casting by its turn (a play here, a hand-back): nothing to do.
       const t = targetRef.current;
       if (t.kind !== 'room') return;
-      await castRoomJump(t.roomId, i);
+      if (!(await castRoomPlayEntry(t.roomId, queueRef.current[i]))) await castRoomJump(t.roomId, i);
       if (gen !== playHereGenRef.current) {
         await _roomControl('pause', t.roomId).catch((e) => console.warn(`pausing ${t.roomId} failed`, e));
         return;
@@ -1461,18 +1561,18 @@ const PlaybackProvider = ({ children }) => {
   }, [queue, loadAndPlay, target]);
 
   function play() {
-    if (target.kind === 'room') { apiPost(`/api/music/resume/${target.roomId}`).catch(() => {}); return; }
+    if (target.kind === 'room') { apiPost(`/api/music/resume/${encodeURIComponent(target.roomId)}`).catch(() => {}); return; }
     const el = activeEl();
     if (el) { el.play().then(() => setStatus('playing')).catch(() => {}); }
     else if (current) loadAndPlay(current);
   }
   function pause() {
-    if (target.kind === 'room') { apiPost(`/api/music/pause/${target.roomId}`).catch(() => {}); return; }
+    if (target.kind === 'room') { apiPost(`/api/music/pause/${encodeURIComponent(target.roomId)}`).catch(() => {}); return; }
     const el = activeEl();
     if (el) { el.pause(); setStatus('paused'); saveSpokenPosition(true); }
   }
   function stop() {
-    if (target.kind === 'room') { apiPost(`/api/music/stop/${target.roomId}`).catch(() => {}); setStatus('stopped'); return; }
+    if (target.kind === 'room') { apiPost(`/api/music/stop/${encodeURIComponent(target.roomId)}`).catch(() => {}); setStatus('stopped'); return; }
     const g = graphRef.current;
     if (g) g.els.forEach((el) => { try { el.pause(); } catch {} });
     ListenLog.close();
@@ -1501,7 +1601,7 @@ const PlaybackProvider = ({ children }) => {
     // While casting: the room's next song. The core follows the queue the
     // room was cast (since 2026-10-01; before, skip swapped it for one
     // random library track).
-    if (target.kind === 'room') { apiPost(`/api/music/skip/${target.roomId}`).catch(() => {}); return; }
+    if (target.kind === 'room') { apiPost(`/api/music/skip/${encodeURIComponent(target.roomId)}`).catch(() => {}); return; }
     ListenLog.skip();
     const ni = index + 1;
     if (ni < queue.length) advanceTo(ni, { crossfade: false });
@@ -1515,7 +1615,7 @@ const PlaybackProvider = ({ children }) => {
     // previoustrack all land here. It used to post skip — previous moved the
     // room FORWARD — and then did nothing while there was no previous
     // route. Same as the Android app (PlayerController.prev).
-    if (target.kind === 'room') { apiPost(`/api/music/previous/${target.roomId}`).catch(() => {}); return; }
+    if (target.kind === 'room') { apiPost(`/api/music/previous/${encodeURIComponent(target.roomId)}`).catch(() => {}); return; }
     // Restart current if >3s in, else go to previous.
     const el = activeEl();
     if (el && el.currentTime > 3) { el.currentTime = 0; return; }
@@ -1585,8 +1685,11 @@ const PlaybackProvider = ({ children }) => {
     try {
       // No `type`: a library cover is whatever the file carries (JPEG,
       // PNG, WebP). A cover the page already knows is missing isn't offered.
-      const artwork = item.coverUrl && !coverMisses.has(item.coverUrl)
-        ? [{ src: item.coverUrl, sizes: '512x512' }] : [];
+      // A library cover asks for the largest thumbnail (xl, 768px): a lock
+      // screen or a car display draws it big; audiobook and podcast
+      // artwork is passed through as it is.
+      const artwork = item.coverUrl && !coverMissed(item.coverUrl)
+        ? [{ src: coverUrlAtSize(item.coverUrl, 'xl'), sizes: '768x768' }] : [];
       navigator.mediaSession.metadata = new window.MediaMetadata({
         title: item.title || 'unknown',
         artist: item.artist || '',
@@ -1654,11 +1757,37 @@ const PlaybackProvider = ({ children }) => {
     const at = Math.floor(Number(startSec) || 0);
     if (at >= 2 && first && first.kind === 'library' && first.trackId === trackIds[0]) body.start_sec = at;
     if (paused) body.start_paused = true;
+    // Up next goes with the queue (P4): this browser's session carries on
+    // in the room (the room's server refills it from there); without one
+    // the room arms its own for what was cast.
+    const u = upNextRef.current;
+    if (u && u.id && !u.ended) body.up_next_session_id = u.id;
+    if (!autoplayPrefRef.current) body.autoplay = false;
+    Object.assign(body, upNextListenerFields());
     await apiPost('/api/music/play-tracks', body);
   }, []);
+  /* The room plays `item` now, if its queue holds that song: the entry
+   * after the one playing first, else the nearest before it. True when it
+   * jumped. */
+  const castRoomPlayEntry = async (roomId, item) => {
+    if (!item || item.trackId == null) return false;
+    let q = null;
+    try { q = await apiGet(`${roomQueuePath(roomId)}?device_id=${encodeURIComponent(DeviceIdentity.id())}`); }
+    catch { return false; }
+    const items = (q && q.items) || [];
+    const cur = items.findIndex((x) => x && x.playing);
+    const hits = items.map((x, j) => ({ x, j })).filter(({ x }) => x && x.track_id === item.trackId);
+    const hit = hits.find(({ j }) => j > cur) || hits[hits.length - 1];
+    if (!hit) return false;
+    await roomPlayEntry(roomId, hit.x.song_id);
+    return true;
+  };
   const castRoomJump = React.useCallback(async (roomId, i) => {
     // Re-cast from the chosen index onward so "play this queue item" works remotely.
     const items = queueRef.current.slice(i);
+    // A station the room plays through its plugin (SDK 1.10).
+    const roomPlay = _castRoomPlayPath(items[0]);
+    if (roomPlay) { await apiPost(roomPlay, { room_id: roomId }); return; }
     await castRoomLoad(roomId, items);
   }, [castRoomLoad]);
 
@@ -1719,12 +1848,17 @@ const PlaybackProvider = ({ children }) => {
         sourcePlaying = liveEl ? !liveEl.paused : statusRef.current === 'playing';
       }
       const items = queue.slice(at);
+      // A station (a plugin item with a room route, SDK 1.10) goes to the
+      // room by its plugin's route, alone: it is live, so it starts playing
+      // there whatever this browser was doing.
+      const roomPlay = _castRoomPlayPath(items[0]);
       // Nothing a room can play: say so before touching playback, and never
       // switch the target to a room that was sent nothing.
-      if (!_castTrackIds(items).length) throw _castRefused();
-      const paused = !sourcePlaying;
+      if (!roomPlay && !_castTrackIds(items).length) throw _castRefused();
+      const paused = !sourcePlaying && !roomPlay;
       try {
-        await castRoomLoad(nextTarget.roomId, items, startSec, { paused });
+        if (roomPlay) await apiPost(roomPlay, { room_id: nextTarget.roomId });
+        else await castRoomLoad(nextTarget.roomId, items, startSec, { paused });
       } catch (e) {
         // The room refused: this browser (or the old room) plays on.
         console.warn('cast to room failed', e);
@@ -1778,6 +1912,16 @@ const PlaybackProvider = ({ children }) => {
     remoteNpRef.current = null;
     setRemoteNp(null);
     moveTarget({ kind: 'browser' });
+    // Up next comes home with the music: the session the room carried on
+    // moves back to this browser (P4). One the room no longer has (another
+    // play replaced it) is dropped here; the queue starts a new one when
+    // it is nearly over.
+    const un = upNextRef.current;
+    if (un && un.id) {
+      _upNextCall('POST', `/api/music/up-next/sessions/${un.id}/move`,
+        { target: { kind: 'device', device_id: DeviceIdentity.id() } })
+        .catch(() => { if (upNextRef.current && upNextRef.current.id === un.id) dropUpNext(); });
+    }
     const playing = !!(item && wasPlaying && leftPaused);
     if (item) {
       setIndex(follow.at);
@@ -1873,7 +2017,7 @@ const PlaybackProvider = ({ children }) => {
     queue, index, current, status,
     positionSec, durationSec, buffered,
     volume, muted, eqBands, eqEnabled, playbackRate,
-    target, remoteNp, sleepRemainingSec, recent,
+    target, remoteNp, sleepRemainingSec, recent, goneNotice,
     playItems, enqueue, playNext, removeAt, moveItem, clearQueue, jumpTo,
     // Up next.
     upNext, autoplay: autoplayPref, playFromList, playList, setAutoplay, lessLikeThis, setUpNextListener,
@@ -1959,6 +2103,9 @@ try {
 const MiniPlayer = () => {
   const p = usePlayback();
   const [showQueue, setShowQueue] = React.useState(false);
+  // Which queue the queue panel shows: 'browser' or a room (PlayerQueueView).
+  const [queueView, setQueueView] = React.useState('browser');
+  const [sheetQueue, setSheetQueue] = React.useState(0);   // bumped: the sheet opens on Queue
   const [showCast, setShowCast] = React.useState(false);
   const [showLyrics, setShowLyrics] = React.useState(false);
   // 'closed' | 'open' | 'closing' (the shrink back into the bar is running).
@@ -1967,6 +2114,15 @@ const MiniPlayer = () => {
   const hasItem = !!(p.available && p.current);
   // A failed "Stop and close" is said here, in the page's usual toast.
   const [fire, toastNode] = (typeof useToast === 'function' ? useToast : () => [null, null])();
+  // A song deleted from the library while it played (S2-18): say what
+  // happened to it, once.
+  const goneAt = p.goneNotice ? p.goneNotice.at : null;
+  React.useEffect(() => {
+    if (!goneAt || typeof fire !== 'function') return;
+    const n = p.goneNotice;
+    const what = n.title ? `“${n.title}”` : 'That song';
+    fire(`${what} isn't in the library any more, so ${n.skipped ? 'the next song is playing' : 'the music stopped'}.`);
+  }, [goneAt]); // eslint-disable-line
   const closeBar = async () => {
     try { await p.closePlayer(); }
     catch (e) {
@@ -2045,6 +2201,26 @@ const MiniPlayer = () => {
     if (sheetRef.current === 'closed') openSheet('info');
     return true;
   };
+  // openQueueFor(room): the queue panel, aimed at that room.
+  const queueRef = React.useRef(null);
+  queueRef.current = (room) => {
+    if (!hasItem) return false;
+    setQueueView(room || 'browser');
+    let phone = false;
+    try { phone = typeof window.matchMedia === 'function' && window.matchMedia(_MP_PHONE).matches; } catch {}
+    if (phone) {
+      setSheetQueue((n) => n + 1);
+      if (sheetRef.current === 'closed') openSheet('queue');
+    } else {
+      setShowCast(false); setShowLyrics(false); setShowQueue(true);
+    }
+    return true;
+  };
+  React.useEffect(() => {
+    const fn = (room) => (queueRef.current ? queueRef.current(room) : false);
+    _mpQueueHub.openers.add(fn);
+    return () => { _mpQueueHub.openers.delete(fn); };
+  }, []);
   React.useEffect(() => {
     const fn = () => (openRef.current ? openRef.current() : false);
     _mpSheetHub.openers.add(fn);
@@ -2135,7 +2311,8 @@ const MiniPlayer = () => {
 
   return (
     <>
-      {showQueue && <QueuePanel p={p} onClose={() => setShowQueue(false)}/>}
+      {showQueue && <QueuePanel p={p} onClose={() => setShowQueue(false)}
+                                view={queueView} onView={setQueueView} fire={fire}/>}
       {showCast && <CastMenu p={p} onClose={() => setShowCast(false)}/>}
       {showLyrics && lyrId != null && typeof LyricsFloat === 'function' && (
         <LyricsFloat trackId={lyrId}
@@ -2143,7 +2320,9 @@ const MiniPlayer = () => {
                      onClose={() => setShowLyrics(false)}/>
       )}
       {sheetOpen && <PlayerSheet p={p} closing={sheet === 'closing'} originRef={barRef}
-                                 onClose={() => closeSheet()} onClosed={sheetClosed}/>}
+                                 onClose={() => closeSheet()} onClosed={sheetClosed}
+                                 queueView={queueView} onQueueView={setQueueView} queueAsk={sheetQueue}
+                                 fire={fire}/>}
       {toastNode}
       {/* `--dock-bottom` is 0 on a desktop and the phone strip's height at
           760px and below (styles.css), so on a phone the player docks ON
@@ -2322,7 +2501,8 @@ const playerSheetTab = ({ here, picked, lyricsTab, lyricsFound, lyricsLoading, e
 
 const _MP_TAB_LABELS = { lyrics: 'Lyrics', eq: 'Equalizer', queue: 'Queue', hide: 'Hide' };
 
-const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
+const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed,
+                       queueView = 'browser', onQueueView = null, queueAsk = 0, fire = null }) => {
   const sheetRef = React.useRef(null);
   const innerRef = React.useRef(null);
   const closeRef = React.useRef(null);
@@ -2442,10 +2622,27 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
     else if (!e.shiftKey && (a === last || !el.contains(a))) { e.preventDefault(); first.focus(); }
   };
 
+  // "Playing on …" under the transport: where it plays, and the way to the
+  // "play on" list, which sits at the bottom of the sheet — below the tall
+  // panel, off a phone's screen (2026-11-28). It scrolls the list into
+  // view and moves the focus there.
+  const onRef = React.useRef(null);
+  const toPlayOn = () => {
+    const el = onRef.current;
+    if (!el) return;
+    try {
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: _mpReducedMotion() ? 'auto' : 'smooth', block: 'start' });
+      }
+    } catch {}
+    try { if (el.focus) el.focus({ preventScroll: true }); } catch {}
+  };
+
   const it = p.current;
   const dur = p.durationSec || it.durationSec || 0;
   const pct = dur > 0 ? Math.min(100, (p.positionSec / dur) * 100) : 0;
   const remote = p.target.kind === 'room';
+  const playsOn = remote ? p.target.roomId : 'this browser';
   const playing = p.status === 'playing';
   const spoken = !!(it.meta && it.meta.itemType);
   const seekAt = (e) => {
@@ -2467,7 +2664,9 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
     || (lyrDoc.text && (lyrDoc.status === 'plain' || lyrDoc.status === 'synced'))));
   const eqTab = !remote && typeof EqPanel === 'function';
   const songKey = remote && p.remoteNp ? `room:${p.remoteNp.track_id ?? ''}:${it.uid}` : it.uid;
-  const [here, setHere] = React.useState(null);           // { song, tab }
+  const [here, setHere] = React.useState(() => (queueAsk ? { song: songKey, tab: 'queue' } : null));  // { song, tab }
+  // A "queue" link (openQueueFor) while the sheet is open: to the Queue tab.
+  React.useEffect(() => { if (queueAsk) setHere({ song: songKey, tab: 'queue' }); }, [queueAsk]); // eslint-disable-line
   const [picked, setPicked] = React.useState(_mpTabGet);
   const tab = playerSheetTab({
     here: here && here.song === songKey ? here.tab : null, picked,
@@ -2514,18 +2713,7 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
       )}
       {tab === 'eq' && <EqPanel p={p}/>}
       {tab === 'queue' && (
-        <>
-          <div className="mp-sheet-sec-head">
-            <span>queue · {playerQueueCount(p.queue, p.index)}</span>
-            <IconButton name="trash-2" onClick={p.clearQueue} title="clear queue" aria-label="clear queue"/>
-          </div>
-          <div className="mp-q-list">
-            <PlayerQueueRows queue={p.queue} index={p.index}
-                             jumpTo={p.jumpTo} removeAt={p.removeAt} moveItem={p.moveItem}/>
-          </div>
-          <PlayerUpNext p={p}/>
-          <PlayerQueueAdd p={p}/>
-        </>
+        <PlayerQueueView p={p} sheet view={queueView} onView={onQueueView} fire={fire}/>
       )}
     </div>
   );
@@ -2580,6 +2768,12 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
                   <Icon name="skip-forward" size={20}/>
                 </button>
               </div>
+              <button type="button" className="btn btn-ghost mp-sheet-where" onClick={toPlayOn}
+                      aria-label={`playing on ${playsOn}, choose where it plays`}
+                      title="choose where it plays">
+                <Icon name="speaker" size={16}/>
+                <span>playing on <b>{playsOn}</b></span>
+              </button>
               {!remote && (
                 <div className="mp-sheet-vol">
                   <button className="btn btn-ghost btn-icon" onClick={p.toggleMute}
@@ -2608,7 +2802,7 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
                 {!remote && typeof ChapterList === 'function' && <ChapterList p={p} bare/>}
               </section>
             )}
-            <section className="mp-sheet-sec mp-sheet-on" aria-label="play on">
+            <section ref={onRef} tabIndex={-1} className="mp-sheet-sec mp-sheet-on" aria-label="play on">
               <div className="mp-sheet-sec-head">play on</div>
               <PlayerCastTargets p={p} big/>
             </section>
@@ -2622,40 +2816,71 @@ const PlayerSheet = ({ p, closing = false, originRef, onClose, onClosed }) => {
 /* Cover tile — the item's cover (a library track's comes from the file
  * itself, see CoverArt in components.jsx) over the player's own fallback:
  * the warm gradient for a track, a sunken tile with a radio glyph for a
- * live stream. A cover that 404s stays on the fallback, quietly. */
+ * live stream. A cover that 404s stays on the fallback, quietly. A library
+ * cover asks for the thumbnail that fits the tile (coverUrlAtSize: the bar's
+ * 44px gets s, the sheet's 200px gets l). */
 const CoverTile = ({ item, size = 44, radius = 'var(--r-sm)' }) => {
   const live = !!item && item.seekable === false;
   const grad = 'linear-gradient(135deg, oklch(0.86 0.06 75), oklch(0.62 0.14 50))';
-  return <CoverArt src={(item && item.coverUrl) || null} size={size} radius={radius}
+  return <CoverArt src={coverUrlAtSize((item && item.coverUrl) || null, size)} size={size} radius={radius}
                    icon={live ? 'radio' : 'music'} background={live ? 'var(--sunken)' : grad}
                    iconColor="inherit"/>;
 };
 
-/* The queue's rows — drag to reorder, tap to jump, x to remove — shared by
- * the desktop's floating QueuePanel and the phone sheet (styles.css sizes
- * them: 48px rows with a 44px remove button in the sheet). Memoised on
- * the queue and its actions, which are stable between frames, so the
- * position ticker re-rendering the player doesn't re-render every row. */
-const PlayerQueueRows = React.memo(function PlayerQueueRows({ queue, index, jumpTo, removeAt, moveItem }) {
+/* The queue's rows, shared by the desktop's floating QueuePanel and the
+ * phone sheet (styles.css sizes them: 48px rows with 44px buttons in the
+ * sheet). The same parts as a room's queue (components.jsx QueueGrip,
+ * QueueSectionHead; music.jsx QueueTab): "now playing" over the song
+ * playing and "next" over what somebody asked for after it; the grip
+ * drags, or moves a song one place with the arrow keys; tap a song to play
+ * it now; "play next" moves it right after the song playing; x removes
+ * it. Memoised on the queue and its actions, which are stable between
+ * frames, so the position ticker re-rendering the player doesn't
+ * re-render every row. */
+const PlayerQueueRows = React.memo(function PlayerQueueRows({ queue, index, jumpTo, removeAt, moveItem, grip = true }) {
   const dragFrom = React.useRef(null);
   // Up next's picks still to come have their own section (PlayerUpNext).
   const shown = queue.filter((it, i) => !_upNextWaiting(it, i, index));
+  const firstNext = queue.findIndex((it, i) => i > index && index >= 0 && !_upNextWaiting(it, i, index));
+  const count = queue.length;
+  // Where "play next" puts a song: right after the one playing (the move
+  // takes the place the song lands at once it has been taken out).
+  const nextSlot = (i) => {
+    if (index < 0 || i === index) return null;
+    const to = i < index ? index : index + 1;
+    return to === i ? null : to;
+  };
+  const play = (i) => jumpTo(i);
   return (
     <>
       {queue.map((it, i) => (_upNextWaiting(it, i, index) ? null : (
-        <div key={it.uid} className={`mp-q-row${i === index ? ' cur' : ''}`}
-             draggable onDragStart={() => { dragFrom.current = i; }}
-             onDragOver={(e) => e.preventDefault()}
-             onDrop={() => { const f = dragFrom.current; dragFrom.current = null; if (f != null && f !== i) moveItem(f, i); }}>
-          <div className="mp-q-num mono">
-            {i === index ? <Icon name="volume-2" size={12}/> : i + 1}
+        <React.Fragment key={it.uid}>
+          {i === index && <QueueSectionHead>now playing</QueueSectionHead>}
+          {i === firstNext && <QueueSectionHead>next</QueueSectionHead>}
+          <div className={`mp-q-row${i === index ? ' cur' : ''}`}
+               draggable onDragStart={() => { dragFrom.current = i; }}
+               onDragOver={(e) => e.preventDefault()}
+               onDrop={() => { const f = dragFrom.current; dragFrom.current = null; if (f != null && f !== i) moveItem(f, i); }}>
+            {grip && <QueueGrip index={i} count={count} onMove={moveItem} label={it.title || 'this song'}/>}
+            <div className="mp-q-num mono">
+              {i === index ? <Icon name="volume-2" size={12}/> : i + 1}
+            </div>
+            <div className="mp-q-main" role="button" tabIndex={0}
+                 title={i === index ? undefined : 'play now'}
+                 onClick={() => play(i)}
+                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { if (e.preventDefault) e.preventDefault(); play(i); } }}>
+              <div className="mp-q-title">{it.title}</div>
+              <div className="mp-q-sub mono">{it.artist || '—'}</div>
+            </div>
+            <div className="mp-un-acts">
+              {nextSlot(i) != null && (
+                <IconButton name="list-start" onClick={() => moveItem(i, nextSlot(i))}
+                            title="play next" aria-label={`play ${it.title || 'this song'} next`}/>
+              )}
+              <IconButton name="x" onClick={() => removeAt(i)} title="remove" aria-label={`remove ${it.title}`}/>
+            </div>
           </div>
-          <div className="mp-q-main" onClick={() => jumpTo(i)}>
-            <div className="mp-q-title">{it.title}</div>
-            <div className="mp-q-sub mono">{it.artist || '—'}</div>
-          </div>
-          <IconButton name="x" onClick={() => removeAt(i)} title="remove" aria-label={`remove ${it.title}`}/>
-        </div>
+        </React.Fragment>
       )))}
       {shown.length === 0 && <div className="mp-q-empty">queue is empty</div>}
     </>
@@ -2681,6 +2906,13 @@ const playerQueueCount = (queue, index) => (queue || []).filter((it, i) => !_upN
  * the home server" when it couldn't be reached, instead of picks that
  * won't come. */
 const PlayerUpNext = ({ p }) => {
+  // While casting, Up next is the room's: the picks its server adds as it
+  // plays, read from the room's own queue (P4).
+  if (p.target && p.target.kind === 'room' && p.target.roomId) return <RoomUpNext roomId={p.target.roomId}/>;
+  return <PlayerUpNextHere p={p}/>;
+};
+
+const PlayerUpNextHere = ({ p }) => {
   const [note, setNote] = React.useState('');
   const [busy, setBusy] = React.useState(null);      // the row whose "less like this" is on its way
   const u = p.upNext || null;
@@ -2691,7 +2923,6 @@ const PlayerUpNext = ({ p }) => {
   const { items: people } = useApiList(show ? '/api/people' : null,
     { eventTypes: ['people.last_seen.changed'], quiet: true });
   if (!show) return null;
-  const casting = !!(p.target && p.target.kind === 'room');
   const on = u ? !!u.autoplay : !!p.autoplay;
   const listMode = !!(u && u.mode === 'list');
   const listName = u && u.seed && u.seed.list ? u.seed.list.name : null;
@@ -2766,7 +2997,7 @@ const PlayerUpNext = ({ p }) => {
                 <div className="mp-q-title">{row.it.title}</div>
                 <div className="mp-un-sub">
                   <span className="mp-q-sub mono">{row.it.artist || '—'}</span>
-                  {row.it.reasonLabel && <span className="mp-un-why">{row.it.reasonLabel}</span>}
+                  <UpNextWhy label={row.it.reasonLabel} why={row.it.why}/>
                 </div>
               </div>
               <div className="mp-un-acts">
@@ -2780,8 +3011,131 @@ const PlayerUpNext = ({ p }) => {
           ))}
         </div>
       )}
-      {casting && rows.length > 0 && (
-        <div className="mp-un-line">{p.target.roomId} plays these as they were sent; up next adds more while it plays here</div>
+      <div className="mp-q-note" role="status" aria-live="polite">{note}</div>
+    </section>
+  );
+};
+
+/* ── A room's "up next" section (P4) ────────────────────────────────────
+ * What the room's own Up next will play after what somebody asked for,
+ * read from the room's queue: each pick with why it was picked; tap one to
+ * play it now (a real jump); "less like this" (that artist is out of the
+ * mix) and remove. The head says what the mix is built from and holds the
+ * Autoplay switch. The player's queue while casting and a room's drawer
+ * (`limit`: its first few, with "open queue") show it; the Music page's
+ * Room queue tab draws the same rows inside its own list.
+ *
+ * No misleading controls: nothing at all when the room has no Up next;
+ * no switch and no "less like this" for a guest (a guest may remove, and
+ * jump, on a playing room). The queue is re-read when the room's song
+ * changes, every 10 s while shown (the server adds picks as it plays), and
+ * after every press. */
+const ROOM_UP_NEXT_POLL_MS = 10000;
+const RoomUpNext = ({ roomId, limit = null, onOpenQueue = null, send = null, className = '' }) => {
+  const [note, setNote] = React.useState('');
+  const [busy, setBusy] = React.useState(null);
+  const [gone, setGone] = React.useState(() => new Set());
+  const deviceId = DeviceIdentity.id();
+  const { data: q, refresh } = useApiObject(
+    roomId ? `${roomQueuePath(roomId)}?device_id=${encodeURIComponent(deviceId)}` : null,
+    { eventTypes: ['music.now_playing.changed'], quiet: true });
+  React.useEffect(() => {
+    if (!roomId) return undefined;
+    const t = setInterval(() => {
+      try { if (typeof document !== 'undefined' && document.hidden) return; } catch {}
+      refresh();
+    }, ROOM_UP_NEXT_POLL_MS);
+    return () => clearInterval(t);
+  }, [roomId]); // eslint-disable-line
+  // Songs taken out here leave the list at once; a fresh read of the queue
+  // (its entries changed) is the truth again.
+  const qKey = ((q && q.items) || []).map((x) => x && x.song_id).join(',');
+  React.useEffect(() => { setGone(new Set()); }, [qKey]);
+  if (!q || !q.session_id) return null;
+  const guest = !!q.guest;
+  const editable = q.editable !== false;
+  const post = send || apiPost;
+  const all = roomUpNextRows(q.items).filter(({ it }) => !gone.has(it.song_id));
+  const rows = limit ? all.slice(0, limit) : all;
+  const basis = roomUpNextBasis(q);
+  const line = roomUpNextLine(q, all);
+  const act = async (key, verb, fn) => {
+    setNote(''); setBusy(key);
+    try { await fn(); refresh(); }
+    catch (e) { if (!isAuthFailure(e)) setNote(`Couldn't ${verb}: ${apiErrorText(e)}`); }
+    finally { setBusy(null); }
+  };
+  const toggle = (on) => act('autoplay', 'change autoplay', () =>
+    apiPatch(`/api/music/up-next/sessions/${q.session_id}`, { autoplay: !!on }));
+  const playNow = (it) => act(it.song_id, 'play that', () => roomPlayEntry(roomId, it.song_id, post));
+  const remove = (it) => act(it.song_id, 'remove that', async () => {
+    await post(roomQueuePath(roomId, '/remove'), { song_ids: [it.song_id], device_id: deviceId });
+    setGone((g) => new Set([...g, it.song_id]));
+  });
+  const lessLike = (it) => act(it.song_id, 'change the mix', async () => {
+    const r = await apiPost(`/api/music/up-next/sessions/${q.session_id}/feedback`,
+      { seq: it.up_next_seq, kind: 'less_like_this' });
+    // The server takes that artist's picks out of the room's queue on its
+    // next look; they leave this list now.
+    const seqs = new Set((r && r.removed) || []);
+    const out = (q.items || []).filter((x) => x && seqs.has(x.up_next_seq) && !x.playing).map((x) => x.song_id);
+    setGone((g) => new Set([...g, ...out, it.song_id]));
+    const n = Math.max(0, out.length - 1);
+    setNote(`No more ${it.artist || 'of that'} in this mix${n ? ` (${n} more taken out)` : ''}.`);
+  });
+  return (
+    <section className={`mp-un${className ? ` ${className}` : ''}`} aria-label={`up next in ${roomId}`}>
+      <div className="mp-un-head">
+        <div className="mp-un-what">
+          <span className="mp-un-name">up next</span>
+          {basis && <span className="mp-un-basis">{basis}</span>}
+        </div>
+        {!guest && editable && (
+          <label className="mp-un-auto" title="keep playing similar songs when the queue ends">
+            <input type="checkbox" role="switch" checked={!!q.autoplay} aria-checked={!!q.autoplay}
+                   disabled={busy === 'autoplay'}
+                   aria-label={`autoplay in ${roomId}: keep playing similar songs when the queue ends`}
+                   onChange={(e) => toggle(!!e.target.checked)}/>
+            <span>autoplay</span>
+          </label>
+        )}
+      </div>
+      {line && <div className="mp-un-line" role="status">{line}</div>}
+      {rows.length > 0 && (
+        <div className="mp-q-list mp-un-list">
+          {rows.map(({ it }) => (
+            <div key={it.song_id} className="mp-q-row mp-un-row">
+              <div className="mp-q-num mono" aria-hidden="true"><Icon name="sparkles" size={12}/></div>
+              <div className="mp-q-main" role="button" tabIndex={0} title={`play now in ${roomId}`}
+                   onClick={() => editable && playNow(it)}
+                   onKeyDown={(e) => { if (editable && (e.key === 'Enter' || e.key === ' ')) { if (e.preventDefault) e.preventDefault(); playNow(it); } }}>
+                <div className="mp-q-title">{it.title || 'unknown'}</div>
+                <div className="mp-un-sub">
+                  <span className="mp-q-sub mono">{it.artist || '—'}</span>
+                  <UpNextWhy label={it.reason_label} why={it.why}/>
+                </div>
+              </div>
+              {editable && (
+                <div className="mp-un-acts">
+                  {!guest && (
+                    <IconButton name="thumbs-down" onClick={() => lessLike(it)} disabled={busy === it.song_id}
+                                title={`less like this: no more ${it.artist || 'of this artist'} in this mix`}
+                                aria-label={`less like this: ${it.artist || it.title}`}/>
+                  )}
+                  <IconButton name="x" onClick={() => remove(it)} disabled={busy === it.song_id}
+                              title="remove" aria-label={`remove ${it.title || 'this song'}`}/>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {onOpenQueue && (
+        <div className="mp-un-line">
+          <a href="#music/queue" onClick={(e) => { if (e.preventDefault) e.preventDefault(); onOpenQueue(); }}>
+            open {roomId}'s queue{all.length > rows.length ? ` · ${all.length - rows.length} more` : ''}
+          </a>
+        </div>
       )}
       <div className="mp-q-note" role="status" aria-live="polite">{note}</div>
     </section>
@@ -2791,21 +3145,30 @@ const PlayerUpNext = ({ p }) => {
 /* "Save queue as playlist" — the library tracks in the queue, in order.
  * A secondary control under the queue's search: a button that opens a small
  * name prompt (2026-11-12; it used to take the place of the search box). */
-const PlayerQueueSave = ({ queue }) => {
+const PlayerQueueSave = ({ queue, roomId = null }) => {
   const [open, setOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [name, setName] = React.useState('');
   const [note, setNote] = React.useState('');
   const trackIds = queue.filter((it) => it.kind === 'library' && it.trackId != null).map((it) => it.trackId);
   const saveAsPlaylist = async () => {
-    if (!trackIds.length || !name.trim() || saving) return;
+    if ((!roomId && !trackIds.length) || !name.trim() || saving) return;
     setSaving(true); setNote('');
     try {
-      const pl = await apiPost('/api/playlists', { name: name.trim() });
-      for (const tid of trackIds) {
-        try { await apiPost(`/api/playlists/${pl.id}/tracks`, { track_id: tid }); } catch {}
+      if (roomId) {
+        // While casting: the room's own queue, as the room holds it (P4).
+        const r = await apiPost(roomQueuePath(roomId, '/save-playlist'),
+          { name: name.trim(), device_id: DeviceIdentity.id() });
+        setNote(roomSaveNote(r, name.trim()));
+        setName(''); setSaving(false); setOpen(false);
+        return;
       }
-      setNote(`Saved as "${name.trim()}".`);
+      // One request for the whole list (track_ids[], P5): a song in it
+      // twice is saved once, and the answer says how many were saved.
+      const pl = await apiPost('/api/playlists', { name: name.trim() });
+      const r = await apiPost(`/api/playlists/${pl.id}/tracks`, { track_ids: trackIds });
+      const n = r && typeof r.added === 'number' ? r.added : trackIds.length;
+      setNote(`Saved as "${name.trim()}" (${n} song${n === 1 ? '' : 's'}).`);
       setName(''); setSaving(false); setOpen(false);
     } catch (e) {
       setSaving(false);
@@ -2818,8 +3181,9 @@ const PlayerQueueSave = ({ queue }) => {
     return (
       <div className="mp-q-saverow">
         <Button icon="save" onClick={() => { setOpen(true); setNote(''); }}
-                disabled={!trackIds.length}
-                title={trackIds.length ? 'save this queue as a playlist' : 'no library songs in the queue to save'}>
+                disabled={!roomId && !trackIds.length}
+                title={roomId ? `save ${roomId}'s queue as a playlist`
+                  : trackIds.length ? 'save this queue as a playlist' : 'no library songs in the queue to save'}>
           save as playlist
         </Button>
         {note && <span className="mp-q-note" role="status">{note}</span>}
@@ -2864,16 +3228,21 @@ const _queueAskPrompt = () => _QUEUE_ASK_PROMPTS[Math.floor(Math.random() * _QUE
 const _QUEUE_SEARCH_MIN = 2;
 const _QUEUE_GENRE_TAKE = 25;   // songs a genre row adds, shuffled
 
-/* Search the library from the queue panel and add what is found: by title,
- * artist or album (GET /api/music/library?q=, the library search) and by
- * genre (GET /api/music/genres?q=; a genre row adds up to 25 of its songs,
- * shuffled). Only library songs: that is what the browser queue plays.
- * Combobox + listbox; Enter adds the highlighted row, Shift+Enter plays it
- * next, Up/Down move, Esc clears. While casting, the panel still shows the
- * queue this browser keeps for the room, and an add goes to both it and the
- * room's own queue (POST /api/music/queue/{room}/add); "play next" has no
- * room counterpart, so it is not offered then. */
-const PlayerQueueAdd = ({ p }) => {
+/* Search the library and add what is found, to a queue: by title, artist
+ * or album (GET /api/music/library?q=, the library search) and by genre
+ * (GET /api/music/genres?q=; a genre row adds up to 25 of its songs,
+ * shuffled). Only library songs. Combobox + listbox; Enter adds the
+ * highlighted row, Shift+Enter plays it next, Up/Down move, Esc clears.
+ *
+ * Shared by the player's queue (PlayerQueueAdd, below) and the Music
+ * page's Room queue tab (music.jsx QueueTab): each says where an add goes
+ * through `onAdd(tracks, next, label)`, which resolves to the line to show
+ * (or throws: "Couldn't add …", said unless a sign-in prompt has it).
+ * `unavailable`: a sentence said instead of adding, when nothing can take
+ * the songs. `idBase` keeps the listbox's ids apart when both are on
+ * screen. `where` names the room in the buttons' titles. */
+const QueueSearchAdd = ({ onAdd, unavailable = null, idBase = 'mp-q', where = null,
+                          ariaLabel = 'search the library to add to the queue' }) => {
   const [prompt] = React.useState(_queueAskPrompt);
   const [q, setQ] = React.useState('');
   const dq = useDebouncedValue(q.trim(), 250);
@@ -2881,7 +3250,6 @@ const PlayerQueueAdd = ({ p }) => {
   const [busy, setBusy] = React.useState(false);
   const [active, setActive] = React.useState(0);
   const [status, setStatus] = React.useState('');
-  const casting = !!(p.target && p.target.kind === 'room');
   const asking = dq.length >= _QUEUE_SEARCH_MIN && dq === q.trim();
   React.useEffect(() => {
     if (dq.length < _QUEUE_SEARCH_MIN) { setRows(null); setBusy(false); return undefined; }
@@ -2922,29 +3290,12 @@ const PlayerQueueAdd = ({ p }) => {
   };
   const label = (row) => (row.kind === 'song' ? (row.track.title || 'that song') : `${row.genre.name} songs`);
   const add = async (row, next) => {
-    if (!p.available) { setStatus("The browser player isn't available here."); return; }
+    if (unavailable) { setStatus(unavailable); return; }
     try {
       const tracks = await tracksOf(row);
       if (!tracks.length) { setStatus(`Nothing to add from ${label(row)}.`); return; }
-      const items = tracks.map(itemFromTrack);
-      if (next && !casting) {
-        for (let i = items.length - 1; i >= 0; i--) p.playNext(items[i]);
-      } else {
-        p.enqueue(items);
-        if (casting) {
-          try {
-            await apiPost(`/api/music/queue/${encodeURIComponent(p.target.roomId)}/add`,
-              { track_ids: tracks.map((t) => t.id), device_id: DeviceIdentity.id() });
-          } catch (e) {
-            if (!isAuthFailure(e)) {
-              setStatus(`Added "${label(row)}" here, but ${p.target.roomId} didn't take it: ${apiErrorText(e)}`);
-            }
-            return;
-          }
-        }
-      }
-      const n = items.length;
-      setStatus(`${next && !casting ? 'Playing next' : 'Added'}: ${label(row)}${n > 1 ? ` (${n} songs)` : ''}`);
+      const said = await onAdd(tracks, next, label(row));
+      setStatus(said || '');
     } catch (e) {
       if (!isAuthFailure(e)) setStatus(`Couldn't add ${label(row)}: ${apiErrorText(e)}`);
     }
@@ -2965,19 +3316,20 @@ const PlayerQueueAdd = ({ p }) => {
     }
   };
   const showList = rows !== null && asking;
+  const listId = `${idBase}-results`;
   return (
-    <div className="mp-q-save">
+    <>
       <input type="search" className="mp-q-search" value={q} placeholder={prompt}
              onChange={(e) => { setQ(e.target.value); setStatus(''); }} onKeyDown={onKey}
-             role="combobox" aria-label="search the library to add to the queue"
+             role="combobox" aria-label={ariaLabel}
              aria-autocomplete="list" aria-expanded={showList && list.length > 0}
-             aria-controls="mp-q-results"
-             aria-activedescendant={showList && list[active] ? `mp-q-opt-${active}` : undefined}
+             aria-controls={listId}
+             aria-activedescendant={showList && list[active] ? `${idBase}-opt-${active}` : undefined}
              autoComplete="off"/>
       {showList && (
-        <div className="mp-q-results" id="mp-q-results" role="listbox" aria-label="songs to add">
+        <div className="mp-q-results" id={listId} role="listbox" aria-label="songs to add">
           {list.map((row, i) => (
-            <div key={row.key} id={`mp-q-opt-${i}`} role="option" aria-selected={i === active}
+            <div key={row.key} id={`${idBase}-opt-${i}`} role="option" aria-selected={i === active}
                  className={`mp-q-res${i === active ? ' on' : ''}`}
                  onMouseEnter={() => setActive(i)}>
               <div className="mp-q-res-main" onClick={() => add(row, false)}>
@@ -2993,12 +3345,12 @@ const PlayerQueueAdd = ({ p }) => {
                   </>
                 )}
               </div>
-              {!casting && (
-                <IconButton name="corner-down-right" tabIndex={-1} onClick={() => add(row, true)}
-                            title="play next" aria-label={`play ${label(row)} next`}/>
-              )}
+              <IconButton name="corner-down-right" tabIndex={-1} onClick={() => add(row, true)}
+                          title={where ? `play next in ${where}` : 'play next'}
+                          aria-label={`play ${label(row)} next`}/>
               <IconButton name="list-plus" tabIndex={-1} onClick={() => add(row, false)}
-                          title="add to queue" aria-label={`add ${label(row)} to the queue`}/>
+                          title={where ? `add to ${where}'s queue` : 'add to queue'}
+                          aria-label={`add ${label(row)} to the queue`}/>
             </div>
           ))}
           {list.length === 0 && !busy && (
@@ -3009,34 +3361,148 @@ const PlayerQueueAdd = ({ p }) => {
       <div className="mp-q-note" role="status" aria-live="polite">
         {status || (busy && asking ? 'searching…' : '')}
       </div>
-      <PlayerQueueSave queue={p.queue}/>
+    </>
+  );
+};
+
+/* The player's queue search (QueueSearchAdd). While casting, the panel
+ * still shows the queue this browser keeps for the room, and an add goes
+ * to both it and the room's own queue (POST /api/music/queue/{room}/add):
+ * "add to queue" lands after what was asked for and before the room's
+ * Up next picks, "play next" right after the song playing there
+ * (`where`, P4). */
+/* Add library songs to where the player plays: "play next" (right after
+ * the song playing) or "add to queue" (after what was asked for, before
+ * Up next's picks). While casting, to both the queue this browser keeps
+ * and the room's own queue (`where`, P4). Resolves to the line to show;
+ * the queue's search and every song row's menu (components.jsx
+ * SongRowMenu) use it. */
+const playerAddTracks = async (p, tracks, next, label) => {
+  const casting = !!(p.target && p.target.kind === 'room');
+  const items = tracks.map(itemFromTrack);
+  if (next) {
+    for (let i = items.length - 1; i >= 0; i--) p.playNext(items[i]);
+  } else {
+    p.enqueue(items);
+  }
+  if (casting) {
+    try {
+      await apiPost(roomQueuePath(p.target.roomId, '/add'),
+        { track_ids: tracks.map((t) => t.id), device_id: DeviceIdentity.id(), where: next ? 'next' : 'end' });
+    } catch (e) {
+      if (isAuthFailure(e)) return '';
+      return `Added "${label}" here, but ${p.target.roomId} didn't take it: ${apiErrorText(e)}`;
+    }
+  }
+  const n = items.length;
+  const where = casting ? ` in ${p.target.roomId}` : '';
+  return `${next ? 'Playing next' : 'Added'}${where}: ${label}${n > 1 ? ` (${n} songs)` : ''}`;
+};
+
+const PlayerQueueAdd = ({ p }) => {
+  const casting = !!(p.target && p.target.kind === 'room');
+  const onAdd = (tracks, next, label) => playerAddTracks(p, tracks, next, label);
+  return (
+    <div className="mp-q-save">
+      <QueueSearchAdd onAdd={onAdd} where={casting ? p.target.roomId : null}
+                      unavailable={p.available ? null : "The browser player isn't available here."}/>
+      <PlayerQueueSave queue={p.queue} roomId={casting ? p.target.roomId : null}/>
     </div>
   );
 };
 
+/* ── Which queue the panel shows (P5) ───────────────────────────────────
+ * The queue panel (the bar's floating one and the expanded player's Queue
+ * tab) shows this browser's queue, or a room's real queue: a picker in its
+ * head lists "this browser" and the rooms. A room is the Music page's Room
+ * queue view (music.jsx QueueTab, `embedded`), with everything it does:
+ * the real jump, move, remove, play next, the room's Up next and its
+ * Autoplay switch, add from the library, save as playlist, clear; a guest
+ * gets what a guest may do there. While casting, "this browser" is still
+ * the copy this browser sent (owner, 2026-11-12: no single shared queue);
+ * the room's own queue is one pick away.
+ *
+ * `view` is 'browser' or a room id, kept by MiniPlayer so Home's and a
+ * room drawer's "queue" links (openQueueFor) can aim it at a room. No
+ * picker when there are no rooms, or the Music page's view isn't loaded. */
+const PlayerQueueView = ({ p, view = 'browser', onView, fire = null, sheet = false, onClose = null }) => {
+  const { items: nowPlaying, error: npError, loading: npLoading } = useApiList('/api/music/now-playing',
+    { eventTypes: ['music.now_playing.changed'], quiet: true });
+  const np = nowPlaying || [];
+  const rooms = np.map((x) => x.room_id);
+  const roomView = typeof QueueTab === 'function';
+  const room = roomView && view && view !== 'browser' && (rooms.includes(view) || npLoading) ? view : null;
+  const say = typeof fire === 'function' ? fire : () => {};
+  const casting = p.target && p.target.kind === 'room' ? p.target.roomId : null;
+  const picker = roomView && rooms.length > 0 ? (
+    <select className="q-target" value={room || 'browser'} aria-label="which queue to show"
+            onChange={(e) => onView && onView(e.target.value)}>
+      <option value="browser">{casting ? `this browser (sent to ${casting})` : 'this browser'}</option>
+      {rooms.map((r) => <option key={r} value={r}>{r}</option>)}
+    </select>
+  ) : null;
+  const head = (
+    <div className={sheet ? 'mp-sheet-sec-head q-head' : 'q-panel-head q-head'}>
+      <span className="q-head-what">
+        {picker || <span>queue · {playerQueueCount(p.queue, p.index)}</span>}
+        {picker && !room && <span className="q-head-count">· {playerQueueCount(p.queue, p.index)}</span>}
+      </span>
+      <span className="q-head-acts">
+        {!room && <IconButton name="trash-2" onClick={p.clearQueue} title="clear queue" aria-label="clear queue"/>}
+        {onClose && <IconButton name="x" onClick={onClose} title="close" aria-label="close the queue"/>}
+      </span>
+    </div>
+  );
+  if (room) {
+    return (
+      <>
+        {head}
+        <div className="q-room-view">
+          <QueueTab embedded rooms={rooms} nowPlaying={np} npError={npError} npLoading={!!npLoading}
+                    fire={say} room={room} onRoom={onView}/>
+        </div>
+      </>
+    );
+  }
+  return (
+    <>
+      {head}
+      <div className={sheet ? 'mp-q-list' : 'mp-q-list q-panel-body'}>
+        <PlayerQueueRows queue={p.queue} index={p.index} grip={!sheet}
+                         jumpTo={p.jumpTo} removeAt={p.removeAt} moveItem={p.moveItem}/>
+        {!sheet && <PlayerUpNext p={p}/>}
+      </div>
+      {sheet && <PlayerUpNext p={p}/>}
+      <PlayerQueueAdd p={p}/>
+    </>
+  );
+};
+
 /* Queue panel — the desktop bar's queue, floating above it. */
-const QueuePanel = ({ p, onClose }) => (
+const QueuePanel = ({ p, onClose, view = 'browser', onView = null, fire = null }) => (
   <>
     <div onClick={onClose} style={{ position: 'fixed', inset: 0, zIndex: 46 }}/>
-    <div style={{ position: 'fixed', right: 14, bottom: 'calc(var(--dock-bottom, 0px) + 76px)', width: 380, maxHeight: '60vh', zIndex: 47,
+    <div className="q-panel"
+         style={{ position: 'fixed', right: 14, bottom: 'calc(var(--dock-bottom, 0px) + 76px)', width: 380, maxHeight: '60vh', zIndex: 47,
                   background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 'var(--r-md)',
                   boxShadow: 'var(--shadow-md)', display: 'flex', flexDirection: 'column' }}>
-      <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ fontSize: 13, fontWeight: 600 }}>queue · {playerQueueCount(p.queue, p.index)}</div>
-        <div style={{ display: 'flex', gap: 4 }}>
-          <IconButton name="trash-2" onClick={p.clearQueue} title="clear queue"/>
-          <IconButton name="x" onClick={onClose}/>
-        </div>
-      </div>
-      <div className="mp-q-list" style={{ overflowY: 'auto', flex: 1 }}>
-        <PlayerQueueRows queue={p.queue} index={p.index}
-                         jumpTo={p.jumpTo} removeAt={p.removeAt} moveItem={p.moveItem}/>
-        <PlayerUpNext p={p}/>
-      </div>
-      <PlayerQueueAdd p={p}/>
+      <PlayerQueueView p={p} view={view} onView={onView} fire={fire} onClose={onClose}/>
     </div>
   </>
 );
+
+/* Open the queue panel aimed at a room (Home's room cards, a room's
+ * drawer): the bar's floating queue on a desktop, the expanded player's
+ * Queue tab on a phone. With nothing in this browser's player there is no
+ * bar to open it from, so the Music page's Room queue (the same view, full
+ * page) opens instead. */
+const _mpQueueHub = { openers: new Set() };
+const openQueueFor = (room) => {
+  let opened = false;
+  _mpQueueHub.openers.forEach((fn) => { if (fn(room)) opened = true; });
+  if (!opened && typeof openRoomQueue === 'function') openRoomQueue(room);
+  return opened;
+};
 
 /* A cast a room didn't take, in words for the person. The core names the
  * part that failed (`failed` in the error body, 2026-10-01): the room's
@@ -3160,5 +3626,9 @@ Object.assign(window, {
   resolveSourceStreamUrl,
   playerUrls, OfflineCache, SpokenAudio,
   CoverTile, EQ_BANDS, EQ_LABELS, EQ_MIN_DB, EQ_MAX_DB,
-  ListenLog, PlayerUpNext, playerQueueCount, upNextBasis,
+  ListenLog, PlayerUpNext, playerQueueCount,
+  // The queue panel's parts (P5): components.jsx SongRowMenu, home.jsx, satellites.jsx.
+  playerAddTracks, openQueueFor, PlayerQueueView,
+  // A room's queue and its Up next (P4): music.jsx, satellites.jsx.
+  RoomUpNext, PlayerQueueSave, upNextListenerFields,
 });

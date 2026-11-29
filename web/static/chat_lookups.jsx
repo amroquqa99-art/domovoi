@@ -12,8 +12,9 @@
  *
  * The chip reads GET /api/chat/internet (the household's internet answer
  * and its "Always allow internet") and the thread's internet_allowed:
- * "internet off" (Domovoi asks first), "internet on for this chat", or
- * "internet always on". Tapping it turns "on for this chat" on or off.
+ * "internet off" (the household's answer is "never"), "internet: ask
+ * first" (Domovoi asks before it looks anything up online), "internet on
+ * for this chat", or "internet always on". Tapping it turns "on for this chat" on or off.
  * Chats that went online carry a globe in the list (used_internet).
  */
 
@@ -42,7 +43,7 @@ const useChatInternet = () => {
 const chatInternetChip = (info, thread) => {
   if (info && info.internet === 'never') {
     return { label: 'internet off', on: false, fixed: true,
-             title: 'This Domovoi stays off the internet (Settings → Internet). Its manual and offline library still answer.' };
+             title: 'This Domovoi stays off the internet (Settings → Privacy → Internet). Its manual and offline library still answer.' };
   }
   if (info && info.always_allow) {
     return { label: 'internet always on', on: true, fixed: true,
@@ -52,7 +53,7 @@ const chatInternetChip = (info, thread) => {
     return { label: 'internet on for this chat', on: true, fixed: false,
              title: 'This chat looks things up without asking. Tap to have it ask first again.' };
   }
-  return { label: 'internet off', on: false, fixed: false,
+  return { label: 'internet: ask first', on: false, fixed: false,
            title: 'Domovoi asks before it looks anything up online. Tap to allow it in this chat.' };
 };
 
@@ -97,13 +98,13 @@ const ChatLookupCard = ({ m, busy, onDecide }) => {
       </div>
       <div className="chat-lookup-query mono">{page ? card.query : `“${card.query}”`}</div>
       <div className="chat-lookup-where">goes to {card.destination}</div>
-      {pending ? (
+      {pending && onDecide ? (
         <div className="chat-lookup-actions">
           <Button variant="primary" disabled={busy} onClick={() => onDecide(m, 'once')}>Allow once</Button>
           <Button disabled={busy} onClick={() => onDecide(m, 'chat')}>Allow in this chat</Button>
           <Button variant="ghost" disabled={busy} onClick={() => onDecide(m, 'no')}>Not now</Button>
         </div>
-      ) : (
+      ) : pending ? null : (
         <div className="chat-lookup-state mono">{CHAT_LOOKUP_STATES[card.state] || card.state}</div>
       )}
     </div>

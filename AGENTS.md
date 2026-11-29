@@ -7,9 +7,8 @@ Most coding agents read `AGENTS.md` on their own (Codex, Cursor, GitHub
 Copilot's agent, Windsurf, Cline, Roo Code, Junie, Kiro, Zed, Continue,
 Amp, opencode, Devin, Jules, Warp, among others). A few get it through a
 small shim, and each shim only points here: `CLAUDE.md` and `GEMINI.md`
-import this file, `.aider.conf.yml` reads it into every chat, and
-`.amazonq/rules/agents.md` tells Amazon Q to follow it. If your tool reads
-none of these, point it here.
+import this file, and `.aider.conf.yml` reads it into every chat. If your
+tool reads none of these, point it here.
 
 Rules go in this file, never in a tool-specific copy, so every agent works
 from the same text. Don't add `.github/copilot-instructions.md`, `.rules`,
@@ -23,8 +22,9 @@ voice and optional AI, all at home), published by Coders Farm
 (github.com/coders-farm-official/domovoi). A domovoi is a Slavic household
 guardian spirit, often taking the form of a cat; the cat mascot appears
 throughout the UI. The system runs on the user's own hardware: a central
-server, Raspberry Pi wake-word satellites around the house, a LAN web
-dashboard, and an Android app.
+server, wake-word satellites in the rooms around the house (a Raspberry
+Pi, a spare Windows or Linux PC, or a phone in the Android app's room
+mode), a LAN web dashboard, and phone apps for Android and iPhone.
 
 **Host platforms: Linux-first, Windows fully supported.** Linux is the
 primary target for a dedicated always-on server; Windows stays first-class
@@ -40,8 +40,10 @@ wheels live in their own `cuda` extra. See `docs/LINUX_HOST.md` and
 |---|---|
 | `domovoi/` | Core service (FastAPI, port **6370**): STT → intent routing → handlers → TTS, WebSocket streaming for satellites, persistence, background workers, the plugin runtime. |
 | `web/` | Management dashboard (separate FastAPI process, port **6369**): reads the same Postgres, proxies live-state actions to core admin endpoints, no-build Babel React frontend. |
-| `satellite/` | Raspberry Pi client — wake word, VAD, barge-in, audio streaming. Config in `~/.domovoi/`, systemd unit `domovoi-satellite.service`. |
-| `android/` | Kotlin/Compose app (`com.domovoi.app`) — dashboard parity + local player. |
+| `satellite/` | Satellite client — wake word, VAD, barge-in, audio streaming. Runs on a Raspberry Pi (config in `~/.domovoi/`, systemd unit `domovoi-satellite.service`) and, as the same Python code, on a spare Windows or Linux PC as a room (Linux: `satellite/scripts/install-pc.sh` with `satellite/pc_install.py`; Windows: `DomovoiSatelliteSetup.exe`, runs in the signed-in account; see [docs/SPARE_DEVICE_SATELLITES.md](docs/SPARE_DEVICE_SATELLITES.md)). |
+| `android/` | Kotlin/Compose app (`com.domovoi.app`) — dashboard parity + local player, and room mode (a phone or tablet as a room). Has its own app version. |
+| `ios/` | Native Swift/SwiftUI app for iPhone and iPad; ships separately on the App Store. See `ios/README.md`. |
+| `windows/` | The Windows host: one-click `DomovoiSetup.exe` that runs the Linux core in a private WSL2 distro, `DomovoiHost` (the service that keeps it running) and `DomovoiTray` (the tray icon), plus the Windows satellite installer (`windows/installer/`). See [docs/WINDOWS_HOST.md](docs/WINDOWS_HOST.md). |
 | `plugins/` | Bundled plugins. `plugins/radio/` is the open-source radio-stations plugin from Coders Farm and the reference example for plugin development. |
 | `docs/` | User and developer documentation. Start at [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); don't duplicate its content here. |
 
@@ -90,10 +92,10 @@ lives). Docker commands run from `domovoi/` (where the compose file lives).
 ./domovoi/scripts/dev.ps1            # PowerShell
 
 # Manual equivalent
-pip install -e ".[dev,real-clients,voice-profile]"
+pip install -e ".[dev,real-clients]"
 pip install -e ".[cuda]"                  # only on an NVIDIA host
-pip install --no-deps -r requirements-no-deps.in   # faster-whisper, resemblyzer: without
-                                          # their declared deps (PyAV, librosa; the file says why)
+pip install --no-deps -r requirements-no-deps.in   # faster-whisper: without its
+                                          # declared deps (PyAV; the file says why)
 cd domovoi
 docker compose up -d postgres
 docker compose run --rm flyway            # prod migrations
@@ -170,17 +172,37 @@ right knob.
 Standing instructions from the repo owner for every agent session, local
 or in the cloud; they override your tool's defaults.
 
-- **No pull requests.** Don't open one unless the owner asks for it in
-  that session.
-- **GitHub Actions runs only by hand.** Actions minutes cost the owner
-  money, so `.github/workflows/android-apk.yml` has no push or
-  pull_request trigger (2026-10-09). Don't add one, and don't start the
-  workflow: build the APK yourself (below). Still put `[skip ci]` in the
-  message of every commit pushed from a session, so a workflow added
-  later can't fire on it by accident.
-- **Android changes ship as an APK built in the session.** Build the debug
-  APK yourself and hand the file to the owner with your tool's file
-  sharing (Claude Code: `SendUserFile`). With an Android SDK already on
+- **Changes reach `main` only through pull requests** (owner decision
+  2026-11-17). Work on your own branch; open one pull request per batch of
+  related work, not one per small change, and turn on auto-merge
+  (`gh pr create` then `gh pr merge --auto --merge`). It merges itself once
+  the `ci passed` check is green; nobody needs to approve it. A small,
+  urgent fix may be its own pull request. A branch rule enforces this: a
+  push straight to `main` is refused, with no bypass (the owner switches
+  the rule off only while a release runs). docs/CONTRIBUTING.md,
+  "Pull requests", has the steps.
+- **CI runs on every pull request and every push to main.**
+  `.github/workflows/ci.yml` (the pytest suite in shards, ruff, the web and
+  docs checks, the bash harnesses, the Android app, the iPhone app's build,
+  the Windows build) runs on GitHub's hosted runners, free for
+  this public repo (2026-11-14). Don't put `[skip ci]` in commit messages.
+  Main stays green: a pull request can't merge until its run passes.
+  It fails on NEW test failures only; one listed in
+  `domovoi/tests/known_failures.toml` is reported, not fatal.
+  docs/CONTRIBUTING.md, "CI", says how to read and re-run a failure.
+- **Signing secrets live only in the `release` environment.** Releases
+  are signed and published by `.github/workflows/release.yml`, whose
+  signing job runs in the GitHub environment `release`: the owner must
+  approve each run, and only `main` may use it (owner decision
+  2026-11-14). Never add a signing key, keystore, passphrase or token to
+  any other workflow, job or environment, or to the repository-level
+  secrets; never print or echo one. The local release scripts stay the
+  fallback.
+- **Android changes: an APK the owner can install.** CI uploads a debug
+  APK (artifact `domovoi-debug-apk`) for every push that touches the app.
+  To hand one over without waiting for CI, build the debug APK in the
+  session and send the file with your tool's file sharing (Claude Code:
+  `SendUserFile`). With an Android SDK already on
   the machine that is `cd android && ./gradlew testDebugUnitTest
   assembleDebug` (`gradlew.bat` on Windows). In a fresh Linux container,
   install the SDK first:
@@ -192,7 +214,7 @@ or in the cloud; they override your tool's defaults.
   mv cmdline-tools/{bin,lib,NOTICE.txt,source.properties} cmdline-tools/latest/
   export ANDROID_HOME=/opt/android-sdk
   yes | cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null
-  cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+  cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;35.0.0" "platform-tools"
   cd <repo>/android && gradle --no-daemon testDebugUnitTest assembleDebug
   # -> android/app/build/outputs/apk/debug/app-debug.apk
   ```

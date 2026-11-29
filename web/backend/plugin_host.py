@@ -77,6 +77,9 @@ CORE_NAV: dict[str, int] = {
     "podcasts": 12,
     "audiobooks": 14,
     "videos": 15,
+    # Photos and Faces (1.5.0, media understanding), in the Media group.
+    "photos": 17,
+    "faces": 19,
     "news": 18,
     "people": 20,
     # No sidebar row since 2026-10-11 (a Settings tab; #settings/rooms opens it),
@@ -143,14 +146,19 @@ _WEB_BACKEND_CORE_IMPORTS = (
     "domovoi.workers.library_indexer",
     "domovoi.workers.podcast_feed_poller",
     "domovoi.host_time",
+    # Wake-word tuning (the household's own copy of the published word):
+    # the wake-words router imports it lazily inside request handlers.
+    "domovoi.wake_tuning",
     # Satellite-media prepare (SAT-1) bakes this server's Ed25519 fingerprint
     # into the image, so the WEB process signs and therefore needs the
-    # identity module — and, on an install without ``cryptography``, the
-    # vendored implementation it falls back to. ``_ed25519`` is imported
-    # lazily INSIDE server_identity's functions, so the refusal surfaced only
-    # when someone actually pressed Prepare, as a failed job rather than a
-    # boot error.
+    # identity module, the crypto backend it signs through, and the
+    # pure-Python encoding checks that backend runs before ``cryptography``.
+    # ``_ed25519`` used to be imported lazily INSIDE server_identity's
+    # functions, so the refusal surfaced only when someone actually pressed
+    # Prepare, as a failed job rather than a boot error; both are preloaded
+    # here so a later lazy import can't bring that back.
     "domovoi.server_identity",
+    "domovoi.crypto_backend",
     "domovoi._ed25519",
     # The container guard's expected set: the plugins list
     # (web/backend/api/plugins.py) reads each manifest's declared
@@ -169,6 +177,17 @@ _WEB_BACKEND_CORE_IMPORTS = (
     # inside handlers (embedded cover art, every room's now-playing read).
     "domovoi.media_tags",
     "domovoi.clients.mpd_protocol",
+    # Library tools (V058): the duplicates rules, the trash, the cover-art
+    # writer (Undo), and what the indexer reads lazily when a restored copy
+    # is indexed again.
+    "domovoi.library_duplicates",
+    "domovoi.library_trash",
+    "domovoi.cover_art_writer",
+    "domovoi.library_file_ids",
+    "domovoi.library_playlists_import",
+    # The cover version (V059): cover URLs, the Undo bump.
+    "domovoi.library_cover_version",
+    "domovoi.clients.musicbrainz",
     # The Version card's "restart the core" when the core doesn't answer
     # (web/backend/core_restart.py): the restart grant probe, and the update
     # unit's state it reads through git_version, for the sudo route.
@@ -323,6 +342,24 @@ def _on_disk_version(install_dir: Path) -> str | None:
 # ─── The host state ────────────────────────────────────────────────────────
 
 
+def _home_cards_out(raw: object) -> list[dict]:
+    """The plugin's ``[[web.home_cards]]`` as the browser gets them; a
+    malformed row (written by a newer core) is skipped, never an error."""
+    out: list[dict] = []
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str):
+            continue
+        if not isinstance(c.get("component"), str) or not isinstance(c.get("title"), str):
+            continue
+        order = c.get("order", 50)
+        out.append({
+            "id": c["id"], "title": c["title"], "component": c["component"],
+            "default_on": c.get("default_on", True) is not False,
+            "order": order if isinstance(order, int) and not isinstance(order, bool) else 50,
+        })
+    return out
+
+
 class WebPluginContext:
     """Handed to a plugin's ``register_web(ctx)`` (design §5.1)."""
 
@@ -453,8 +490,31 @@ class PluginHost:
                     status_code=404, detail=f"plugin {slug!r} is not enabled"
                 )
             await enforce_route_tier(request)
+            self._refuse_if_ai_off(slug, request)
 
         return gate
+
+    def _refuse_if_ai_off(self, slug: str, request: Request) -> None:
+        """While the household's AI switch is off, a non-GET request to a
+        route the plugin's manifest says makes something with a model
+        (``[ai] routes``, or the routes core knows for a capability it
+        provides: ``ai_features.KNOWN_AI_CAPABILITIES``) is refused with
+        the spoken line ("AI is off on this house, so I can't make
+        pictures. …") and ``X-Domovoi-Refusal: ai-off``."""
+        from domovoi import ai_features
+
+        row = self.rows.get(slug) or {}
+        try:
+            decl = ai_features.plugin_ai_from_manifest(row.get("manifest") or {})
+        except ValueError:
+            decl = None  # the core refuses such a manifest at install
+        route = request.scope.get("route")
+        path = ai_features.route_path_under(
+            getattr(route, "path", None), request.url.path, f"/api/plugins/{slug}"
+        )
+        refusal = ai_features.plugin_route_refusal(decl, request.method, path)
+        if refusal is not None:
+            raise refusal
 
     def _mount_one(self, row: dict[str, Any]) -> None:
         """Import + register one plugin's web module. Exception-isolated:
@@ -495,9 +555,10 @@ class PluginHost:
                     "route(s) carry both @open_endpoint and @device_endpoint: "
                     + "; ".join(conflicts)
                 )
-            # The dashboard process serves no plugin websocket: its gate is
-            # HTTP-only, and a plugin page opens the CORE's socket (where
-            # the gate has a device-tier websocket form) instead.
+            # The dashboard process serves no plugin websocket: this gate
+            # is HTTP-only (its dependency takes a Request). A plugin page
+            # opens the CORE's socket instead, a @device_endpoint route on
+            # the core router, where the gate has a websocket form.
             sockets = websocket_routes(ctx.routers)
             if sockets:
                 raise RuntimeError(
@@ -741,7 +802,7 @@ class PluginHost:
                     if rel.startswith(prefix):
                         rel = rel[len(prefix):]
                         break
-                return f"{static_base}/{rel}"
+                return f"{static_base}/{rel}"  # noqa: B023 - called inside the iteration, never kept
 
             def _icon_url(p: Any) -> str | None:
                 # nav_icon / nav_icon_dark: one of the plugin's own static
@@ -801,10 +862,17 @@ class PluginHost:
                         _asset_url(sc) for sc in (web.get("scripts") or [])
                     ],
                     "pages": pages,
+                    # Its [[web.home_cards]] (home.jsx PluginHomeCards).
+                    "home_cards": _home_cards_out(web.get("home_cards")),
                     "page_errors": self.page_route_errors(slug),
                     "player_sources": web.get("player_sources") or [],
                     "realtime_channels": realtime_channels,
-                    "web_load_error": self.load_errors.get(slug),
+                    # Open and cached for every caller: only THAT it failed.
+                    # The exception text (which can carry install paths)
+                    # is on /api/plugins, for an admin.
+                    "web_load_error": (
+                        WEB_LOAD_ERROR_OPEN if self.load_errors.get(slug) else None
+                    ),
                 }
             )
         self._manifest_cache = {
@@ -814,6 +882,9 @@ class PluginHost:
         }
         return self._manifest_cache
 
+
+#: What an open read says in place of a web module's load error.
+WEB_LOAD_ERROR_OPEN = "the plugin's server web module failed to load"
 
 HOST = PluginHost()
 

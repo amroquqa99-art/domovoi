@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,8 @@ internal fun toneOf(tone: String): Tone = when (tone) {
 @Composable
 internal fun PrintersPanel() {
     val app = LocalApp.current
+    val adminState by app.admin.state.collectAsState()
+    val sharedScreen = com.domovoi.app.net.LocalSharedScreen.current
     val toast = LocalToast.current
     val io = remember(app) { PrintIo(app.api) }
     val scope = rememberCoroutineScope()
@@ -155,10 +158,14 @@ internal fun PrintersPanel() {
                         onRooms = { rooms -> change("set rooms", { io.setRooms(p.id, rooms) }) { reload++ } },
                         onTwoSided = { v -> change("set two-sided", { io.setTwoSidedDefault(p.id, v) }) },
                         onColor = { v -> change("set colour", { io.setColorDefault(p.id, v) }) },
+                        onAdminChanged = { reload++ },
                     )
                 }
-                item {
-                    Text(ADMIN_ONLY_LINE, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgSubtle)
+                // Rename and remove: admin on this phone (PrinterAdmin.kt).
+                printersAdminLine(adminState, sharedScreen)?.let { line ->
+                    item {
+                        Text(line, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgSubtle)
+                    }
                 }
             }
         }
@@ -297,13 +304,18 @@ private fun PrinterCard(
     onRooms: (List<String>) -> Unit,
     onTwoSided: (Boolean?) -> Unit,
     onColor: (Boolean?) -> Unit,
+    onAdminChanged: () -> Unit = {},
 ) {
+    val adminState by com.domovoi.app.LocalApp.current.admin.state.collectAsState()
+    val adminHeld = printersAdminHeld(adminState, com.domovoi.app.net.LocalSharedScreen.current)
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var showJobs by remember { mutableStateOf(false) }
     var jobs by remember { mutableStateOf<List<PrintJob>?>(null) }
+    var scans by remember { mutableStateOf<List<ScanJob>>(emptyList()) }
     var jobsTick by remember { mutableStateOf(0) }
+    var readingScan by remember { mutableStateOf<ScanJob?>(null) }
 
     PanelCard(p.name.ifBlank { p.makeAndModel }, listOf(p.makeAndModel, p.location).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { null }) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -315,6 +327,7 @@ private fun PrinterCard(
                 }
             }
             p.status.words.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted) }
+            if (adminHeld) PrinterAdminRow(p, onAdminChanged)
             if (p.status.message.isNotBlank()) {
                 Text("printer says: ${p.status.message}", style = MaterialTheme.typography.labelSmall, color = Domovoi.colors.fgSubtle)
             }
@@ -418,8 +431,8 @@ private fun PrinterCard(
                 }
                 if (showJobs) {
                     LaunchedEffect(p.id, jobsTick, p.activeJob?.state) {
-                        runAction { io.jobs(p.id) }
-                            .onSuccess { jobs = it }
+                        runAction { io.jobLog(p.id) }
+                            .onSuccess { jobs = it.jobs; scans = it.scans }
                             .onFailure { toast(printFailureText("recent jobs", it)) }
                     }
                     val list = jobs
@@ -455,8 +468,33 @@ private fun PrinterCard(
                             }
                         }
                     }
+                    // Scans made on it, each with "What does it say?" once it has
+                    // been read (or while it is being read), as on the dashboard.
+                    scans.forEach { sc -> ScanLogRow(sc, onRead = { readingScan = it }) }
                 }
             }
+        }
+    }
+    readingScan?.let { sc -> ScanReadSheet(sc, onDismiss = { readingScan = null }) }
+}
+
+/** A scan in the job log: "scan · done · 2 pages · Scan 2026-10-21 15.40 · Alex · 3d ago", its error, and the button. */
+@Composable
+private fun ScanLogRow(sc: ScanJob, onRead: (ScanJob) -> Unit) {
+    Column {
+        Text(
+            listOf(
+                scanLogLine(sc),
+                sc.createdAt?.let { relTime(it) }.orEmpty(),
+            ).filter { it.isNotBlank() }.joinToString(" · "),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (sc.state == "failed") Domovoi.colors.err else Domovoi.colors.fgSubtle,
+        )
+        sc.error?.takeIf { it.isNotBlank() }?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = Domovoi.colors.err)
+        }
+        if (whatDoesItSayShown(sc)) {
+            TextButton(onClick = { onRead(sc) }) { Text(whatDoesItSayLabel(sc), color = Domovoi.colors.brand) }
         }
     }
 }
@@ -528,6 +566,9 @@ private fun AddPrinterDialog(
                         onSelect = { room = it },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                }
+                if (askAddress) {
+                    Text(ADD_BY_ADDRESS_HINT, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted)
                 }
             }
         },

@@ -29,14 +29,27 @@ import Synchronization
 ///   ``connected`` is false, which is also the state an unpaired phone is
 ///   permanently in on Android — its socket is refused — so the reachability
 ///   probe is the only evidence either phone has in that state.
-/// - **The player, the container guard's banner, the sidebar badge counts.**
-///   Later batches; ``ShellChrome`` takes the container banner as a
-///   parameter so the batch that has one has somewhere to put it.
+/// - **The container guard's banner and the sidebar badge counts.** Later
+///   batches; ``ShellChrome`` takes the container banner as a parameter so
+///   the batch that has one has somewhere to put it.
+///
+/// ### What arrived in this batch
+///
+/// **The player** (``player``). It is here and not on ``AppContainer``
+/// because ``PlayerModel`` is `@MainActor` and `AppContainer` is `Sendable`
+/// and not main-actor isolated, so a player cannot be a stored property of
+/// it. This object is already handed to every screen as `model:`, which is
+/// the other half of what the owner has to be.
 @MainActor
 @Observable
 public final class ShellModel {
 
     public let container: AppContainer
+
+    /// Admin on this phone, observable (1.5.0): the top bar's badge, Settings
+    /// → Household → Admin on this phone, and Settings → Rooms' "Asking to
+    /// join" all read this one, over ``AppContainer/admin``.
+    public let admin: AdminModel
 
     /// Whether this phone can start a chat on itself. See
     /// ``RouteVisibility/phoneCanChat`` — false until the on-device assistant
@@ -50,10 +63,45 @@ public final class ShellModel {
     /// The reachability verdict, published by the loop.
     public private(set) var unreachable = false
 
-    /// The server's capability manifest. ``Capabilities/empty`` until a fetch
-    /// lands, which hides both gated screens — the rule a failed fetch has to
-    /// follow.
-    public private(set) var capabilities: Capabilities = .empty
+    /// The server that has answered at least once since the app opened (the
+    /// live socket, or any HTTP answer). Until the active server has, the
+    /// workspace is not shown (``ShellScreen/connecting``, then the phone's
+    /// own media with a "Looking for" line), as `AppShell.kt` does since
+    /// 2026-11-19. Kept as the server rather than a flag, so a switch of
+    /// server starts over without anything having to reset it.
+    public private(set) var answeredServer: String?
+
+    /// The server a stretch of asking has gone ``lookingAfterMs`` without an
+    /// answer from; cleared by an answer, never by a trip to the background.
+    public private(set) var lookingServer: String?
+
+    /// The active server has answered since the app opened.
+    public var answeredOnce: Bool { answeredServer == inputs.serverURL }
+
+    /// The active server is being looked for.
+    public var looking: Bool { lookingServer == inputs.serverURL }
+
+    /// The **active** server's capability manifest. ``Capabilities/empty``
+    /// until a fetch for that server lands, which hides both gated screens —
+    /// the rule a failed fetch has to follow.
+    ///
+    /// **Keyed to the server it came from**, as ``sharedScreenAnswer`` is. It
+    /// was one value under one name, written only when a fetch landed, so a
+    /// server switch left the previous server's manifest in force until the
+    /// new server's fetch answered — and for good if that fetch failed or the
+    /// new server's socket never came up: its Stations or Images on a server
+    /// without our plugins. Android found the same in its shell (1413f8c9).
+    /// Now a manifest from any other server counts as ``Capabilities/empty``
+    /// (fail closed) the moment ``refresh()`` takes the new address, while
+    /// the same server keeps its last manifest through a failed re-fetch (a
+    /// socket reconnect on a flaky network).
+    public var capabilities: Capabilities {
+        guard capabilitiesFor == inputs.serverURL else { return .empty }
+        return loadedCapabilities
+    }
+
+    private var loadedCapabilities: Capabilities = .empty
+    private var capabilitiesFor: String?
 
     /// The live socket, as ``AppContainer/socket`` last reported it.
     ///
@@ -105,6 +153,9 @@ public final class ShellModel {
     /// install on B, where the conservative default is `shared` until the
     /// server says otherwise. So the answer is kept with the address it is
     /// about. `testASharedScreenAnswerDoesNotFollowTheServerSwitch` is that.
+    /// Moves whenever a device key comes or goes (1.5.0). Carries no key.
+    public private(set) var deviceKeyTick = 0
+
     public var sharedScreenAnswer: Bool? {
         guard sharedAnswerFor == inputs.serverURL else { return nil }
         return sharedAnswer
@@ -196,6 +247,13 @@ public final class ShellModel {
     /// building many models over one container leaks a closure per model.
     private var networkSink: Int?
 
+    /// The container's token-health sink, for the same reason as
+    /// ``networkSink``. See ``TokenHealth``'s `changed` note for what this
+    /// being absent cost.
+    private var tokenHealthSink: Int?
+
+    private var selectionSink: Int?
+
     /// - Parameters:
     ///   - probe: one question to the server, for the reachability loop.
     ///     Android's `api.answers()`.
@@ -209,30 +267,102 @@ public final class ShellModel {
     ///   - deviceSelf: what this install calls itself, for the device
     ///     register. Nil means nothing can send one, and
     ///     ``registerSender`` is then nil — see its note.
+    ///   - listeners: this phone's "listening as" record. A test hands one
+    ///     over a ``SavedStateBox``.
+    ///   - player: how a player is built, for a test and for a platform with
+    ///     no audio engine. Left out, it is ``systemPlayer(_:_:)`` — the real
+    ///     AVFoundation one on iOS and nil everywhere else, and "everywhere
+    ///     else" includes the macOS this package's tests build for.
+    ///   - upNextAutoplay: this phone's Autoplay preference. Given (the app
+    ///     hands ``UpNextAutoplayStore/shared``), the player gets the phone's
+    ///     own Up next (``PhoneUpNext``); left out (a test's shell), it has
+    ///     none and plays exactly as before.
+    ///   - lookingWait: the ``lookingAfterMs`` timer of each stretch of
+    ///     asking (``ReachabilityDriver``). A test replaces it.
+    ///   - serverAnsweredAtStart: start as if the saved server had already
+    ///     answered (``answeredServer``), so the workspace is drawn at once
+    ///     rather than the Connecting screen. For a test's or a preview's
+    ///     shell; the app leaves it false.
     public init(
         container: AppContainer,
         phoneCanChat: Bool = false,
         deviceSelf: (@Sendable () -> DeviceSelf)? = nil,
+        listeners: PlayerListenerStore? = nil,
+        owners: DeviceOwnerBook? = nil,
+        listenOutbox: ListenOutbox? = nil,
+        upNextAutoplay: UpNextAutoplayStore? = nil,
+        player: ShellPlayerBuilder? = nil,
         probe: (@Sendable () async -> Bool)? = nil,
         clock: @Sendable @escaping () -> Int64 = TokenHealth.monotonicMs,
         wait: @Sendable @escaping (Int64) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
-        tick: @Sendable @escaping (Int64) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) }
+        tick: @Sendable @escaping (Int64) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
+        lookingWait: @Sendable @escaping (Int64) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
+        serverAnsweredAtStart: Bool = false
     ) {
         self.container = container
+        self.admin = AdminModel(session: container.admin)
         self.phoneCanChat = phoneCanChat
+        // The id this phone uses at the ACTIVE server: the install's own,
+        // unless it lost its device key there and started over under a new
+        // one (1.5.0, ``DeviceKeyStore``). Read at every call, like the server.
+        let deviceSelf: (@Sendable () -> DeviceSelf)? = deviceSelf.map { base in
+            let keys = container.deviceKeys
+            let store = container.store
+            return {
+                let who = base()
+                guard let id = keys.startedOverID(for: store.serverURL) else { return who }
+                return DeviceSelf(deviceID: id, name: who.name, userAgent: who.userAgent)
+            }
+        }
         self.deviceSelf = deviceSelf
-        self.inputs = container.shellInputs()
+        let listenerStore = listeners ?? PlayerListenerStore()
+        self.listeners = listenerStore
+        // "This is me" and listening history (the CLAIM unit, 2026-11-14):
+        // whose the phone is per server, and the outbox. Given by the app;
+        // a shell built without them (a test's) keeps the owners in memory
+        // and logs nothing.
+        let owners = owners ?? DeviceOwnerBook(
+            place: SavedStateBox(), vault: ClaimKeyVault(items: InMemoryKeychain())
+        )
+        self.owners = owners
+        let store = container.store
+        listenerStore.attach(book: owners, server: { store.serverURL })
+        self.listens = Self.listenLog(
+            container: container, outbox: listenOutbox, listeners: listenerStore, owners: owners,
+            deviceSelf: deviceSelf
+        )
+        self.buildPlayer = player ?? ShellModel.systemPlayer
+        self.upNextAutoplay = upNextAutoplay
+        let startInputs = container.shellInputs()
+        self.inputs = startInputs
+        if serverAnsweredAtStart, !ServerCredentials.isBlank(startInputs.serverURL) {
+            self.answeredServer = startInputs.serverURL
+        }
         self.clock = clock
         self.tick = tick
         let client = container.client
         let relay = VerdictRelay()
         self.verdicts = relay
+        let eventRelay = ReachEventRelay()
+        self.reachEvents = eventRelay
         self.driver = ReachabilityDriver(
             probe: probe ?? { await client.answers() },
             clock: clock,
             wait: wait,
+            lookingWait: lookingWait,
+            events: { event in eventRelay.send(event) },
             publish: { verdict in relay.send(verdict) }
         )
+        // Unclaimed server (UnclaimedServer.swift): each status read is sent
+        // to the address it was asked of, and its answer is checked against
+        // the store's current address when it lands.
+        self.unclaimed = UnclaimedServerModel(
+            server: container.store.serverURL,
+            read: { asked in await UnclaimedServerModel.read(using: client, server: asked) },
+            activeServer: { [container] in container.store.serverURL }
+        )
+        // Friend Houses: the gate, inert until the app starts it.
+        self.friendHouses = FriendHousesGate(container: container)
         // Every stored property is set, so `self` may be captured from here
         // on. Both sinks are connected after the fact rather than passed into
         // the initialisers above, because both have to reach back into this
@@ -241,8 +371,71 @@ public final class ShellModel {
         relay.connect { [weak self] verdict in
             Task { @MainActor in self?.verdictArrived(verdict) }
         }
+        eventRelay.connect { [weak self] event in
+            Task { @MainActor in self?.reachEventArrived(event) }
+        }
         self.networkSink = container.onNetworkChange { [weak self] in
             Task { @MainActor in self?.networkChanged() }
+        }
+        // A refused token or a new wait changes which screen this is, and a
+        // `429` on an ordinary read is not one of ``refresh()``'s triggers —
+        // so without this the `.waiting` card had nothing to raise it.
+        self.tokenHealthSink = container.onTokenHealthChange { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        }
+        // And the one the connection dialog needs: its picker writes the
+        // store directly, through ``ServerTrustGate``, so without this a
+        // person who picked their house watched nothing happen —
+        // `ShellModelTest.testPickingAServerMovesTheAppWithNobodyCallingRefresh`.
+        self.selectionSink = container.onServerSelectionChange { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        }
+        // Unclaimed server: "still not set up" is a toast like any other.
+        unclaimed.say = { [weak self] text in self?.showToast(text) }
+        // Friend Houses: a verdict that changed re-checks the open route and
+        // takes a notification tap that was waiting for it.
+        friendHouses.onChange = { [weak self] in self?.friendHousesChanged() }
+        owners.changed = { [weak self] in
+            Task { @MainActor in self?.ownersChanged() }
+        }
+        // The device key came or went (1.5.0): Chat reads its lists again.
+        container.deviceKeys.changed = { [weak self] in
+            Task { @MainActor in self?.deviceKeyTick += 1 }
+        }
+        // A server forgotten, or a different machine at its address (a
+        // replaced pin): whose phone this was there, its claim key, the
+        // "listening as" pick and the songs waiting for it all go, at the
+        // store's one forget signal — every forget path goes through it
+        // (`Prefs.forgetServer`; security review of the claim unit).
+        container.store.notifyServerForgotten { [weak self] url in
+            let normalized = ServerCredentials.normalize(url)
+            // A `let` copy of the weak capture: Swift 6.2 (the CI runner's)
+            // calls handing the `weak var` itself to `assumeIsolated` / a
+            // `Task` "sending 'self'"; a constant of this @MainActor (so
+            // Sendable) class is fine on 6.2 and 6.3 alike.
+            let shell = self
+            // The song open for that server goes first, and in the same turn
+            // when the forget came from the main actor (every forget the app
+            // makes does): the forget-active path refreshes the shell right
+            // after, and a song closed then must not add a row for the
+            // server just forgotten (integration fix B1).
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { shell?.listens?.forget(server: normalized) }
+            } else {
+                Task { @MainActor in shell?.listens?.forget(server: normalized) }
+            }
+            owners.forget(server: url)
+            // The device key goes too (1.5.0): it belongs to the identity the
+            // phone paired with, and must not go to whatever answers there now.
+            container.deviceKeys.forget(server: url)
+            listenerStore.forgetPick(for: url)
+            listenOutbox?.forget(server: normalized)
+            Task { @MainActor in
+                shell?.ownersChanged()
+                // Whatever else the app keeps per server (calendar sharing's
+                // entry and its key, 1.3.0) goes at the same signal.
+                shell?.onServerForgotten?(normalized)
+            }
         }
         // A launch straight onto a waiting card has to count down too, and
         // the first `.active` is not a return, so `scenePhaseChanged` will
@@ -285,12 +478,54 @@ public final class ShellModel {
 
     let verdicts: VerdictRelay
 
+    /// The driver's answers and "looking" marks, relayed the same way as
+    /// ``VerdictRelay`` and for the same reason (the driver is built before
+    /// `self` may be captured).
+    final class ReachEventRelay: Sendable {
+        private let sink = Mutex<(@Sendable (ReachEvent) -> Void)?>(nil)
+
+        func connect(_ sink: @Sendable @escaping (ReachEvent) -> Void) {
+            self.sink.withLock { $0 = sink }
+        }
+
+        func send(_ event: ReachEvent) {
+            let sink = self.sink.withLock { $0 }
+            sink?(event)
+        }
+    }
+
+    let reachEvents: ReachEventRelay
+
+    /// Whether the active server has been claimed (`UnclaimedServer.swift`,
+    /// Android's `AppShell.kt:165-197`). Asked when a server is picked
+    /// (``refresh()``), when the socket comes or goes
+    /// (``socketChanged(connected:sendRegister:)``), when the server comes
+    /// back into reach, on every real return to the screen
+    /// (``scenePhaseChanged(to:sendRegister:)``) and on `Check again`; the
+    /// blocker is drawn by `AppShellView` from
+    /// ``unclaimedReplaces(_:blocks:)``. Its own file carries the rules and
+    /// the per-server keying; each hook here (`init`, ``refresh()``, the
+    /// socket, the verdict, the scene phase) is a line or two marked
+    /// "Unclaimed server", so the shell's own code is unchanged around them.
+    public let unclaimed: UnclaimedServerModel
+
+    /// Friend Houses' availability gate and unread badge
+    /// (``FriendHousesGate``, Android 394473e2). Inert until
+    /// ``startFriendHouses(notifications:)``, which the app calls; a shell a
+    /// test builds never reads it. Every trigger below is one line marked
+    /// "Friend Houses".
+    public let friendHouses: FriendHousesGate
+
     // MARK: - what is drawn
 
     /// The visibility inputs, as the one value every route rule takes.
     public var visibility: RouteVisibility {
         RouteVisibility(
-            capabilities: capabilities,
+            // Friend Houses rides on the manifest: shown only while
+            // `GET /api/friend-houses` says it is on, on THIS server
+            // (``FhGateState/shownFor(_:)``), as Android's shell sets
+            // `caps.copy(friendHouses = …)`.
+            capabilities: capabilities.withFriendHouses(friendHouses.shownFor(inputs.serverURL) != nil),
             sharedScreen: DeviceRegistry.isSharedScreen(answer: sharedScreenAnswer, paired: isPaired),
             phoneCanChat: phoneCanChat
         )
@@ -316,8 +551,23 @@ public final class ShellModel {
             preferLocal: inputs.preferLocal,
             identityChanged: inputs.identityChanged,
             trouble: inputs.trouble,
-            pairingDismissed: pairingDismissed
+            pairingDismissed: pairingDismissed,
+            answeredOnce: answeredOnce,
+            looking: looking
         )
+    }
+
+    /// Whether the workspace is covered by the "Looking for <name>…" card
+    /// (``coversWorkspace(mode:answeredOnce:looking:unreachable:)``).
+    public var coversWorkspace: Bool {
+        switch screen {
+        case .workspace, .pairing, .tokenTroubleCard:
+            return DomovoiKit.coversWorkspace(
+                mode: .workspace, answeredOnce: answeredOnce, looking: looking, unreachable: unreachable
+            )
+        case .connecting, .localMedia:
+            return false
+        }
     }
 
     /// The name in the pill. The friendly name a person gave a server lives
@@ -330,7 +580,7 @@ public final class ShellModel {
 
     /// The connection dialog's server side.
     public var serverChoice: ServerChoice {
-        container.serverChoice(inputs, label: serverLabel, unreachable: unreachable)
+        container.serverChoice(inputs, label: serverLabel, unreachable: unreachable, looking: looking)
     }
 
     /// Whether a yes could be offered for this identity — a mismatch that
@@ -421,8 +671,31 @@ public final class ShellModel {
 
     /// This phone's bar, filtered for this server and this install — every
     /// time it is drawn, never at save time (map §1.7).
+    ///
+    /// **It reads ``phoneBarRevision`` first**, and that read is the whole
+    /// redraw. The saved list lives in a store Observation cannot see, so
+    /// before this a write in Settings → App layout changed the data and
+    /// invalidated nothing: `PhoneBarView` kept its old tabs until the shell
+    /// was next drawn (the second "Needs a shared change" in
+    /// `design-notes/ios/overnight/systemsettings/DECISIONS.md`, measured on
+    /// trains S002/S005/S008 and again on I015, where a People tab saved by
+    /// `testNav_ASavedPeopleTabOpensSettingsPeople` never reached the bar).
+    /// Android's bar follows its `Prefs.phoneBar` StateFlow the moment it is
+    /// written; this is the same, through a tracked property.
     public var phoneBar: [Route] {
-        PhoneBar.routes(saved: PhoneBar.decode(container.store.phoneBar), visibility: visibility)
+        _ = phoneBarRevision
+        return PhoneBar.routes(saved: PhoneBar.decode(container.store.phoneBar), visibility: visibility)
+    }
+
+    /// Bumped by ``phoneBarSaved()``: the tracked stand-in for the store's
+    /// untracked `phoneBar`, so every view that read ``phoneBar`` (the bottom
+    /// bar, Home's grid) is invalidated by a save.
+    private var phoneBarRevision = 0
+
+    /// The saved bar was just written (Settings → App layout): redraw
+    /// everything drawn from it.
+    public func phoneBarSaved() {
+        phoneBarRevision &+= 1
     }
 
     /// Home's "everything" grid: what is not on the bar.
@@ -480,6 +753,17 @@ public final class ShellModel {
     }
 
     public func navigate(_ route: Route) {
+        // **A fresh visit to Settings starts at its index**, which is
+        // Android's (`SettingsScreen.kt:233-236`) and used to be free:
+        // ``settingsPlace`` lived as a `@State` on the view, so a new push
+        // built a new view with a new `.index`. Holding it here to survive a
+        // scene-phase bounce (see that property) means the reset has to be
+        // said out loud, and this is where a fresh visit happens.
+        //
+        // Not in `openSettingsTab(_:)`, which is the other way in: that one
+        // asks for a section by name, and `SettingsPlaceholder` sets the
+        // place from the request it takes.
+        if route == .settings { settingsPlace = .index }
         navigation.navigate(route)
     }
 
@@ -499,6 +783,29 @@ public final class ShellModel {
     public func takeSettingsTab() -> String? {
         navigation.takeSettingsTab()
     }
+
+    /// **Which panel Settings has open** — its index, a group, or a section
+    /// inside one.
+    ///
+    /// Held here, beside ``takeSettingsTab()``, and not as a `@State` on
+    /// `SettingsPlaceholder`, because a `@State` there did not survive a
+    /// scene-phase bounce. The house's own alert banner takes the scene
+    /// `.active` → `.inactive` → `.active`, ``scenePhaseChanged(to:
+    /// sendRegister:)`` runs ``refresh()`` on the way back in, the
+    /// destination is rebuilt and every `@State` under it goes — so somebody
+    /// reading Settings ▸ Rooms & devices ▸ Phones & browsers was thrown back
+    /// to the Settings index **with no action of their own**.
+    ///
+    /// Train I003 measured it in `testPlayer_TheListeningAsCardAudits`: the
+    /// card was reached at t=7.3s, the banner ran t=8.39s to t=15.19s, and
+    /// the tree and screenshot at t=15.2s are the index. The navigation
+    /// `path` is untouched throughout — it is only the section selection that
+    /// is lost, which is why the path was not where the fix went.
+    ///
+    /// The one thing the `@State` gave for free was Android's "a later visit
+    /// starts at the index" (`SettingsScreen.kt:233-236`): a new push built a
+    /// new view. That is said out loud now, in ``navigate(_:)``.
+    public var settingsPlace: SettingsPlace = .index
 
     /// The person tapped "not now" on the pairing screen. The one way out of
     /// it other than pasting a token, on both platforms.
@@ -597,6 +904,41 @@ public final class ShellModel {
     /// ``takePendingRoute()``, which is above both shells.
     ///
     /// The address forgotten, or nil when there was no active server.
+    /// Told of every server this phone forgets, by normalised address, on
+    /// the main actor, after the forget. The app's per-server state that
+    /// lives outside this model (calendar sharing) drops its entry here.
+    @ObservationIgnored public var onServerForgotten: ((String) -> Void)?
+
+    /// ``forgetTheActiveServer()``, after `parting` has had its turn to reach
+    /// the server **while this phone's token still works** — calendar
+    /// sharing's DELETE, so a forgotten house does not keep this phone's
+    /// calendars (review correction 2, 2026-11-14). `parting` bounds its own
+    /// wait. When the saved server changed meanwhile, nothing is forgotten:
+    /// the person moved on, and the forget they asked for was of the other
+    /// house.
+    /// What has to reach a server before this phone forgets it (the app
+    /// sets calendar sharing's parting delete). Nil: nothing does.
+    @ObservationIgnored public var beforeForgetting: ((String) async -> Void)?
+
+    /// The forget the screens call: ``forgetTheActiveServer(parting:)`` with
+    /// ``beforeForgetting``.
+    @discardableResult
+    public func forgetTheActiveServerAfterParting() async -> String? {
+        guard let parting = beforeForgetting else { return forgetTheActiveServer() }
+        return await forgetTheActiveServer(parting: parting)
+    }
+
+    @discardableResult
+    public func forgetTheActiveServer(parting: (String) async -> Void) async -> String? {
+        let url = container.store.serverURL
+        guard !ServerCredentials.isBlank(url) else { return forgetTheActiveServer() }
+        await parting(url)
+        guard ServerCredentials.normalize(container.store.serverURL) == ServerCredentials.normalize(url) else {
+            return nil
+        }
+        return forgetTheActiveServer()
+    }
+
     @discardableResult
     public func forgetTheActiveServer() -> String? {
         guard let url = container.store.forgetActiveServer() else { return nil }
@@ -724,6 +1066,7 @@ public final class ShellModel {
             // Why `.inactive` needs none of this: it does not suspend the
             // app, so no callback is missed and `connected` *is* believable.
             // The re-mint earns its cost only against a frozen app.
+            let returning = departed
             if departed {
                 departed = false
                 // Before `refresh()`, because `connected` is **not to be
@@ -746,6 +1089,25 @@ public final class ShellModel {
             if was != .active {
                 refresh()
             }
+            // Unclaimed server: a real return (Android's `onStart`), after
+            // `refresh()` so the read is of the server the app came back to.
+            // The owner may have just claimed it in a browser.
+            if returning {
+                unclaimed.ask(.foreground, unreachable: unreachable)
+                // Up next's picks still waiting, read again: the server may
+                // have taken some back while the app was away
+                // (``PhoneUpNext/reread()``, `MainActivity.onResume`).
+                heldPlayer?.upNext?.reread()
+                // Covers drawn from now on are asked about again with their
+                // ETag, and a remembered "no cover" is forgotten — a cover
+                // can change inside its file (V058; `MainActivity.onStart`,
+                // `CoverArt.appForegrounded`).
+                MusicCoverRenewal.shared.appReturned()
+                PlayerArtwork.forgetMisses()
+                // Friend Houses: coming back to the app re-reads the status
+                // (`MainActivity.onResume` → `friendHouses.onAppResumed()`).
+                friendHouses.refresh()
+            }
         case .inactive, .background:
             // `.inactive` is a step on the way out and also a transient state
             // on the way in; the epoch is Android's `onStop`, which is the
@@ -753,9 +1115,15 @@ public final class ShellModel {
             if phase == .background, was != .background {
                 departed = true
                 container.appBackgrounded()
+                // Listening history waiting in the outbox goes when the app
+                // leaves the screen (`MainActivity.onStop`).
+                listens?.flushNow()
             }
         }
         updateReachability()
+        // Friend Houses: the badge is read every minute while the app is on
+        // screen, and not at all while it is not.
+        friendHouses.setForeground(phase == .active)
         // The countdown is cancelled with the scene phase, like the
         // reachability loop and for the same reason: a `Task` nobody cancels
         // keeps a timer alive across a suspension, and a card that is not on
@@ -799,7 +1167,18 @@ public final class ShellModel {
     /// unless the socket is parked.
     public func refresh() {
         inputs = container.shellInputs()
+        // A new address reads ``capabilities`` as empty until its own manifest
+        // lands, so a screen that was open under the last server's manifest
+        // goes home now rather than when (or if) the new fetch answers. A
+        // no-op when the address did not change.
+        _ = navigation.capabilitiesChanged(visibility)
         takePendingRoute()
+        // Before the reads below: this is where an address change arrives, and
+        // a player still stamped with the last house would save the next ten
+        // seconds of a book to a server that has never heard of it
+        // ([[read-after-await-wrong-key]] in its simplest form).
+        playerServerChanged()
+        ownersChanged()
         updateReachability()
         updateWaitTick()
         container.socket.serverChanged()
@@ -808,6 +1187,16 @@ public final class ShellModel {
         // same place: `AppContainer.onServerChange`'s own note says why this
         // is a registry rather than a line in Home.
         container.serverAddressChanged()
+        // Unclaimed server: a newly picked address starts from "not known"
+        // and is asked. An unchanged address is not — this runs once a
+        // second under the token-trouble countdown.
+        if unclaimed.serverIs(inputs.serverURL) {
+            unclaimed.ask(.serverPicked, unreachable: unreachable)
+        }
+        // Friend Houses: a server or token change reads the status again (a
+        // no-op when neither changed — this runs once a second under the
+        // token-trouble countdown).
+        friendHouses.inputsMayHaveChanged()
     }
 
     /// Whether the token-trouble card's countdown is actually being written.
@@ -826,7 +1215,15 @@ public final class ShellModel {
     /// cadence slot burnt for nothing.
     public func socketChanged(connected: Bool, sendRegister: (@MainActor () -> Void)? = nil) {
         self.connected = connected
+        if connected, !ServerCredentials.isBlank(inputs.serverURL) {
+            answeredServer = inputs.serverURL
+            lookingServer = nil
+        }
         updateReachability()
+        // Unclaimed server: the socket coming or going is one of Android's
+        // keys, and this is also the launch read — `watchSocket()` reports
+        // the socket's current value once at startup.
+        unclaimed.ask(.socket, unreachable: unreachable)
         if connected, let sendRegister, registerIfDue(reason: .changed) {
             sendRegister()
         }
@@ -860,6 +1257,7 @@ public final class ShellModel {
                 Task { @MainActor in
                     guard let self else { return }
                     self.container.stateEventArrived(frame)
+                    self.coverEventArrived(frame)
                     event?(frame)
                 }
             }
@@ -871,6 +1269,24 @@ public final class ShellModel {
         // cannot be got wrong silently rather than something a counter
         // reports after the fact.
         socketConnectionChanged(container.socket.connected)
+    }
+
+    /// `library.cover.changed` (V059): the covers whose version moved are
+    /// remembered app-wide (``MusicCoverVersions``), which every cover on
+    /// screen redraws from, and the lock screen's artwork is attached again
+    /// when the playing song's moved. Keyed by the server the app talks to
+    /// now.
+    func coverEventArrived(_ frame: StateEvent) {
+        guard frame.type == MusicCoverVersions.event else { return }
+        let active = container.store.serverURL
+        // A frame from a socket opened to a server the app has since left
+        // says nothing about this one's tracks (Android keys `WsEvent` by
+        // server the same way).
+        if !frame.server.isEmpty,
+           ServerCredentials.normalize(frame.server) != ServerCredentials.normalize(active) { return }
+        let moved = MusicCoverVersions.shared.received(frame, server: active)
+        guard !moved.isEmpty else { return }
+        heldPlayer?.coverVersionsMoved(moved)
     }
 
     /// The socket's own report, and the three things that follow a connect.
@@ -889,8 +1305,11 @@ public final class ShellModel {
     ///     capability fetcher instead of here would lose that trigger (map
     ///     §12.2).
     public func socketConnectionChanged(_ up: Bool) {
+        let wasUp = connected
         socketChanged(connected: up, sendRegister: registerSender)
         guard up else { return }
+        // Friend Houses: the live connection came back.
+        if !wasUp { friendHouses.refresh() }
         Task { @MainActor [weak self] in
             await self?.refreshCapabilities()
         }
@@ -899,6 +1318,17 @@ public final class ShellModel {
     /// What this install tells the server about itself, or nil when nothing
     /// can say — which is the state an app built without one is in.
     private let deviceSelf: (@Sendable () -> DeviceSelf)?
+
+    /// What this install calls itself on the wire, or nil when nothing can
+    /// say.
+    ///
+    /// Read by the room queue, whose every request carries `device_id`: the
+    /// server decides from it whether this phone may edit the queue, and a
+    /// request without one would be refused the household's view of who
+    /// queued what. One id per install, so it comes from the one place that
+    /// already holds it rather than being minted a second time beside the
+    /// screen that needs it.
+    public var deviceID: String? { deviceSelf?().deviceID }
 
     /// The device register's sender, or nil when there is nothing to send.
     ///
@@ -955,15 +1385,23 @@ public final class ShellModel {
         // store by one switch — and the client reads the store, so the store
         // is what the request was actually aimed at.
         let asked = container.store.serverURL
+        // `book` + `server`: whose the phone is comes back in the answer and
+        // is filed under `asked` (``rememberDeviceAnswer(_:server:data:)``).
         let row = await DeviceRegistry.register(
             with: container.client,
+            book: owners,
+            keys: container.deviceKeys,
+            server: asked,
             deviceID: who.deviceID,
             name: who.name,
-            userAgent: who.userAgent,
-            ownerPersonID: who.ownerPersonID
+            userAgent: who.userAgent
         )
         guard let row else { return }
         sharedScreenAnswered(DeviceRegistry.sharedScreenAnswer(row), for: asked)
+        ownersChanged()
+        // The server answered: a good moment to send the songs waiting in
+        // the listening-history outbox (`registerDevice`, `DeviceRegistry.kt`).
+        listens?.flushSoon()
     }
 
     /// Fetch the capability manifest. Android fetches it at connect and again
@@ -984,12 +1422,25 @@ public final class ShellModel {
     /// applied: the connect to the new server fetches its own, and
     /// ``Capabilities/empty`` — gated screens hidden, neutral tones — is the
     /// right thing to show in between.
+    ///
+    /// **A failed fetch** keeps the same server's last manifest (Android's
+    /// shell does too) and leaves a new server at ``Capabilities/empty``,
+    /// which is what ``capabilities`` already reads for it.
     public func refreshCapabilities() async {
         let asked = container.store.serverURL
-        let fetched = await Capabilities.fetch(using: container.client)
+        let loaded = await Capabilities.load(using: container.client)
         guard asked == container.store.serverURL else { return }
-        capabilities = fetched
+        if let loaded {
+            loadedCapabilities = loaded
+            capabilitiesFor = asked
+        }
         _ = navigation.capabilitiesChanged(visibility)
+        // A station queued on the phone needs our radio plugin; a manifest
+        // that **loaded for this server** without it takes the station out
+        // of the player (mini player, Now Playing, the lock screen). Never a
+        // failed fetch, and never the switch's reset: a network blip must not
+        // stop the radio, and the same house at a new address keeps its queue.
+        if let loaded { heldPlayer?.capabilitiesChanged(loaded) }
     }
 
     /// The server's answer about whether this install is a shared screen,
@@ -1005,6 +1456,335 @@ public final class ShellModel {
         _ = navigation.capabilitiesChanged(visibility)
     }
 
+    // MARK: - the phone's own player (D49 / D2)
+
+    /// The one ``PlayerModel`` in the app, or nil on a build that has no
+    /// audio engine.
+    ///
+    /// The owner, 2026-11-03 (answer 2 / 49): one shared player, "as the next
+    /// batch". Android holds it on its own container — `app.player`,
+    /// `AppContainer.kt:95`, reached by `BookPlay.kt:19`, `StationPlay.kt:71`,
+    /// `PlayerTab.kt` and the phone-media screens alike — so that Podcasts,
+    /// Audiobooks, Stations, Music and PhoneMedia **share one player rather
+    /// than one each**. Two players would be two things heard at once, which
+    /// is the bug ``PlayerModel/play(_:startAt:resumeSec:speed:)``'s own
+    /// `leaveRoom` exists for.
+    ///
+    /// ### Why here and not on ``AppContainer``
+    ///
+    /// ``PlayerModel`` is `@MainActor`; ``AppContainer`` is `Sendable` and not
+    /// main-actor isolated, so a `@MainActor` player cannot be one of its
+    /// stored properties. This object is `@MainActor`, lives for the shell and
+    /// is already handed to every screen as `model:` — which is the whole of
+    /// what an owner has to be.
+    ///
+    /// ### Built on first use, never at launch
+    ///
+    /// ``PlayerAudioSessionControl`` says it in as many words: an app that
+    /// activates a `.playback` session at launch **stops whatever the person
+    /// was already listening to** (`PlayerAudioSession.swift:11-18`). So
+    /// nothing is built until something asks — the first `play`, or a screen
+    /// asking whether it may draw a play control. `AVAudioSession` is touched
+    /// only by ``PlayerModel/play(_:startAt:resumeSec:speed:)`` itself, so
+    /// merely building one is silent; building it at launch anyway would put
+    /// four `NotificationCenter` observers and the mic arbiter's hook in place
+    /// for a player nobody asked for. (**Not** an `MPRemoteCommandCenter`
+    /// handler, which an earlier draft of this sentence claimed:
+    /// ``MPNowPlayingPublisher/wireIfNeeded()`` runs from `publish` and
+    /// `setEnabled` only — `PlayerNowPlaying.swift:55`, `:77` — so the lock
+    /// screen is wired by the first *play*, not by the build.)
+    ///
+    /// "First use" is as wide as a screen **asking** whether it may draw a
+    /// play control: `RouteScreen.swift`'s `stations` slot reads this on a
+    /// visit to Stations, before anything is tapped. That is the intent — the
+    /// question "may I draw play?" cannot be answered without the answer — and
+    /// it is still not launch.
+    ///
+    /// ### Why the storage is `@ObservationIgnored`
+    ///
+    /// A view body reads this. A tracked write inside a body evaluation is
+    /// SwiftUI's "Modifying state during view update", so the two fields the
+    /// lazy build touches are outside observation. Nothing needs to observe
+    /// *the player slot*; everything observes the player's own `@Observable`
+    /// state, which is what changes when it plays.
+    public var player: PlayerModel? {
+        if let heldPlayer { return heldPlayer }
+        guard let deviceID, !ServerCredentials.isBlank(deviceID) else {
+            // No device id, no player: a player built with an empty id writes
+            // every listener's place into one row belonging to nobody, in a
+            // slot the server keys by device (`audiobooks.py:599-604`).
+            //
+            // **Unreachable in the shipping app, and review 2 of the
+            // 2026-11-03 batch is what measured it.** The id does NOT come
+            // from joining a house: `DeviceIdentity.stable(in:)` returns the
+            // saved one or mints `"ios-"` plus eight random bytes and writes
+            // it back (`DeviceRegistry.swift:391-403`), on first launch, with
+            // no server in it — and `DomovoiApp.swift:142` is the only
+            // `ShellModel(` in the app and always passes it. So this arm is
+            // reached by a `ShellModel` built with no `deviceSelf` at all,
+            // which is a test's, and by nothing a person can do. Anything
+            // written on the premise that an unpaired phone has no player was
+            // wrong; the sentences hung on it are deleted rather than
+            // reworded (`StationsStrings`, `PhoneMediaStrings`).
+            return nil
+        }
+        guard let made = buildPlayer(container, deviceID) else { return nil }
+        playerBuilds += 1
+        heldPlayer = made
+        // Told on the next turn, never here: this getter runs inside view
+        // bodies, and a tracked write during one is SwiftUI's "Modifying
+        // state during view update" (``playerReady``).
+        Task { @MainActor [weak self] in self?.playerReady = true }
+        // The scope is settled **before** anything can be queued, so the
+        // first item is stamped with the house it came from.
+        made.serverChanged(to: playerScope)
+        made.listenerPersonID = listeners.personID
+        made.listens = listens
+        // Where the player's own late sentences go. The two that come back
+        // with nobody holding the question — a room's answer to the pause a
+        // play here sent it, and a fire-and-forget room control that failed —
+        // reach the person through the shell's toast, which is the one surface
+        // that outlives the screen the tap was on. ``PlayerModel/say`` says
+        // which two and why it is not every refusal.
+        made.say = { [weak self] note in self?.showToast(note) }
+        // Up next on the phone itself (P9): the server the app talks to keeps
+        // a session for this phone's queue. Only while paired, never in room
+        // mode, and only for a shell given the preference (the app's).
+        if let autoplay = upNextAutoplay {
+            made.upNext = makeUpNext(for: made, deviceID: deviceID, autoplay: autoplay)
+        }
+        return made
+    }
+
+    /// This phone's Autoplay choice; nil for a shell with no Up next.
+    public let upNextAutoplay: UpNextAutoplayStore?
+
+    /// The household's Music mix Autoplay default, by server (1.3.0): what
+    /// Up next's switch shows until the person flips it on this phone.
+    public let mixDefaults = MixDefaults()
+
+    /// The servers whose Radio play-in-room route answered missing, so
+    /// Stations hides "play in a room" there until the app restarts
+    /// (``StationsRoomPlayBackstop``). Here, because the screen's own model
+    /// is rebuilt on every visit.
+    public let stationsRoomPlayBackstop = StationsRoomPlayBackstop()
+
+    /// The phone's Up next over `player`, keyed by the server the app talks
+    /// to (`AppContainer.kt`, 4fb53334).
+    private func makeUpNext(for player: PlayerModel, deviceID: String, autoplay: UpNextAutoplayStore) -> PhoneUpNext {
+        let store = container.store
+        let lock = container.lock
+        let client = container.client
+        let listeners = self.listeners
+        let owners = self.owners
+        let defaults = self.mixDefaults
+        let env = PhoneUpNextEnv(
+            server: { ServerCredentials.normalize(store.serverURL) },
+            paired: { [weak self] in (self?.isPaired ?? false) && !lock.roomModeActive },
+            deviceID: { deviceID },
+            autoplayChoice: { autoplay.choice },
+            autoplayDefault: { server in defaults.autoplayDefault(for: server) },
+            readAutoplayDefault: { server in
+                // Kept under the server it was asked of; an older server (no
+                // Music mix) or one not reachable teaches nothing.
+                do throws(DomovoiError) {
+                    let mix = try await readHouseholdMix(client: client, server: server)
+                    defaults.heard(server, mix)
+                } catch {}
+            },
+            saveAutoplay: { autoplay.set($0) },
+            listenerPick: { listeners.pick(for: $0) },
+            shared: { owners.sharedScreen(for: $0) == true },
+            setListener: { [weak self] id in self?.listenerChanged(to: id) },
+            people: { server in
+                do {
+                    let rows = try await client.raw(method: "GET", path: PeoplePath.roster, onlyTo: server)
+                    return UpNextPeople.read(rows)
+                } catch {
+                    return []
+                }
+            }
+        )
+        return PhoneUpNext(api: HttpUpNextApi(client: client, deviceID: { deviceID }), host: player, env: env)
+    }
+
+    /// Whether a player exists **without building one**.
+    ///
+    /// For a test, and for anything that wants to say "nothing is playing"
+    /// without the asking being what starts a player. Reading ``player``
+    /// builds one; reading this never does.
+    public var playerIsBuilt: Bool { heldPlayer != nil }
+
+    /// ``playerIsBuilt``, **tracked**: what the docked mini player watches
+    /// (2026-11-20), so the bar appears once something has built the player
+    /// and the bar itself never is what builds it — a player built at launch
+    /// activates a `.playback` session and stops whatever the person was
+    /// already listening to. Set a turn after the build, for the reason at
+    /// the write.
+    public private(set) var playerReady = false
+
+    /// How many players this shell has built. One, for the life of a shell —
+    /// `PlayerOwnerTests` is the thing that says so.
+    ///
+    /// Outside observation with the other two: a route slot reads ``player``
+    /// from a `body` to decide whether it may draw a play control
+    /// (`RouteScreen.swift`'s `stations` slot), and a **tracked** counter
+    /// moving there is SwiftUI's "Modifying state during view update".
+    @ObservationIgnored public private(set) var playerBuilds = 0
+
+    @ObservationIgnored private var heldPlayer: PlayerModel?
+
+    private let buildPlayer: ShellPlayerBuilder
+
+    /// Which house the app talks to now, as the player's own scope type.
+    ///
+    /// Read off the **store** and not off ``inputs``: `inputs` is a snapshot
+    /// taken at the last ``refresh()`` and can lag the store by one switch,
+    /// and the client reads the store — so the store is what a request was
+    /// actually aimed at. The same reason ``register()`` reads it there.
+    private var playerScope: PlayerServerScope {
+        let url = container.store.serverURL
+        let pin = IdentityGate.pinKey(url).flatMap { container.store.pinFor($0) }
+        return PlayerServerScope.of(serverURL: url, pin: pin)
+    }
+
+    /// Tell the player the house moved, if there is one.
+    ///
+    /// **Told, not torn down**, which is the whole reason
+    /// ``PlayerModel/serverChanged(to:)`` exists: it drops whatever came from
+    /// the old server out of the queue, ends a cast to one of its rooms
+    /// *without a word to the new server*, and **leaves the phone's own songs
+    /// playing**. Tearing the player down here would stop a song that lives on
+    /// the handset because the phone changed house, which is nothing to do
+    /// with it. What *is* torn down is everything of the old house: that is
+    /// `dropServerMedia()`, inside the player.
+    ///
+    /// Called from ``refresh()``, which is where every address change already
+    /// arrives, and a no-op when the house has not moved.
+    /// **The shell keeps no copy of the scope.** It held one until this
+    /// review: a field that merged the old spelling with the new
+    /// (``PlayerServerScope/merge(_:)``), was stored, and was then read by
+    /// nothing — the *unmerged* scope went to the player, which merges against
+    /// its own held one anyway (`PlayerModel.serverChanged`). Dead state that
+    /// reads as if the shell were tracking something is worse than no state:
+    /// the next reader believes it.
+    private func playerServerChanged() {
+        heldPlayer?.serverChanged(to: playerScope)
+    }
+
+    /// Who the house's resume positions are saved under, on this phone.
+    ///
+    /// The owner, 2026-11-03 (answer 11): "yes, match Android: build the
+    /// 'listening as' picker". ``PlayerListenerStore`` is this phone's own
+    /// record of it, exactly as `prefs.listenerPersonId` is on Android
+    /// (`Prefs.kt:115`) — **one value for the install**, not one per house,
+    /// which is Android's shape.
+    public let listeners: PlayerListenerStore
+
+    /// The listener changed in Settings: the player saves under the new
+    /// person from here on.
+    ///
+    /// Only ever **forward**: a place already written under the old person
+    /// stays theirs. That is the server's own model — the row is keyed by
+    /// (device, person), `spoken_audio.py:145-147` — and moving rows between
+    /// people is not something a picker may do behind somebody's back.
+    public func listenerChanged(to personID: String?) {
+        listeners.set(personID)
+        heldPlayer?.listenerPersonID = personID
+    }
+
+    // MARK: - "this is me" and listening history (the CLAIM unit, 2026-11-14)
+
+    /// Whose the phone is per server, and the claim keys
+    /// (``DeviceOwnerBook``). Every claim and every registration answer is
+    /// written here, keyed by the server it was for.
+    public let owners: DeviceOwnerBook
+
+    /// Listening history from the phone's own player, or nil for a shell
+    /// built without an outbox (a test's). Handed to the player as its
+    /// ``PlayerModel/listens`` hook.
+    public let listens: ListenLog?
+
+    /// Bumped whenever whose the phone is, its key or the shared-screen
+    /// answer may have moved. Carries nothing: a view that draws the owner
+    /// reads it so that it follows (``DeviceOwnerBook`` is not observable).
+    public private(set) var ownerRevision = 0
+
+    /// Whose the phone is may have changed (a claim, a registration, a
+    /// server switch): the listener follows it (``PlayerListenerStore``),
+    /// the player is told, and views re-read. A shared screen loses its
+    /// "listening as" pick (the web's `SpokenAudio.forgetPick`).
+    public func ownersChanged() {
+        let server = container.store.serverURL
+        if owners.sharedScreen(for: server) == true { listeners.forgetPick(for: server) }
+        heldPlayer?.listenerPersonID = listeners.personID
+        // Bumped only when something a view draws moved: ``refresh()`` runs
+        // this, and runs once a second under the token-trouble countdown.
+        let seen = OwnerSeen(
+            server: ServerCredentials.normalize(server),
+            owner: owners.deviceOwner(for: server),
+            shared: owners.sharedScreen(for: server),
+            keyHeld: owners.holdsClaimKey(for: server),
+            listener: listeners.personID
+        )
+        if seen != ownerSeen {
+            ownerSeen = seen
+            ownerRevision += 1
+        }
+    }
+
+    private struct OwnerSeen: Equatable {
+        let server: String
+        let owner: DeviceOwner?
+        let shared: Bool?
+        let keyHeld: Bool
+        let listener: String?
+    }
+
+    @ObservationIgnored private var ownerSeen: OwnerSeen?
+
+    private static func listenLog(
+        container: AppContainer,
+        outbox: ListenOutbox?,
+        listeners: PlayerListenerStore,
+        owners: DeviceOwnerBook,
+        deviceSelf: (@Sendable () -> DeviceSelf)?
+    ) -> ListenLog? {
+        guard let outbox, let deviceSelf else { return nil }
+        let store = container.store
+        let lock = container.lock
+        let client = container.client
+        let active: @Sendable () -> String = { ServerCredentials.normalize(store.serverURL) }
+        let off = RecordingOff()
+        let sender = ListenSender(
+            outbox: outbox,
+            client: client,
+            server: active,
+            canSend: { server in !lock.roomModeActive && client.deviceToken != nil },
+            onRecordingOff: { off.fire() }
+        )
+        let log = ListenLog(
+            outbox: outbox,
+            tracker: ListenTracker(monoMs: TokenHealth.monotonicMs),
+            sender: sender,
+            server: active,
+            deviceID: { deviceSelf().deviceID },
+            pickFor: { listeners.pick(for: $0) },
+            sharedAt: { owners.sharedScreen(for: $0) == true },
+            roomMode: { lock.roomModeActive }
+        )
+        off.log = log
+        return log
+    }
+
+    /// The sender's "the household keeps none", on its way to the main
+    /// actor. `@unchecked Sendable`: its one property is main-actor
+    /// isolated and set once, before the sender can call ``fire()``.
+    private final class RecordingOff: @unchecked Sendable {
+        @MainActor weak var log: ListenLog?
+        func fire() { Task { @MainActor [weak self] in self?.log?.recordingOff() } }
+    }
+
     /// Tear the loop down: the shell is going away.
     public func stop() {
         // Unsubscribe, do NOT stop the socket: it is ``AppContainer``'s and
@@ -1013,6 +1793,7 @@ public final class ShellModel {
         // closures reaching back into this object.
         container.socketRelay.disconnect()
         driver.stop()
+        friendHouses.stop()
         waitTick?.cancel()
         waitTick = nil
         toastTask?.cancel()
@@ -1021,6 +1802,60 @@ public final class ShellModel {
             container.removeNetworkChangeSink(networkSink)
             self.networkSink = nil
         }
+        if let tokenHealthSink {
+            container.removeTokenHealthChangeSink(tokenHealthSink)
+            self.tokenHealthSink = nil
+        }
+        if let selectionSink {
+            container.removeServerSelectionSink(selectionSink)
+            self.selectionSink = nil
+        }
+    }
+
+    // MARK: - Friend Houses (Android 394473e2)
+
+    /// Start Friend Houses' gate: read now, and on every trigger from here
+    /// on. The app's one call, once the household side is built; `notifications`
+    /// is the system centre, which a package test cannot build, so a shell
+    /// without it runs the gate with no notifications.
+    public func startFriendHouses(notifications: (any AlertsNotificationCentre)? = nil) {
+        let lock = container.lock
+        let roomMode: @Sendable () -> Bool = { lock.roomModeActive }
+        let alerts = notifications.map { centre in
+            FriendHouseAlerts(
+                api: friendHouses.api,
+                store: FhSeenBook(),
+                sink: FhNotificationSink(centre: centre, roomMode: roomMode),
+                roomMode: roomMode
+            )
+        }
+        friendHouses.start(alerts: alerts)
+        friendHouses.setForeground(phase == .active)
+    }
+
+    /// Room mode begins: Friend Houses stops, hides, and takes back its
+    /// notifications (``FriendHousesGate/pauseForRoomMode()``).
+    public func pauseFriendHousesForRoomMode() {
+        friendHouses.pauseForRoomMode()
+    }
+
+    /// Room mode ended: Friend Houses starts again.
+    public func resumeFriendHousesAfterRoomMode() {
+        friendHouses.resumeAfterRoomMode(foreground: phase == .active)
+    }
+
+    /// The gate's verdict changed: a route that lost it goes home, and a
+    /// notification tap waiting for it is taken.
+    func friendHousesChanged() {
+        _ = navigation.capabilitiesChanged(visibility)
+        takePendingRoute()
+    }
+
+    /// A launcher's count for `route`, or nil for none: Friend houses' unread
+    /// messages while it is shown (Android's `SidebarCounts.friendHouses`).
+    public func badge(for route: Route) -> Int? {
+        guard route == .friendHouses else { return nil }
+        return friendHouses.badge(inputs.serverURL)
     }
 
     // MARK: - the plumbing
@@ -1099,9 +1934,37 @@ public final class ShellModel {
     /// back, which a probe's cadence could thrash — so that rescue is bounded
     /// by ``stateSocketConnectBudgetMs`` and the bound is measured
     /// (`testWakingASocketThatIsStillConnectingDoesNotThrashIt`).
-    private func verdictArrived(_ verdict: Bool) {
+    /// Internal rather than private so `UnclaimedServerTests` can pin the
+    /// back-in-reach guard below: the loop publishes a verdict on **every**
+    /// probe while the socket is down (``askWhileOnScreen``), so without
+    /// `was` an unpaired phone beside an answering server would send a
+    /// status read every probe, for ever.
+    /// An answer, or a stretch gone ``lookingAfterMs`` without one, for the
+    /// server it was asked of. One for a server that is no longer the active
+    /// one is dropped: it is no evidence about this one.
+    func reachEventArrived(_ event: ReachEvent) {
+        let wasScreen = screen
+        switch event {
+        case .answered(let server):
+            guard server == inputs.serverURL else { return }
+            answeredServer = server
+            lookingServer = nil
+        case .looking(let server):
+            guard server == inputs.serverURL else { return }
+            lookingServer = server
+        }
+        // A request that waited on the Connecting screen (a notification
+        // tapped at launch) is taken by whichever shell is up now.
+        if screen != wasScreen { takePendingRoute() }
+    }
+
+    func verdictArrived(_ verdict: Bool) {
+        let was = unreachable
         unreachable = verdict
         container.socket.wake()
+        // Unclaimed server: back in reach is a new chance to ask (Android's
+        // `unreachable` key); a house out of reach is never asked.
+        if was, !verdict { unclaimed.ask(.reachable, unreachable: false) }
     }
 
     /// The network picture changed.
@@ -1118,6 +1981,9 @@ public final class ShellModel {
     private func networkChanged() {
         networkGeneration += 1
         container.socket.wake()
+        // ...and the listening-history outbox goes (`AppContainer.kt`'s
+        // network watch, `listens.flushSoon(3_000)`).
+        listens?.flushSoon(delayMs: 3_000)
     }
 
     /// Act on a route asked for from outside the UI.
@@ -1146,16 +2012,44 @@ public final class ShellModel {
         }
         switch screen {
         case .workspace:
+            // Friend Houses: a message's tap opens Friend houses only once
+            // this server's verdict says it is on; a verdict that says hidden
+            // drops the request, and none yet (a cold start from the
+            // notification) leaves it waiting for the first read
+            // (`AppShell.kt`'s `FRIEND_HOUSES_ROUTE` branch).
+            if asked == FriendHousesGate.route {
+                if friendHouses.shownFor(inputs.serverURL) != nil {
+                    if navigation.takeRouteFromOutside(asked) { _ = container.takePendingRoute() }
+                } else if friendHouses.state.answered(inputs.serverURL) {
+                    _ = container.takePendingRoute()
+                }
+                return
+            }
             if navigation.takeRouteFromOutside(asked) {
                 _ = container.takePendingRoute()
             }
         case .localMedia:
-            guard asked == "chat", let at = localShellTabs.firstIndex(of: .chat) else { return }
-            _ = container.takePendingRoute()
-            localTab = at
-        case .pairing, .tokenTroubleCard:
-            // Neither screen can navigate anywhere; the request waits for a
-            // shell that can.
+            if asked == "chat" {
+                if let at = localShellTabs.firstIndex(of: .chat) {
+                    localTab = at
+                } else {
+                    // No Chat here: a help thread from the server has nowhere
+                    // to open, and must not pop up on some later visit.
+                    _ = container.takePendingChatThread()
+                }
+                _ = container.takePendingRoute()
+                return
+            }
+            // A notification tapped while away asks for a screen of the
+            // workspace (Home's timers, a container incident, Friend houses):
+            // with no workspace here it is let go rather than kept, which
+            // used to jump the app there whenever home came back, maybe hours
+            // later (`AppShell.kt`, 2026-11-19). Not while the server is
+            // still being looked for at launch: it may answer in a moment.
+            if !looking { _ = container.takePendingRoute() }
+        case .pairing, .tokenTroubleCard, .connecting:
+            // None of these screens can navigate anywhere; the request waits
+            // for a shell that can.
             return
         }
     }

@@ -45,7 +45,8 @@ public final class ServerPickerModel {
 
     /// What the picker has in its hand about the LAN. **Nil until a sweep has
     /// finished**, which is the difference between "nothing answered" and
-    /// "nothing was asked" (``serverPickerNotice(outcome:scanning:rowsEmpty:port:)``).
+    /// "nothing was asked"
+    /// (``serverPickerNotice(outcome:scanning:rowsEmpty:localNetworkHasAnswered:port:)``).
     public private(set) var outcome: SweepOutcome?
 
     public private(set) var progress = ServerScanProgress()
@@ -73,6 +74,11 @@ public final class ServerPickerModel {
     /// One sweep at a time, and the way a second `rescan()` is a no-op
     /// (`ServerScanTest.aSecondRunWhileOneIsGoingDoesNothing`).
     private var sweeping: Task<Void, Never>?
+
+    /// The app came back to the foreground while a sweep was running that
+    /// may have been probing under the Local Network alert
+    /// (``appBecameActive()``): sweep once more when it ends empty.
+    private var sweepAgainWhenDone = false
 
     public init(
         store: any ShellStore,
@@ -130,7 +136,12 @@ public final class ServerPickerModel {
     }
 
     public var notice: ServerPickerNotice {
-        serverPickerNotice(outcome: outcome, scanning: isScanning, rowsEmpty: rows.isEmpty)
+        serverPickerNotice(
+            outcome: outcome,
+            scanning: isScanning,
+            rowsEmpty: rows.isEmpty,
+            localNetworkHasAnswered: store.localNetworkHasAnswered
+        )
     }
 
     /// `add`, or `checking…` while a typed address is being probed.
@@ -192,6 +203,7 @@ public final class ServerPickerModel {
         progress.start(total: 0)
         found = []
         outcome = nil
+        sweepAgainWhenDone = false
         let sweep = self.sweep
         sweeping = Task { @MainActor [weak self] in
             // A strong reference for the sweep's lifetime, and it has to be a
@@ -217,7 +229,61 @@ public final class ServerPickerModel {
             }
             model.found = result.servers
             model.outcome = result
+            // A dashboard answered, so a local connection was allowed: the
+            // Local Network permission is settled for this install and the
+            // next empty sweep is entitled to ask about the web backend
+            // (``ShellStore/noteLocalNetworkAnswered()``). Written **before**
+            // the outcome is read by anything, so the notice this sweep
+            // produces is already the right one.
+            if !result.servers.isEmpty { model.store.noteLocalNetworkAnswered() }
             model.progress.finish()
+            // The Local Network alert was answered while this sweep was still
+            // probing under it, so its empty answer is not to be believed.
+            if model.sweepAgainWhenDone {
+                model.sweepAgainWhenDone = false
+                if model.sweptUnderTheAlert(result) { model.rescan() }
+            }
+        }
+    }
+
+    /// The app is in the foreground again: **the way out of the Local Network
+    /// alert**, which the person met on screen without anything here being
+    /// told.
+    ///
+    /// iOS raises that alert on the first local connection, which is usually
+    /// this panel's own opening sweep, and every probe fails while it is up.
+    /// The sweep ends `.swept` with nothing found, and there is no callback
+    /// for "Allow" (TN3179). What there is: the alert takes the app out of
+    /// the active state, and answering it brings the app back. So on the way
+    /// back, a sweep that heard nothing **on an install where nothing has
+    /// ever answered** is run again, rather than leaving the person to find
+    /// the rescan button after granting the permission they were asked for.
+    /// Returning from Settings after a refusal is the same moment, and a
+    /// `.localNetworkDenied` sweep is run again on any install.
+    ///
+    /// A sweep still running then is marked to run once more when it ends
+    /// empty, since some of its probes went out under the alert. Nothing
+    /// sweeps again for a sweep that found something, or that is about the
+    /// house rather than the permission (`.notOnLan`, `.noLocalNetwork`).
+    public func appBecameActive() {
+        if progress.running {
+            if !store.localNetworkHasAnswered { sweepAgainWhenDone = true }
+            return
+        }
+        guard let outcome, sweptUnderTheAlert(outcome) else { return }
+        rescan()
+    }
+
+    /// Whether `outcome` may only be the Local Network permission talking:
+    /// refused outright, or empty on an install where nothing has answered.
+    private func sweptUnderTheAlert(_ outcome: SweepOutcome) -> Bool {
+        switch outcome {
+        case .localNetworkDenied:
+            return true
+        case .swept(let servers):
+            return servers.isEmpty && !store.localNetworkHasAnswered
+        case .notOnLan, .noLocalNetwork:
+            return false
         }
     }
 
@@ -258,6 +324,10 @@ public final class ServerPickerModel {
                 manualError = message
                 return .noAnswer(message: message)
             }
+            // A typed address that reached a dashboard proves the same
+            // thing a sweep hit does, and it is the way out of a refused
+            // permission that this line used to be the only sign of.
+            store.noteLocalNetworkAnswered()
             // Straight into the gate, carrying the identity the probe saw at
             // this moment — which is what a yes pins (A6-03).
             _ = gate.select(url: hit.url, name: hit.name, identity: hit.identity)

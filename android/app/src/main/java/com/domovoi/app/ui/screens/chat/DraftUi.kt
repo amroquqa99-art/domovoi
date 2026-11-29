@@ -142,6 +142,16 @@ internal interface DraftDoc {
     /** Where a save lands, in words ("Chat documents on this phone"). */
     val saveWhere: String
 
+    /** Asked before a save, when the save shares what wasn't shared (a
+     *  private home-server chat's draft going to the household's
+     *  Documents); null: saved at once. */
+    val saveAsk: String? get() = null
+
+    /** Whether this phone may write to it: save, hand edits and print are
+     *  writes (1.5.0: an admin reading another device's private chat may
+     *  not); false hides them. */
+    val writable: Boolean get() = true
+
     /** A version's first lines, for its card; null when not known. */
     suspend fun firstLines(version: Int): String? = null
 }
@@ -173,18 +183,49 @@ internal object DraftSeen {
     }
 }
 
+/** A removed run long enough to stand as its own block: a line break in
+ *  it, or [GAP_WORDS] words or more (the web's chat_drafts.jsx). */
+internal const val GAP_WORDS = 8
+
+internal fun longRun(t: String): Boolean =
+    '\n' in t || t.trim().split(Regex("\\s+")).count { it.isNotEmpty() } >= GAP_WORDS
+
+/** A paragraph gap after run [i]: a long removed run with an added run
+ *  straight after it (the server's over-budget diff puts everything between
+ *  the shared start and end there, old then new), unless the line already
+ *  breaks at the join. Inline, the old last word ran into the new first one. */
+internal fun gapAfter(ops: List<Pair<String, String>>, i: Int): Boolean {
+    val (op, t) = ops[i]
+    val next = ops.getOrNull(i + 1) ?: return false
+    return op == "-" && next.first == "+" && longRun(t) && !t.endsWith('\n') && !next.second.startsWith('\n')
+}
+
+/** What a screen reader says for the changes: every run, the removed and
+ *  added ones named as such (strike-through and the wash are not read out),
+ *  and no gap ([gapAfter] is for the eye only). */
+internal fun changesSpoken(ops: List<Pair<String, String>>): String = ops.mapNotNull { (op, t) ->
+    val s = t.trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+    val end = if (s.last() in ".!?,;:") "" else "."
+    when (op) {
+        "+" -> "added: $s$end"
+        "-" -> "removed: $s$end"
+        else -> s
+    }
+}.joinToString(" ")
+
 /** The added and removed words, never green or red. */
 @Composable
 internal fun changesText(ops: List<Pair<String, String>>): AnnotatedString {
     val add = SpanStyle(background = Domovoi.colors.brandSoft, color = Domovoi.colors.fg)
     val del = SpanStyle(color = Domovoi.colors.fgSubtle, textDecoration = TextDecoration.LineThrough)
     return buildAnnotatedString {
-        for ((op, t) in ops) {
+        ops.forEachIndexed { i, (op, t) ->
             when (op) {
                 "+" -> withStyle(add) { append(t) }
                 "-" -> withStyle(del) { append(t) }
                 else -> append(t)
             }
+            if (gapAfter(ops, i)) append("\n\n")
         }
     }
 }
@@ -215,7 +256,8 @@ internal fun DraftCard(
     card: DraftCardData,
     canPrint: Boolean,
     onOpen: () -> Unit,
-    onSave: () -> Unit,
+    /** Null: no save (the chat is read only here). */
+    onSave: (() -> Unit)?,
     onShare: () -> Unit,
     onPrint: () -> Unit,
     /** The Revise box: its text revises this draft, whatever it says;
@@ -255,7 +297,7 @@ internal fun DraftCard(
                 OutlinedButton(onClick = onOpen) { Text("open") }
             } else {
                 OutlinedButton(onClick = onOpen) { Text("open") }
-                OutlinedButton(onClick = onSave) { Text("save") }
+                onSave?.let { OutlinedButton(onClick = it) { Text("save") } }
                 OutlinedButton(onClick = onShare) { Text("share") }
                 if (canPrint) OutlinedButton(onClick = onPrint) { Text("print") }
             }
@@ -307,6 +349,7 @@ internal fun DraftCanvas(
     var busy by remember { mutableStateOf(false) }
     var saved by remember(doc.key) { mutableStateOf<DraftSaveResult?>(null) }
     var menu by remember { mutableStateOf(false) }
+    var saveAsking by remember { mutableStateOf<String?>(null) }
 
     suspend fun load(jumpTo: Int?) {
         runCatching { doc.load() }
@@ -376,7 +419,7 @@ internal fun DraftCanvas(
             Text(view?.title ?: "draft", style = MaterialTheme.typography.titleSmall, color = Domovoi.colors.fg,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             if (editing == null && v != null) {
-                IconButton(onClick = { editing = TextFieldValue(v.body) }, enabled = !busy) {
+                if (doc.writable) IconButton(onClick = { editing = TextFieldValue(v.body) }, enabled = !busy) {
                     Icon(Icons.Outlined.Edit, contentDescription = "edit", tint = Domovoi.colors.fgMuted)
                 }
                 IconButton(onClick = {
@@ -445,26 +488,22 @@ internal fun DraftCanvas(
                     onCheckedChange = { showChanges = it })
             }
         }
-        if (editing == null && v != null) {
+        if (editing == null && v != null && doc.writable) {
+            fun saveAs(format: String) {
+                busy = true
+                scope.launch {
+                    runCatching { doc.save(v.version, format) }
+                        .onSuccess { saved = it; load(v.version) }
+                        .onFailure { toast(failureText("save", it)) }
+                    busy = false
+                }
+            }
+            // A save from a private chat asks first ([DraftDoc.saveAsk]).
+            fun ask(format: String) { if (doc.saveAsk != null) saveAsking = format else saveAs(format) }
+            saveAsking?.let { f -> SaveAsk(doc.saveAsk, onConfirm = { saveAs(f) }, onDismiss = { saveAsking = null }) }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(enabled = !busy, onClick = {
-                    busy = true
-                    scope.launch {
-                        runCatching { doc.save(v.version, fmt) }
-                            .onSuccess { saved = it; load(v.version) }
-                            .onFailure { toast(failureText("save", it)) }
-                        busy = false
-                    }
-                }) { Text("save ${label(fmt)}") }
-                OutlinedButton(enabled = !busy, onClick = {
-                    busy = true
-                    scope.launch {
-                        runCatching { doc.save(v.version, other) }
-                            .onSuccess { saved = it; load(v.version) }
-                            .onFailure { toast(failureText("save", it)) }
-                        busy = false
-                    }
-                }) { Text(label(other)) }
+                Button(enabled = !busy, onClick = { ask(fmt) }) { Text("save ${label(fmt)}") }
+                OutlinedButton(enabled = !busy, onClick = { ask(other) }) { Text(label(other)) }
                 onPrint?.let { print ->
                     IconButton(onClick = { print(v.version) }) {
                         Icon(Icons.Outlined.Print, contentDescription = "print", tint = Domovoi.colors.fgMuted)
@@ -520,7 +559,8 @@ internal fun DraftCanvas(
                     v == null -> Text(if (error == null) "reading the draft…" else "", style = MaterialTheme.typography.bodySmall,
                         color = Domovoi.colors.fgMuted)
                     showChanges && v.changes != null -> Text(changesText(v.changes), style = MaterialTheme.typography.bodyMedium,
-                        color = Domovoi.colors.fg)
+                        color = Domovoi.colors.fg,
+                        modifier = Modifier.semantics { contentDescription = changesSpoken(v.changes) })
                     else -> MarkdownText(v.body)
                 }
                 v?.saved?.takeIf { it.isNotEmpty() }?.let { files ->
@@ -552,3 +592,47 @@ internal fun shareDraftFile(context: Context, name: String, bytes: ByteArray): B
         .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
     context.startActivity(android.content.Intent.createChooser(send, name).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
 }.isSuccess
+
+/** Under a chat attachment's print card when the home has no printer yet. */
+internal const val ATTACHMENT_NO_PRINTER = "No printer is set up yet. Add one in Settings → Printers & scanners."
+
+/**
+ * The card on a reply that offers to print a file attached in the chat
+ * ("print this", 1.4.1): the file's name and kind, and Print, which opens
+ * the home's Print sheet for it. Nothing to open, save or share here: the
+ * attachment is the chat's, not a draft. With no printer at the home, the
+ * card says so instead of offering a Print that can't work; while the
+ * printers are still being read ([printers] null), it offers nothing yet.
+ */
+@Composable
+internal fun AttachmentPrintCard(
+    att: PrintAttachmentRef,
+    printers: com.domovoi.app.ui.screens.printing.PrintersResponse?,
+    onPrint: () -> Unit,
+) {
+    val kind = if (att.kind == "image") "image" else "document"
+    val name = att.name.ifBlank { "attachment" }
+    Column(
+        Modifier.widthIn(max = 480.dp).fillMaxWidth()
+            .background(Domovoi.colors.card, RoundedCornerShape(10.dp))
+            .border(1.dp, Domovoi.colors.border, RoundedCornerShape(10.dp))
+            .padding(12.dp)
+            .semantics(mergeDescendants = true) { contentDescription = "$kind to print: $name" },
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.Print, null, tint = Domovoi.colors.fgMuted)
+            Text("$kind ·", style = MaterialTheme.typography.labelMedium, color = Domovoi.colors.fgMuted)
+            Text(name, style = MaterialTheme.typography.labelLarge, color = Domovoi.colors.fg, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        }
+        when {
+            printers == null -> Unit
+            printers.hasPrinter -> Button(onClick = onPrint) {
+                Icon(Icons.Outlined.Print, null, modifier = Modifier.padding(end = 6.dp))
+                Text("Print")
+            }
+            else -> Text(ATTACHMENT_NO_PRINTER, style = MaterialTheme.typography.bodySmall, color = Domovoi.colors.fgMuted)
+        }
+    }
+}

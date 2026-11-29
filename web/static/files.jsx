@@ -78,45 +78,43 @@ const downloadDoc = (rel) => {
   a.remove();
 };
 
-/* Bulk download → server-built zip. Streams the response so we can report
- * real progress (download-zip sets Content-Length). `onProgress` gets a
- * 0..1 fraction, or null when the length is unknown. */
-const downloadDocsZip = async (relPaths, onProgress) => {
-  // Saving a document is device tier, but taking a zip of a whole
-  // selection in one request is still the admin tier — so this goes
-  // through apiFetchRaw: the same headers a plain apiFetch sends, the
-  // same sign-in prompt and replay on a 403, and the streamed Response
-  // handed back so the progress bar can still move.
-  const r = await apiFetchRaw('/api/documents/download-zip', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rel_paths: relPaths }),
-  });
-  const total = Number(r.headers.get('Content-Length')) || 0;
-  const reader = r.body && r.body.getReader ? r.body.getReader() : null;
-  let blob;
-  if (reader) {
-    const chunks = [];
-    let received = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.length;
-      if (onProgress) onProgress(total ? received / total : null);
-    }
-    blob = new Blob(chunks, { type: 'application/zip' });
-  } else {
-    blob = await r.blob();
-  }
-  const url = URL.createObjectURL(blob);
+/* A formatted Domovoi document is stored as an .html page (the live
+ * editor's format). Handed over raw it is a broken download to anyone who
+ * expected a document, so its Download is Word, the same Word file the
+ * editor's own Download menu makes (the server's /export/doc route); PDF is
+ * the editor's print / save-as-PDF path; the raw page only when asked. */
+const docExportUrl = (rel) => `${API_BASE}/api/documents/export/doc/${encodeURIComponent(rel)}?fmt=docx`;
+const docStem = (rel) => {
+  const name = String(rel).split('/').pop();
+  const i = name.lastIndexOf('.');
+  return i > 0 ? name.slice(0, i) : name;
+};
+const downloadDocAsWord = (rel) => {
   const a = document.createElement('a');
-  a.href = url;
-  a.download = 'documents.zip';
+  a.href = withDeviceToken(docExportUrl(rel));
+  a.download = `${docStem(rel)}.docx`;   // the server's attachment name wins across origins
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+};
+/* The content part of a saved document page: between Domovoi's markers, else
+ * the <body> (mirrors domovoi/richdoc/fileformat.document_body). */
+const DOC_BODY_START = '<!-- domovoi:document-body -->';
+const DOC_BODY_END = '<!-- /domovoi:document-body -->';
+const docBodyOf = (text) => {
+  const t = String(text || '');
+  const a = t.indexOf(DOC_BODY_START);
+  if (a !== -1) {
+    const b = t.indexOf(DOC_BODY_END, a);
+    if (b !== -1) return t.slice(a + DOC_BODY_START.length, b).trim();
+  }
+  return new DOMParser().parseFromString(t, 'text/html').body.innerHTML;
+};
+const downloadDocAsPdf = async (rel) => {
+  const ed = window.DomovoiDocEditor;
+  if (!ed || !ed.printDocument || !window.sanitizeDocumentHtml) throw new Error('the document editor is not loaded');
+  const r = await apiFetchRaw(`/api/documents/raw/${encodeURIComponent(rel)}`);
+  ed.printDocument(window.sanitizeDocumentHtml(docBodyOf(await r.text())), docStem(rel));
 };
 
 /* ---- in-app text editor overlay --------------------------- */
@@ -190,8 +188,8 @@ const TextEditorOverlay = ({ rel_path, onClose, fire, blockedReason = null }) =>
 
   // This editor saves on the Save button, NOT automatically — so guard Close
   // when there are unsaved edits rather than dropping them silently.
-  const requestClose = () => {
-    if (dirty && !window.confirm('You have unsaved changes. Discard them and close?')) return;
+  const requestClose = async () => {
+    if (dirty && !await askConfirm('You have unsaved changes. Discard them and close?')) return;
     onClose();
   };
 
@@ -271,9 +269,14 @@ const TextEditorOverlay = ({ rel_path, onClose, fire, blockedReason = null }) =>
  *   newtab (pdf/img) → Open in a new tab
  *   download         → legacy office formats — Download is the action
  */
+const DOC_DOWNLOADS = [
+  { key: 'word', label: 'Word (.docx)', icon: 'file-text', hint: 'Opens in Word and most apps' },
+  { key: 'pdf',  label: 'PDF', icon: 'printer', hint: 'Print, or save as PDF' },
+  { key: 'html', label: 'Web page (.html)', icon: 'globe', hint: 'The page as stored' },
+];
 const DocRow = ({ doc, selected, onToggleSelect,
                   onOpenDoc, onOpenSheet, onOpenText, onOpenDrawing, onDelete,
-                  onDragStartEntry }) => {
+                  onDragStartEntry, fire }) => {
   const cat = doc.category || 'text';
   // A formatted document is a "Document": its name, never ".html".
   const formatted = FILES_FORMATTED_EXTS.has(doc.ext);
@@ -330,7 +333,19 @@ const DocRow = ({ doc, selected, onToggleSelect,
         {window.PrintFileButton && (
           <window.PrintFileButton libraryId="core:documents" path={doc.rel_path} name={doc.name + doc.ext}/>
         )}
-        {cat !== 'download' && (
+        {formatted ? (
+          <FilesActionMenu label="Download" icon="download" title="download this document"
+                           items={DOC_DOWNLOADS}
+                           onPick={(k) => {
+                             if (k === 'word') downloadDocAsWord(doc.rel_path);
+                             else if (k === 'html') downloadDoc(doc.rel_path);
+                             else {
+                               downloadDocAsPdf(doc.rel_path).catch((e) => {
+                                 if (fire) fire(`Couldn’t make the PDF: ${String((e && e.message) || e).slice(0, 80)}`);
+                               });
+                             }
+                           }}/>
+        ) : cat !== 'download' && (
           <Button icon="download" title="download"
                   onClick={() => downloadDoc(doc.rel_path)}>Download</Button>
         )}
@@ -574,42 +589,37 @@ const LIBRARY_KIND_GROUPS = [
   ['removable', 'Removable'],
 ];
 
-/* Streaming download that attaches the admin bearer (so it works even when
- * the dashboard points at a cross-origin Domovoi server, where <a download>
- * can't carry the header). `onProgress` gets a 0..1 fraction, or null when
- * the length is unknown. Falls back to the filename in Content-Disposition. */
-const streamFileDownload = async (url, fallbackName, onProgress) => {
-  const full = url.startsWith('http') ? url : `${API_BASE}${url}`;
-  const r = await fetch(full, { credentials: 'include', headers: apiHeaders() });
-  if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-  const total = Number(r.headers.get('Content-Length')) || 0;
-  let name = fallbackName;
-  const cd = r.headers.get('Content-Disposition') || '';
-  const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)/i);
-  if (m) { try { name = decodeURIComponent(m[1]); } catch { name = m[1]; } }
-  const reader = r.body && r.body.getReader ? r.body.getReader() : null;
-  let blob;
-  if (reader) {
-    const chunks = [];
-    let received = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.length;
-      if (onProgress) onProgress(total ? received / total : null);
-    }
-    blob = new Blob(chunks);
-  } else {
-    blob = await r.blob();
-  }
-  const objUrl = URL.createObjectURL(blob);
+/* A download the BROWSER does: the page asks the server for a one-use,
+ * one-minute link (POST /api/files/download-ticket, the same tier as the
+ * download itself, through apiPost so a refusal opens the sign-in or pair
+ * prompt and is replayed after it), then hands that link to the browser.
+ * The browser's own download manager streams the file to disk and shows
+ * its progress; nothing is held in this page's memory, so a large file or
+ * a whole folder no longer runs a phone out of memory. Works against a
+ * cross-origin Domovoi too: the link carries the ticket, not a header, and
+ * the server answers it as an attachment. */
+const nativeFileDownload = async (libraryId, rel) => {
+  const t = await apiPost('/api/files/download-ticket', { library_id: libraryId, path: rel });
   const a = document.createElement('a');
-  a.href = objUrl; a.download = name;
+  a.href = `${API_BASE}${t.url}`;
+  a.download = '';      // the server's Content-Disposition names the file
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(objUrl);
+};
+
+/* What to say when a download could not start, in plain words: never a
+ * bare "401". */
+const downloadFailureText = (e, isDir) => {
+  const status = e && e.status;
+  if ((e && e.deviceTokenRequired) || status === 401 || status === 403) {
+    return 'This browser isn’t paired with the house yet. Pair it (or sign in as admin), then press Download again.';
+  }
+  if (status === 413) return 'That folder has too many files to download as one zip. Download the folders inside it instead.';
+  if (status === 404) return isDir ? 'That folder is empty or no longer there.' : 'That file is no longer there.';
+  if (status === 410) return 'That drive was removed.';
+  return `Download failed: ${String((e && e.message) || e).slice(0, 80)}`;
 };
 
 /* Library selector chip — per-library glyph + a small kind badge. */
@@ -1415,7 +1425,6 @@ const FilesPage = () => {
   const [textRel, setTextRel] = React.useState(null);   // text editor
   const [drawing, setDrawing] = React.useState(null);   // excalidraw: {rel_path}
   const [busy, setBusy] = React.useState(null);         // 'deleting'|'downloading'|'importing'|null
-  const [dlPct, setDlPct] = React.useState(null);       // 0..1 or null
   const [confirmState, setConfirmState] = React.useState(null);   // {entries}
   const fileInputRef = React.useRef(null);
   const folderInputRef = React.useRef(null);
@@ -1531,7 +1540,7 @@ const FilesPage = () => {
 
   // "+ New" (Documents library) — create then open the right editor.
   const onCreate = async (kind) => {
-    const name = window.prompt(`New ${kind === 'doc' ? 'document' : kind} name:`);
+    const name = await askPrompt(`New ${kind === 'doc' ? 'document' : kind} name:`, { confirmLabel: 'Create' });
     if (!name) return;
     try {
       const row = await apiPost('/api/documents/create', { name, kind });
@@ -1594,23 +1603,23 @@ const FilesPage = () => {
   };
 
   // ── Download (file → attachment, folder → streamed zip) ──
+  // The browser downloads it (nativeFileDownload); this page only shows
+  // "Preparing download…" until the link is handed over, then says so.
   const downloadEntry = async (entry) => {
-    const url = `/api/files/download?library_id=${encodeURIComponent(activeId)}`
-      + `&path=${encodeURIComponent(entry.rel)}`;
-    const fname = entry.is_dir ? `${entry.name}.zip` : entry.name;
-    setBusy('downloading'); setDlPct(entry.is_dir ? null : 0);
+    setBusy('downloading');
     try {
-      await streamFileDownload(url, fname, (p) => setDlPct(p));
+      await nativeFileDownload(activeId, entry.rel);
+      fire(`Downloading ${entry.is_dir ? `${entry.name}.zip` : entry.name}: your browser shows the progress`);
     } catch (e) {
-      fire(`download failed: ${String(e.message || e).slice(0, 80)}`);
-    } finally { setBusy(null); setDlPct(null); }
+      fire(downloadFailureText(e, entry.is_dir));
+    } finally { setBusy(null); }
   };
   const downloadSelected = async () => {
     const rels = Array.from(selected);
     const list = entriesFor(new Set(rels));
     if (!list.length) return;
     for (const entry of list) {
-      // Sequential so the progress bar reflects one transfer at a time.
+      // One at a time: each needs its own link.
       // eslint-disable-next-line no-await-in-loop
       await downloadEntry(entry);
     }
@@ -1838,7 +1847,7 @@ const FilesPage = () => {
                 {nSel} selected{busy === 'moving' ? ' · moving…' : ''}
               </span>
               <Button icon="download" disabled={busy != null} onClick={downloadSelected}>
-                {busy === 'downloading' ? 'Downloading…' : 'Download'}
+                {busy === 'downloading' ? 'Preparing…' : 'Download'}
               </Button>
               {canUpload && (
                 <Button icon="trash-2" disabled={busy != null}
@@ -1881,11 +1890,12 @@ const FilesPage = () => {
         )}
 
         {busy === 'downloading' && (
-          <div style={{ height: 3, background: 'var(--sunken)', overflow: 'hidden' }}>
-            <div style={{ height: '100%',
-                          width: dlPct != null ? `${Math.round(dlPct * 100)}%` : '100%',
-                          opacity: dlPct != null ? 1 : 0.5,
-                          background: 'var(--brand)', transition: 'width .15s ease' }}/>
+          <div role="status" data-testid="files-download-preparing"
+               style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 14px',
+                        fontSize: 13, color: 'var(--fg-muted)',
+                        borderBottom: '1px solid var(--border-soft)' }}>
+            <Icon name="loader" size={15} className="dv-spin"/>
+            Preparing download…
           </div>
         )}
 
@@ -1907,6 +1917,7 @@ const FilesPage = () => {
                         selected={selected.has(entry.rel)} onToggleSelect={toggleSelect}
                         onOpenDoc={setDocRel} onOpenSheet={setSheetRel}
                         onOpenText={setTextRel}
+                        fire={fire}
                         onOpenDrawing={(d) => setDrawing(d)}
                         onDragStartEntry={canWrite ? onDragStartEntry : null}
                         onDelete={(d) => requestDelete([entries.find((e) => e.rel === d.rel_path)])}/>

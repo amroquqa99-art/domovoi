@@ -1,5 +1,6 @@
 package com.domovoi.app.roommode
 
+import com.domovoi.app.ui.screens.music.encComponent
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -39,7 +40,11 @@ object RoomProtocol {
      * nothing it did not name. Never chat mode (v1 does not handle
      * `chat_start`). `full_duplex` only on a phone with an echo canceller:
      * it is what lets the core start a drop-in here, and a room that cannot
-     * capture while it plays would howl.
+     * capture while it plays would howl. `dropin_ready` goes with it: a room
+     * that can take a drop-in finishes the reply announcing the call before
+     * it opens it ([DropinAfterReply]). `room_display`: the room's screen
+     * shows this room's music and timers and sends `room_control`
+     * ([RoomDisplayFeed]), on every phone.
      */
     fun supports(echoCanceller: Boolean): List<String> = buildList {
         if (echoCanceller) add("full_duplex")
@@ -48,8 +53,23 @@ object RoomProtocol {
         add("announce_after_session_end")
         add("wake_models")
         add("sounds")
+        if (echoCanceller) add("dropin_ready")
+        add(RoomDisplayFeed.ABILITY)
     }
 
+    /**
+     * [wakeWords]: every word the room is listening for right now, main
+     * word ([wakeWord]) first (1.4.0, [WakeWords]); [wakeWordsMax]: how
+     * many this phone can run at once ([WakeWords.limitFor]). The core never
+     * pushes more words than that; without the key it pushes one.
+     *
+     * 1.5.0: [roomId] is the phone's own id, the one in the socket's path,
+     * and the hello repeats it as `satellite_id`: that marks a client that
+     * carries on in its new room when an admin moves it (the `room` frame)
+     * rather than being closed. [requestedRoom]: the room the room code's
+     * `in=` asked to join, sent only until the phone is approved
+     * ([RoomStore.requestedRoom]); it pre-selects the approval card's room.
+     */
     fun hello(
         roomId: String,
         wakeWord: String,
@@ -57,10 +77,17 @@ object RoomProtocol {
         approvalCode: String?,
         echoCanceller: Boolean,
         micEnabled: Boolean = true,
+        wakeWords: List<String>? = null,
+        wakeWordsMax: Int? = null,
+        requestedRoom: String? = null,
     ): JsonObject = buildJsonObject {
         put("type", "hello")
         put("room_id", roomId)
+        put("satellite_id", roomId)
+        requestedRoom?.takeIf { RoomEnrolment.isRoomId(it) }?.let { put("requested_room", it) }
         put("wake_word", wakeWord)
+        helloWords(wakeWords)?.let { words -> put("wake_words", JsonArray(words.map(::JsonPrimitive))) }
+        wakeWordsMax?.let { put("wake_words_max", it.coerceIn(1, WakeWords.MAX_WORDS)) }
         put("pairing_token", pairingToken)
         put("approval_code", approvalCode)
         put("sat_type", "voice")
@@ -69,14 +96,63 @@ object RoomProtocol {
         put("supports", JsonArray(supports(echoCanceller).map(::JsonPrimitive)))
     }
 
+    /** The hello's `wake_words`: [words] cleaned (slugs, no repeats, at
+     *  most [WakeWords.MAX_WORDS]), in their order; null when there is
+     *  nothing to say. Never padded with the hello's `wake_word`: a room
+     *  whose new main word has not loaded yet says what it still runs
+     *  (domovoi/wake_default.py `room_word` then ignores the list). */
+    internal fun helloWords(words: List<String>?): List<String>? {
+        if (words == null) return null
+        val out = ArrayList<String>()
+        for (w in words) {
+            if (RoomModels.isSlug(w) && w !in out) out += w
+            if (out.size >= WakeWords.MAX_WORDS) break
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
     // ── what the phone sends ────────────────────────────────────────────
 
-    fun utteranceStart(trigger: String, utt: Int, backlogMs: Int, wakeMs: Int?): JsonObject = buildJsonObject {
+    /** [wakeScore]: the wake's peak score ([WakeGate.lastPeak]), sent as
+     *  `wake_score` (three decimals, as the Pi does) on a wake-word capture
+     *  only; the core keeps it on the turn's history row (V044).
+     *  [wakeWord]: which of the room's words fired ([WakeGates.lastSlug],
+     *  1.4.0), on a wake-word capture only, never a follow-up. */
+    fun utteranceStart(
+        trigger: String,
+        utt: Int,
+        backlogMs: Int,
+        wakeMs: Int?,
+        wakeScore: Float? = null,
+        wakeWord: String? = null,
+    ): JsonObject = buildJsonObject {
         put("type", "utterance_start")
         put("trigger", trigger)
         put("utt", utt)
         put("backlog_ms", backlogMs)
         if (wakeMs != null) put("wake_ms", wakeMs)
+        if (trigger == "wake_word" && wakeScore != null && wakeScore.isFinite()) {
+            put("wake_score", Math.round(wakeScore.toDouble().coerceIn(0.0, 1.0) * 1000) / 1000.0)
+        }
+        if (trigger == "wake_word" && RoomModels.isSlug(wakeWord)) put("wake_word", wakeWord)
+    }
+
+    /**
+     * The room's effective wake settings as `config_status` (flat
+     * `section.key` map, the keys of domovoi/satellite_config_schema.py and
+     * the Pi's `_config_report`): the one threshold the room wakes at, and
+     * the wake gate's patience and cooldown. Sent after `ready` and after a
+     * pushed wake word changes the threshold, so what the core holds for
+     * this room is what it does.
+     */
+    fun configStatus(threshold: Float, patienceFrames: Int, cooldownSec: Double): JsonObject = buildJsonObject {
+        put("type", "config_status")
+        put("config", buildJsonObject {
+            // Four decimals, as the Pi stores a threshold: 0.6f reads 0.6, not 0.6000000238.
+            put("wake.threshold", Math.round(threshold.toDouble() * 10_000) / 10_000.0)
+            put("wake.patience_frames", patienceFrames)
+            put("wake.cooldown_sec", cooldownSec)
+        })
     }
 
     fun volumeStatus(level: Int): JsonObject = buildJsonObject {
@@ -93,6 +169,8 @@ object RoomProtocol {
 
     val MUSIC_READY: JsonObject = buildJsonObject { put("type", "music_ready") }
     val DROPIN_END: JsonObject = buildJsonObject { put("type", "dropin_end") }
+    /** Only in answer to a `dropin_start` marked `await_ready`. */
+    val DROPIN_READY: JsonObject = buildJsonObject { put("type", "dropin_ready") }
 
     /** A message type an older core would answer with `error` is sent only
      *  when its `ready.features` lists it (frame → feature). */
@@ -102,6 +180,9 @@ object RoomProtocol {
         "music_failed" to "music_failed",
         "health" to "health",
         "log_push" to "log_push",
+        // The room display's controls (RoomDisplayFeed): only to a core
+        // that said it takes them.
+        "room_control" to RoomDisplayFeed.ABILITY,
     )
 
     /** Whether [frame] may go to a core whose `ready` listed [features]. */
@@ -119,27 +200,49 @@ object RoomProtocol {
             base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
             else -> base
         }
-        return "$ws/v1/stream/$roomId"
+        return "$ws/v1/stream/${encComponent(roomId)}"
     }
 
     // ── what the core sends ─────────────────────────────────────────────
+
+    /**
+     * The room this phone is in (1.5.0, `ready.room` and the `room` frame):
+     * its id, its NAME (what the phone shows: "This phone is in the
+     * Kitchen"; never the id), whether other devices share it, and `claim`
+     * (another satellite is in it or a linked room: the one-turn-per-wake
+     * claims, which this phone does not declare yet, so it is only kept).
+     * [name] is null when the core could not read the room's row (it sends
+     * null, never the id): the phone then keeps the name it last showed for
+     * the same room, or says "this room" (RoomStatusText.roomName).
+     */
+    data class RoomPlace(val roomId: String, val name: String?, val shared: Boolean, val claim: Boolean = false)
 
     sealed class ServerFrame {
         /** [roomVoice]: the voice the server keeps for this room and renders
          *  its speech in (`room_voice`, null: the server's own voice). This
          *  device keeps no voice choice ("voice" is not in [supports]), so
-         *  the server does; the room mirrors that voice's greeting clips. */
+         *  the server does; the room mirrors that voice's greeting clips.
+         *  [satelliteId] / [room] (1.5.0): the phone's own id as the server
+         *  knows it, and the room it is in; null from an older core. */
         data class Ready(
             val features: Set<String>,
             val roomId: String?,
             val botName: String?,
             val roomVoice: String? = null,
+            val satelliteId: String? = null,
+            val room: RoomPlace? = null,
         ) : ServerFrame()
+        /** 1.5.0: an admin moved this phone to another room, or the room's
+         *  `claim` changed (same room). The phone carries on, connected,
+         *  in [room]; null: a frame without a usable room (ignored). */
+        data class Room(val room: RoomPlace?) : ServerFrame()
         data class Error(val reason: String?, val message: String?, val code: String?) : ServerFrame()
         data object Pong : ServerFrame()
         data class Transcript(val text: String) : ServerFrame()
         data class ResponseStart(val text: String?, val sampleRate: Int) : ServerFrame()
-        data class ResponseEnd(val interrupted: Boolean, val expectFollowup: Boolean) : ServerFrame()
+        /** [ignored]: the core took the capture for background talk (the
+         *  next wake waits out the cooldown, [WakeGate]). */
+        data class ResponseEnd(val interrupted: Boolean, val expectFollowup: Boolean, val ignored: Boolean = false) : ServerFrame()
         data class SetVolume(val level: Int) : ServerFrame()
         data class MusicStart(val streamUrl: String?) : ServerFrame()
         data object MusicStop : ServerFrame()
@@ -148,10 +251,29 @@ object RoomProtocol {
          *  2026-10-17 on, also sent when the room's voice changes); without
          *  it the room keeps the voice it had. */
         data class SoundsChanged(val roomVoice: String? = null, val saysVoice: Boolean = false) : ServerFrame()
-        data class SetWakeWord(val slug: String?, val threshold: Double?) : ServerFrame()
+        /** [words] (1.4.0): the room's whole list, [slug] first, each with
+         *  its own threshold when it has one ([WakeWords.parse]); null when
+         *  the frame had none (an older core, a one-word room): run [slug]
+         *  alone ([WakeWords.plan]). */
+        data class SetWakeWord(
+            val slug: String?,
+            val threshold: Double?,
+            val words: List<WakeWords.Word>? = null,
+        ) : ServerFrame()
         data object WakeModelsChanged : ServerFrame()
-        data class DropinStart(val peerRoom: String?, val peerLabel: String?, val sampleRate: Int, val fullDuplex: Boolean) : ServerFrame()
+        /** [awaitReady]: finish the reply still playing, then open the call
+         *  and say `dropin_ready` ([DropinAfterReply]). */
+        data class DropinStart(
+            val peerRoom: String?,
+            val peerLabel: String?,
+            val sampleRate: Int,
+            val fullDuplex: Boolean,
+            val awaitReady: Boolean = false,
+        ) : ServerFrame()
         data class DropinEnd(val reason: String?) : ServerFrame()
+        /** This room's music, timers and ringing fire for the room display
+         *  (the room display protocol, [RoomDisplayFeed]). */
+        data class Display(val feed: RoomFeed) : ServerFrame()
 
         /** A type this client does not handle (logged, ignored). */
         data class Other(val type: String?) : ServerFrame()
@@ -170,25 +292,46 @@ object RoomProtocol {
                 roomId = s("room_id"),
                 botName = s("bot_name"),
                 roomVoice = s("room_voice")?.takeIf { it.isNotBlank() },
+                satelliteId = s("satellite_id")?.takeIf { it.isNotBlank() },
+                room = place(o["room"]),
             )
+            "room" -> ServerFrame.Room(place(o["room"]))
             "error" -> ServerFrame.Error(s("reason"), s("message"), s("code"))
             "pong" -> ServerFrame.Pong
             "transcript" -> ServerFrame.Transcript(s("text").orEmpty())
             "response_start" -> ServerFrame.ResponseStart(s("text"), (i("audio_sample_rate") ?: SAMPLE_RATE).coerceIn(8_000, 48_000))
-            "response_end" -> ServerFrame.ResponseEnd(b("interrupted"), b("expect_followup"))
+            "response_end" -> ServerFrame.ResponseEnd(b("interrupted"), b("expect_followup"), b("ignored"))
             "set_volume" -> ServerFrame.SetVolume((i("level") ?: 50).coerceIn(0, 100))
             "music_start" -> ServerFrame.MusicStart(s("stream_url"))
             "music_stop" -> ServerFrame.MusicStop
             "end_capture" -> ServerFrame.EndCapture(i("utt"))
             "sounds_changed" -> ServerFrame.SoundsChanged(s("room_voice")?.takeIf { it.isNotBlank() }, "room_voice" in o)
-            "set_wake_word" -> ServerFrame.SetWakeWord(s("slug"), (o["threshold"] as? JsonPrimitive)?.doubleOrNull)
+            "set_wake_word" -> ServerFrame.SetWakeWord(
+                s("slug"),
+                (o["threshold"] as? JsonPrimitive)?.doubleOrNull,
+                WakeWords.parse(o["words"]),
+            )
             "wake_models_changed" -> ServerFrame.WakeModelsChanged
             "dropin_start" -> ServerFrame.DropinStart(
-                s("peer_room"), s("peer_label"), i("audio_sample_rate") ?: SAMPLE_RATE, b("full_duplex"),
+                s("peer_room"), s("peer_label"), i("audio_sample_rate") ?: SAMPLE_RATE, b("full_duplex"), b("await_ready"),
             )
             "dropin_end" -> ServerFrame.DropinEnd(s("reason"))
+            "room_display" -> ServerFrame.Display(RoomDisplayFeed.parse(o))
             else -> ServerFrame.Other(type)
         }
+    }
+
+    /** `ready.room` / the `room` frame's room: null unless it names a room
+     *  id (the one rule, [RoomEnrolment.isRoomId]). A missing, null or blank
+     *  name is no name (null), never the id: the core sends null for a room
+     *  whose row it cannot read (satellite-fixtures.json rooms.name_about). */
+    internal fun place(e: JsonElement?): RoomPlace? {
+        val o = e as? JsonObject ?: return null
+        fun s(k: String): String? = (o[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        fun b(k: String): Boolean = (o[k] as? JsonPrimitive)?.booleanOrNull ?: false
+        val id = s("room_id")?.takeIf { RoomEnrolment.isRoomId(it) } ?: return null
+        val name = s("name")?.trim()?.takeIf { it.isNotEmpty() }
+        return RoomPlace(id, name, b("shared"), b("claim"))
     }
 
     /** Only an http(s) URL with no whitespace or control characters is a

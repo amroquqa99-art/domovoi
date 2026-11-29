@@ -42,6 +42,8 @@ import com.domovoi.app.net.TokenHealth
 import com.domovoi.app.ui.screens.manual.ManualRepository
 import com.domovoi.app.player.LyricsRepository
 import com.domovoi.app.player.PlayerController
+import com.domovoi.app.player.PhoneUpNext
+import com.domovoi.app.player.HttpUpNextApi
 import com.domovoi.app.player.ServerScope
 import com.domovoi.app.voice.PhoneVoice
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +72,8 @@ class AppContainer(context: Context) {
             // save try now, and places set while away go up
             // (audiobooks/BookDownloads.kt, BookPositions.kt).
             booksReconnected(context)
+            // ...and the listening-history outbox goes (listens/ListenLog.kt).
+            listens.flushSoon(3_000)
         },
         log = { Log.i("NetworkWatch", it) },
     )
@@ -92,8 +96,30 @@ class AppContainer(context: Context) {
      *  anything carrying the token goes to it. */
     val tokenHealth = TokenHealth(prefs, clock = SystemClock::elapsedRealtime, log = { Log.i("TokenHealth", it) })
     val api: ApiClient = ApiClient(prefs, identity, tokenHealth)
+
+    /** Admin on this phone (net/AdminSession.kt): the password signs in, the
+     *  Bearer is held in memory only, and today's grant may be kept sealed
+     *  under the phone's biometrics (net/AdminGrant.kt). One for the app,
+     *  so a sign-in holds across screens. */
+    val adminLocker = com.domovoi.app.data.BiometricGrantLocker(context.applicationContext)
+    val admin = com.domovoi.app.net.AdminSession(
+        api,
+        com.domovoi.app.audiobooks.IdentityAdmission.fingerprintOf(identity),
+        grants = prefs,
+        locker = adminLocker,
+        deviceId = { prefs.deviceId },
+    )
     val bus = StateBus(api, prefs)
     val player = PlayerController(context, api, prefs)
+
+    /** The household's Music mix Autoplay default, by server (mix/MusicMix.kt):
+     *  what Up next's switch shows until the person flips it on this phone. */
+    val mixDefaults = com.domovoi.app.mix.MixDefaults()
+
+    /** Listening history from the phone's own player: the outbox and its
+     *  sending (listens/ListenLog.kt). The player calls its hooks. */
+    val listens: com.domovoi.app.listens.ListenLog =
+        com.domovoi.app.listens.ListenLog.forApp(context, api, prefs).also { player.listens = it }
 
     /** Books saved to the phone (audiobooks/BookStore.kt): the app's own
      *  storage, filesDir/audiobooks. */
@@ -151,6 +177,11 @@ class AppContainer(context: Context) {
      *  (alerts/RoomBatteryAlerts.kt). Started by DomovoiApplication. */
     val batteryAlerts = RoomBatteryAlerts(context, api, bus, prefs)
 
+    /** Friend Houses: the shell's availability gate and unread badge, and
+     *  the notifications the background sync's tick posts
+     *  (friendhouses/FriendHouses.kt). Started by DomovoiApplication. */
+    val friendHouses = com.domovoi.app.friendhouses.FriendHouses(context, api, bus, prefs)
+
     /** The home-server chat a help notification's tap asked for (thread
      *  id, title); Chat opens it and clears it. */
     val pendingChatThread = MutableStateFlow<Pair<Long, String>?>(null)
@@ -177,6 +208,25 @@ class AppContainer(context: Context) {
 
     init {
         player.bookPositions = bookPositions
+        // Up next on the phone itself (player/PhoneUpNext.kt): the server
+        // the app talks to keeps a session for this phone's queue. Only
+        // while paired, never in room mode.
+        player.upNext = PhoneUpNext(
+            api = HttpUpNextApi(api) { prefs.deviceId },
+            host = player.upNextHost,
+            env = object : PhoneUpNext.Env {
+                override fun server() = prefs.serverUrl.value
+                override fun paired() = prefs.isPaired() && !com.domovoi.app.net.HouseholdLock.roomModeActive
+                override fun deviceId() = prefs.deviceId
+                override fun autoplayChoice() = prefs.upNextAutoplay.value
+                override fun autoplayDefault(server: String) = mixDefaults.autoplayFor(server)
+                override fun saveAutoplay(on: Boolean) = prefs.setUpNextAutoplay(on)
+                override fun listenerPick(server: String) = prefs.listenerPickFor(server)
+                override fun shared(server: String) = prefs.sharedHere(server)
+                override fun setListener(personId: String?) = prefs.setListenerPersonId(personId)
+            },
+            launch = { block -> scope.launch { block() } },
+        )
         // What the phone queued from a server belongs to that server
         // (player/ServerScope.kt): the player hears which server the app
         // talks to — by its pinned identity, else its address — now, and on
@@ -186,6 +236,37 @@ class AppContainer(context: Context) {
             combine(prefs.serverUrl, prefs.identityPins) { url, pins ->
                 ServerScope.of(url, IdentityGate.pinKey(url)?.let { pins[it] })
             }.distinctUntilChanged().collect { player.serverChanged(it) }
+        }
+        // Calendar sharing's jobs follow the active, paired server
+        // (calendarshare/CalendarShareWork.kt): matched to it at start, and
+        // a send or delete owed to a server goes when the app is back on it.
+        val appContext = context.applicationContext
+        scope.launch {
+            var first = true
+            combine(prefs.serverUrl, prefs.deviceToken) { url, token ->
+                com.domovoi.app.data.ServerCredentials.normalize(url) to !token.isNullOrBlank()
+            }.distinctUntilChanged().collect {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (first) com.domovoi.app.calendarshare.CalendarShare.schedule(appContext)
+                        else com.domovoi.app.calendarshare.CalendarShare.serverChanged(appContext)
+                    }
+                }
+                first = false
+            }
+        }
+        // A cover changed on the server (V059 `library.cover.changed`): the
+        // tracks it names take their new version (player/CoverArt.kt), so
+        // every cover on screen redraws, and the phone's queue (and with it
+        // the notification's artwork) moves to the new picture. Only the
+        // active server's events count; a switch forgets the old versions.
+        scope.launch { prefs.serverUrl.collect { com.domovoi.app.player.CoverArt.serverIs(it) } }
+        scope.launch {
+            bus.events.collect { ev ->
+                if (ev.type != com.domovoi.app.player.CoverArt.COVER_CHANGED_EVENT) return@collect
+                val moved = com.domovoi.app.player.CoverArt.onCoverChanged(ev.server, prefs.serverUrl.value, ev.payload)
+                if (moved.isNotEmpty()) player.coversChanged()
+            }
         }
     }
 

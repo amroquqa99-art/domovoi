@@ -1,4 +1,4 @@
-"""Settings → Models: errors stay until dismissed, and a pull of a name
+"""Settings → Chat & AI → Models: errors stay until dismissed, and a pull of a name
 that doesn't exist says what was probably meant (owner report 2026-10-13).
 
 The owner typed ``qwen3-v1:2b`` (the model is ``qwen3-vl:2b``) into "pull by
@@ -81,7 +81,7 @@ def _api(installed: list[str], catalog: list[str], **extra) -> dict:
 
 
 HELPERS = r"""
-const box = (el) => el.type === 'input' && String(el.props.placeholder || '').startsWith('Pull');
+const box = (el) => el.type === 'input' && String(el.props.placeholder || '').startsWith('Install');
 const stays = () => h.findAll((el) => String(el.props.className || '').includes('toast-stay')
                                       && el.props.role === 'alert')
   .map((t) => ({

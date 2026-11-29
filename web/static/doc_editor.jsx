@@ -2,7 +2,7 @@
  * processor (window.DomovoiDocEditor), and the full-screen surface the
  * Files page and the phone app open it in (window.DocEditor).
  *
- * Built on Tiptap 2 / ProseMirror (MIT), vendored in vendor/tiptap with
+ * Built on Tiptap 3 / ProseMirror (MIT), vendored in vendor/tiptap with
  * Yjs in vendor/yjs (scripts/vendor/editors/build.mjs); both are loaded
  * the first time a document opens, never with the dashboard.
  *
@@ -53,7 +53,7 @@
     });
     return pending[src];
   };
-  // Yjs first, always: the tiptap bundle's y-prosemirror is bound to window.Y.
+  // Yjs first, always: the tiptap bundle's y-tiptap is bound to window.Y.
   const loadYjs = () => (window.Y ? Promise.resolve(window.Y) : loadScript(VENDOR.yjs).then(() => window.Y));
   const load = () => loadYjs()
     .then(() => (window.DomovoiTiptap ? null : loadScript(VENDOR.tiptap)))
@@ -505,9 +505,9 @@
 .de-fig-cap:focus { background: #f5f8fd; }
 .de-fig-cap.empty { display: none; } .de-fig.sel .de-fig-cap.empty { display: block; }
 .de-paper::after { content: ""; display: block; clear: both; }
-.collaboration-cursor__caret { border-left: 1px solid #0d0d0d; border-right: 1px solid #0d0d0d; margin-left: -1px; margin-right: -1px;
+.collaboration-carets__caret { border-left: 1px solid #0d0d0d; border-right: 1px solid #0d0d0d; margin-left: -1px; margin-right: -1px;
   pointer-events: none; position: relative; word-break: normal; }
-.collaboration-cursor__label { border-radius: 3px 3px 3px 0; color: #0d0d0d; font: 600 12px/normal system-ui, sans-serif; left: -1px;
+.collaboration-carets__label { border-radius: 3px 3px 3px 0; color: #0d0d0d; font: 600 12px/normal system-ui, sans-serif; left: -1px;
   padding: .1rem .3rem; position: absolute; top: -1.4em; user-select: none; white-space: nowrap; }
 .de-pop { position: fixed; z-index: 120; background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: var(--r-md, 8px);
   box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,.2)); padding: 8px; max-width: calc(100vw - 16px); }
@@ -1156,8 +1156,14 @@
   const buildEditor = (T, mount, opts, env) => {
     const collab = opts.collab || null;
     const exts = [
+      // Tiptap 3's StarterKit also carries Link, Underline and a trailing
+      // empty paragraph: the first two are configured below, the last
+      // would add a paragraph to every saved document.
       T.StarterKit.configure({
-        history: collab ? false : { depth: 200 },
+        undoRedo: collab ? false : { depth: 200 },
+        link: false,
+        underline: false,
+        trailingNode: false,
         heading: { levels: [1, 2, 3, 4] },
         codeBlock: { HTMLAttributes: {} },
         dropcursor: { color: '#1a5fb4', width: 2 },
@@ -1176,7 +1182,7 @@
         defaultProtocol: 'https',
         protocols: ['mailto', 'tel'],
         HTMLAttributes: { target: '_blank', rel: 'noopener noreferrer nofollow' },
-        validate: (href) => SAFE.href(href),
+        shouldAutoLink: (href) => SAFE.href(href),
         isAllowedUri: (href) => SAFE.href(href),
       }),
       T.Table.configure({ resizable: !env.markdown, lastColumnResizable: true }),
@@ -1190,7 +1196,7 @@
     if (collab) {
       exts.push(T.Collaboration.configure({ document: collab.ydoc, field: collab.field || 'default' }));
       if (collab.provider && collab.provider.awareness) {
-        exts.push(T.CollaborationCursor.configure({
+        exts.push(T.CollaborationCaret.configure({
           provider: collab.provider,
           user: collab.user || { name: 'Someone', color: '#1a5fb4' },
         }));
@@ -1218,19 +1224,22 @@
           return true;
         },
         handlePaste: (view, event) => {
+          if (!view.editable) return false;
           const dt = event.clipboardData;
-          if (!dt) return false;
-          const html = dt.getData('text/html');
-          const files = Array.from(dt.files || []).filter((f) => /^image\//.test(f.type));
-          if (files.length && !(html && /<(p|div|span|h\d|li|table)\b/i.test(html))) {
+          const files = imageFilesFrom(dt);
+          // A picture on the clipboard (a screenshot, "Copy image") goes in
+          // as Insert photo would; text copied with a picture keeps the
+          // normal paste (the picture arrives with it).
+          if (files.length && htmlIsOnlyPictures(dt.getData('text/html')) && !dt.getData('text/plain').trim()) {
+            event.preventDefault();
             env.insertPictures(files, null);
             return true;
           }
           return false;
         },
         handleDrop: (view, event, slice, moved) => {
-          if (moved) return false;
-          const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []).filter((f) => /^image\//.test(f.type));
+          if (moved || !view.editable) return false;
+          const files = imageFilesFrom(event.dataTransfer);
           if (!files.length) return false;
           event.preventDefault();
           const at = view.posAtCoords({ left: event.clientX, top: event.clientY });
@@ -1249,7 +1258,7 @@
         const first = editor.state.doc.firstChild;
         const empty = editor.state.doc.childCount <= 1 && editor.state.doc.textContent === ''
           && !(first && /figure|table/.test(first.type.name));
-        if (empty) editor.chain().setMeta('addToHistory', false).setContent(env.initialHtml, true).run();
+        if (empty) editor.chain().setMeta('addToHistory', false).setContent(env.initialHtml, { emitUpdate: true }).run();
       };
       if (typeof collab.onSeed === 'function') collab.onSeed(() => seedNow());
       else if (collab.seed) {
@@ -1294,6 +1303,38 @@
         : `${failed} pasted pictures couldn't be copied from their websites. Save them to this device, then use Insert photo.`);
     }
   };
+
+  /* ---- pasted / dropped pictures (pure; tests/test_doc_editor_paste.py runs these) ---- */
+  // PASTE-HELPERS-START
+  const imageFilesFrom = (dt) => {
+    const out = [];
+    const add = (f) => { if (f && /^image\//.test(f.type || '') && out.indexOf(f) < 0) out.push(f); };
+    Array.from((dt && dt.files) || []).forEach(add);
+    // some browsers list a screenshot only under items
+    if (!out.length) {
+      Array.from((dt && dt.items) || []).forEach((it) => {
+        if (it && it.kind === 'file' && /^image\//.test(it.type || '') && it.getAsFile) add(it.getAsFile());
+      });
+    }
+    return out;
+  };
+  /* True when the clipboard's HTML is just picture(s) in wrappers (what
+   * "Copy image" on a web page puts there), with no words or tables. */
+  /* Repeat a removal until nothing changes, so a pattern that only appears
+   * once an inner match is gone (`<scr<script></script>ipt>`) goes too. */
+  const removeAll = (s, re) => { let prev; do { prev = s; s = s.replace(re, ''); } while (s !== prev); return s; };
+  const htmlIsOnlyPictures = (html) => {
+    const src = removeAll(removeAll(String(html || ''), /<!--[\s\S]*?-->/g),
+      /<(head|style|script|title)\b[\s\S]*?<\/\1>/gi);
+    if (!src.trim()) return true;
+    const ok = /^(html|body|meta|img|picture|source|p|div|span|br|figure|a)$/i;
+    let bad = false;
+    src.replace(/<\/?([a-z][a-z0-9-]*)\b[^>]*>/gi, (m, tag) => { if (!ok.test(tag)) bad = true; return ''; });
+    if (bad) return false;
+    const text = removeAll(src, /<[^>]*>/g).replace(/[<>]/g, '').replace(/&nbsp;|&#160;/gi, ' ').trim();
+    return !text;
+  };
+  // PASTE-HELPERS-END
 
   /* ───────────────────────── toolbar ───────────────────────── */
   const Popover = ({ anchor, onClose, children, label }) => {
@@ -1657,6 +1698,16 @@
         {error && <div style={{ padding: 20, color: 'var(--err-ink)', fontSize: 13 }}>The editor couldn't start: {error}</div>}
         {!editor && !error && <div style={{ padding: 20, color: 'var(--fg-faint)', fontSize: 13 }}>Opening…</div>}
         <div className="de-scroll" onPointerDown={(e) => { downAt.current = { x: e.clientX, y: e.clientY }; }}
+             onDragOver={(e) => { if (editable && e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf('Files') >= 0) e.preventDefault(); }}
+             onDrop={(e) => {
+               // a picture dropped on the grey around the page: the browser
+               // would open it instead; put it at the cursor
+               if (e.defaultPrevented || !editable) return;
+               const files = imageFilesFrom(e.dataTransfer);
+               if (!files.length) return;
+               e.preventDefault();
+               bridge.insertPictures(files, null);
+             }}
              onClick={(e) => pageTap(editor, e, downAt.current)}>
           <div className="de-paper" style={{ display: editor ? undefined : 'none' }}>
             <div ref={mountRef}/>
@@ -1739,7 +1790,7 @@
         if (!bridge.editor || !bridge.serializer) return opts.format === 'md' ? initial : '';
         return bridge.serializer.serialize(bridge.editor.state.doc).replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
       },
-      setContent: (html) => { if (bridge.editor) bridge.editor.commands.setContent(sanitizeDoc(html), true); },
+      setContent: (html) => { if (bridge.editor) bridge.editor.commands.setContent(sanitizeDoc(html), { emitUpdate: true }); },
       isEmpty: () => (bridge.editor ? bridge.editor.isEmpty : !initial),
       // The editor is up and showing the document (not still loading, not
       // destroyed). Only a live editor's content may be saved: getHTML()
@@ -2222,7 +2273,7 @@ img { max-width: 100%; height: auto; }
       if (s.change > s.saved && state.doc && clientSaves()) {
         if (state.doc.format === 'docx' && docxChoice !== 'docx') { setAskDocx(true); return; }
         const ok = await saveRef.current();
-        if (!ok && !window.confirm("Your latest changes couldn't be saved. Close anyway and lose them?")) return;
+        if (!ok && !await askConfirm("Your latest changes couldn't be saved. Close anyway and lose them?")) return;
       }
       onClose();
     };

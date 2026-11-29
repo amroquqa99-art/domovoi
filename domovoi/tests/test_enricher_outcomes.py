@@ -357,7 +357,9 @@ async def lane(db_session, monkeypatch):
 async def _tracks(session, tmp_path, n: int) -> list[int]:
     ids = []
     for i in range(n):
-        f = tmp_path / f"t{i}.mp3"
+        # Named like its title: no names beyond the file name, so any
+        # match is used (the agreement check has nothing to hold it to).
+        f = tmp_path / f"file {i}.mp3"
         f.write_bytes(b"")
         row = (await session.execute(
             text("INSERT INTO library_tracks (file_path, title) VALUES (:fp, :t) RETURNING id"),
@@ -530,7 +532,7 @@ async def test_voice_under_never_says_so_and_starts_nothing(monkeypatch) -> None
     monkeypatch.setattr(f"{ENRICHER}.enrich_library", _aexplode)
     with egress.override_policy("never"):
         resp = await LibraryHandler()._enrich(_ctx(online=False), None)
-    assert resp.text == "I'm set to stay off the internet, so I can't identify songs."
+    assert resp.text == "I'm set to stay off the internet, so I can't identify songs. An admin can change that in Settings → Privacy → Internet."
 
 
 @pytest.mark.asyncio
@@ -595,7 +597,7 @@ def test_the_completion_summary_is_honest() -> None:
     )
     with egress.override_policy("never"):
         assert _format_enrich_summary(le._counts(skipped="internet_off")) == (
-            "I'm set to stay off the internet, so I can't identify songs."
+            "I'm set to stay off the internet, so I can't identify songs. An admin can change that in Settings → Privacy → Internet."
         )
 
 

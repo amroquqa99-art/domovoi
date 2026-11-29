@@ -63,8 +63,12 @@ own phones.
    ```
    It asks for the keystore, alias and passwords (never stored or
    logged), builds `bundleRelease`, signs it with jarsigner, checks it, and
-   prints the `.aab` path (`android\app\build\outputs\bundle\release-signed\domovoi-<versionName>-<versionCode>.aab`),
+   prints the `.aab` path (`android\app\build\outputs\bundle\release-signed\domovoi-<versionName>-<versionCode>.aab`,
+   where `<versionCode>` is the bundle's own, base\*10),
    its SHA-256 and the certificate's SHA-256. Bash: `bash android/scripts/play-bundle.sh`.
+   Upload that file. Gradle's unsigned `bundle\release\app-release.aab`
+   is what Play refuses ("All uploaded bundles must be signed"); the
+   script removes it once the signed copy passes its checks.
 
 ## 1. Create the app
 
@@ -188,6 +192,22 @@ The "What's new" text is `WHATS-NEW-v1.0.0.txt` in this folder (en-US, under
 service entries and confirm they still match; nothing in them changes
 for 1.0.0.
 
+### Every release after that
+
+- **The release notes:** `WHATS-NEW-v<version>.txt` in this folder (under 500
+  characters), written with the version bump. Then run
+  `python android/play/fastlane_sync.py`: it copies the listing and those
+  notes into `android/app/fastlane/`, where F-Droid reads them (one
+  changelog per per-ABI versionCode). CI fails until it has been run
+  (`domovoi/tests/test_android_fastlane.py`).
+- **The signing key Play holds:** Console → the app → **Test and release →
+  App integrity → App signing**. The **App signing key certificate** SHA-256
+  must still be `29:6B:17:5C:…:65:D5:DB`, the certificate in
+  `android/release.json` and the one F-Droid checks
+  (`AllowedAPKSigningKeys`). The same key on Play, GitHub, the server and
+  F-Droid is what lets a phone move between them with an ordinary update.
+  If it ever differs, stop and find out why before uploading.
+
 ## 7. Better room-mode video (optional, recommended)
 
 The emulator's room had no server to answer. On a real spare phone paired
@@ -208,14 +228,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File android\scripts\release.ps1
 ```
 It builds the arm64-v8a and armeabi-v7a APKs, signs them with **the same
 key**, checks them as a Domovoi server will, commits and pushes
-`android/release.json` (`[skip ci]`), and publishes the GitHub release
-`v<versionName>` with `gh`, tagged at that commit (a full release, release
+`android/release.json`, and publishes the GitHub release
+`v<Domovoi's version>` (pyproject.toml's, not the app's `versionName`)
+with `gh`, tagged at that commit (a full release, release
 candidates included; `-Prerelease` makes it a pre-release);
 `scripts/release/finish-release.ps1` then adds the Windows Setup, the
-checksums and the notes. `-NoPublish` stops before git and GitHub. The
-APKs and the Play bundle must share one `versionCode` sequence: a later
-build raises `versionCode` (`YYMMDDNN`) in `android/app/build.gradle.kts`
-before either script runs; both refuse to go backwards.
+checksums and the notes, and publishes the release `app-<versionName>`
+(the same APKs, for F-Droid; never Latest), whose notes are this folder's
+`WHATS-NEW-v<versionName>.txt`. `-NoPublish` stops before git and GitHub. The
+APKs and the Play bundle share one `versionCode` sequence: a later build
+raises the base `versionCode` (`YYMMDDNN`) in
+`android/app/build.gradle.kts` before either script runs; both refuse to
+go backwards. Each output's own code is base\*10 + a digit (the bundle 0,
+armeabi-v7a 1, arm64-v8a 2: android/README.md, "ABIs and APKs"), so the
+first bundle uploaded with a 9-digit code is **one-way**: Play accepts only
+codes above the last one, and no 8-digit build can follow it.
 
 ## 9. Android developer verification (2027)
 

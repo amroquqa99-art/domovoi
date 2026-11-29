@@ -125,8 +125,9 @@ async def voice(db_session, tmp_path, monkeypatch):
     await store.reset_limits()
     sessions: dict[str, object] = {}
 
-    async def say(utterance: str, room: str = "kitchen"):
-        ctx = Context(room_id=room, session_id=sessions.get(room), online=True)
+    async def say(utterance: str, room: str = "kitchen", *, admin: bool = False):
+        # ``admin``: the play box with a live sign-in; a voice turn never is.
+        ctx = Context(room_id=room, session_id=sessions.get(room), online=True, proven_admin=admin)
         resp = await route(Intent(transcript=utterance, room_id=room), ctx, db_session)
         sessions[room] = resp.session_id
         return resp
@@ -163,7 +164,7 @@ async def test_print_by_voice_confirms_first(voice):
         await _add_printer(voice, fake)
         (voice.docs / "Cover letter.pdf").write_bytes(_pdf(2))
         r = await voice("print my cover letter")
-        assert r.text == "That's 2 pages to the office printer. Print it?"
+        assert r.text == "That's 2 pages to the office printer. Should I print it?"
         assert r.expect_followup
         assert await store.list_jobs() == []          # nothing until yes
         r = await voice("yes")
@@ -172,7 +173,7 @@ async def test_print_by_voice_confirms_first(voice):
         assert job["state"] == "done" and job["source"] == "voice" and job["room_id"] == "kitchen"
         assert job["who"] == "kitchen (voice)"
         r = await voice("print two copies of my cover letter, double-sided")
-        assert r.text == "That's 2 pages, two copies, double-sided, to the office printer. Print it?"
+        assert r.text == "That's 2 pages, two copies, double-sided, to the office printer. Should I print it?"
         r = await voice("no")
         assert r.text == "OK, not printing."
         assert len(await store.list_jobs()) == 1
@@ -190,18 +191,72 @@ async def test_two_documents_match_and_a_choice_picks_one(voice):
         r = await voice("print the bread")
         assert r.text == "I found two: Banana bread and Bread rolls. Which one?"
         r = await voice("the rolls")
-        assert r.text == "That's 1 page to the office printer. Print it?"
+        assert r.text == "That's 1 page to the office printer. Should I print it?"
     finally:
         await fake.close()
 
 
+NO_PRINTER = ("There's no printer set up. An admin can add one in Settings → Household → "
+              "Printers & scanners. Or say set up the printer to look for one.")
+
+
 @requires_db
 async def test_nothing_to_print_and_no_printer(voice):
+    # No printer: that comes first, whatever was asked for (finding N14).
     r = await voice("print a joke")
-    assert "I can only print documents in Documents" in r.text
+    assert r.text == NO_PRINTER
     (voice.docs / "Lease.pdf").write_bytes(_pdf(1))
     r = await voice("print the lease")
-    assert r.text.startswith("There's no printer set up.")
+    assert r.text == NO_PRINTER
+
+
+ADD_STEPS = ("Add one in Settings → Household → Printers & scanners: press Look for printers and Add on "
+             "yours, or press Add by address.")
+
+
+def test_how_to_add_a_printer_member_and_admin():
+    from domovoi.handlers import printing
+
+    assert printing._how_to_add_printer() == (
+        "An admin can add one in Settings → Household → Printers & scanners.")
+    assert printing._how_to_add_printer(admin=True) == ADD_STEPS
+    assert printing.PrintingHandler._no_printer_text("No printer", admin=True) == (
+        f"There's no printer set up. {ADD_STEPS} Or say set up the printer to look for one.")
+    assert printing.PrintingHandler._no_printer_text("No printer") == NO_PRINTER
+
+
+@requires_db
+async def test_no_printer_a_proven_admin_hears_the_steps(voice):
+    # N1: the play box with a live sign-in hears the steps; voice keeps who and where.
+    r = await voice("print a joke", admin=True)
+    assert r.text.startswith("There's no printer set up. Add one in Settings")
+    assert "Look for printers" in r.text and "Add by address" in r.text
+    assert "An admin can" not in r.text
+    r = await voice("print a joke")
+    assert r.text == NO_PRINTER
+
+
+@requires_db
+@pytest.mark.parametrize("said", ["can you print this", "Can you print this?", "print this",
+                                  "print it", "print my document"])
+async def test_print_with_no_printer_says_so_first(voice, said):
+    """Capability case 7.6: not "Which document?" when nothing can print."""
+    r = await voice(said)
+    assert r.text == NO_PRINTER
+    assert "Which document" not in r.text
+
+
+@requires_db
+async def test_with_a_printer_the_print_flow_is_unchanged(voice):
+    fake = await FakeIppPrinter().start()
+    try:
+        await _add_printer(voice, fake)
+        r = await voice("can you print this")
+        assert r.text == "Which document? Say print and its name, like print my cover letter."
+        r = await voice("print a joke")
+        assert "I can only print documents in Documents" in r.text
+    finally:
+        await fake.close()
 
 
 @requires_db
@@ -259,7 +314,7 @@ async def test_set_up_the_printer_by_voice(voice, monkeypatch):
     monkeypatch.setattr(discovery, "browse_mdns", answer)
     try:
         r = await voice("set up the printer")
-        assert r.text == "I found an HP OfficeJet Pro 8020. Add it and print a test page?"
+        assert r.text == "I found an HP OfficeJet Pro 8020. Should I add it and print a test page?"
         r = await voice("yes")
         assert r.text == "Added as the kitchen printer. Printing a test page now."
         [row] = await store.list_printers()
@@ -274,7 +329,8 @@ async def test_set_up_the_printer_by_voice(voice, monkeypatch):
 async def test_set_up_finds_nothing(voice, monkeypatch):
     monkeypatch.setattr(discovery, "browse_mdns", lambda: mdns.BrowseResult(services=[], heard={}, errors=[]))
     r = await voice("set up the printer")
-    assert r.text.startswith("I couldn't find a printer. Make sure it's switched on")
+    assert r.text.startswith("I couldn't find a printer. Domovoi works with Wi-Fi and network printers, not USB")
+    assert "Make sure it's switched on" in r.text
 
 
 @requires_db
@@ -305,7 +361,15 @@ async def test_scan_by_voice_asks_about_the_glass_then_another_page(voice):
 @requires_db
 async def test_scan_with_no_scanner(voice):
     r = await voice("scan this")
-    assert r.text == "There's no scanner set up. You can add one in Settings, Printers and scanners."
+    assert r.text == ("There's no scanner set up. An admin can add one in Settings → Household → "
+                      "Printers & scanners.")
+
+
+@requires_db
+async def test_scan_with_no_scanner_a_proven_admin_hears_the_steps(voice):
+    r = await voice("scan this", admin=True)
+    assert r.text.startswith("There's no scanner set up. Add one in Settings")
+    assert "Look for printers" in r.text and "An admin can" not in r.text
 
 
 @requires_db
@@ -337,7 +401,7 @@ async def test_a_test_page_by_voice_asks_first(voice):
     try:
         await _add_printer(voice, fake)
         r = await voice("print a test page")
-        assert r.text == "Print a test page on the office printer?" and r.expect_followup
+        assert r.text == "Should I print a test page on the office printer?" and r.expect_followup
         assert await store.list_jobs() == []
         r = await voice("no")
         assert r.text == "OK, no test page."
@@ -366,3 +430,39 @@ async def test_ink_names_from_the_printer_are_not_spoken(voice):
         assert r.text == "The office printer is low on toner."
     finally:
         await fake.close()
+
+
+@requires_db
+async def test_yes_reads_the_scan_and_offers_the_whole_text(voice, monkeypatch):
+    """"Want me to tell you what it says?" (plan Q13) → yes: the scan reader
+    reads it right then (OCR; a fake here), says the short summary, and
+    offers the whole text, which is read the way "read me ..." reads."""
+    from domovoi.scan_reader import answer_for_voice, ocr
+
+    words = "Your water bill is due on the third. Please pay online."
+
+    async def fake_ocr(png, *, hold=None, langs=None):
+        return ocr.parse_tsv("\n".join("5\t1\t1\t1\t1\t%d\t0\t0\t9\t9\t95\t%s" % (i, w)
+                                        for i, w in enumerate(words.split(), 1)))
+
+    monkeypatch.setattr(ocr, "read_page", fake_ocr)
+    scans.register_reader(answer_for_voice)
+    fake = FakeScanner()
+    voice.lan(fake.port)
+    try:
+        from domovoi.printing import devices, lan_target
+
+        t = lan_target.vet("http", "127.0.0.1", fake.port, "/eSCL")
+        await devices.add_device(ipp_target=None, escl_target=t, name="office printer", room_id=None,
+                                 room_label=None, added_via="typed")
+        await voice("scan this to documents")
+        await voice("yes")
+        r = await voice("done")
+        assert r.text.endswith("Want me to tell you what it says?")
+        r = await voice("yes")
+        assert r.text.startswith("It's from the stub company.")
+        assert r.text.endswith("Want me to read all of it?")
+        r = await voice("yes")
+        assert r.text == words
+    finally:
+        fake.close()

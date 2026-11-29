@@ -97,9 +97,15 @@ final class ServerPickerModelTests: XCTestCase {
     /// A sweep that probed 254 addresses and heard nothing says so — and a
     /// sweep that probed **nothing** says one of the other three things.
     /// These are the states a person actually meets.
+    ///
+    /// A fresh ``InMemoryShellStore`` is a **fresh install**, so the empty
+    /// sweep gets the first-install wording; the settled one is the test
+    /// below. That is not a detail of the rig: this loop is exactly what the
+    /// person who has just installed the app sees, and it used to accuse
+    /// their server.
     func testEachOutcomeReachesThePickerAsItsOwnLine() async {
         for (outcome, expected) in [
-            (SweepOutcome.swept(servers: []), ServerPickerNotice.nothingAnswered(port: 6369)),
+            (SweepOutcome.swept(servers: []), ServerPickerNotice.nothingAnsweredYet(port: 6369)),
             (.notOnLan, .notOnWifi),
             (.noLocalNetwork, .noAddressYet),
             (.localNetworkDenied, .localNetworkDenied),
@@ -108,6 +114,56 @@ final class ServerPickerModelTests: XCTestCase {
             await sweepAndSettle(picker)
             XCTAssertEqual(expected, picker.notice, "for \(outcome)")
         }
+    }
+
+    /// A sweep that **found** something settles the permission question for
+    /// this install, and it is settled in the store — so it is still settled
+    /// after the dialog is closed and the next panel is built, which is where
+    /// the picker's own `remember`s go.
+    func testASweepThatFoundSomethingSettlesThePermissionForGood() async {
+        let store = InMemoryShellStore()
+        XCTAssertFalse(store.localNetworkHasAnswered, "a fresh install has heard nothing")
+
+        let hit = FoundDomovoi(url: server, name: nil, identity: nil)
+        await sweepAndSettle(makePicker(store: store, outcome: .swept(servers: [hit])))
+        XCTAssertTrue(store.localNetworkHasAnswered, "a dashboard answered and nothing wrote it down")
+
+        // A second panel, over the same store, finding nothing this time: the
+        // house is the question now, and the backend may be asked about.
+        let later = makePicker(store: store, outcome: .swept(servers: []))
+        await sweepAndSettle(later)
+        XCTAssertEqual(.nothingAnswered(port: 6369), later.notice)
+    }
+
+    /// An empty sweep proves nothing, so it must not settle anything: this is
+    /// the run that happens while Apple's alert is up.
+    func testAnEmptySweepLeavesThePermissionQuestionOpen() async {
+        let store = InMemoryShellStore()
+        await sweepAndSettle(makePicker(store: store, outcome: .swept(servers: [])))
+        XCTAssertFalse(store.localNetworkHasAnswered)
+    }
+
+    /// A typed address that reached a dashboard proves the same thing a sweep
+    /// hit does — and it is the way out for someone whose first sweep found
+    /// nothing, so it is the one that most needs to count.
+    func testATypedAddressThatAnsweredSettlesItToo() async {
+        let store = InMemoryShellStore()
+        let picker = makePicker(
+            store: store,
+            hit: FoundDomovoi(url: server, name: "kitchen-box", identity: nil)
+        )
+        picker.manual = "10.0.0.42:6369"
+        _ = await picker.addManual()
+        XCTAssertTrue(store.localNetworkHasAnswered)
+    }
+
+    /// A typed address that answered nothing proves nothing.
+    func testATypedAddressThatAnsweredNothingSettlesNothing() async {
+        let store = InMemoryShellStore()
+        let picker = makePicker(store: store, hit: nil)
+        picker.manual = "10.0.0.42:6369"
+        _ = await picker.addManual()
+        XCTAssertFalse(store.localNetworkHasAnswered)
     }
 
     /// The auto-scan on open happens once.
@@ -126,6 +182,145 @@ final class ServerPickerModelTests: XCTestCase {
         picker.scanOnOpen()
         for _ in 0..<64 { await Task.yield() }
         XCTAssertEqual(1, runs.current)
+    }
+
+    // MARK: - coming back from the Local Network alert
+
+    /// A picker whose sweeps answer `outcomes` in turn (the last one again
+    /// once they run out), counting the runs. While `held` is true a sweep
+    /// waits, so a test can act during one.
+    private func makeScriptedPicker(
+        store: InMemoryShellStore,
+        outcomes: [SweepOutcome],
+        runs: Shared<Int>,
+        held: Shared<Bool> = Shared(false)
+    ) -> ServerPickerModel {
+        ServerPickerModel(
+            store: store,
+            sweep: { _ in
+                let run = runs.mutate { count -> Int in
+                    count += 1
+                    return count
+                }
+                for _ in 0..<settleYieldLimit where held.current { await Task.yield() }
+                return outcomes[min(run, outcomes.count) - 1]
+            },
+            probe: { _ in nil }
+        )
+    }
+
+    /// Let a sweep started by the code under test finish, and any sweep it
+    /// starts in turn.
+    private func settleAll(_ picker: ServerPickerModel) async {
+        for _ in 0..<4 {
+            for _ in 0..<settleYieldLimit where picker.isScanning { await Task.yield() }
+            for _ in 0..<64 { await Task.yield() }
+        }
+        XCTAssertFalse(picker.isScanning, "a sweep never finished")
+    }
+
+    /// **The device-test finding (2026-11-22).** The opening sweep runs under
+    /// Apple's alert and hears nothing; the person taps Allow and the app
+    /// becomes active again. That is when the picker sweeps again, so the
+    /// server they were asked about appears without a rescan tap.
+    func testComingBackFromTheAlertSweepsAgainAndFindsTheServer() async {
+        let runs = Shared<Int>(0)
+        let hit = FoundDomovoi(url: server, name: "kitchen-box", identity: nil)
+        let picker = makeScriptedPicker(
+            store: InMemoryShellStore(),
+            outcomes: [.swept(servers: []), .swept(servers: [hit])],
+            runs: runs
+        )
+        await sweepAndSettle(picker)
+        XCTAssertEqual(.nothingAnsweredYet(port: 6369), picker.notice)
+
+        picker.appBecameActive()
+        await settleAll(picker)
+
+        XCTAssertEqual(2, runs.current)
+        XCTAssertEqual([server], picker.found.map(\.url))
+        XCTAssertEqual(.nothing, picker.notice)
+    }
+
+    /// Once anything has answered on this install the permission is not the
+    /// question, so an empty sweep is the house's answer and a trip to the
+    /// background and back does not re-sweep 254 addresses.
+    func testComingBackDoesNotSweepAgainOnceTheNetworkHasAnswered() async {
+        let store = InMemoryShellStore()
+        store.noteLocalNetworkAnswered()
+        let runs = Shared<Int>(0)
+        let picker = makeScriptedPicker(store: store, outcomes: [.swept(servers: [])], runs: runs)
+        await sweepAndSettle(picker)
+
+        picker.appBecameActive()
+        await settleAll(picker)
+        XCTAssertEqual(1, runs.current)
+    }
+
+    /// A sweep that found something, one that is about the house rather than
+    /// the permission, and no sweep at all: none of them sweeps again.
+    func testComingBackLeavesEveryOtherOutcomeAlone() async {
+        let hit = FoundDomovoi(url: server, name: nil, identity: nil)
+        for outcome in [SweepOutcome.swept(servers: [hit]), .notOnLan, .noLocalNetwork] {
+            let runs = Shared<Int>(0)
+            let picker = makeScriptedPicker(store: InMemoryShellStore(), outcomes: [outcome], runs: runs)
+            await sweepAndSettle(picker)
+            picker.appBecameActive()
+            await settleAll(picker)
+            XCTAssertEqual(1, runs.current, "for \(outcome)")
+        }
+
+        let runs = Shared<Int>(0)
+        let unopened = makeScriptedPicker(store: InMemoryShellStore(), outcomes: [.swept(servers: [])], runs: runs)
+        unopened.appBecameActive()
+        await settleAll(unopened)
+        XCTAssertEqual(0, runs.current, "nothing had been swept, so there is nothing to sweep again")
+    }
+
+    /// A refusal is the permission talking on **any** install, and coming
+    /// back is the person returning from Settings, perhaps having turned it
+    /// on.
+    func testComingBackAfterARefusalSweepsAgainEvenOnASettledInstall() async {
+        let store = InMemoryShellStore()
+        store.noteLocalNetworkAnswered()
+        let runs = Shared<Int>(0)
+        let hit = FoundDomovoi(url: server, name: nil, identity: nil)
+        let picker = makeScriptedPicker(
+            store: store,
+            outcomes: [.localNetworkDenied, .swept(servers: [hit])],
+            runs: runs
+        )
+        await sweepAndSettle(picker)
+        XCTAssertEqual(.localNetworkDenied, picker.notice)
+
+        picker.appBecameActive()
+        await settleAll(picker)
+        XCTAssertEqual(2, runs.current)
+        XCTAssertEqual([server], picker.found.map(\.url))
+    }
+
+    /// The alert answered **while the opening sweep is still probing**: some
+    /// of its probes went out under the alert, so its empty answer is not
+    /// believed and it is run once more, and only once.
+    func testComingBackMidSweepSweepsOnceMoreWhenItEndsEmpty() async {
+        let runs = Shared<Int>(0)
+        let held = Shared(true)
+        let picker = makeScriptedPicker(
+            store: InMemoryShellStore(),
+            outcomes: [.swept(servers: [])],
+            runs: runs,
+            held: held
+        )
+        picker.rescan()
+        for _ in 0..<64 { await Task.yield() }
+        XCTAssertTrue(picker.isScanning)
+
+        picker.appBecameActive()
+        XCTAssertEqual(1, runs.current, "nothing is started over a running sweep")
+        held.mutate { $0 = false }
+        await settleAll(picker)
+
+        XCTAssertEqual(2, runs.current, "the empty sweep ran again, and the second one did not loop")
     }
 
     // MARK: - §3.5, a typed address

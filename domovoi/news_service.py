@@ -25,9 +25,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from domovoi.clients import news_feeds
-from domovoi import ai_features
+from domovoi import ai_features, voice_first
 from domovoi.clients.ollama import get_ollama_client
-from domovoi.config import settings
 
 log = logging.getLogger(__name__)
 
@@ -88,21 +87,24 @@ async def _attach_topic_feed(session: AsyncSession, topic_id: int, feed_id: int)
 
 async def ensure_house_feeds(session: AsyncSession) -> None:
     """Seed the curated national + global scope feeds (idempotent) and, when
-    ``news_location`` is configured and no local feed exists yet, discover one.
+    the Home location is set and no local feed exists yet, discover one.
     Called by the worker before a house-scope fetch."""
     for url in news_feeds.NATIONAL_FEEDS:
         await _upsert_feed(session, url, discovered_via="default", scope="national")
     for url in news_feeds.GLOBAL_FEEDS:
         await _upsert_feed(session, url, discovered_via="default", scope="global")
 
-    if settings.news_location.strip():
+    from domovoi import home_location
+
+    place = ((await home_location.load(session)) or {}).get("name") or ""
+    if place:
         has_local = (
             await session.execute(
                 text("SELECT 1 FROM news_feeds WHERE scope = 'local' LIMIT 1")
             )
         ).first()
         if has_local is None:
-            for feed in await news_feeds.local_feed_candidates(settings.news_location):
+            for feed in await news_feeds.local_feed_candidates(place):
                 await _upsert_feed(
                     session, feed.url, title=feed.title, source=feed.source,
                     discovered_via="searxng", scope="local",
@@ -506,6 +508,34 @@ async def fetch_subject_live(
     ]
 
 
+async def get_item(session: AsyncSession, item_id: int) -> dict[str, Any] | None:
+    """One item by id (id/title/summary/source/url/published_at), or None
+    when it is gone (retention cleared it). "Tell me more about the second
+    one" reads the story this way."""
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, title, summary, source, url, published_at
+                  FROM news_items
+                 WHERE id = :id
+                """
+            ),
+            {"id": item_id},
+        )
+    ).first()
+    if row is None:
+        return None
+    return {
+        "id": int(row[0]),
+        "title": row[1],
+        "summary": row[2],
+        "source": row[3],
+        "url": row[4],
+        "published_at": row[5],
+    }
+
+
 async def favorite_item(session: AsyncSession, item_id: int, favorited: bool = True) -> bool:
     """Toggle an item's favorited flag (favorited items are retention-exempt).
     Returns True when a row was updated."""
@@ -559,7 +589,11 @@ async def summarize_person_briefing(session: AsyncSession, person_id: int) -> st
         f"Headlines:\n{article_block}\n\nSpoken briefing:"
     )
     try:
-        briefing = await get_ollama_client().qa(prompt)
+        # Voice goes first (domovoi/voice_first.py); asked for in a turn,
+        # it simply runs.
+        briefing = await voice_first.ahead_of_voice(
+            lambda: get_ollama_client().qa(prompt), label="news briefing",
+        )
     except Exception as e:  # noqa: BLE001
         log.warning("news: briefing summarize failed for person %s: %s", person_id, e)
         return None

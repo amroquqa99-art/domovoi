@@ -132,11 +132,11 @@ def test_the_core_knows_the_satellite_s_device_names() -> None:
 
 
 @requires_db
-def test_create_defaults_threshold_to_half() -> None:
+def test_create_defaults_threshold_to_the_rooms_default() -> None:
     with TestClient(app, headers={"X-Requested-With": "domovoi-tests"}) as client:
         r = _create(client, name="Computer", phrase="computer")
         assert r.status_code == 201
-        assert r.json()["threshold"] == pytest.approx(0.5)
+        assert r.json()["threshold"] == pytest.approx(0.7)
 
 
 @requires_db
@@ -529,8 +529,16 @@ def _stub_admin_down(monkeypatch) -> None:
 
 
 @requires_db
+def _as_admin(monkeypatch) -> None:
+    """record/start is on the security tier: drive it as a signed-in admin."""
+    from domovoi import admin_auth
+
+    monkeypatch.setitem(app.dependency_overrides, admin_auth.require_admin_security, lambda: None)
+
+
 def test_record_start_proxies_502_when_domovoi_down(monkeypatch) -> None:
     _stub_admin_down(monkeypatch)
+    _as_admin(monkeypatch)
     with TestClient(app, headers={"X-Requested-With": "domovoi-tests"}) as client:
         wid = _create(client, name="Proxy A", phrase="hey proxy a").json()["id"]
         r = client.post(f"/api/wake-words/{wid}/record/start", json={"room_id": "kitchen"})
@@ -569,6 +577,7 @@ def test_record_start_forwards_room_and_id_to_admin(monkeypatch) -> None:
         return 200, {"announced_to": ["kitchen"]}
 
     monkeypatch.setattr(wake_api, "post_admin", _fake_post_admin)
+    _as_admin(monkeypatch)
 
     with TestClient(app, headers={"X-Requested-With": "domovoi-tests"}) as client:
         wid = _create(client, name="Forwarder", phrase="hey forwarder").json()["id"]

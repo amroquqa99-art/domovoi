@@ -33,7 +33,7 @@ device on the LAN). Hash routing, so deep links like `#music` and
 had before the 1.0 regroup still work (`#satellites` and
 `#settings/satellites` open Settings → Rooms, `#settings/devices` opens
 Phones & browsers, `#settings/configuration` opens Advanced, `#settings/recordings`
-opens Voice history).
+and `#settings/voice-history` open Command recordings, its name before 1.5.0).
 
 The web backend runs on its own — read pages still render straight
 from Postgres with the core down. Anything needing live core state
@@ -71,9 +71,9 @@ web/
 ## Settings
 
 `static/settings.jsx` builds Settings from `SETTINGS_GROUPS`: Household
-(Rooms, People, Phones & browsers, Printers & scanners), Voice (Wake
-words, Voices, Greetings), Chat & AI (Models, Search, Chat), Privacy
-(Internet, Voice history), Documents (Fonts) and System (About & updates,
+(Rooms, People, Phones & browsers, Media folders, Printers & scanners),
+Voice (Wake words, Voices, Greetings), Chat & AI (Models, Search, Chat),
+Privacy (Internet, Keep voice history, Command recordings, Listening history), Documents (Fonts) and System (About & updates,
 Health, App layout, Advanced). People is the People page (`people.jsx`),
 drawn inside its section; `#people` opens it there, and a shared screen
 doesn't list it.
@@ -96,8 +96,11 @@ shows a section that can't do anything yet.
   LISTEN/NOTIFY accelerates specific channels to ~50 ms. Clients get a
   single WebSocket at `/ws/state` (see `realtime.py`'s docstring for
   the channel list). Plugin channels register from manifests.
-* **Auth** (tiers in `docs/SECURITY_PRIVACY.md`): reads of household
-  state are open on the LAN. Everyday actions — playback, queues,
+* **Auth** (tiers in `docs/SECURITY_PRIVACY.md`, per route in
+  `docs/API_REFERENCE.md`): a few reads are open on the LAN (now playing,
+  the plugin manifest, the menu layout); most household reads are
+  **device read** (the household token, an admin Bearer or the dashboard
+  cookie). Everyday actions — playback, queues,
   saving a document, chat — need the household device token
   (`X-Device-Token`; every paired browser and phone sends it). Admin
   actions — plugin management, config, satellite pushes —
@@ -106,10 +109,12 @@ shows a section that can't do anything yet.
   `Authorization: Bearer`; the SameSite=Strict cookie (a secret of its
   own, never the token) lets GET page loads render authenticated state,
   and for `ADMIN_RELOAD_WINDOW_MIN`
-  (default 60) minutes after the password sign-in lets the same page
-  take its own Bearer back after a reload (`POST /api/auth/resume`,
-  same origin only). The dashboard pops its login modal automatically
-  on any 401/403 it can't answer that way.
+  (default 60) minutes after the session's last admin action lets the
+  same page take its own Bearer back after a reload
+  (`POST /api/auth/resume`, same origin only). A session signs out after
+  1 hour idle (no admin change; polls never count): the page drops to
+  signed out and says so. The dashboard pops its login modal
+  automatically on any 401/403 it can't answer that way.
 * **Zero-build frontend.** Babel-standalone compiles JSX in the
   browser; all vendor assets are local (`static/vendor/`). Top-level
   scope is shared across `<script type="text/babel">` tags — reach

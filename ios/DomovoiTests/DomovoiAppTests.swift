@@ -16,7 +16,7 @@ final class DomovoiAppTests: XCTestCase {
         XCTAssertFalse(CleartextPolicy.cleartextPermitted("203.0.113.5"))
     }
 
-    /// The Local Network prompt's wording is the I0 gate on Kamron's phone,
+    /// The Local Network prompt's wording is the I0 gate on the owner's phone,
     /// and App Transport Security is the platform half of
     /// ``CleartextPolicy``. Both are written in `ios/project.yml`, generated
     /// into the Info.plist, and easy to lose in a regeneration — so the build
@@ -41,10 +41,19 @@ final class DomovoiAppTests: XCTestCase {
         }
         XCTAssertNil(ats["NSAllowsArbitraryLoads"], "the app never asks for plain http to anywhere")
 
-        // Apple's speech recognition is not used (owner answer Q12: our own
-        // Moonshine), so its prompt must never appear.
+        // Apple's speech recognition is not used (the phone sends audio to the
+        // Domovoi server, which does the speech-to-text), so its prompt must
+        // never appear.
         XCTAssertNil(info["NSSpeechRecognitionUsageDescription"])
 
+        // Phone calendars (1.3.0): full read access, asked only when the
+        // person turns it on. No write-only key: nothing is written.
+        let calendars = try XCTUnwrap(info["NSCalendarsFullAccessUsageDescription"] as? String)
+        XCTAssertTrue(calendars.contains("only if you turn on Phone"), calendars)
+        XCTAssertNil(info["NSCalendarsWriteOnlyAccessUsageDescription"])
+
+        // `audio` only: calendar sharing adds no background mode (no
+        // `fetch`, so no BGAppRefreshTask) — it syncs while the app is open.
         XCTAssertEqual(info["UIBackgroundModes"] as? [String], ["audio"])
         XCTAssertEqual(info["UIFileSharingEnabled"] as? Bool, true)
         XCTAssertEqual(info["LSSupportsOpeningDocumentsInPlace"] as? Bool, true)

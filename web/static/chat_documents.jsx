@@ -181,7 +181,7 @@ const ChatDocs = (() => {
   const JobInterrupted = ({ job, onCarryOn }) => (
     <div className="chat-doc-job" role="status">
       <span className="mono chat-doc-job-line">{job.line || 'this summary was interrupted — carry on?'}</span>
-      {job.state === 'interrupted' && <CarryOn job={job} onCarryOn={onCarryOn}/>}
+      {job.state === 'interrupted' && onCarryOn && <CarryOn job={job} onCarryOn={onCarryOn}/>}
     </div>
   );
 

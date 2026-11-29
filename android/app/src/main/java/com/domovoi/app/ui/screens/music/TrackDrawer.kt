@@ -14,21 +14,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.SubdirectoryArrowRight
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,21 +40,24 @@ import androidx.compose.ui.unit.dp
 import com.domovoi.app.LocalApp
 import com.domovoi.app.LocalToast
 import com.domovoi.app.player.CoverArt
-import com.domovoi.app.ui.components.ConfirmDialog
 import com.domovoi.app.ui.components.CoverImage
 import com.domovoi.app.ui.components.Pill
 import com.domovoi.app.ui.components.SectionLabel
 import com.domovoi.app.ui.components.Tone
 import com.domovoi.app.ui.components.fmtDur
 import com.domovoi.app.ui.components.launchAction
-import com.domovoi.app.ui.components.rememberStillComposed
 import com.domovoi.app.ui.components.relTime
 import com.domovoi.app.ui.theme.Domovoi
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
-/** Track detail drawer — metadata, play-in-room chips, local play/queue,
- *  delete (optionally with the file on disk). Mirrors the web Drawer. */
+/** Where the library's upkeep is, on a shared screen: rescanning, the tag
+ *  fixer and deleting a track are admin on the server (reindex, enrich,
+ *  DELETE /api/music/library/{id}). With admin held here a track can be
+ *  deleted from the drawer (TrackAdminDelete.kt); see musicUpkeepLine. */
+internal const val MUSIC_UPKEEP_ON_DASHBOARD =
+    "rescanning the library, fixing tags and deleting tracks are done on the dashboard"
+
+/** Track detail drawer — metadata, play-in-room chips, local play/queue.
+ *  Mirrors the web Drawer, without its admin delete. */
 @Composable
 internal fun TrackDrawer(
     track: LibraryTrack,
@@ -63,27 +65,30 @@ internal fun TrackDrawer(
     onClose: () -> Unit,
     onBrowserPlay: (LibraryTrack) -> Unit,
     onQueueTrack: (LibraryTrack) -> Unit,
-    refreshLib: () -> Unit,
-    refreshStats: () -> Unit,
     refreshNP: () -> Unit,
+    /** The list the track was opened from, when there is one (a genre's
+     *  songs): "play in <room>" then plays on through that list. */
+    listContext: UpNextContext? = null,
+    /** The track was deleted (admin on this phone): close, read the list again. */
+    onDeleted: () -> Unit = onClose,
 ) {
     val app = LocalApp.current
+    val adminState by app.admin.state.collectAsState()
+    val sharedScreen = com.domovoi.app.net.LocalSharedScreen.current
     val toast = LocalToast.current
     val context = LocalContext.current
     // The app's scope, not this drawer's: "play in room" closes the drawer
-    // before the server answers, and a delete can be answered after a back
-    // gesture closed it (ServerAction.kt says why).
+    // before the server answers (ServerAction.kt says why).
     val scope = app.scope
-    val open = rememberStillComposed()
 
     // The picked chip, else the first room the server reported; null with
     // no room online (never a made-up "kitchen").
     var picked by remember(track.id) { mutableStateOf<String?>(null) }
     val room = picked?.takeIf { it in rooms } ?: rooms.firstOrNull()
-    var alsoFile by remember(track.id) { mutableStateOf(false) }
-    var confirmDelete by remember(track.id) { mutableStateOf(false) }
 
     fun saveToDevice() = saveTrackToDevice(context, app, toast, track)
+    // Play next / add to queue, in the picked room or on this phone (batch 2 §2).
+    val queueTo = rememberSongQueueTo()
 
     fun playInRoom() {
         val room = room ?: return
@@ -92,13 +97,24 @@ internal fun TrackDrawer(
         // the app's scope, so closing doesn't cancel it, and failure still
         // toasts.
         onClose()
+        // The song starts the room's Up next (P4): it plays, then songs like
+        // it (or the rest of [listContext]) follow it there, the mix following
+        // whoever this phone listens as. Worked out now, for the server the
+        // tap was on, and sent only to that one.
+        val server = app.prefs.serverUrl.value
+        val body = roomPlayTrackBody(
+            room = room,
+            trackId = track.id,
+            deviceId = app.prefs.deviceId,
+            context = listContext,
+            pick = app.prefs.listenerPickFor(server),
+            shared = app.prefs.sharedHere(server),
+            // This phone's Autoplay, only once flipped here (else the
+            // household's Music mix default applies).
+            autoplay = app.prefs.upNextAutoplay.value,
+        )
         scope.launchAction(
-            action = {
-                app.api.post("/api/music/play-track", buildJsonObject {
-                    put("room_id", room)
-                    put("track_id", track.id)
-                })
-            },
+            action = { app.api.post("/api/music/play-track", body, onlyTo = server) },
             onSuccess = { refreshNP() },
             onFailure = { toast("play failed: ${it.message}") },
         )
@@ -117,7 +133,7 @@ internal fun TrackDrawer(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                CoverImage(CoverArt.model(CoverArt.libraryPath(track.id), app.api::absolute), 64.dp)
+                CoverImage(CoverArt.model(CoverArt.libraryPath(track.id, track.coverV), app.api::absolute), 64.dp)
                 Column(Modifier.weight(1f)) {
                     Text(
                         track.title ?: "unknown title",
@@ -133,6 +149,16 @@ internal fun TrackDrawer(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    // Further credited artists (the file's ARTISTS tag), quieter.
+                    creditedWith(track).takeIf { it.isNotEmpty() }?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Domovoi.colors.fgFaint,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
                         track.album ?: "—",
                         style = MaterialTheme.typography.bodySmall,
@@ -191,6 +217,32 @@ internal fun TrackDrawer(
                         Spacer(Modifier.size(6.dp))
                         Text(if (room != null) "play in $room" else "no rooms online")
                     }
+                    if (room != null) {
+                        OutlinedButton(onClick = { queueTo(QueueTarget.Room(room), track, true) }) {
+                            Icon(
+                                Icons.Filled.SubdirectoryArrowRight, contentDescription = null,
+                                modifier = Modifier.size(16.dp), tint = Domovoi.colors.fg,
+                            )
+                            Spacer(Modifier.size(6.dp))
+                            Text("play next in $room", color = Domovoi.colors.fg)
+                        }
+                        OutlinedButton(onClick = { queueTo(QueueTarget.Room(room), track, false) }) {
+                            Icon(
+                                Icons.Filled.QueueMusic, contentDescription = null,
+                                modifier = Modifier.size(16.dp), tint = Domovoi.colors.fg,
+                            )
+                            Spacer(Modifier.size(6.dp))
+                            Text("add to $room's queue", color = Domovoi.colors.fg)
+                        }
+                    }
+                }
+                Spacer(Modifier.size(12.dp))
+                SectionLabel("this device")
+                Spacer(Modifier.size(8.dp))
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     OutlinedButton(onClick = { onBrowserPlay(track) }) {
                         Icon(
                             Icons.Filled.Headphones, contentDescription = null,
@@ -199,13 +251,21 @@ internal fun TrackDrawer(
                         Spacer(Modifier.size(6.dp))
                         Text("play here", color = Domovoi.colors.fg)
                     }
+                    OutlinedButton(onClick = { queueTo(QueueTarget.Phone, track, true) }) {
+                        Icon(
+                            Icons.Filled.SubdirectoryArrowRight, contentDescription = null,
+                            modifier = Modifier.size(16.dp), tint = Domovoi.colors.fg,
+                        )
+                        Spacer(Modifier.size(6.dp))
+                        Text("play next", color = Domovoi.colors.fg)
+                    }
                     OutlinedButton(onClick = { onQueueTrack(track) }) {
                         Icon(
                             Icons.Filled.QueueMusic, contentDescription = null,
                             modifier = Modifier.size(16.dp), tint = Domovoi.colors.fg,
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text("queue", color = Domovoi.colors.fg)
+                        Text("add to queue", color = Domovoi.colors.fg)
                     }
                     OutlinedButton(onClick = { saveToDevice() }) {
                         Icon(
@@ -219,71 +279,18 @@ internal fun TrackDrawer(
             }
         }
 
-        // Danger footer
         HorizontalDivider(color = Domovoi.colors.border)
-        Column(
-            Modifier
+        if (com.domovoi.app.ui.screens.settings.deletesAdminHeld(adminState, sharedScreen)) {
+            TrackAdminDelete(track, onDeleted)
+        }
+        Text(
+            com.domovoi.app.ui.screens.settings.musicUpkeepLine(adminState, sharedScreen, MUSIC_UPKEEP_ON_DASHBOARD),
+            style = MaterialTheme.typography.labelSmall,
+            color = Domovoi.colors.fgMuted,
+            modifier = Modifier
                 .fillMaxWidth()
                 .background(Domovoi.colors.sunken)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = alsoFile, onCheckedChange = { alsoFile = it })
-                Text(
-                    "also delete file on disk",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Domovoi.colors.fgMuted,
-                )
-            }
-            TextButton(onClick = { confirmDelete = true }) {
-                Icon(
-                    Icons.Filled.Delete, contentDescription = null,
-                    tint = Domovoi.colors.err, modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.size(6.dp))
-                Text("delete track", color = Domovoi.colors.err)
-            }
-        }
-    }
-
-    if (confirmDelete) {
-        ConfirmDialog(
-            title = "delete track",
-            body = if (alsoFile) {
-                "Permanently delete the file for \"${track.title ?: "track"}\" from disk? " +
-                    "This can't be undone.\n\n${track.filePath ?: ""}"
-            } else {
-                "Remove \"${track.title ?: "track"}\" from the library? " +
-                    "The file stays on disk; a rescan will re-add it."
-            },
-            confirmLabel = "delete",
-            destructive = true,
-            onConfirm = {
-                scope.launchAction(
-                    action = {
-                        app.api.delete(
-                            "/api/music/library/${track.id}" +
-                                (if (alsoFile) "?also_file=true" else ""),
-                        )
-                    },
-                    onFailure = { toast("delete failed: ${it.message}") },
-                    onSuccess = {
-                        toast(
-                            if (alsoFile) {
-                                "deleted \"${track.title ?: "track"}\" · file removed from disk"
-                            } else {
-                                "removed \"${track.title ?: "track"}\" from library (file kept; rescan will re-add)"
-                            },
-                        )
-                        // Only this drawer: a back gesture may have closed it
-                        // and opened another track's since.
-                        if (open()) onClose()
-                        refreshLib()
-                        refreshStats()
-                    },
-                )
-            },
-            onDismiss = { confirmDelete = false },
+                .padding(horizontal = 16.dp, vertical = 12.dp),
         )
     }
 }

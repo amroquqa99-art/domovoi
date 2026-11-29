@@ -2,7 +2,9 @@
 # provision.sh: take a fresh Ubuntu 26.04 box to a running Domovoi server,
 # unattended. The same script builds a bare-metal Linux host (the Beelink
 # procedure in docs/LINUX_HOST.md) and the private WSL2 distro the Windows
-# installer imports from Ubuntu's official .wsl image.
+# installer imports from Ubuntu's official .wsl image. Bare metal can also
+# be Debian 13 or an Ubuntu-based Linux Mint 22 / Pop!_OS 24.04 (preflight,
+# detect_platform; docs/LINUX_HOST.md, Which distro).
 #
 #   sudo bash provision.sh --internet always --timezone Europe/Berlin   # bare metal
 #   sudo bash provision.sh --internet never \
@@ -10,7 +12,10 @@
 #   sudo bash provision.sh --dry-run ...                      # say what it would do
 #
 # What it does, in order (each is a step with an id, see STEP_IDS):
-#   preflight    root, Ubuntu x86_64, systemd as PID 1, waits for cloud-init
+#   preflight    root, x86_64 or aarch64, a supported system (Ubuntu 26.04,
+#                Debian 13, an Ubuntu derivative on 24.04 or 26.04; others
+#                stop here; on aarch64 the box's python3 must be the lock's,
+#                as on Ubuntu 26.04), systemd as PID 1, waits for cloud-init
 #   apt          the LINUX_HOST.md "Install" prerequisites (+ curl, gnupg,
 #                zstd, tzdata, sudo, which this script needs)
 #   user         the service user (default domovoi): created with password
@@ -30,11 +35,24 @@
 #                /etc/domovoi/allowed_signers exists: docs/LINUX_HOST.md
 #                "Signed updates"); an existing checkout is never moved
 #   docker       Docker's key (exactly one key, the manifest's fingerprint)
-#                and apt repository; docker-ce at the manifest's versions
+#                and apt repository (Docker's Debian one on Debian, the
+#                suite this system is or is based on); docker-ce at the
+#                manifest's versions for that suite
 #                when it is not installed yet (not held: apt upgrade moves
 #                it later, as on the Beelink); the service user in the
-#                docker group
-#   gpu-runtime  only where an NVIDIA GPU is visible (WSL: /dev/dxg and
+#                docker group. The apt source names this machine's own
+#                architecture (dpkg --print-architecture: amd64, arm64)
+#   vm-guard     only with --vm-guard CIDR (a VM whose host shares its
+#                loopback with it: the macOS host's Lima VM): an nftables
+#                table, loaded at every boot by domovoi-vm-guard.service,
+#                that drops this machine's and its containers' traffic to
+#                CIDR except to the Ollama at --ollama-url and to DNS at
+#                --vm-guard-dns; with --vm-guard-lan IFACE also the
+#                household's way in: new connections arriving on IFACE
+#                (the host's redirect from its LAN) reach only Domovoi's
+#                LAN ports
+#   gpu-runtime  x86_64 only (the NVIDIA pins are amd64 packages), and
+#                only where an NVIDIA GPU is visible (WSL: /dev/dxg and
 #                /usr/lib/wsl/lib/libcuda.so.1; bare metal: the driver's
 #                nvidia-smi lists one): scripts/linux/gpu-runtime.sh adds
 #                NVIDIA's apt repository (its key checked like Docker's), the
@@ -46,7 +64,13 @@
 #                update. DOMOVOI_MANAGE_GPU_RUNTIME=0 in
 #                /etc/default/domovoi-update skips it
 #   venv         the venv and the three hash-checked installs from
-#                requirements-linux-py314.lock (LINUX_HOST.md "Install")
+#                requirements-linux-py314.lock (LINUX_HOST.md "Install").
+#                Built from this box's python3 when that is the lock's
+#                Python (Ubuntu 26.04); elsewhere from the CPython the
+#                manifest pins, which scripts/linux/python-runtime.sh
+#                installs with uv under /usr/local/lib/domovoi-python (uv
+#                and CPython each checked against their SHA-256); a new pin
+#                moves the venv onto it (python -m venv --upgrade)
 #   env          domovoi/.env: python -m domovoi.env_bootstrap [--internet],
 #                then the hardware tier's keys (its vision model included),
 #                the WSL keys and the media paths, through the repo's own
@@ -54,16 +78,25 @@
 #                written only when it is absent or still holds what this
 #                script last wrote there (kept in
 #                /var/lib/domovoi-provision/env-written); one the household
-#                changed (Settings, or by hand) is left alone, with a warning
-#   ollama       the Ollama release LINUX_HOST.md pins (version and SHA-256
-#                read from that file), its systemd unit as the doc gives it.
+#                changed (Settings, or by hand) is left alone, with a warning.
+#                With --ollama-url also OLLAMA_KEEP_ALIVE (shorter on the
+#                floor tier: the models hold the host's memory) and
+#                LETTA_OLLAMA_BASE_URL (that Ollama by IP address, which
+#                containers can reach where they can't resolve its name)
+#   ollama       (skipped with --ollama-url: Ollama runs elsewhere, the Mac
+#                host's own, and the models step pulls through that URL)
+#                the Ollama release LINUX_HOST.md pins (version and SHA-256
+#                read from that file, the x86_64 or the aarch64 tarball's),
+#                its systemd unit as the doc gives it.
 #                Ollama runs on every GPU it finds (inside WSL too: WSL
 #                hands NVIDIA cards through) and on the CPU without one; no
 #                CUDA_VISIBLE_DEVICES pin. The GPUs it found go in the final
 #                line ("gpu"); the tier stays a question of memory alone
 #   models       the tier's two Ollama models and its vision model (pictures
 #                in chat, about 1.9 GB; --no-vision-model: not pulled), each
-#                checked against the manifest digest after the pull
+#                checked against the manifest digest after the pull. An
+#                Ollama at --ollama-url older than OLLAMA_MIN_VERSION stops
+#                the run first
 #                (--skip-models: no; --no-ai-models, AI chat and questions
 #                left out: no, and AI_FEATURES=false in domovoi/.env; the
 #                env and ollama steps run either way, see "AI chat and
@@ -73,8 +106,21 @@
 #                beside it (config.json, tokenizer.json, vocabulary.*) come
 #                from that revision but are not hashed  (--skip-models: no)
 #   piper        the three Piper voices (SHIPPED_VOICES), each checked against
-#                PIPER_PINS; a configured voice outside them is left to the core
-#   images       the database images the compose file pins, and docker build of
+#                PIPER_PINS; a configured voice outside them is left to the core;
+#                and voice ID's speaker model (domovoi/clients/speaker_encoder.py,
+#                MODEL_URL), checked against MODEL_SHA256, into the same folder
+#   phone-app    the Android app phones install from this server: the APKs
+#                android/release.json names (about 100 MB), from the
+#                project's GitHub release, each kept only if its pinned
+#                size, SHA-256 and release-key signature check out
+#                (domovoi/android_app.py fetch and check_apk), into the
+#                core's cache. Like the voices, fetched whatever the
+#                internet answer. Never fatal: when it can't (no internet),
+#                the install finishes, the step and the finish step say
+#                "The phone app couldn't be downloaded: ...", and the
+#                final line's "phone_app" is false; a re-run tries again,
+#                and skips it once it is here
+#   images      the database images the compose file pins, and docker build of
 #                domovoi-mpd exactly as the core builds it: only when the tag
 #                names no image, or this script built the image it names and
 #                Dockerfile.mpd changed since (an image the core or the update
@@ -84,9 +130,10 @@
 #                players still on the old image and restarts a running core,
 #                which recreates them on the new one, as an update does
 #   searxng      the search helper, started for always/sometimes, off for never
-#   os-jobs      Ubuntu's own background jobs follow the internet answer:
+#   os-jobs      the system's own background jobs follow the internet answer:
 #                scripts/linux/os-jobs.sh masks the updaters, news and
-#                crash-report timers for never and puts them back for
+#                crash-report timers (on Debian: the apt timers that run
+#                unattended-upgrades) for never and puts them back for
 #                always/sometimes; on WSL it disables and masks wsl-pro and
 #                snapd whatever the answer. The update unit runs the same
 #                helper after every healthy restart or update, so an answer
@@ -101,7 +148,12 @@
 #                /usr/local/lib/domovoi-cache-trim/cache-trim.py, its
 #                domovoi-cache-trim.service and .timer, the timer enabled;
 #                it trims inside WSL only; DOMOVOI_MANAGE_CACHE_TRIM=0
-#                leaves it alone); on WSL with media folders, Docker
+#                leaves it alone), and Friend Houses' firewall
+#                (scripts/linux/fh-firewall.sh as root's
+#                /usr/local/lib/domovoi-fh-firewall/fh-firewall.sh and
+#                domovoi-fh-firewall.service, enabled and started: the Tor
+#                container's network reaches the internet only;
+#                DOMOVOI_MANAGE_FH_FIREWALL=0 leaves it alone); on WSL with media folders, Docker
 #                ordered after their mounts
 #                (docker.service.d/50-domovoi-media.conf, Wants= and
 #                After=, a daemon-reload, never a Docker restart)
@@ -162,7 +214,7 @@
 #
 # Machine-readable progress for the Windows installer's UI: every line on
 # stdout that starts with "@@DOMOVOI " is one JSON object:
-#   {"v":1,"step":"venv","index":9,"total":22,"state":"start","percent":25,
+#   {"v":1,"step":"venv","index":10,"total":24,"state":"start","percent":25,
 #    "message":"Installing Python packages"}
 # state is start, progress, done, skip or fail (plan in a dry run); the
 # percent never goes down; progress lines of a download add "bytes" and
@@ -177,7 +229,11 @@
 # [] when it runs on the CPU alone, null when that is unknown (no Ollama
 # start in this boot's journal yet, or a run that stopped before it), and
 # "ai": true when AI chat and questions are included, false when they are
-# left out, null when the run stopped before that was settled.
+# left out, null when the run stopped before that was settled; and
+# "phone_app": true when the Android app is on this server for phones,
+# false when the phone-app step couldn't download it (the install is still
+# ok: a warning), null when unknown (no app release yet, or a run that
+# stopped before that step).
 # Only a SIGKILL leaves no final line. Everything else on stdout and stderr
 # is for people. A run that got past the run lock keeps the same final
 # object in /var/lib/domovoi-provision/result.json (a refused one leaves
@@ -194,16 +250,20 @@
 # image's base, PIPER_PINS, the Ollama release in docs/LINUX_HOST.md. The
 # few with no home in the repo (docker-ce versions and key, the NVIDIA
 # Container Toolkit's versions and key, the Whisper revision and model.bin
-# SHA-256, the tier models and their digests) are in
+# SHA-256, the tier models and their digests, uv and the CPython for a box
+# whose python3 is not the lock's) are in
 # scripts/linux/provision-manifest.conf, read from the same checkout.
 # Checked against a pin, and a mismatch stops the run: every Python package
-# (the lock's hashes), the Ollama tarball (SHA-256), Docker's apt key and
+# (the lock's hashes), the Ollama tarball (SHA-256), uv and CPython where
+# they are installed (SHA-256), Docker's apt key and
 # NVIDIA's (fingerprints; apt then checks the packages against the index
 # that key signs), the compose images and the MPD image's base (digests),
 # each Ollama model (digest),
-# Whisper's model.bin and the Piper voice (SHA-256). Not hashed by this
-# script: Ubuntu's own packages (apt checks them against Ubuntu's signed
-# archive, at whatever version it serves), what Dockerfile.mpd installs
+# Whisper's model.bin and the Piper voice (SHA-256), the phone app's APKs
+# (android/release.json: size, SHA-256 and the release key's signature).
+# Not hashed by this
+# script: the system's own packages (apt checks them against Ubuntu's or
+# Debian's signed archive, at whatever version it serves), what Dockerfile.mpd installs
 # with apt inside the image build, and Whisper's small files beside
 # model.bin (config.json, tokenizer.json, vocabulary.*), which come from
 # the pinned Hugging Face revision over HTTPS.
@@ -251,10 +311,10 @@ json_str() {
   printf '"%s"' "$s"
 }
 
-STEP_IDS=(preflight apt user wsl-config media checkout docker gpu-runtime venv env ollama models whisper piper images searxng os-jobs units timezone start update-unit finish)
+STEP_IDS=(preflight apt user wsl-config media checkout docker vm-guard gpu-runtime venv env ollama models whisper piper phone-app images searxng os-jobs units timezone start update-unit finish)
 declare -A STEP_WEIGHT=(
-  [preflight]=1 [apt]=6 [user]=1 [wsl-config]=1 [media]=1 [checkout]=3 [docker]=6 [gpu-runtime]=1
-  [venv]=15 [env]=1 [ollama]=8 [models]=28 [whisper]=4 [piper]=1 [images]=6
+  [preflight]=1 [apt]=6 [user]=1 [wsl-config]=1 [media]=1 [checkout]=3 [docker]=6 [vm-guard]=1 [gpu-runtime]=1
+  [venv]=15 [env]=1 [ollama]=8 [models]=25 [whisper]=4 [piper]=1 [phone-app]=2 [images]=6
   [searxng]=4 [os-jobs]=1 [units]=1 [timezone]=1 [start]=6 [update-unit]=2 [finish]=2
 )
 declare -A STEP_TITLE=(
@@ -265,6 +325,7 @@ declare -A STEP_TITLE=(
   [media]="Connecting the media folders"
   [checkout]="Getting the Domovoi code"
   [docker]="Installing Docker Engine"
+  [vm-guard]="Limiting what this VM reaches on its host"
   [gpu-runtime]="Setting up the GPU for containers"
   [venv]="Installing Python packages"
   [env]="Writing the settings file"
@@ -272,6 +333,7 @@ declare -A STEP_TITLE=(
   [models]="Downloading the AI models"
   [whisper]="Downloading the speech recognition model"
   [piper]="Downloading the voice"
+  [phone-app]="Downloading the phone app"
   [images]="Getting the container images"
   [searxng]="Setting up the search helper"
   [os-jobs]="Setting Ubuntu's background jobs"
@@ -367,11 +429,12 @@ final_line() {
   [ "$result" != ok ] || pct=100
   STEP_ID=finish
   STEP_INDEX=$STEP_TOTAL
-  obj=$(printf '{"v":1,"step":"finish","index":%d,"total":%d,"state":"%s","percent":%d,"message":%s,"final":true,"result":"%s","restart_required":%s,"exit_code":%d,"failed_step":%s,"head":%s,"tier":%s,"wsl":%s,"gpu":%s,"ai":%s,"warnings":%d,"dashboard":"%s"}' \
+  obj=$(printf '{"v":1,"step":"finish","index":%d,"total":%d,"state":"%s","percent":%d,"message":%s,"final":true,"result":"%s","restart_required":%s,"exit_code":%d,"failed_step":%s,"head":%s,"tier":%s,"wsl":%s,"gpu":%s,"ai":%s,"phone_app":%s,"warnings":%d,"dashboard":"%s"}' \
     "$STEP_TOTAL" "$STEP_TOTAL" "$state" "$pct" "$(json_str "$msg")" "$result" \
     "$RESTART_REQUIRED" "$code" "$fs" "$head" "$(json_str "$TIER_EFF")" \
     "$([ "$WSL" = 1 ] && echo true || echo false)" "$GPU_JSON" \
-    "$(case $AI in yes) echo true ;; no) echo false ;; *) echo null ;; esac)" "$WARNINGS" "$DASHBOARD_URL")
+    "$(case $AI in yes) echo true ;; no) echo false ;; *) echo null ;; esac)" \
+    "$(case ${PHONE_APP:-} in yes) echo true ;; no) echo false ;; *) echo null ;; esac)" "$WARNINGS" "$DASHBOARD_URL")
   printf '%s%s\n' "$PROGRESS_PREFIX" "$obj"
   FINAL_EMITTED=1
   if [ "$STARTED" = 1 ] && [ "$DRY_RUN" = 0 ] && [ -d "$STATE_DIR" ]; then
@@ -432,6 +495,8 @@ on_exit() {
   if [ -n "$CLONE_TMP_ACTIVE" ]; then rm -rf -- "$CLONE_TMP_ACTIVE"; fi
   # The verified copy this run read the checkout from.
   if [ -n "$COPY_ACTIVE" ]; then rm -rf -- "$COPY_ACTIVE"; fi
+  # What an offline kit's step had copied off the stick.
+  if [ -n "${OFFLINE_KIT:-}" ] && [ -n "${KIT_STAGE:-}" ] && [ -d "$KIT_STAGE" ]; then rm -rf -- "$KIT_STAGE"; fi
   if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR"; fi
   release_lock
   exit "$rc"
@@ -514,11 +579,63 @@ OLLAMA_STAMP=$OLLAMA_PREFIX/lib/ollama/.domovoi-provision
 MEDIA_BASE=/srv/media
 SYSTEMCTL_PATH=/usr/bin/systemctl
 OLLAMA_API=http://127.0.0.1:11434
+# --ollama-url: an Ollama this script doesn't install or run (the macOS
+# host's, reached from its Lima VM at host.lima.internal). 1 when given.
+OLLAMA_EXTERNAL=0
+# The oldest Ollama Domovoi runs on: Qwen3-VL, every tier's vision model,
+# needs 0.12.7 (ollama.com/library/qwen3-vl, read 2026-10-28). The same
+# value as MIN_OLLAMA_VERSION in domovoi/clients/ollama.py (a test holds
+# the two together); checked against an Ollama at --ollama-url, which this
+# script doesn't pin (the pinned one is newer).
+OLLAMA_MIN_VERSION=0.12.7
+# OLLAMA_KEEP_ALIVE written with --ollama-url, by tier. An outside Ollama
+# is the host's (the Mac's Metal one): there the models hold the host's own
+# memory, about 5.3 GB on a 16 GB Mac for the floor tier (mac-installer
+# Phase 0, S5), and a load from its SSD onto the GPU takes seconds, not the
+# CPU host's 54 s. So the floor tier lets them go after half an hour;
+# standard keeps the core's own default. Without --ollama-url nothing is
+# written and the core's default (24h, domovoi/config.py) holds.
+EXTERNAL_KEEP_ALIVE_FLOOR=30m
+EXTERNAL_KEEP_ALIVE_STANDARD=24h
+# --host-stt-url URL / --host-stt-model NAME: a speech-to-text service on
+# the host (a Mac host's Metal Whisper, whisper.cpp's server, reached from
+# its Lima VM at host.lima.internal:6371; mac-installer PHASE8A-STT.md).
+# The core hears turns there first, its own Whisper (still installed and
+# loaded) when it doesn't answer: WHISPER_REMOTE_URL / WHISPER_REMOTE_MODEL
+# in .env, and with --vm-guard one more accept rule in the OUTPUT chain only
+# (this machine's own processes, the core; never the forward chain, so
+# plugins' containers can't reach it). Without the option nothing of this
+# is written: a Linux or Windows box is exactly as before.
+HOST_STT_URL=""
+HOST_STT_MODEL=small.en
+# --host-stt-shares-gpu: with --host-stt-url, that service runs on the same
+# graphics chip as the AI models at --ollama-url (a Mac: whisper-server and
+# Ollama both on Metal). WHISPER_REMOTE_SHARES_GPU=true in .env, which the
+# core reads to route around the contention; false with --host-stt-url
+# alone. Set by the Mac helper only.
+HOST_STT_SHARES_GPU=0
+# --vm-guard CIDR and --vm-guard-dns IP (repeatable): see the vm-guard step.
+VM_GUARD_NET=""
+VM_GUARD_DNS=()
+# --vm-guard-lan IFACE: the interface the host's LAN redirect delivers on
+# (Lima's vzNAT: lima0). New connections from it reach only these TCP ports:
+# the short address (80; the host redirects it only while nothing on the
+# host itself uses it), the dashboard, the core, the rooms' streams and the
+# plugin ports, the same
+# list the Windows installer's firewall rules and the Mac's pf redirect carry
+# (windows/common/Ports.cs, mac/Sources/DomovoiMacKit/PfAnchor.swift;
+# domovoi/tests/test_lan_port_parity.py keeps the three equal).
+VM_GUARD_LAN_IF=""
+VM_GUARD_LAN_PORTS="80, 6369, 6370, 7676, 8050-8099, 8096, 9467"
+VM_GUARD_FILE=$ROOT/etc/domovoi/vm-guard.nft
+VM_GUARD_UNIT=domovoi-vm-guard.service
+# This machine's architecture, as the kernel names it (x86_64, aarch64).
+MACHINE_ARCH=$(uname -m)
 CORE_HEALTH_URL=http://127.0.0.1:6370/v1/health
 WEB_HEALTH_URL=http://127.0.0.1:6369/api/health
 LOCK_NAME=requirements-linux-py314.lock
-# faster-whisper and resemblyzer, installed without their declared
-# dependencies (requirements-no-deps.in says why).
+# faster-whisper, installed without its declared dependencies
+# (requirements-no-deps.in says why).
 NODEPS_LOCK_NAME=requirements-linux-py314-no-deps.lock
 
 # ─── Options ─────────────────────────────────────────────────────────────
@@ -549,14 +666,25 @@ HEALTH_TIMEOUT=900
 ALLOWED_SIGNERS=""
 KEEP_DOWNLOADS=0
 STOP_BEFORE=""
+# --restore-identity FILE: a house identity backup (docs/SECURITY_PRIVACY.md,
+# "Keeping the house identity"), made this install's identity right before
+# the start step, after the backup is checked (format and key pair) by
+# python -m domovoi.server_identity as the service user. A different
+# identity already here is never replaced: the run stops instead.
+RESTORE_IDENTITY=""
+# --offline-kit DIR: install from an offline kit (docs/OFFLINE_KIT.md): the
+# folder of a kit, as scripts/linux/install.sh --kit hands it on. Empty: online.
+OFFLINE_KIT=""
 
 usage() {
   cat <<'EOF'
 Usage: sudo bash provision.sh [options]
 
 Takes a fresh Ubuntu 26.04 box (bare metal, or the Windows installer's WSL2
-distro) to a running Domovoi server. Safe to run again: finished steps are
-skipped, a killed run resumes, a changed option re-runs what it feeds.
+distro) to a running Domovoi server; on bare metal also Debian 13, or
+Linux Mint 22 / Pop!_OS 24.04 (Ubuntu-based). Safe to run again: finished
+steps are skipped, a killed run resumes, a changed option re-runs what it
+feeds.
 
   --repo-url URL        the repository to clone (default:
                         https://github.com/coders-farm-official/domovoi; a
@@ -586,6 +714,41 @@ skipped, a killed run resumes, a changed option re-runs what it feeds.
                         with timedatectl. Ignored on WSL, with a warning:
                         there the zone follows Windows (WSL sets it at
                         every distro start)
+  --ollama-url URL      use the Ollama at URL (http://HOST:PORT) instead of
+                        installing one: the ollama step is skipped, the
+                        models step pulls and checks the tier's models
+                        through URL (which must be Ollama 0.12.7 or newer),
+                        and OLLAMA_URL=URL goes in .env, with
+                        OLLAMA_KEEP_ALIVE (30m on the floor tier, else 24h)
+                        and LETTA_OLLAMA_BASE_URL (URL by IP address, for
+                        containers). A macOS host's Lima VM passes
+                        http://host.lima.internal:11434
+  --host-stt-url URL    a speech-to-text service on the host (whisper.cpp's
+                        server, http://HOST:PORT; a Mac host passes
+                        http://host.lima.internal:6371): WHISPER_REMOTE_URL
+                        in .env, so the core hears turns there first and its
+                        own Whisper when it doesn't answer; with --vm-guard
+                        this machine (not its containers) may reach it
+  --host-stt-model NAME with --host-stt-url: the model it runs, for the
+                        records (default small.en)
+  --host-stt-shares-gpu with --host-stt-url: that service shares the graphics
+                        chip with the AI models (a Mac's Metal):
+                        WHISPER_REMOTE_SHARES_GPU=true in .env (false
+                        without it)
+  --vm-guard CIDR       VM mode (a Lima VM on a Mac): drop this machine's
+                        and its containers' connections to CIDR, the host's
+                        side of the VM network (Lima: 192.168.5.0/24),
+                        except to the Ollama at --ollama-url (needed) and
+                        to DNS at --vm-guard-dns. An nftables table, loaded
+                        at every boot by domovoi-vm-guard.service
+  --vm-guard-dns IP     with --vm-guard: a DNS server inside CIDR this
+                        machine may still reach on port 53 (repeatable;
+                        Lima: 192.168.5.3)
+  --vm-guard-lan IFACE  with --vm-guard: the interface the host's redirect
+                        from its home network arrives on (Lima's vzNAT:
+                        lima0). New connections from it reach only
+                        Domovoi's LAN ports (TCP 80, 6369, 6370, 7676,
+                        8050-8099, 8096, 9467); replies, ICMP and DHCP pass
   --lan-ip IP           write MPD_HTTP_BASE=http://IP (default: the repo's
                         "auto", which finds this host's LAN address itself)
   --media NAME=PATH     a media folder (repeatable). On WSL PATH is a Windows
@@ -627,7 +790,20 @@ skipped, a killed run resumes, a changed option re-runs what it feeds.
   --allowed-signers F   install F as /etc/domovoi/allowed_signers first, so
                         HEAD and every later update must verify against it
   --health-timeout SEC  how long the first start may take (default: 900)
+  --restore-identity F  make the house identity backup F (Settings > System >
+                        About & updates > House identity backup) this
+                        server's identity before Domovoi first starts, so the
+                        rooms set up for it trust this install. Checked
+                        first; never replaces a different identity already
+                        here
   --keep-downloads      keep the Ollama tarball in /var/cache/domovoi-provision
+  --offline-kit DIR     install from the offline kit at DIR (a USB stick
+                        made by an online Domovoi server; docs/OFFLINE_KIT.md)
+                        instead of the internet: every step takes its files
+                        from DIR, checked against the same pins as online,
+                        and none reaches the internet. Ubuntu 26.04 only.
+                        scripts/linux/install.sh --kit checks the kit and
+                        passes this; --ref defaults to the kit's commit
   --stop-before STEP    run the steps before STEP (one of the step ids at the
                         top of this file, apt to update-unit) and stop there,
                         exit 0, result "stopped". The Windows installer stops
@@ -640,6 +816,22 @@ Progress for programs: lines starting with "@@DOMOVOI " are JSON objects;
 see the comment at the top of this file. Exit codes: 0 done, 1 failed,
 2 bad usage, 3 restart the WSL distro and run again, 4 another run is busy.
 EOF
+}
+
+# A dotted-quad IPv4 address (each part 0-255, no leading zeros), and one
+# with a /0-/32 prefix.
+valid_ipv4() {
+  local IFS=. p
+  local -a parts
+  [[ $1 =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  read -r -a parts <<<"$1"
+  for p in "${parts[@]}"; do
+    [[ $p =~ ^(0|[1-9][0-9]*)$ ]] && [ "$p" -le 255 ] || return 1
+  done
+}
+valid_ipv4_cidr() {
+  local ip=${1%/*} len=${1##*/}
+  [ "$ip" != "$1" ] && valid_ipv4 "$ip" && [[ $len =~ ^(0|[1-9][0-9]?)$ ]] && [ "$len" -le 32 ]
 }
 
 usage_error() {
@@ -657,7 +849,7 @@ while [ $# -gt 0 ]; do
     --*=*) val=${opt#*=}; opt=${opt%%=*}; has_val=1 ;;
   esac
   case $opt in
-    --repo-url|--ref|--track-branch|--checkout-dir|--user|--internet|--tier|--timezone|--lan-ip|--media|--health-timeout|--allowed-signers|--stop-before)
+    --repo-url|--ref|--track-branch|--checkout-dir|--user|--internet|--tier|--timezone|--lan-ip|--ollama-url|--host-stt-url|--host-stt-model|--vm-guard|--vm-guard-dns|--vm-guard-lan|--media|--health-timeout|--allowed-signers|--stop-before|--offline-kit|--restore-identity)
       if [ "$has_val" = 0 ]; then
         [ $# -ge 2 ] || usage_error "$opt needs a value"
         val=$2
@@ -676,13 +868,36 @@ while [ $# -gt 0 ]; do
         --tier) TIER=$val ;;
         --timezone) TIMEZONE=$val ;;
         --lan-ip) LAN_IP=$val ;;
+        --ollama-url)
+          case $val in
+            http://?*|https://?*) ;;
+            *) usage_error "--ollama-url takes http://HOST:PORT, not: $val" ;;
+          esac
+          OLLAMA_API=${val%/}; OLLAMA_EXTERNAL=1 ;;
+        --host-stt-url)
+          [[ $val =~ ^http://[A-Za-z0-9.-]+:[0-9]+/?$ ]] || usage_error "--host-stt-url takes http://HOST:PORT, not: $val"
+          HOST_STT_URL=${val%/} ;;
+        --host-stt-model)
+          [[ $val =~ ^[A-Za-z0-9._-]+$ ]] || usage_error "--host-stt-model takes a model name (small.en), not: $val"
+          HOST_STT_MODEL=$val ;;
+        --vm-guard)
+          valid_ipv4_cidr "$val" || usage_error "--vm-guard takes an IPv4 network, A.B.C.D/N, not: $val"
+          VM_GUARD_NET=$val ;;
+        --vm-guard-dns)
+          valid_ipv4 "$val" || usage_error "--vm-guard-dns takes an IPv4 address, not: $val"
+          VM_GUARD_DNS+=("$val") ;;
+        --vm-guard-lan)
+          [[ $val =~ ^[a-z][a-z0-9_.-]{0,14}$ ]] || usage_error "--vm-guard-lan takes an interface name (lima0), not: $val"
+          VM_GUARD_LAN_IF=$val ;;
         --media) MEDIA_ARGS+=("$val") ;;
         --health-timeout) HEALTH_TIMEOUT=$val ;;
         --allowed-signers) ALLOWED_SIGNERS=$val ;;
         --stop-before) STOP_BEFORE=$val ;;
+        --offline-kit) OFFLINE_KIT=$val ;;
+        --restore-identity) RESTORE_IDENTITY=$val ;;
       esac
       ;;
-    --wsl|--no-wsl|--skip-models|--no-vision-model|--ai-models|--no-ai-models|--dry-run|--keep-downloads|-h|--help)
+    --wsl|--no-wsl|--skip-models|--no-vision-model|--ai-models|--no-ai-models|--host-stt-shares-gpu|--dry-run|--keep-downloads|-h|--help)
       [ "$has_val" = 0 ] || usage_error "$opt takes no value"
       case $opt in
         --wsl) WSL_OPT=yes ;;
@@ -693,6 +908,7 @@ while [ $# -gt 0 ]; do
           [ -z "$AI_FLAG" ] || [ "$AI_FLAG" = "$a" ] || usage_error "--ai-models and --no-ai-models: give one of them, not both"
           AI_FLAG=$a ;;
         --no-vision-model) PULL_VISION=0 ;;
+        --host-stt-shares-gpu) HOST_STT_SHARES_GPU=1 ;;
         --dry-run) DRY_RUN=1 ;;
         --keep-downloads) KEEP_DOWNLOADS=1 ;;
         -h|--help) usage; final_line help 0 "Usage printed; nothing was done"; exit 0 ;;
@@ -709,6 +925,29 @@ if [ -n "$STOP_BEFORE" ]; then
     *" $STOP_BEFORE "*) ;;
     *) usage_error "--stop-before takes a step id from apt to update-unit, not: $STOP_BEFORE" ;;
   esac
+fi
+if [ -n "$RESTORE_IDENTITY" ]; then
+  # Checked again, fully, right before it is used; here only that it is
+  # a plain readable file of a backup's size, so a typo stops the run now.
+  [[ $RESTORE_IDENTITY == /* ]] || RESTORE_IDENTITY=$PWD/$RESTORE_IDENTITY
+  if [ -L "$RESTORE_IDENTITY" ] || [ ! -f "$RESTORE_IDENTITY" ] || [ ! -r "$RESTORE_IDENTITY" ]; then
+    usage_error "--restore-identity: $RESTORE_IDENTITY is not a readable file (give the backup file itself, not a link)"
+  fi
+  if [ "$(wc -c <"$RESTORE_IDENTITY")" -gt 16384 ]; then
+    usage_error "--restore-identity: $RESTORE_IDENTITY is far too large to be a house identity backup"
+  fi
+fi
+if [ -n "$VM_GUARD_NET" ] && [ "$OLLAMA_EXTERNAL" != 1 ]; then
+  usage_error "--vm-guard goes with --ollama-url (the one service on the host the VM may still reach)"
+fi
+if [ "${#VM_GUARD_DNS[@]}" -gt 0 ] && [ -z "$VM_GUARD_NET" ]; then
+  usage_error "--vm-guard-dns goes with --vm-guard"
+fi
+if [ "$HOST_STT_SHARES_GPU" = 1 ] && [ -z "$HOST_STT_URL" ]; then
+  usage_error "--host-stt-shares-gpu goes with --host-stt-url"
+fi
+if [ -n "$VM_GUARD_LAN_IF" ] && [ -z "$VM_GUARD_NET" ]; then
+  usage_error "--vm-guard-lan goes with --vm-guard"
 fi
 
 # ─── Small helpers ───────────────────────────────────────────────────────
@@ -765,14 +1004,22 @@ scrub_log() {
 # calls initgroups, so a group added moments ago (docker) is live.
 as_svc() {
   runuser -u "$SVC_USER" -- env HOME="$SVC_HOME" PATH="$SVC_PATH" LANG=C.UTF-8 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 PIP_PROGRESS_BAR=off HF_HUB_DISABLE_TELEMETRY=1 "$@"
+    PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 PIP_PROGRESS_BAR=off HF_HUB_DISABLE_TELEMETRY=1 \
+    ${KIT_ENV[@]+"${KIT_ENV[@]}"} "$@"
 }
 
 # The checkout's python, as the service user, from the checkout (python -m
 # puts the cwd on sys.path; root's own cwd may be closed to that user).
 svc_py() { (cd "$CHECKOUT" && as_svc "$VENV_PY" "$@"); }
 
-apt_get() { apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600 -q "$@"; }
+# In kit mode with the kit's apt configuration (kit_apt_args), and no other.
+apt_get() {
+  local -a extra=()
+  # The names are checked here, in this shell, where a die stops the run
+  # (kit_apt_args runs in a subshell).
+  if kit; then kit_apt_names; mapfile -t extra < <(kit_apt_args); fi
+  apt-get -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=600 -q ${extra[@]+"${extra[@]}"} "$@"
+}
 
 # write_if_changed DEST MODE < CONTENT: put CONTENT in DEST (root-owned,
 # MODE) by rename from a dot-named temp file beside it, which neither sudo
@@ -980,6 +1227,380 @@ fstab_source() {
   printf '%s' "$p"
 }
 
+# ─── The offline kit ─────────────────────────────────────────────────────
+#
+# --offline-kit DIR (docs/OFFLINE_KIT.md; design: an online server makes a
+# USB stick, a house that is never online installs from it). Every step
+# that downloads online takes its file from DIR instead and checks it
+# against the same pin as online, from the checkout at the kit's commit:
+#   apt          a temporary apt configuration that knows only the kit's
+#                partial mirrors (apt/<arch>/ubuntu, apt/<arch>/docker, the
+#                arch dpkg's: amd64, arm64): Ubuntu's own signed
+#                InRelease, checked with the keyring this system already has,
+#                and Docker's, checked with Docker's key once the docker step
+#                has checked that key's fingerprint against the manifest. apt
+#                checks every Packages file and .deb against them. Nothing is
+#                written to the system's apt sources for it; the lists live in
+#                this run's temp folder and go with it
+#   checkout     cloned from the kit's git bundle (source/domovoi.bundle);
+#                origin is then set to --repo-url (GitHub), so a house that
+#                later gets internet updates as usual; HEAD must be the
+#                kit's commit
+#   docker       Docker's key from apt/<arch>/docker/gpg, the file Docker
+#                serves (fingerprint checked as online), docker-ce from
+#                apt/<arch>/docker
+#   venv         pip install --no-index --find-links (the kit's wheels for
+#                this machine), still --require-hashes from the lock
+#   ollama       the kit's tarball, checked against the LINUX_HOST.md pin
+#                (with --ollama-url, a Mac's VM: none, Ollama runs on the Mac)
+#   models       each manifest checked against the pinned digest before
+#                anything is copied, each blob against its own name; then
+#                Ollama must list the model at the pinned digest. With
+#                --ollama-url (a Mac's VM, mac-installer P4) the Mac's setup
+#                has already copied the kit's models into its own Ollama,
+#                checked the same way; here each must be listed there at
+#                its pinned digest, and nothing is copied or pulled
+#   whisper      the kit's snapshot, model.bin checked against its pin
+#   piper        the voices (PIPER_PINS: .onnx SHA-256 and size, .onnx.json
+#                git blob and size), voice ID's model (MODEL_SHA256), and
+#                Domovoi's wake word (wake_default.PUBLISHED's pin)
+#   phone-app    each APK through domovoi.android_app.accept_upload, as an
+#                admin's upload: size, SHA-256 and the release key's signature;
+#                and the rooms' files (rooms/, wake/'s openWakeWord models)
+#                through domovoi.kit_rooms, each held to its pin
+#   images       docker load, then every image the compose file pins must be
+#                there by its digest; the music player image is loaded
+#                instead of built (the house that made the kit built it)
+#   searxng      not on a kit: stays off (it is off under never anyway)
+#   gpu-runtime  not on a kit yet: skipped, saying so
+# What is copied off the stick is first checked against kit.json (size and
+# SHA-256, split files joined), which only catches a bad copy; trust is the
+# pin each step then checks, from the commit install.sh --kit checked
+# against the release signature.
+#
+# Nothing may reach the internet in kit mode: the steps' own downloads are
+# guarded (no_net stops the run, loudly, if one is ever reached), curl
+# refuses any URL that isn't this machine's or the Ollama it was given, and
+# every program this starts gets a proxy that answers nothing, git only its
+# file transport, and pip no index.
+
+kit() { [ -n "$OFFLINE_KIT" ]; }
+
+# no_net WHAT: WHAT is about to use the internet. Online that is fine; in
+# kit mode it is a fault in this script, and the run stops on it.
+no_net() {
+  kit || return 0
+  die "$1 would use the internet, and this install is from an offline kit: nothing may. This is a fault in provision.sh; please report it (https://github.com/coders-farm-official/domovoi/issues). Nothing was downloaded."
+}
+
+# curl itself, guarded: in kit mode only this machine (the health checks,
+# the local Ollama) and the Ollama --ollama-url names.
+curl() {
+  local a
+  if kit; then
+    for a in "$@"; do
+      case $a in
+        http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*) ;;
+        "$OLLAMA_API"/*) ;;
+        *://*) no_net "curl $a" ;;
+      esac
+    done
+  fi
+  command curl "$@"
+}
+
+# The kit's own helper, run with the system's python3 (Ubuntu 26.04 has
+# it; isolated: -I). It reads kit.json and copies files off the stick
+# checked against it. The release signature is not its job (install.sh
+# --kit checks it with the release key before it runs this script).
+#   info                kit.json's fields, KEY=VALUE lines
+#   has PATH            status 0 when kit.json lists the file PATH
+#   list PREFIX         the files under PREFIX, one path a line
+#   names KIND          the names of the components of KIND, one a line
+#   files KIND NAME     the files of that component, one path a line
+#   copy PATH DEST      PATH (its parts joined) into DEST, checked against
+#                       kit.json's sizes and SHA-256s as it is copied
+KIT_PY=python3
+PY_KIT='#provision:kit
+import hashlib, json, os, sys
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+
+def safe(path):
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+        return False
+    return all(p not in ("", ".", "..") for p in path.split("/"))
+
+cmd, root = sys.argv[1], sys.argv[2]
+try:
+    with open(os.path.join(root, "kit.json"), "rb") as f:
+        doc = json.loads(f.read().decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("not a JSON object")
+except FileNotFoundError:
+    fail("there is no kit.json in %s, so it is not an offline kit (or the stick is not mounted there)" % root)
+except (OSError, ValueError) as e:
+    fail("kit.json in %s cannot be read (%s): the stick may be damaged; make it again" % (root, e))
+
+comps = [c for c in doc.get("components") or [] if isinstance(c, dict)]
+files = {}
+for c in comps:
+    for e in c.get("files") or []:
+        if isinstance(e, dict) and safe(e.get("path")):
+            files.setdefault(e["path"], e)
+
+def words(v):
+    return " ".join(str(x) for x in v) if isinstance(v, list) else ""
+
+if cmd == "info":
+    for k in ("kit_format", "domovoi_version", "tag", "commit", "android_version_code", "created_at"):
+        v = doc.get(k)
+        print("%s=%s" % (k, "" if v is None else str(v).replace("\n", " ")))
+    print("targets=" + words(doc.get("targets")))
+    print("includes=" + words(doc.get("includes")))
+elif cmd == "has":
+    sys.exit(0 if sys.argv[3] in files else 1)
+elif cmd == "list":
+    for p in sorted(p for p in files if p.startswith(sys.argv[3])):
+        print(p)
+elif cmd == "names":
+    for c in comps:
+        if c.get("kind") == sys.argv[3] and isinstance(c.get("name"), str):
+            print(c["name"])
+elif cmd == "files":
+    for c in comps:
+        if c.get("kind") == sys.argv[3] and c.get("name") == sys.argv[4]:
+            for e in c.get("files") or []:
+                if isinstance(e, dict) and safe(e.get("path")):
+                    print(e["path"])
+elif cmd == "copy":
+    path, dest = sys.argv[3], sys.argv[4]
+    e = files.get(path)
+    if e is None:
+        fail("the kit has no %s (kit.json does not list it)" % path)
+    parts = e.get("parts") or [e]
+    whole = hashlib.sha256()
+    size = 0
+    tmp = dest + ".part"
+    try:
+        with open(tmp, "wb") as out:
+            for p in parts:
+                if not isinstance(p, dict) or not safe(p.get("path")):
+                    fail("kit.json lists %s with a part that has no plain path" % path)
+                h = hashlib.sha256()
+                n = 0
+                try:
+                    with open(os.path.join(root, p["path"]), "rb") as f:
+                        while True:
+                            b = f.read(1 << 20)
+                            if not b:
+                                break
+                            h.update(b)
+                            whole.update(b)
+                            out.write(b)
+                            n += len(b)
+                except FileNotFoundError:
+                    fail("%s is missing from the stick: make it again" % p["path"])
+                if n != p.get("size") or h.hexdigest() != p.get("sha256"):
+                    fail("%s on the stick is damaged (its size or SHA-256 is not what kit.json says): make the stick again" % p["path"])
+                size += n
+        if size != e.get("size") or whole.hexdigest() != e.get("sha256"):
+            fail("%s: its parts do not join into the file kit.json names: make the stick again" % path)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+else:
+    fail("unknown command " + cmd)'
+kit_py() { "$KIT_PY" -I -c "$PY_KIT" "$1" "$OFFLINE_KIT" "${@:2}"; }
+
+KIT_FORMAT="" KIT_VERSION="" KIT_TAG="" KIT_COMMIT="" KIT_TARGETS="" KIT_INCLUDES="" KIT_ANDROID=""
+# The kit format this script reads (domovoi/offline_kit/format.py KIT_FORMAT).
+KIT_FORMAT_READ=1
+kit_field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
+kit_target() { case $MACHINE_ARCH in x86_64) echo pc-x86_64 ;; aarch64) echo mac-arm64 ;; *) echo "" ;; esac; }
+kit_includes() { [[ " $KIT_INCLUDES " == *" $1 "* ]]; }
+kit_has() { kit_py has "$1"; }
+
+# Where files are put on their way off the stick: root's, readable by the
+# service user (the stick itself is the desktop user's mount, which no one
+# else may read). Emptied after each step that uses it, and at the end.
+KIT_STAGE=$CACHE_DIR/kit-stage
+kit_stage_clear() { if [ -d "$KIT_STAGE" ]; then rm -rf -- "$KIT_STAGE"; fi; }
+# kit_stage PATH: PATH off the stick into KIT_STAGE/PATH, checked against
+# kit.json; prints where it went.
+kit_stage() {
+  local dest=$KIT_STAGE/$1 err
+  install -d -m 0755 "$KIT_STAGE" "$(dirname "$dest")"
+  err=$(kit_py copy "$1" "$dest" 2>&1) || die "offline kit: ${err:-copying $1 off the stick failed}"
+  printf '%s' "$dest"
+}
+
+# The kit's apt configuration, rewritten at each apt call: the kit's
+# Ubuntu mirror always, Docker's once its key is in place. Every other
+# source is out of the picture (SourceList, SourceParts), and so are the
+# system's lists (a lists folder of this run's own).
+KIT_APT=""
+ubuntu_keyring() {
+  local k
+  k=$(sed -n 's/^Signed-By:[[:space:]]*//p' "$ROOT/etc/apt/sources.list.d/ubuntu.sources" 2>/dev/null | head -n 1)
+  [ -n "$k" ] || k=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  printf '%s' "$k"
+}
+# kit_apt_name NAME: NAME is a plain apt suite or component name (it goes
+# into the source stanza as is). A folder name with a newline, a space or
+# a colon could add a line of its own (Trusted: yes), so anything else, or
+# a link, stops the install: the stick was altered.
+kit_apt_name() {
+  [[ $1 =~ ^[a-z0-9][a-z0-9.+-]{0,63}$ ]] && [ ! -L "${2%/}" ] \
+    || die "the offline kit's package folder ${2@Q} is not one a kit holds (a link, or an odd name): the stick was changed; make it again"
+}
+kit_apt_names() {
+  local d c arch
+  arch=$(deb_arch)
+  for d in "$OFFLINE_KIT/apt/$arch/ubuntu/dists"/*/; do
+    [ -e "$d" ] || continue
+    kit_apt_name "$(basename "$d")" "$d"
+    for c in "$d"*/; do [ -e "$c" ] && kit_apt_name "$(basename "$c")" "$c"; done
+  done
+  return 0
+}
+kit_apt_sources() {
+  local d suite comps c arch
+  arch=$(deb_arch)
+  for d in "$OFFLINE_KIT/apt/$arch/ubuntu/dists"/*/; do
+    [ -f "$d/InRelease" ] || continue
+    suite=$(basename "$d")
+    kit_apt_name "$suite" "$d"
+    comps=""
+    for c in "$d"*/; do [ -d "$c/binary-$arch" ] && kit_apt_name "$(basename "$c")" "$c" && comps+=" $(basename "$c")"; done
+    [ -n "$comps" ] || continue
+    printf 'Types: deb\nURIs: file:%s/apt/%s/ubuntu\nSuites: %s\nComponents:%s\nArchitectures: %s\nSigned-By: %s\nCheck-Valid-Until: no\nCheck-Date: no\n\n' \
+      "$OFFLINE_KIT" "$arch" "$suite" "$comps" "$arch" "$(ubuntu_keyring)"
+  done
+  if [ -n "${MANIFEST_FILE:-}" ] && [ -s "$APT_KEYRING" ] && [ -f "$OFFLINE_KIT/apt/$arch/docker/dists/$(docker_pin docker_suite)/InRelease" ]; then
+    printf 'Types: deb\nURIs: file:%s/apt/%s/docker\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: %s\nCheck-Valid-Until: no\nCheck-Date: no\n' \
+      "$OFFLINE_KIT" "$arch" "$(docker_pin docker_suite)" "$arch" "${APT_KEYRING#"$ROOT"}"
+  fi
+}
+kit_apt_args() {
+  if [ -z "$KIT_APT" ]; then
+    KIT_APT=$TMP_DIR/kit-apt
+    mkdir -p "$KIT_APT/sources.list.d" "$KIT_APT/lists/partial"
+    : >"$KIT_APT/sources.list"
+  fi
+  kit_apt_sources >"$KIT_APT/sources.list.d/offline-kit.sources"
+  printf '%s\n' -o "Dir::Etc::SourceList=$KIT_APT/sources.list" -o "Dir::Etc::SourceParts=$KIT_APT/sources.list.d" \
+    -o "Dir::State::Lists=$KIT_APT/lists" -o Acquire::Languages=none -o APT::Sandbox::User=root     -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowDowngradeToInsecureRepositories=false     -o APT::Get::AllowUnauthenticated=false \
+    -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false -o Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled=false \
+    -o Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled=false -o Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled=false \
+    -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false -o Acquire::IndexTargets::deb::Contents-deb::DefaultEnabled=false
+}
+
+# Everything this run starts, in kit mode: a proxy on a port where nothing
+# answers (so anything that tries the internet fails at once, and says
+# so), except for this machine; git only on its file transport; pip with
+# no index; Hugging Face offline. as_svc passes the same.
+KIT_ENV=()
+kit_env() {
+  local p=http://127.0.0.1:9 n=127.0.0.1,localhost,::1
+  case $OLLAMA_API in http://127.0.0.1:*|http://localhost:*) ;; *) n+=",$(url_host "$OLLAMA_API")" ;; esac
+  KIT_ENV=(http_proxy=$p https_proxy=$p ftp_proxy=$p all_proxy=$p HTTP_PROXY=$p HTTPS_PROXY=$p FTP_PROXY=$p ALL_PROXY=$p
+    no_proxy=$n NO_PROXY=$n GIT_ALLOW_PROTOCOL=file PIP_NO_INDEX=1 HF_HUB_OFFLINE=1)
+  export "${KIT_ENV[@]}"
+}
+
+# kit_check: everything about the kit that can be known before anything is
+# changed, so a kit that doesn't fit stops the run at once, in plain words:
+# Ubuntu 26.04 only; a kit at all, of a format this script reads, for this
+# machine; its commit the one --ref names; and the parts this install needs.
+# Ollama is one of them whatever the kit's AI box said: a kit made with "AI
+# chat and questions" unticked has no models, but still Domovoi's Ollama
+# (kit_builder/parts.py puts it in the base group), so AI can be turned on
+# later. Whether AI is on is decide_ai's, after this (a kit without models
+# leaves it out); kit_ai_check then refuses only an explicit ask for it.
+kit_check() {
+  local out id ver name target t missing=()
+  [[ $OFFLINE_KIT == /* ]] || usage_error "--offline-kit takes the kit's folder as an absolute path (the stick, e.g. /media/alex/DOMOVOIKIT), not: $OFFLINE_KIT"
+  OFFLINE_KIT=${OFFLINE_KIT%/}
+  [ -d "$OFFLINE_KIT" ] || refuse 1 failed "--offline-kit: $OFFLINE_KIT is not a folder (is the stick plugged in and mounted?)"
+  id=$(os_field ID) ver=$(os_field VERSION_ID) name=$(os_field PRETTY_NAME)
+  if [ "$id" != ubuntu ] || [ "$ver" != 26.04 ]; then
+    refuse 1 failed "An install from an offline kit needs Ubuntu 26.04; this is ${name:-${id:-an unknown system} $ver}. Install Ubuntu 26.04 first (from its own installer), or install Domovoi with internet (docs/LINUX_HOST.md)."
+  fi
+  command -v "$KIT_PY" >/dev/null 2>&1 || refuse 1 failed "An install from an offline kit needs python3, which Ubuntu 26.04 comes with; it is missing here"
+  out=$(kit_py info 2>&1) || refuse 1 failed "offline kit: $out"
+  KIT_FORMAT=$(kit_field "$out" kit_format) KIT_VERSION=$(kit_field "$out" domovoi_version) KIT_TAG=$(kit_field "$out" tag)
+  KIT_COMMIT=$(kit_field "$out" commit) KIT_TARGETS=$(kit_field "$out" targets) KIT_INCLUDES=$(kit_field "$out" includes)
+  KIT_ANDROID=$(kit_field "$out" android_version_code)
+  [[ $KIT_FORMAT =~ ^[0-9]+$ ]] || refuse 1 failed "offline kit: kit.json has no kit format: the stick may be damaged; make it again"
+  if [ "$KIT_FORMAT" -gt "$KIT_FORMAT_READ" ]; then
+    refuse 1 failed "This kit was made by a newer Domovoi (kit format $KIT_FORMAT; this installer reads $KIT_FORMAT_READ). Install with the linux/install.sh on the stick: sudo bash $OFFLINE_KIT/linux/install.sh --kit"
+  fi
+  [[ $KIT_COMMIT =~ ^[0-9a-f]{40}$ ]] && [ -n "$KIT_VERSION" ] || refuse 1 failed "offline kit: kit.json names no release and commit: the stick may be damaged; make it again"
+  target=$(kit_target)
+  if [[ " $KIT_TARGETS " != *" $target "* ]]; then
+    case $target in
+      pc-x86_64) t="a Windows or Linux PC" ;;
+      mac-arm64) t="a Mac with an Apple chip" ;;
+      *) t="$MACHINE_ARCH" ;;
+    esac
+    local made="" w
+    for w in $KIT_TARGETS; do
+      case $w in pc-x86_64) w="a Windows or Linux PC" ;; mac-arm64) w="a Mac with an Apple chip" ;; esac
+      made+="${made:+ and }$w"
+    done
+    refuse 1 failed "This kit is not for this computer: it was made for ${made:-no computer}, and this one needs a kit with \"$t\" ticked. Make the kit again with it ticked."
+  fi
+  if [ "$REF_GIVEN" = 1 ] && [ "$REF" != "$KIT_COMMIT" ]; then
+    refuse 1 failed "--ref $REF is not the kit's commit ($KIT_COMMIT, Domovoi $KIT_VERSION): an offline kit installs its own release only; leave --ref out"
+  fi
+  REF=$KIT_COMMIT
+  if [ -d "$CHECKOUT/.git" ] && { [ "$EUID" = 0 ] || [ -n "$ROOT" ]; }; then
+    t=$(g rev-parse -q --verify HEAD 2>/dev/null) || t=""
+    if [ -n "$t" ] && [ "$t" != "$KIT_COMMIT" ]; then
+      refuse 1 failed "This computer already runs Domovoi (commit ${t:0:12}); the kit is Domovoi $KIT_VERSION (commit ${KIT_COMMIT:0:12}). A kit sets up a new install; to update from a newer kit, use Settings > About & updates on the dashboard."
+    fi
+  fi
+  # The parts every install needs.
+  kit_has source/domovoi.bundle || missing+=("Domovoi's source (source/domovoi.bundle)")
+  t=$(deb_arch)
+  [ -n "$(kit_py list "apt/$t/ubuntu/dists/")" ] || missing+=("Ubuntu's packages (apt/$t/ubuntu)")
+  [ -n "$(kit_py list "apt/$t/docker/dists/")" ] && kit_has "apt/$t/docker/gpg" || missing+=("Docker's packages and key (apt/$t/docker, with gpg)")
+  [ -n "$(kit_py list "python/cp314-$MACHINE_ARCH/")" ] || missing+=("the Python packages for $MACHINE_ARCH (python/cp314-$MACHINE_ARCH)")
+  [ -n "$(kit_py names container-image)" ] || missing+=("the database images (images/)")
+  # A Mac's VM (--ollama-url): Ollama runs on the Mac, from the kit's mac/.
+  [ "$OLLAMA_EXTERNAL" = 1 ] || [ -n "$(kit_py names ollama-runtime)" ] || missing+=("Ollama (ollama/)")
+  if [ "$SKIP_MODELS" = 0 ]; then
+    [ -n "$(kit_py names whisper-model)" ] || missing+=("the speech recognition model (speech/whisper-...)")
+  fi
+  [ -n "$(kit_py names piper-voice)" ] || missing+=("the voices (speech/piper)")
+  [ -n "$(kit_py names speaker-model)" ] || missing+=("voice ID's model (speech/speaker)")
+  if [ ${#missing[@]} -gt 0 ]; then
+    refuse 1 failed "This kit is missing what every install needs: $(printf '%s; ' "${missing[@]}" | sed 's/; $//'). Make the kit again."
+  fi
+  kit_env
+  # What the installer's window says: nothing is downloaded.
+  STEP_TITLE[models]="Copying the AI models from the offline kit"
+  STEP_TITLE[whisper]="Copying the speech recognition model from the offline kit"
+  STEP_TITLE[piper]="Copying the voices from the offline kit"
+  STEP_TITLE[phone-app]="Copying the phone app and the rooms' files from the offline kit"
+  STEP_TITLE[images]="Loading the container images from the offline kit"
+  log "offline kit: Domovoi $KIT_VERSION ($KIT_TAG, commit ${KIT_COMMIT:0:12}) at $OFFLINE_KIT, for ${KIT_TARGETS// /, }; includes: ${KIT_INCLUDES:-nothing optional}; nothing is downloaded"
+}
+
+# kit_ai_check: after decide_ai. A kit without AI models with AI asked for
+# all the same (--ai-models, or AI_FEATURES=true in an existing
+# domovoi/.env): nothing can be copied, and nothing may be pulled.
+kit_ai_check() {
+  if [ "$AI" = yes ] && [ "$SKIP_MODELS" = 0 ] && ! kit_includes ai; then
+    refuse 1 failed "The kit has no AI models (it was made with \"AI chat and questions\" unticked), and $AI_WHY asks for them. Install with --no-ai-models, or without --ai-models (AI chat and questions can be turned on later, with internet), or make a kit with AI chat ticked."
+  fi
+}
+
 VENV_PY=$CHECKOUT/.venv/bin/python
 SVC_HOME=""
 MEM_MIB=0
@@ -989,6 +1610,10 @@ declare -A M=()
 
 MANIFEST_KEYS=(manifest_version docker_key_url docker_key_fpr docker_repo_url docker_suite
   docker_ce docker_ce_cli containerd_io docker_buildx_plugin docker_compose_plugin
+  docker_debian_key_url docker_debian_repo_url
+  docker_trixie_ce docker_trixie_ce_cli docker_trixie_containerd_io docker_trixie_buildx_plugin docker_trixie_compose_plugin
+  docker_noble_ce docker_noble_ce_cli docker_noble_containerd_io docker_noble_buildx_plugin docker_noble_compose_plugin
+  uv_version uv_sha256 python_version python_build python_sha256
   nvidia_key_url nvidia_key_fpr nvidia_repo_url
   nvidia_container_toolkit nvidia_container_toolkit_base libnvidia_container_tools libnvidia_container1
   whisper_model whisper_repo whisper_revision whisper_model_bin_sha256 whisper_model_bin_bytes
@@ -1010,7 +1635,12 @@ load_manifest() {
     [[ $line =~ ^([a-z][a-z0-9_]*)=([^[:space:]]+)$ ]] || die "$file line $n is not key=value: $line"
     key=${BASH_REMATCH[1]}
     val=${BASH_REMATCH[2]}
-    case " ${MANIFEST_KEYS[*]} " in *" $key "*) ;; *) die "$file line $n: unknown key $key" ;; esac
+    # A key this script doesn't know comes from a NEWER manifest: a Windows
+    # Setup or an older provision.sh repairing a checkout the dashboard has
+    # already moved past it (2026-11-15: a 1.2.1 Setup refused main's Debian
+    # pins). Skip it with a warning; every key this script needs is still
+    # required below, so nothing it relies on can be missing.
+    case " ${MANIFEST_KEYS[*]} " in *" $key "*) ;; *) warn "$file line $n: unknown key $key (a newer manifest than this script; ignored)"; continue ;; esac
     [ -z "${M[$key]+x}" ] || die "$file line $n: $key is set twice"
     M[$key]=$val
   done <"$file"
@@ -1021,12 +1651,22 @@ load_manifest() {
   for k in docker_key_fpr nvidia_key_fpr; do
     [[ ${M[$k]} =~ ^[0-9A-F]{40}$ ]] || die "$file: $k is not a 40-hex-digit fingerprint"
   done
-  for k in docker_key_url docker_repo_url nvidia_key_url nvidia_repo_url; do
+  for k in docker_key_url docker_repo_url docker_debian_key_url docker_debian_repo_url nvidia_key_url nvidia_repo_url; do
     [[ ${M[$k]} =~ ^https://[A-Za-z0-9./_-]+$ ]] || die "$file: $k is not an https URL"
   done
   for k in docker_ce docker_ce_cli containerd_io docker_buildx_plugin docker_compose_plugin \
+      docker_trixie_ce docker_trixie_ce_cli docker_trixie_containerd_io docker_trixie_buildx_plugin docker_trixie_compose_plugin \
+      docker_noble_ce docker_noble_ce_cli docker_noble_containerd_io docker_noble_buildx_plugin docker_noble_compose_plugin \
       nvidia_container_toolkit nvidia_container_toolkit_base libnvidia_container_tools libnvidia_container1; do
     [[ ${M[$k]} =~ ^([0-9]+:)?[0-9][A-Za-z0-9.+~-]*$ ]] || die "$file: $k is not a Debian version"
+  done
+  # The CPython for a box whose python3 is not the lock's
+  # (scripts/linux/python-runtime.sh reads the same keys and checks them too).
+  [[ ${M[uv_version]} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$file: uv_version is not a version (x.y.z)"
+  [[ ${M[python_version]} =~ ^3\.[0-9]+\.[0-9]+$ ]] || die "$file: python_version is not a CPython 3 version (3.y.z)"
+  [[ ${M[python_build]} =~ ^[0-9]{8}$ ]] || die "$file: python_build is not a python-build-standalone release (YYYYMMDD)"
+  for k in uv_sha256 python_sha256; do
+    [[ ${M[$k]} =~ ^[0-9a-f]{64}$ ]] || die "$file: $k is not a SHA-256"
   done
   [[ ${M[whisper_revision]} =~ ^[0-9a-f]{40}$ ]] || die "$file: whisper_revision is not a commit SHA"
   [[ ${M[whisper_repo]} =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "$file: whisper_repo is not owner/name"
@@ -1047,9 +1687,11 @@ load_manifest() {
 
 # The Ollama release docs/LINUX_HOST.md pins ("Install"), read from the
 # verified copy of $CHECKOUT/docs/LINUX_HOST.md: exactly one
-# OLLAMA_VERSION= and one OLLAMA_SHA256= line.
+# OLLAMA_VERSION= and one OLLAMA_SHA256= line (on aarch64 also one
+# OLLAMA_SHA256_ARM64= line, which then is OLLAMA_SHA256).
 OLLAMA_VERSION=""
 OLLAMA_SHA256=""
+OLLAMA_ASSET=ollama-linux-amd64.tar.zst
 load_ollama_pin() {
   local doc v s
   doc=$(src_file docs/LINUX_HOST.md)
@@ -1060,6 +1702,16 @@ load_ollama_pin() {
   [ "$(printf '%s\n' "$s" | grep -c .)" = 1 ] || die "$doc should have exactly one OLLAMA_SHA256=<sha256> line"
   OLLAMA_VERSION=$v
   OLLAMA_SHA256=$s
+  OLLAMA_ASSET=ollama-linux-amd64.tar.zst
+  if [ "$MACHINE_ARCH" = aarch64 ]; then
+    # The same release's aarch64 tarball, pinned on its own line beside the
+    # x86_64 one (a checkout from before the line has no aarch64 pin).
+    s=$(tr -d '\r' <"$doc" | sed -n 's/^OLLAMA_SHA256_ARM64=\([0-9a-f]\{64\}\)$/\1/p')
+    [ -n "$s" ] || die "$doc pins no aarch64 Ollama (no OLLAMA_SHA256_ARM64= line in this checkout): run with --ollama-url, an Ollama this machine reaches"
+    [ "$(printf '%s\n' "$s" | grep -c .)" = 1 ] || die "$doc should have exactly one OLLAMA_SHA256_ARM64=<sha256> line"
+    OLLAMA_SHA256=$s
+    OLLAMA_ASSET=ollama-linux-arm64.tar.zst
+  fi
 }
 
 resolve_tier() {
@@ -1070,6 +1722,14 @@ resolve_tier() {
       if [ "$MEM_MIB" -ge "${M[tier_standard_min_mem_mib]}" ]; then TIER_EFF=standard; else TIER_EFF=floor; fi ;;
     *) TIER_EFF=$TIER ;;
   esac
+  # An offline kit: the biggest tier the memory allows among the models on
+  # the stick (a kit from a floor-tier house has only the floor's).
+  if kit && [ "$TIER" = auto ] && [ "$TIER_EFF" = standard ]; then
+    if ! kit_has "$(kit_model_manifest "$(tier_tool)")" || ! kit_has "$(kit_model_manifest "$(tier_qa)")"; then
+      TIER_EFF=floor
+      log "the offline kit has the floor tier's models, not the standard tier's: this box uses the floor tier"
+    fi
+  fi
 }
 tier_tool() { printf '%s' "${M[tier_${TIER_EFF}_tool_model]}"; }
 tier_tool_digest() { printf '%s' "${M[tier_${TIER_EFF}_tool_digest]}"; }
@@ -1098,7 +1758,7 @@ RERUN_REASON=""
 
 # Steps that read the checkout, and those that read the pin manifest: a
 # dry run before the clone plans them without their inputs.
-after_clone() { case " docker gpu-runtime venv env ollama models whisper piper images searxng os-jobs units start update-unit " in *" $1 "*) return 0 ;; esac; return 1; }
+after_clone() { case " docker gpu-runtime venv env ollama models whisper piper phone-app images searxng os-jobs units start update-unit " in *" $1 "*) return 0 ;; esac; return 1; }
 needs_manifest() { case " docker gpu-runtime env models whisper " in *" $1 "*) return 0 ;; esac; return 1; }
 
 plan_details() {
@@ -1178,16 +1838,85 @@ run_step() {
 
 os_field() { (. "$OS_RELEASE" 2>/dev/null && eval "printf '%s' \"\${$1:-}\""); }
 
-do_preflight() {
-  local id ver arch
-  arch=$(uname -m)
-  [ "$arch" = x86_64 ] || die "x86_64 only (this is $arch): the lock and the Ollama pin are for x86_64"
+# The systems this installs on (docs/LINUX_HOST.md, Which distro; owner
+# decision 2026-11-15), as /etc/os-release names them:
+#   Ubuntu 26.04 (resolute)       ID=ubuntu: the one it is made for; other
+#                                 Ubuntu versions go on with a warning, on
+#                                 their own suite's Docker pins when the
+#                                 manifest has them (24.04, noble), else
+#                                 on 26.04's, as before
+#   Debian 13 (trixie)            ID=debian VERSION_ID=13
+#   Ubuntu-based derivatives      ID_LIKE has ubuntu (Linux Mint 22, Pop!_OS
+#                                 24.04 and later): as the Ubuntu release
+#                                 UBUNTU_CODENAME names, which the manifest
+#                                 must pin Docker for (noble, resolute)
+# Anything else stops here, saying so: Fedora and Arch are not supported
+# yet (their packages, Docker's repositories and the units' paths differ).
+# OS_FAMILY (ubuntu | debian) picks Docker's repository and OS_SUITE its
+# suite (docker_pin); the Python the venv runs on is decided by the lock
+# and this box's python3, in the venv step.
+OS_FAMILY=""
+OS_SUITE=""
+PINNED_SUITES="resolute noble trixie"
+ISSUES_URL=https://github.com/coders-farm-official/domovoi/issues
+detect_platform() {
+  local id ver like codename ucodename name
   id=$(os_field ID)
   ver=$(os_field VERSION_ID)
-  [ "$id" = ubuntu ] || die "Ubuntu only (this is ${id:-unknown}); docs/LINUX_HOST.md targets Ubuntu 26.04"
-  if [ "$ver" != 26.04 ]; then
-    warn "this is Ubuntu $ver; the script, the lock (Python 3.14) and the docker-ce pins are for 26.04"
-  fi
+  like=" $(os_field ID_LIKE) "
+  codename=$(os_field VERSION_CODENAME)
+  ucodename=$(os_field UBUNTU_CODENAME)
+  name=$(os_field PRETTY_NAME)
+  name=${name:-${id:-an unknown system}}
+  case $id in
+    ubuntu)
+      OS_FAMILY=ubuntu
+      OS_SUITE=${codename:-$ucodename}
+      if [ "$ver" != 26.04 ]; then
+        if [ -n "$OS_SUITE" ] && [[ " $PINNED_SUITES " == *" $OS_SUITE "* ]]; then
+          warn "this is Ubuntu $ver; Domovoi is made for 26.04. It goes on with Docker's $OS_SUITE packages and, unless this Ubuntu's python3 is 3.14, a CPython 3.14 of its own for the venv"
+        else
+          warn "this is Ubuntu $ver; the script, the lock (Python 3.14) and the docker-ce pins are for 26.04"
+          OS_SUITE=resolute
+        fi
+      fi ;;
+    debian)
+      [ "$ver" = 13 ] || die "this is $name: of Debian, Domovoi installs on Debian 13 (trixie) only. Supported: Ubuntu 26.04, Debian 13, and Linux Mint 22 or Pop!_OS 24.04 (docs/LINUX_HOST.md, Which distro)"
+      OS_FAMILY=debian
+      OS_SUITE=trixie ;;
+    *)
+      if [[ $like == *" ubuntu "* ]]; then
+        [ -n "$ucodename" ] || die "$name says it is based on Ubuntu but names no UBUNTU_CODENAME in /etc/os-release, so there is no telling which Ubuntu packages fit it"
+        [[ " $PINNED_SUITES " == *" $ucodename "* ]] \
+          || die "$name is based on Ubuntu $ucodename, which Domovoi has no Docker packages pinned for (it installs on derivatives of Ubuntu 24.04, noble, and 26.04, resolute: Linux Mint 22, Pop!_OS 24.04)"
+        OS_FAMILY=ubuntu
+        OS_SUITE=$ucodename
+        case $id in
+          linuxmint|pop) log "$name: an Ubuntu derivative, installed as Ubuntu $ucodename" ;;
+          *) warn "$name: an Ubuntu derivative Domovoi has not been tried on; installed as Ubuntu $ucodename" ;;
+        esac
+      else
+        die "this is $name, which Domovoi does not install on yet. Supported: Ubuntu 26.04, Debian 13, and Ubuntu-based Linux Mint 22 or Pop!_OS 24.04 (docs/LINUX_HOST.md, Which distro). Fedora, Arch and others are not supported yet; to ask for one, open an issue: $ISSUES_URL"
+      fi ;;
+  esac
+}
+
+do_preflight() {
+  case $MACHINE_ARCH in
+    x86_64) ;;
+    aarch64)
+      # The lock carries aarch64 wheels and hashes (every pin, checked for
+      # the mac-installer plan); docs/LINUX_HOST.md pins Ollama's aarch64
+      # tarball beside the x86_64 one (OLLAMA_SHA256_ARM64), read by the
+      # ollama step. The NVIDIA Container Toolkit pins are amd64's: the
+      # gpu-runtime step skips itself here. The CPython the venv step
+      # installs where python3 isn't the lock's is x86_64's: there the venv
+      # step stops (do_venv).
+      if [ "$OLLAMA_EXTERNAL" = 1 ]; then log "aarch64 (ARM): the hashed lock and docker-ce for arm64; Ollama runs at $OLLAMA_API"
+      else log "aarch64 (ARM): the hashed lock, docker-ce for arm64 and Ollama's aarch64 build"; fi ;;
+    *) die "x86_64 or aarch64 only (this is $MACHINE_ARCH): the lock, Docker's packages and the Ollama pin cover those two" ;;
+  esac
+  detect_platform
   log "$(os_field PRETTY_NAME), $(uname -r); WSL: $([ "$WSL" = 1 ] && echo yes || echo no)"
   if ! systemd_running; then
     if [ "$WSL" = 1 ]; then
@@ -1207,7 +1936,11 @@ do_preflight() {
   fi
   MEM_MIB=$(awk '/^MemTotal:/ {printf "%d", $2 / 1024}' "$PROC/meminfo" 2>/dev/null || echo 0)
   log "memory: ${MEM_MIB} MiB (MemTotal; on WSL that is the VM's cap)"
-  if [ "${MEM_MIB:-0}" -lt 9000 ]; then
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then
+    # The models load in the Ollama at --ollama-url (the Mac host's), not in
+    # this machine's memory, so this machine's MemTotal says nothing about them.
+    log "the models run in the Ollama at $OLLAMA_API, outside this machine's memory"
+  elif [ "${MEM_MIB:-0}" -lt 9000 ]; then
     warn "less than about 9 GB of memory: the models may not fit (the Windows floor is a 16 GB PC)"
   fi
   STEP_DONE_MSG="This machine can take Domovoi"
@@ -1228,8 +1961,31 @@ do_preflight() {
 # build (1:1.5.6-1.1ubuntu4 when this was written) is the one tested; an
 # install from before it gets the same package from apply-update.sh
 # (ADDED_PACKAGES, reconcile_added_packages).
+# tesseract-ocr and its English data tesseract-ocr-eng read scanned pages
+# (domovoi/scan_reader, 1.4.0) and the text in photos (1.5.0,
+# domovoi/media_understanding/photos.py): run as a separate program, never
+# bundled. The Windows host (the WSL2 distro) and the Mac host (the Lima
+# VM) run this same script, so every server has it.
+# Licences as Ubuntu 26.04's packages state them (/usr/share/doc/*/copyright,
+# read 2026-11-16 on tesseract-ocr 5.5.0-1build1 and tesseract-ocr-eng
+# 1:4.1.0-2build1): tesseract-ocr and libtesseract5 Apache-2.0 (a few files
+# MIT), tesseract-ocr-eng and tesseract-ocr-osd (pulled in with it)
+# Apache-2.0; liblept5 under the BSD-style Leptonica licence. Other languages are not
+# installed: Domovoi has no household language setting yet. Boxes installed
+# before 1.4.0 get both from apply-update.sh's ADDED_PACKAGES.
+# dosfstools and mtools (GPL, OS packages run as separate programs, like
+# xorriso) are what the server makes an offline kit's FAT32 image with
+# (domovoi/kit_builder/fatimage.py, 1.5.0).
+# The same names on every system this installs on: each of them is a
+# package of that name in Debian 13 (trixie) and Ubuntu 24.04 (noble) too
+# (checked against both archives on 2026-11-15; Debian's pkg-config is the
+# transitional package to pkgconf, as Ubuntu's is), so there is nothing to
+# map. Where the venv runs on the pinned CPython, python3, python3-venv and
+# python3-dev are the system's own Python all the same: root's helpers run
+# it (/usr/bin/python3: the cache trim, the checkout-owner check), and the
+# list stays one list.
 APT_PACKAGES=(python3 python3-venv python3-dev build-essential pkg-config libasound2-dev
-  git ffmpeg mpg123 libchromaprint-tools xorriso
+  git ffmpeg mpg123 libchromaprint-tools xorriso tesseract-ocr tesseract-ocr-eng dosfstools mtools
   zstd ca-certificates curl gnupg tzdata sudo)
 
 pkgs_installed() {
@@ -1242,8 +1998,14 @@ inputs_apt() { printf '%s\n' "${APT_PACKAGES[@]}"; }
 check_apt() { pkgs_installed "${APT_PACKAGES[@]}"; }
 plan_apt() { echo "apt-get install ${APT_PACKAGES[*]}"; }
 do_apt() {
-  apt_get update
-  apt_get install -y "${APT_PACKAGES[@]}"
+  if kit; then
+    apt_get update || die "apt can't read the offline kit's Ubuntu packages (the lines above say why): the stick may be damaged; make it again"
+    apt_get install -y "${APT_PACKAGES[@]}" \
+      || die "installing the system packages from the offline kit failed (the lines above say why): the kit lacks a package this computer needs; make the kit again, from a server with a newer Domovoi if this keeps happening"
+  else
+    apt_get update
+    apt_get install -y "${APT_PACKAGES[@]}"
+  fi
   pkgs_installed "${APT_PACKAGES[@]}" || die "apt-get reported success but not every package is installed: ${APT_PACKAGES[*]}"
   STEP_DONE_MSG="System packages installed"
 }
@@ -2324,7 +3086,10 @@ inputs_checkout() {
   if [ -n "$ALLOWED_SIGNERS" ]; then file_sig "$ALLOWED_SIGNERS"; fi
 }
 check_checkout() { [ -d "$CHECKOUT/.git" ] && [ "$(g remote get-url origin 2>/dev/null)" = "$REPO_URL" ]; }
-plan_checkout() { echo "git clone $REPO_URL at $REF into $(clone_tmp), as $SVC_USER; renamed to $CHECKOUT once checked out"; }
+plan_checkout() {
+  if kit; then echo "git clone of the offline kit's source/domovoi.bundle at $REF (Domovoi $KIT_VERSION) into $(clone_tmp), as $SVC_USER; origin set to $REPO_URL; renamed to $CHECKOUT once checked out"
+  else echo "git clone $REPO_URL at $REF into $(clone_tmp), as $SVC_USER; renamed to $CHECKOUT once checked out"; fi
+}
 
 # verify_head DIR: HEAD against the allowed-signers file, as root, with
 # every program git could be told to run pinned on the command line (the
@@ -2475,9 +3240,36 @@ do_checkout() {
     fi
     install -d -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$tmp"
     CLONE_TMP_ACTIVE=$tmp
-    log "cloning $REPO_URL (into $tmp until it is checked out)"
-    (cd / && as_svc git clone --quiet --no-checkout "$REPO_URL" "$tmp") || die "git clone of $REPO_URL failed"
-    checkout_ref "$tmp"
+    if kit; then
+      # The kit's bundle, copied off the stick (checked against kit.json)
+      # where the service user can read it. git checks every object's
+      # hash as it clones; HEAD is then held to the kit's commit
+      # (checkout_ref, --ref). origin becomes --repo-url, so a house that
+      # later has internet updates from GitHub as usual.
+      local bundle
+      bundle=$(kit_stage source/domovoi.bundle)
+      log "cloning Domovoi $KIT_VERSION from the offline kit's source/domovoi.bundle (into $tmp until it is checked out)"
+      (cd / && as_svc git -c transfer.fsckObjects=true -c init.defaultBranch=main clone --quiet --no-checkout "$bundle" "$tmp") \
+        || die "git clone of the offline kit's source/domovoi.bundle failed: the stick may be damaged; make it again"
+      gd "$tmp" remote set-url origin "$REPO_URL" || die "can't point origin at $REPO_URL"
+      # The bundle carries the release's tag and HEAD; updates follow
+      # TRACK_BRANCH (stable), which a release commit is on by definition.
+      # Without it in the bundle, origin's TRACK_BRANCH starts at the
+      # kit's commit, until the first update with internet fetches it.
+      if ! gd "$tmp" rev-parse -q --verify "refs/remotes/origin/$TRACK_BRANCH" >/dev/null; then
+        gd "$tmp" cat-file -e "$KIT_COMMIT^{commit}" 2>/dev/null \
+          || die "the offline kit's source/domovoi.bundle doesn't hold the kit's commit $KIT_COMMIT: make the stick again"
+        gd "$tmp" update-ref "refs/remotes/origin/$TRACK_BRANCH" "$KIT_COMMIT" || die "can't set origin/$TRACK_BRANCH"
+        log "origin/$TRACK_BRANCH starts at the kit's commit (the bundle carries the release tag, not the branch)"
+      fi
+      checkout_ref "$tmp"
+      kit_stage_clear
+    else
+      no_net "git clone of $REPO_URL"
+      log "cloning $REPO_URL (into $tmp until it is checked out)"
+      (cd / && as_svc git clone --quiet --no-checkout "$REPO_URL" "$tmp") || die "git clone of $REPO_URL failed"
+      checkout_ref "$tmp"
+    fi
     dir=$tmp
   fi
   HEAD_SHA=$(gd "$dir" rev-parse HEAD)
@@ -2500,9 +3292,33 @@ do_checkout() {
 # ─── docker ──────────────────────────────────────────────────────────────
 
 DOCKER_PKGS=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+# The suites the manifest pins Docker for besides its own docker_suite
+# (resolute, Ubuntu 26.04): docker_<suite>_ce, _ce_cli, _containerd_io,
+# _buildx_plugin and _compose_plugin each.
+DOCKER_EXTRA_SUITES="noble trixie"
+# docker_pin KEY: what this box installs Docker from, by the manifest key
+# that names it for Ubuntu 26.04 (docker_key_url, docker_key_fpr,
+# docker_repo_url, docker_suite, docker_ce, docker_ce_cli, containerd_io,
+# docker_buildx_plugin, docker_compose_plugin). On Ubuntu 26.04 (and on an
+# Ubuntu without pins of its own, as before) that key itself; on Debian 13
+# and on noble (Ubuntu 24.04 and its derivatives) that suite's versions,
+# and on Debian, Docker's Debian repository. One key fingerprint for all:
+# Docker signs every repository with it.
+docker_pin() {
+  local k=$1
+  if [[ " $DOCKER_EXTRA_SUITES " != *" $OS_SUITE "* ]]; then printf '%s' "${M[$k]}"; return 0; fi
+  case $k in
+    docker_key_url|docker_repo_url)
+      if [ "$OS_FAMILY" = debian ]; then printf '%s' "${M[docker_debian_${k#docker_}]}"; else printf '%s' "${M[$k]}"; fi ;;
+    docker_key_fpr) printf '%s' "${M[$k]}" ;;
+    docker_suite) printf '%s' "$OS_SUITE" ;;
+    docker_*) printf '%s' "${M[docker_${OS_SUITE}_${k#docker_}]}" ;;
+    *) printf '%s' "${M[docker_${OS_SUITE}_$k]}" ;;
+  esac
+}
 docker_wanted() {
-  printf '%s\n' "containerd.io=${M[containerd_io]}" "docker-buildx-plugin=${M[docker_buildx_plugin]}" \
-    "docker-ce-cli=${M[docker_ce_cli]}" "docker-ce=${M[docker_ce]}" "docker-compose-plugin=${M[docker_compose_plugin]}" | LC_ALL=C sort
+  printf '%s\n' "containerd.io=$(docker_pin containerd_io)" "docker-buildx-plugin=$(docker_pin docker_buildx_plugin)" \
+    "docker-ce-cli=$(docker_pin docker_ce_cli)" "docker-ce=$(docker_pin docker_ce)" "docker-compose-plugin=$(docker_pin docker_compose_plugin)" | LC_ALL=C sort
 }
 docker_installed() { dpkg-query -W -f='${Package}=${Version}\n' "${DOCKER_PKGS[@]}" 2>/dev/null | LC_ALL=C sort || true; }
 # The packages not installed yet, as pkg=<the manifest's version>. One that
@@ -2513,18 +3329,31 @@ docker_missing() {
   local have p
   have=$(dpkg-query -W -f='${Package} ${Status}\n' "${DOCKER_PKGS[@]}" 2>/dev/null | awk '/ install ok installed$/ {print $1}') || true
   for p in "${DOCKER_PKGS[@]}"; do
-    printf '%s\n' "$have" | grep -qxF -- "$p" || printf '%s=%s\n' "$p" "${M[${p//[-.]/_}]}"
+    printf '%s\n' "$have" | grep -qxF -- "$p" || printf '%s=%s\n' "$p" "$(docker_pin "${p//[-.]/_}")"
   done
 }
-in_group() { id -nG "$SVC_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "$1"; }
+# The groups are read whole first: under pipefail, grep -q quitting at the
+# first match would fail the writer (SIGPIPE) once there is more than one.
+in_group() { local g; g=$(id -nG "$SVC_USER" 2>/dev/null) || return 1; [[ " $g " == *" $1 "* ]]; }
+
+# This machine's Debian architecture (amd64, arm64): dpkg's own answer, or,
+# should dpkg not give one, the kernel's name for it translated.
+deb_arch() {
+  local a
+  a=$(dpkg --print-architecture 2>/dev/null) || a=""
+  if [ -z "$a" ]; then
+    case $MACHINE_ARCH in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) a=$MACHINE_ARCH ;; esac
+  fi
+  printf '%s' "$a"
+}
 
 docker_sources_text() {
   cat <<EOF
 Types: deb
-URIs: ${M[docker_repo_url]}
-Suites: ${M[docker_suite]}
+URIs: $(docker_pin docker_repo_url)
+Suites: $(docker_pin docker_suite)
 Components: stable
-Architectures: amd64
+Architectures: $(deb_arch)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 }
@@ -2539,7 +3368,7 @@ docker_key_export() {
   gh=$(mktemp -d) || die "can't make a temporary keyring"
   if ! GNUPGHOME=$gh gpg --batch --no-tty --quiet --import "$src" >/dev/null 2>&1; then
     rm -rf "$gh"
-    die "Docker's apt key from ${M[docker_key_url]} is not a key gpg can read"
+    die "Docker's apt key from $(docker_pin docker_key_url) is not a key gpg can read"
   fi
   # Read to the end (no early-quitting reader under pipefail).
   listing=$(GNUPGHOME=$gh gpg --batch --no-tty --with-colons --fixed-list-mode --list-keys 2>/dev/null) || listing=""
@@ -2550,15 +3379,18 @@ docker_key_export() {
   fi
   if command -v gpgconf >/dev/null 2>&1; then GNUPGHOME=$gh gpgconf --kill all >/dev/null 2>&1 || true; fi
   rm -rf "$gh"
-  [ "$n" = 1 ] || die "Docker's apt key file from ${M[docker_key_url]} holds $n primary keys; apt would trust every one, and only ${M[docker_key_fpr]} is pinned"
+  [ "$n" = 1 ] || die "Docker's apt key file from $(docker_pin docker_key_url) holds $n primary keys; apt would trust every one, and only ${M[docker_key_fpr]} is pinned"
   [ "$fpr" = "${M[docker_key_fpr]}" ] || die "Docker's apt key has fingerprint '${fpr:-none}', the manifest pins ${M[docker_key_fpr]}"
   [ -s "$dest" ] || die "gpg exported nothing for ${M[docker_key_fpr]}"
 }
 
 inputs_docker() {
   local k
+  # As this box installs them (docker_pin): on Ubuntu 26.04 the manifest's
+  # own lines, so a box installed before other systems were pinned keeps
+  # its marker.
   for k in docker_key_url docker_key_fpr docker_repo_url docker_suite docker_ce docker_ce_cli containerd_io docker_buildx_plugin docker_compose_plugin; do
-    echo "$k=${M[$k]}"
+    echo "$k=$(docker_pin "$k")"
   done
   echo "$SVC_USER"
 }
@@ -2571,11 +3403,17 @@ plan_docker() {
 }
 do_docker() {
   local key missing
-  # https://docs.docker.com/engine/install/ubuntu/ "Install using the apt
-  # repository" (deb822 docker.sources), with the key checked against the
-  # manifest before apt trusts it.
+  # https://docs.docker.com/engine/install/ubuntu/ (and .../debian/)
+  # "Install using the apt repository" (deb822 docker.sources), with the
+  # key checked against the manifest before apt trusts it.
   key=$TMP_DIR/docker-download.asc
-  curl -fsSL --retry 3 -o "$key" "${M[docker_key_url]}" || die "could not download Docker's apt key from ${M[docker_key_url]}"
+  if kit; then
+    # The file Docker serves at docker_key_url, as the kit carries it:
+    # held to the manifest's fingerprint exactly as a download is.
+    kit_py copy "apt/$(deb_arch)/docker/gpg" "$key" || die "offline kit: Docker's apt key (apt/$(deb_arch)/docker/gpg) can't be copied off the stick"
+  else
+    curl -fsSL --retry 3 -o "$key" "$(docker_pin docker_key_url)" || die "could not download Docker's apt key from $(docker_pin docker_key_url)"
+  fi
   docker_key_export "$key" "$TMP_DIR/docker.asc"
   write_if_changed "$APT_KEYRING" 0644 <"$TMP_DIR/docker.asc" || true
   write_if_changed "$APT_SOURCE" 0644 < <(docker_sources_text) || true
@@ -2586,7 +3424,12 @@ do_docker() {
     # the Beelink docker-ce moves with apt upgrade like any package, and so
     # it does here.
     # shellcheck disable=SC2086
-    apt_get install -y $missing
+    if kit; then
+      apt_get install -y $missing \
+        || die "installing Docker $(docker_pin docker_ce) from the offline kit failed (the lines above say why): the kit lacks a package; make the kit again"
+    else
+      apt_get install -y $missing
+    fi
     [ -z "$(docker_missing)" ] || die "docker packages missing after the install: $(docker_missing | tr '\n' ' ')"
   fi
   log "docker packages: $(docker_installed | tr '\n' ' ')"
@@ -2597,6 +3440,202 @@ do_docker() {
   fi
   as_svc docker info >/dev/null || die "$SVC_USER cannot use docker"
   STEP_DONE_MSG="Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo installed)"
+}
+
+# ─── vm-guard ────────────────────────────────────────────────────────────
+
+# A VM whose host shares its own loopback with it (Lima's user-mode network:
+# host.lima.internal, 192.168.5.2, is the Mac's 127.0.0.1, "including
+# services that listen only on the host's 127.0.0.1") can reach every
+# service the household runs on the host for itself. --vm-guard CIDR fences
+# that network off for this machine and its containers (output, and forward
+# for Docker's): replies to connections the host opened (limactl shell, the
+# port forwards) pass, as do the Ollama at --ollama-url and DNS at
+# --vm-guard-dns; anything else to CIDR is dropped. Measured on the lent Mac
+# in mac-installer Phase 0 (spike S4): Ollama, DNS, limactl shell and the
+# forwards kept working, a throwaway listener on the Mac's loopback was cut
+# off. The table is Domovoi's alone (inet domovoi_vm_guard): Docker's own
+# rules and anyone else's are never touched. It is loaded from a file by a
+# oneshot unit at every boot, before Docker and the services.
+VM_GUARD_TABLE=domovoi_vm_guard
+
+# --host-stt-url's port (the option always names one).
+host_stt_port() { [[ $HOST_STT_URL =~ :([0-9]+)$ ]] && printf '%s' "${BASH_REMATCH[1]}"; }
+
+# host_stt_ip: the IPv4 address --host-stt-url's host is (the literal, else
+# what this machine resolves the name to), or nothing.
+host_stt_ip() {
+  local host ip
+  host=$(url_host "$HOST_STT_URL") || return 0
+  if valid_ipv4 "$host"; then printf '%s' "$host"; return 0; fi
+  ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR == 1 {print $1}') || ip=""
+  if [ -n "$ip" ] && valid_ipv4 "$ip"; then printf '%s' "$ip"; fi
+}
+
+# The Ollama's port in --ollama-url (its scheme's default when it names none).
+ollama_url_port() {
+  if [[ $OLLAMA_API =~ ^https?://[^/:@]+:([0-9]+) ]]; then printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ $OLLAMA_API == https://* ]]; then printf 443
+  else printf 80; fi
+}
+
+# vm_guard_rules IP PORT [STT_IP STT_PORT]: the speech service's accept goes
+# in the output chain only (vm_guard_text passes it there alone).
+vm_guard_rules() {
+  local ip=$1 port=$2 d
+  printf '\t\tct state established,related accept\n'
+  printf '\t\tip daddr %s tcp dport %s accept\n' "$ip" "$port"
+  if [ -n "${3:-}" ]; then printf '\t\tip daddr %s tcp dport %s accept\n' "$3" "$4"; fi
+  for d in ${VM_GUARD_DNS[@]+"${VM_GUARD_DNS[@]}"}; do
+    printf '\t\tip daddr %s udp dport 53 accept\n' "$d"
+    printf '\t\tip daddr %s tcp dport 53 accept\n' "$d"
+  done
+  printf '\t\tip daddr %s drop\n' "$VM_GUARD_NET"
+}
+
+# vm_guard_text IP PORT [STT_IP STT_PORT]: the ruleset file. "table; delete
+# table; table {...}" replaces the table whole on every load, and only it.
+# Without the speech service the text is what it always was.
+vm_guard_text() {
+  local lan stt_note=""
+  [ -z "${3:-}" ] || stt_note=$'\n'"# This machine itself (not its containers) also reaches the speech service at $3:$4."
+  lan=$(vm_guard_lan_chain)
+  [ -z "$lan" ] || lan+=$'\n'
+  cat <<EOF
+#!/usr/sbin/nft -f
+# Written by Domovoi's provision.sh --vm-guard (docs/LINUX_HOST.md, "ARM
+# and VMs"). Loaded at boot by $VM_GUARD_UNIT. This machine and its
+# containers reach $VM_GUARD_NET, the host's side of the VM network, only
+# for its Ollama and DNS.${stt_note}
+table inet $VM_GUARD_TABLE
+delete table inet $VM_GUARD_TABLE
+table inet $VM_GUARD_TABLE {
+	chain output {
+		type filter hook output priority filter; policy accept;
+$(vm_guard_rules "$1" "$2" "${3:-}" "${4:-}")
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+$(vm_guard_rules "$1" "$2")
+	}
+${lan}}
+EOF
+}
+
+# With --vm-guard-lan: the household's way in. A prerouting filter (after
+# conntrack, before Docker's DNAT, so a published container port is seen as
+# the port the client asked for) on that interface only: replies, ICMP,
+# DHCP and the host's own SSH pass; new TCP connections only to the LAN
+# ports; anything else that arrives there is dropped. Nothing (not even a
+# blank line) without the option, so a guard without it is unchanged.
+vm_guard_lan_chain() {
+  [ -n "$VM_GUARD_LAN_IF" ] || return 0
+  cat <<EOF
+	chain lan_in {
+		type filter hook prerouting priority -150; policy accept;
+		iifname != "$VM_GUARD_LAN_IF" accept
+		ct state established,related accept
+		meta l4proto { icmp, ipv6-icmp } accept
+		udp dport { 68, 546 } accept
+		tcp dport 22 accept
+		tcp dport { $VM_GUARD_LAN_PORTS } accept
+		drop
+	}
+EOF
+}
+
+vm_guard_unit_text() {
+  cat <<EOF
+[Unit]
+Description=Domovoi: what this VM may reach on its host (provision.sh --vm-guard)
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target docker.service domovoi-db.service domovoi-core.service domovoi-web.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/domovoi/vm-guard.nft
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+skip_vm_guard() {
+  if [ -n "$VM_GUARD_NET" ]; then return 1; fi
+  if [ -f "$VM_GUARD_FILE" ]; then
+    echo "no --vm-guard (the guard an earlier run installed stays: $VM_GUARD_UNIT)"
+  else
+    echo "no --vm-guard: not a VM that shares its host's loopback"
+  fi
+  return 0
+}
+# The speech service's two arguments for vm_guard_text, or none.
+vm_guard_stt_args() {
+  [ -n "$HOST_STT_URL" ] || return 0
+  local sip
+  sip=$(host_stt_ip)
+  printf '%s %s' "${sip:-unresolved}" "$(host_stt_port)"
+}
+inputs_vm_guard() {
+  local ip
+  ip=$(ollama_host_ip)
+  # shellcheck disable=SC2046 # two words or none
+  vm_guard_text "${ip:-unresolved}" "$(ollama_url_port)" $(vm_guard_stt_args)
+  vm_guard_unit_text
+}
+check_vm_guard() {
+  local ip
+  ip=$(ollama_host_ip)
+  # shellcheck disable=SC2046 # two words or none
+  [ -n "$ip" ] && vm_guard_text "$ip" "$(ollama_url_port)" $(vm_guard_stt_args) | cmp -s - "$VM_GUARD_FILE" \
+    && vm_guard_unit_text | cmp -s - "$UNIT_DIR/$VM_GUARD_UNIT" \
+    && systemctl is-enabled --quiet "$VM_GUARD_UNIT" >/dev/null 2>&1 \
+    && nft list table inet "$VM_GUARD_TABLE" >/dev/null 2>&1
+}
+plan_vm_guard() {
+  local ip
+  ip=$(ollama_host_ip)
+  echo "/etc/domovoi/vm-guard.nft (table inet $VM_GUARD_TABLE), output and forward:"
+  vm_guard_rules "${ip:-<the address of the --ollama-url host>}" "$(ollama_url_port)" | sed 's/^\t\t/  /'
+  [ -z "$HOST_STT_URL" ] || echo "output only (not containers): also the speech service at --host-stt-url, port $(host_stt_port)"
+  if [ -n "$VM_GUARD_LAN_IF" ]; then
+    echo "and new connections arriving on $VM_GUARD_LAN_IF (the host's redirect from its LAN) reach only TCP $VM_GUARD_LAN_PORTS"
+  fi
+  echo "$VM_GUARD_UNIT loads it at every boot, before Docker and the services; nft -f loads it now"
+}
+do_vm_guard() {
+  local ip port
+  ollama_host_ip >/dev/null
+  ip=$OLLAMA_HOST_IP
+  [ -n "$ip" ] || die "--vm-guard lets this machine reach the Ollama at --ollama-url by address, and $OLLAMA_HOST_IP_WHY"
+  port=$(ollama_url_port)
+  if [ "${#VM_GUARD_DNS[@]}" = 0 ]; then
+    warn "--vm-guard without --vm-guard-dns: no DNS server in $VM_GUARD_NET stays reachable (Lima's is 192.168.5.3)"
+  fi
+  if ! command -v nft >/dev/null 2>&1; then
+    log "installing nftables (the nft program loads the guard)"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables || die "apt-get install nftables failed"
+  fi
+  local sip=""
+  if [ -n "$HOST_STT_URL" ]; then
+    sip=$(host_stt_ip)
+    [ -n "$sip" ] || die "--vm-guard lets this machine reach the speech service at --host-stt-url by address, and this machine can't resolve $(url_host "$HOST_STT_URL") to an IPv4 address"
+  fi
+  # shellcheck disable=SC2086 # two words or none
+  write_if_changed "$VM_GUARD_FILE" 0644 < <(vm_guard_text "$ip" "$port" ${sip:+$sip $(host_stt_port)}) || true
+  write_if_changed "$UNIT_DIR/$VM_GUARD_UNIT" 0644 < <(vm_guard_unit_text) || true
+  nft -f "$VM_GUARD_FILE" || die "nft -f /etc/domovoi/vm-guard.nft failed"
+  nft list table inet "$VM_GUARD_TABLE" >/dev/null 2>&1 || die "nft loaded /etc/domovoi/vm-guard.nft, but lists no table inet $VM_GUARD_TABLE"
+  systemctl daemon-reload
+  systemctl enable --quiet "$VM_GUARD_UNIT"
+  systemctl start "$VM_GUARD_UNIT" || die "systemctl start $VM_GUARD_UNIT failed"
+  log "this machine reaches $VM_GUARD_NET only at $ip:$port (Ollama)${VM_GUARD_DNS[*]:+ and port 53 at ${VM_GUARD_DNS[*]}}"
+  [ -z "$VM_GUARD_LAN_IF" ] || log "new connections on $VM_GUARD_LAN_IF reach only TCP $VM_GUARD_LAN_PORTS"
+  [ -z "$sip" ] || log "this machine (not its containers) also reaches the speech service at $sip:$(host_stt_port)"
+  STEP_DONE_MSG="The host's own services are fenced off (Ollama and DNS stay)"
 }
 
 # ─── gpu-runtime ─────────────────────────────────────────────────────────
@@ -2649,6 +3688,10 @@ skip_gpu_runtime() {
   case ${v,,} in
     0|false|no|off) echo "DOMOVOI_MANAGE_GPU_RUNTIME=$v in /etc/default/domovoi-update: Docker's GPU runtime is left to the administrator"; return 0 ;;
   esac
+  # NVIDIA's packages are not on an offline kit yet (they come from
+  # NVIDIA's own repository): wake-word training runs on the CPU until an
+  # update with internet sets the runtime up.
+  if kit; then echo "an offline kit carries no GPU runtime for containers yet: wake-word training uses the CPU (an update with internet adds it)"; return 0; fi
   if ! gpu_runtime_helper >/dev/null; then
     # A dry run before the clone with no copy beside this script: planned.
     if dry; then return 1; fi
@@ -2748,22 +3791,76 @@ lock_stanzas() { as_svc awk -v roots="$*" "$LOCK_CLOSURE_AWK" "$CHECKOUT/$LOCK_N
 # of the subcommand, where pip refuses it.
 pip_svc() { svc_py -m pip --disable-pip-version-check --no-input "$@"; }
 
+# The Python the venv is built from (owner decision 2026-11-15): this box's
+# python3 when it is the Python the lock is for (Ubuntu 26.04's 3.14), as
+# always; otherwise (Debian 13's 3.13, Ubuntu 24.04's 3.12) the CPython the
+# manifest pins, which scripts/linux/python-runtime.sh installs under
+# /usr/local/lib/domovoi-python, both downloads checked against their
+# SHA-256. The venv then names that interpreter (pyvenv.cfg's home) and
+# everything after it (the units, the update unit's re-sync) runs the
+# venv's python as on Ubuntu. A new pin moves the venv to the new
+# interpreter in place (venv_move); the old one stays where it was (the
+# update unit removes builds no venv needs after a successful update).
+python_runtime_script() { src_file scripts/linux/python-runtime.sh; }
+python_runtime() { bash "$(python_runtime_script)" --manifest "$MANIFEST_FILE" "$@"; }
+needs_own_python() {
+  local want have
+  want=$(lock_python 2>/dev/null) || want=""
+  have=$(system_python) || have=""
+  [ -n "$want" ] && [ "$want" != "$have" ]
+}
+# The folder of the interpreter the venv runs on (pyvenv.cfg's home), read
+# as the service user, whose file it is.
+venv_home() { as_svc sed -n 's/^home[[:space:]]*=[[:space:]]*//p' "$CHECKOUT/.venv/pyvenv.cfg" 2>/dev/null | tail -n 1 | tr -d '\r'; }
+venv_on_own_python() {
+  local py
+  py=$(python_runtime --path 2>/dev/null) || return 1
+  [ "$(venv_home)" = "$(dirname "$py")" ] && python_runtime --check >/dev/null 2>&1
+}
 inputs_venv() {
   file_sig "$CHECKOUT/$LOCK_NAME"
   file_sig "$CHECKOUT/$NODEPS_LOCK_NAME"
   file_sig "$CHECKOUT/pyproject.toml"
   system_python
   echo "$CHECKOUT $SVC_USER"
+  # Only where the venv runs on the pinned CPython: a box on its own
+  # python3 (Ubuntu 26.04) keeps its marker.
+  if needs_own_python; then
+    echo "cpython ${M[python_version]}+${M[python_build]} ${M[python_sha256]} uv ${M[uv_version]} ${M[uv_sha256]}"
+    file_sig "$(python_runtime_script)"
+  fi
 }
-check_venv() { [ -x "$VENV_PY" ] && svc_py -c 'import domovoi.config, fastapi; from domovoi.clients.whisper import import_faster_whisper; import_faster_whisper()' >/dev/null 2>&1; }
-plan_venv() { echo "venv $CHECKOUT/.venv; pip install --require-hashes from $LOCK_NAME and $NODEPS_LOCK_NAME (four installs, docs/LINUX_HOST.md Install)"; }
+check_venv() {
+  [ -x "$VENV_PY" ] && svc_py -c 'import domovoi.config, fastapi; from domovoi.clients.whisper import import_faster_whisper; import_faster_whisper()' >/dev/null 2>&1 \
+    && { ! needs_own_python || venv_on_own_python; }
+}
+plan_venv() {
+  echo "venv $CHECKOUT/.venv; pip install --require-hashes from $LOCK_NAME and $NODEPS_LOCK_NAME (four installs, docs/LINUX_HOST.md Install)"
+  local pv=${M[python_version]:-?} pb=${M[python_build]:-?} uv=${M[uv_version]:-?}
+  echo "its Python: this box's python3 when it is the lock's (3.14), else CPython $pv from python-build-standalone $pb via uv $uv (scripts/linux/python-runtime.sh: both downloads checked against their SHA-256) in /usr/local/lib/domovoi-python"
+}
+
+# venv_move PY: the venv onto the interpreter PY, in place (the same
+# minor version: every installed package stays as it is). python -m venv
+# --upgrade rewrites pyvenv.cfg and makes bin/'s interpreter link, but
+# leaves a link that is already there alone, so the one naming the old
+# interpreter by its absolute path goes first. As the service user, whose
+# venv it is. A core or dashboard still running keeps the old interpreter
+# (its folder stays) until the start step restarts them.
+venv_move() {
+  local py=$1 from
+  from=$(venv_home)
+  as_svc find "$CHECKOUT/.venv/bin" -maxdepth 1 -type l -lname '/*' -delete || die "could not remove the old interpreter's link from $CHECKOUT/.venv/bin"
+  (cd "$CHECKOUT" && as_svc "$py" -m venv --upgrade .venv) || die "$py -m venv --upgrade .venv failed: $CHECKOUT/.venv has no interpreter link now; run this again"
+  log "moved the venv from ${from:-an unknown interpreter} to $(dirname "$py") (python -m venv --upgrade)"
+}
 
 PY_IMPORT_CHECK='#provision:import-check
 import importlib, sys
 mods = ["fastapi", "uvicorn", "sqlalchemy", "asyncpg", "pydantic_settings", "ollama",
         "argon2", "PIL", "psutil", "httpx", "ctranslate2",
         "onnxruntime", "domovoi.phonemizer", "acoustid",
-        "feedparser", "torch", "scipy", "domovoi.config",
+        "feedparser", "scipy", "domovoi.config",
         "domovoi.clients.whisper", "domovoi.clients.speaker_encoder"]
 bad = []
 for m in mods:
@@ -2771,36 +3868,47 @@ for m in mods:
         importlib.import_module(m)
     except Exception as e:
         bad.append("%s: %s" % (m, e))
-# faster-whisper, without PyAV; the speaker encoder weights, without
-# importing resemblyzer (whose package imports librosa).
+# faster-whisper, without PyAV. (The voice ID speaker model is a file the
+# piper step fetches, not a package.)
 try:
     from domovoi.clients.whisper import import_faster_whisper
     import_faster_whisper().WhisperModel
 except Exception as e:
     bad.append("faster_whisper: %s" % e)
-try:
-    from domovoi.clients.speaker_encoder import weights_path
-    weights_path()
-except Exception as e:
-    bad.append("speaker encoder weights: %s" % e)
-import torch
-if torch.version.cuda is not None:
-    bad.append("torch is a CUDA build; the lock pins the +cpu wheel")
 if bad:
     print("import failures:\n  " + "\n  ".join(bad))
     sys.exit(1)
-print("imports OK: %d modules, torch %s" % (len(mods), torch.__version__))'
+print("imports OK: %d modules" % len(mods))'
 
 do_venv() {
-  local want have tools reqs
+  local want have tools reqs py=python3 pyout
   [ -f "$CHECKOUT/$LOCK_NAME" ] || die "the checkout has no $LOCK_NAME"
   want=$(lock_python)
   have=$(system_python) || have=""
   [ -n "$want" ] || die "$LOCK_NAME does not say which Python it was compiled for"
-  [ "$want" = "$have" ] || die "$LOCK_NAME is for Python $want and this box's python3 is ${have:-missing}: every package is installed hash-checked from the lock, and there is no lock for $have"
+  if [ "$want" != "$have" ]; then
+    # Every package is installed hash-checked from the lock, which is for
+    # one Python: the manifest's CPython has to be that one.
+    [ "${M[python_version]%.*}" = "$want" ] \
+      || die "$LOCK_NAME is for Python $want, this box's python3 is ${have:-missing}, and the CPython provision-manifest.conf pins is ${M[python_version]}, not a $want either"
+    # The pinned CPython (and uv) are x86_64 builds: an ARM box needs the
+    # lock's Python as its own python3 (Ubuntu 26.04, as a Mac's VM runs).
+    [ "$MACHINE_ARCH" = x86_64 ]       || die "$LOCK_NAME is for Python $want and this box's python3 is ${have:-missing}; the CPython provision-manifest.conf pins is x86_64's, so on $MACHINE_ARCH install on Ubuntu 26.04 (its python3 is $want)"
+    [ -f "$(python_runtime_script)" ] || die "the checkout has no scripts/linux/python-runtime.sh"
+    no_net "the CPython download for the venv (scripts/linux/python-runtime.sh)"
+    log "$LOCK_NAME is for Python $want and this box's python3 is ${have:-missing}: the venv runs on CPython ${M[python_version]} (python-build-standalone ${M[python_build]}), installed by scripts/linux/python-runtime.sh"
+    emit_frac 20 "Installing Python ${M[python_version]}"
+    local -a keep=()
+    if [ "$KEEP_DOWNLOADS" = 1 ]; then keep=(--keep-downloads); fi
+    pyout=$(python_runtime --cache "$CACHE_DIR" "${keep[@]}") || die "scripts/linux/python-runtime.sh could not install CPython ${M[python_version]} (the lines above say why)"
+    py=$(printf '%s\n' "$pyout" | tail -n 1)
+    [[ $py == /* ]] && [ -x "$py" ] || die "scripts/linux/python-runtime.sh named no interpreter (it said: ${pyout:-nothing})"
+  fi
   if [ ! -x "$VENV_PY" ]; then
-    (cd "$CHECKOUT" && as_svc python3 -m venv .venv) || die "python3 -m venv failed"
+    (cd "$CHECKOUT" && as_svc "$py" -m venv .venv) || die "$py -m venv failed"
     log "created $CHECKOUT/.venv"
+  elif [ "$py" != python3 ] && [ "$(venv_home)" != "$(dirname "$py")" ]; then
+    venv_move "$py"
   fi
   # docs/LINUX_HOST.md "Install from the hash-pinned lock": the build tools
   # from the lock, every pin (sdist-only ones built with those tools), the
@@ -2811,6 +3919,22 @@ do_venv() {
   # from a constraints file, so "-c <lock> setuptools wheel" is refused
   # there. The file is root's, in root's cache directory, readable by the
   # service user (who can't open a root pipe as /dev/stdin).
+  # Kit mode: the kit's wheels (and the few sdists the lock has no wheel
+  # for), copied off the stick where the service user can read them; pip
+  # takes nothing from an index, and every file still has to match the
+  # lock's hashes.
+  local -a from=()
+  if kit; then
+    emit_frac 30 "Copying the Python packages off the offline kit"
+    local wheels p
+    wheels=$KIT_STAGE/python/cp314-$MACHINE_ARCH
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      kit_stage "$p" >/dev/null
+    done < <(kit_py list "python/cp314-$MACHINE_ARCH/")
+    [ -d "$wheels" ] || die "offline kit: no Python packages for $MACHINE_ARCH (python/cp314-$MACHINE_ARCH): make the kit again"
+    from=(--no-index --find-links "$wheels")
+  fi
   emit_frac 50 "Installing build tools"
   tools=$(lock_stanzas setuptools wheel) || tools=""
   printf '%s\n' "$tools" | grep -q '^setuptools==' && printf '%s\n' "$tools" | grep -q '^wheel==' \
@@ -2821,24 +3945,66 @@ do_venv() {
   reqs=$(mktemp "$CACHE_DIR/build-tools.XXXXXX")
   printf '%s\n' "$tools" >"$reqs"
   chmod 0644 "$reqs"
-  if ! pip_svc install --require-hashes -r "$reqs"; then
+  if ! pip_svc install ${from[@]+"${from[@]}"} --require-hashes -r "$reqs"; then
     rm -f "$reqs"
     die "pip install of the build tools from $LOCK_NAME failed"
   fi
   rm -f "$reqs"
-  emit_frac 100 "Installing the locked packages (CPU torch, Whisper, ONNX Runtime, ...)"
-  pip_svc install --require-hashes --no-build-isolation -r "$LOCK_NAME" || die "pip install -r $LOCK_NAME failed"
-  # faster-whisper and resemblyzer, pinned and hashed, without what they
-  # declare (PyAV, librosa: requirements-no-deps.in).
+  emit_frac 100 "Installing the locked packages (Whisper, ONNX Runtime, ...)"
+  pip_svc install ${from[@]+"${from[@]}"} --require-hashes --no-build-isolation -r "$LOCK_NAME" || die "pip install -r $LOCK_NAME failed"
+  # faster-whisper, pinned and hashed, without what it declares (PyAV:
+  # requirements-no-deps.in).
   [ -f "$CHECKOUT/$NODEPS_LOCK_NAME" ] || die "the checkout has no $NODEPS_LOCK_NAME"
-  pip_svc install --require-hashes --no-deps -r "$NODEPS_LOCK_NAME" || die "pip install --no-deps -r $NODEPS_LOCK_NAME failed"
+  pip_svc install ${from[@]+"${from[@]}"} --require-hashes --no-deps -r "$NODEPS_LOCK_NAME" || die "pip install --no-deps -r $NODEPS_LOCK_NAME failed"
   emit_frac 900 "Installing Domovoi"
-  pip_svc install --no-deps --no-build-isolation -e . || die "pip install -e . failed"
+  pip_svc install ${from[@]+"${from[@]}"} --no-deps --no-build-isolation -e . || die "pip install -e . failed"
+  kit_stage_clear
   svc_py -c "$PY_IMPORT_CHECK" || die "the venv does not import what the services need"
   STEP_DONE_MSG="Python packages installed"
 }
 
 # ─── env ─────────────────────────────────────────────────────────────────
+
+# The host part of an http(s) URL, or nothing.
+url_host() { [[ $1 =~ ^https?://([^/:@]+)(:[0-9]+)?(/.*)?$ ]] && printf '%s' "${BASH_REMATCH[1]}"; }
+
+# ollama_host_ip: the IPv4 address --ollama-url's host is, or nothing: the
+# literal itself, else the first IPv4 address this machine resolves the
+# name to (getent ahostsv4: /etc/hosts first, where Lima writes
+# host.lima.internal). OLLAMA_HOST_IP_WHY says why there is none.
+OLLAMA_HOST_IP_WHY=""
+OLLAMA_HOST_IP=""
+ollama_host_ip() {
+  local host ip
+  OLLAMA_HOST_IP_WHY=""
+  OLLAMA_HOST_IP=""
+  host=$(url_host "$OLLAMA_API") || host=""
+  if [ -z "$host" ]; then OLLAMA_HOST_IP_WHY="$OLLAMA_API has no host name this script reads"; return 0; fi
+  if valid_ipv4 "$host"; then OLLAMA_HOST_IP=$host; printf '%s' "$host"; return 0; fi
+  ip=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR == 1 {print $1}') || ip=""
+  if [ -n "$ip" ] && valid_ipv4 "$ip"; then OLLAMA_HOST_IP=$ip; printf '%s' "$ip"; return 0; fi
+  OLLAMA_HOST_IP_WHY="this machine can't resolve $host to an IPv4 address"
+}
+
+# container_ollama_url: --ollama-url as a container on this machine reaches
+# it, with the /v1 Letta's OLLAMA_BASE_URL needs. A container resolves names
+# through Docker's DNS, which knows nothing of this machine's /etc/hosts
+# (inside a Mac host's Lima VM, host.lima.internal is in there alone), so
+# the host goes in by its IPv4 address. A loopback address is the container
+# itself in there: host.docker.internal instead (compose maps that name to
+# the Docker host, this machine). A name this machine can't resolve stays as
+# it is (with a warning at the env step).
+container_ollama_url() {
+  local host ip
+  host=$(url_host "$OLLAMA_API") || host=""
+  ip=$(ollama_host_ip)
+  case $ip in
+    "") ip=$host ;;
+    127.*) ip=host.docker.internal ;;
+  esac
+  if [ -z "$host" ] || [ -z "$ip" ]; then printf '%s/v1' "$OLLAMA_API"; return 0; fi
+  printf '%s/v1' "${OLLAMA_API/:\/\/$host/://$ip}"
+}
 
 # KEY=VALUE lines for domovoi/.env (windows-installer PLAN.md 4.9; names
 # from domovoi/config.py).
@@ -2850,6 +4016,21 @@ env_keys() {
   # The IPv4 literal: Ollama listens on 127.0.0.1 only, and "localhost"
   # would try ::1 first.
   echo "OLLAMA_URL=$OLLAMA_API"
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then
+    # An outside Ollama (the Mac host's): how long it keeps the models
+    # loaded, by tier (EXTERNAL_KEEP_ALIVE_*), and the URL Letta's container
+    # reaches it at (container_ollama_url). Without --ollama-url neither is
+    # written: the core's and compose's defaults hold, as before.
+    if [ "$TIER_EFF" = floor ]; then echo "OLLAMA_KEEP_ALIVE=$EXTERNAL_KEEP_ALIVE_FLOOR"
+    else echo "OLLAMA_KEEP_ALIVE=$EXTERNAL_KEEP_ALIVE_STANDARD"; fi
+    echo "LETTA_OLLAMA_BASE_URL=$(container_ollama_url)"
+  fi
+  if [ -n "$HOST_STT_URL" ]; then
+    echo "WHISPER_REMOTE_URL=$HOST_STT_URL"
+    echo "WHISPER_REMOTE_MODEL=$HOST_STT_MODEL"
+    if [ "$HOST_STT_SHARES_GPU" = 1 ]; then echo "WHISPER_REMOTE_SHARES_GPU=true"
+    else echo "WHISPER_REMOTE_SHARES_GPU=false"; fi
+  fi
   echo "OLLAMA_MODEL=$(tier_qa)"
   echo "OLLAMA_TOOL_MODEL=$(tier_tool)"
   echo "OLLAMA_TOOL_THINK=false"
@@ -2871,14 +4052,24 @@ env_keys() {
 # Every key env_keys can write, whatever the options of this run: a .env
 # this script creates has the template's value of each recorded as the
 # script's own, so a later run with another option still replaces it.
-ENV_MANAGED_KEYS=(WHISPER_MODEL WHISPER_DEVICE WHISPER_COMPUTE_TYPE OLLAMA_URL OLLAMA_MODEL
+ENV_MANAGED_KEYS=(WHISPER_MODEL WHISPER_DEVICE WHISPER_COMPUTE_TYPE WHISPER_REMOTE_URL WHISPER_REMOTE_MODEL WHISPER_REMOTE_SHARES_GPU OLLAMA_URL OLLAMA_KEEP_ALIVE LETTA_OLLAMA_BASE_URL OLLAMA_MODEL
   OLLAMA_TOOL_MODEL OLLAMA_TOOL_THINK OLLAMA_VISION_MODEL AI_FEATURES SATELLITE_ADOPTION_ENABLED MPD_HTTP_BASE
   MUSIC_DIR PICTURES_DIR DOCUMENTS_DIR AUDIOBOOKS_DIR PODCASTS_DIR VIDEOS_DIR)
 # Keys a checkout older than this script may have no setting for (an older
 # release installed with --ref, or stable before the release that has it):
 # its core ignores them (Settings reads .env with extra="ignore"), so the
 # verify step names them instead of failing.
-ENV_NEWER_KEYS=(AI_FEATURES)
+ENV_NEWER_KEYS=(AI_FEATURES LETTA_OLLAMA_BASE_URL WHISPER_REMOTE_URL WHISPER_REMOTE_MODEL WHISPER_REMOTE_SHARES_GPU)
+# The record's marker that a --ollama-url run wrote OLLAMA_KEEP_ALIVE and
+# LETTA_OLLAMA_BASE_URL (left only by such a run), and the keep-alive the
+# core uses without one (domovoi/config.py ollama_keep_alive).
+ENV_EXTERNAL_MARK=_OLLAMA_EXTERNAL
+# The same for --host-stt-url: a later run without it (a Mac package without
+# the speech service) blanks WHISPER_REMOTE_URL and puts
+# WHISPER_REMOTE_SHARES_GPU back to false while they still hold what this
+# script wrote, so the core stops asking a service that is gone.
+ENV_STT_MARK=_HOST_STT
+ENV_KEEP_ALIVE_DEFAULT=24h
 
 # What domovoi/.env assigns now to the keys in PROVISION_ENV_NAMES, as
 # KEY=VALUE lines, read the way the core reads it (env_bootstrap.env_values:
@@ -3040,6 +4231,10 @@ do_env() {
   local -a order=() write=() same=() kept=() others=()
   [ ! -f "$envf" ] || existed=1
   before=$(file_sig "$envf")
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then
+    ollama_host_ip >/dev/null
+    [ -z "$OLLAMA_HOST_IP_WHY" ] || warn "LETTA_OLLAMA_BASE_URL keeps the name in --ollama-url ($OLLAMA_HOST_IP_WHY), which a container may not resolve: chat mode's Letta may not reach Ollama"
+  fi
   # A NEW .env with a random Postgres password and helper secrets, and the
   # internet answer; an existing one is never rewritten (env_bootstrap's
   # contract), and --repair only appends secrets it lacks.
@@ -3079,6 +4274,39 @@ do_env() {
     write_env_record last
     rm -f "$ENV_CREATING"
   fi
+
+  # --ollama-url dropped on a later run: the two keys it made the script
+  # write go back to what a box that never had it holds, but only while
+  # the record says this script wrote them (the marker below, which only a
+  # --ollama-url run leaves) and the file still holds that very value; a
+  # value the household set since is theirs. A box that never had the
+  # option has no marker, and nothing here runs for it.
+  if [ "$OLLAMA_EXTERNAL" != 1 ] && [ "${last[$ENV_EXTERNAL_MARK]-}" = 1 ]; then
+    for k in OLLAMA_KEEP_ALIVE LETTA_OLLAMA_BASE_URL; do
+      if [ -n "${have[$k]-}" ] && [ -n "${last[$k]+x}" ] && [ "${have[$k]}" = "${last[$k]}" ]; then
+        # The core's own default for the keep-alive (blank would mean "send
+        # none", Ollama's five minutes); blank for the URL (compose then
+        # uses its default).
+        if [ "$k" = OLLAMA_KEEP_ALIVE ]; then want[$k]=$ENV_KEEP_ALIVE_DEFAULT; else want[$k]=; fi
+        order+=("$k")
+      fi
+    done
+    unset "last[$ENV_EXTERNAL_MARK]"
+  fi
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then last[$ENV_EXTERNAL_MARK]=1; fi
+  if [ -z "$HOST_STT_URL" ] && [ "${last[$ENV_STT_MARK]-}" = 1 ]; then
+    k=WHISPER_REMOTE_URL
+    if [ -n "${have[$k]-}" ] && [ -n "${last[$k]+x}" ] && [ "${have[$k]}" = "${last[$k]}" ]; then
+      want[$k]=; order+=("$k")
+    fi
+    # A bool: false, never blank (the core would refuse an empty bool).
+    k=WHISPER_REMOTE_SHARES_GPU
+    if [ "${have[$k]-}" = true ] && [ -n "${last[$k]+x}" ] && [ "${have[$k]}" = "${last[$k]}" ]; then
+      want[$k]=false; order+=("$k")
+    fi
+    unset "last[$ENV_STT_MARK]"
+  fi
+  if [ -n "$HOST_STT_URL" ]; then last[$ENV_STT_MARK]=1; fi
 
   # Each key: written when absent or still as this script last wrote it;
   # one the household set since (Settings, or by hand) is theirs.
@@ -3150,7 +4378,7 @@ do_env() {
     policy=$(svc_py -m domovoi.egress --print-policy | tr -d '[:space:]') || policy=""
     if [ "$policy" != "$INTERNET" ]; then
       if [ "$existed" = 1 ]; then
-        warn "domovoi/.env already answers the internet question with '${policy:-unanswered}'; --internet $INTERNET is not written over it (Settings, Internet changes it)"
+        warn "domovoi/.env already answers the internet question with '${policy:-unanswered}'; --internet $INTERNET is not written over it (Settings, Privacy, Internet changes it)"
       else
         die "domovoi/.env should answer the internet question with $INTERNET, the core reads '${policy:-unanswered}'"
       fi
@@ -3161,9 +4389,103 @@ do_env() {
 
 # ─── ollama ──────────────────────────────────────────────────────────────
 
+# How many requests Ollama answers at once (OLLAMA_NUM_PARALLEL), so a
+# voice turn needn't wait behind a chat reply or a story (docs/CPU_HOST.md,
+# "Answers at once"). Each extra slot costs one more context window of
+# working memory (KV cache) for every loaded model: about 144 KiB a token
+# for the routing model (qwen3) and a bit less for the Q&A model, so one
+# slot for both is (Q&A window + routing window) x 144 KiB: 1152 MiB at
+# Ollama's default 4096 each, 1728 MiB with an 8192 routing window.
+#   below the standard tier (MemTotal under tier_standard_min_mem_mib): 1
+#   the standard tier: 2;  MemTotal of 44 GiB or more (a 48 GB box): 3
+#   NVIDIA GPUs whose memory, less a reserve per card, holds the tier's
+#   models plus 4 windows: 4 (the windows then live on the cards)
+# A box steps down while MemTotal is under the standard tier's line plus
+# the extra slots' cost, so the voice models keep the room the tier counts
+# on. The GPUs are judged on stable numbers: each card's total from
+# Ollama's own start-up lines (as ollama_gpus reads them) less
+# OLLAMA_GPU_RESERVE_MIB for the desktop, the speech model or an image
+# generator, never what happened to be free at that start. A unit that
+# already has 4 keeps it down to the models plus 2 windows, and also when
+# this boot's journal has no Ollama start yet: an update's re-run doesn't
+# flip the unit (and restart Ollama) back and forth.
+OLLAMA_PARALLEL_3_MIN_MEM_MIB=45056
+OLLAMA_KV_KIB_PER_TOKEN=144
+OLLAMA_DEFAULT_CTX=4096
+# The standard tier's three models (router, Q&A, pictures), as loaded.
+OLLAMA_GPU_WEIGHTS_MIB=9400
+# Kept back on every card, whatever else it runs.
+OLLAMA_GPU_RESERVE_MIB=1536
+
+# The NVIDIA GPUs' memory, in MiB, that Ollama may count on: each card's
+# total at Ollama's last start this boot less OLLAMA_GPU_RESERVE_MIB,
+# summed (Ollama spreads a model over them; a card listed twice counts
+# once). Nothing when this boot's journal has no Ollama start.
+ollama_gpu_usable_mib() {
+  journalctl -u ollama.service -b --no-pager -o cat 2>/dev/null | awk -v reserve="$OLLAMA_GPU_RESERVE_MIB" '
+/msg="server config"/ { split("", card); seen = 0; next }
+/msg="inference compute"/ {
+  seen = 1
+  if ($0 !~ /library=(CUDA|cuda)/) next
+  id = ""
+  if (match($0, /[ \t]id=[^ \t]+/)) id = substr($0, RSTART + 4, RLENGTH - 4)
+  if (match($0, /total="[0-9.]+ [GM]iB"/)) {
+    v = substr($0, RSTART + 7, RLENGTH - 8); split(v, a, " ")
+    mib = (a[2] == "GiB") ? a[1] * 1024 : a[1]
+    card[id] = (mib > reserve) ? mib - reserve : 0
+  }
+}
+END {
+  if (!seen) exit
+  sum = 0
+  for (k in card) sum += card[k]
+  printf "%d\n", sum
+}' || true
+}
+
+# A whole number from the manifest or .env, read in base 10 (a leading
+# zero is not octal); $2 when it isn't one.
+ollama_int() {
+  if [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -gt 0 ]; then echo "$((10#$1))"; else echo "$2"; fi
+}
+
+# One context window of every loaded model, in MiB: one slot's cost.
+ollama_slot_mib() {
+  local qa tool
+  qa=$(ollama_int "$(dotenv_get OLLAMA_NUM_CTX)" "$OLLAMA_DEFAULT_CTX")
+  tool=$(ollama_int "$(dotenv_get OLLAMA_TOOL_NUM_CTX)" "$OLLAMA_DEFAULT_CTX")
+  echo $(( (qa + tool) * OLLAMA_KV_KIB_PER_TOKEN / 1024 ))
+}
+
+# The OLLAMA_NUM_PARALLEL for this box.
+ollama_parallel() {
+  local n=1 slot gpu had line mem
+  line=$(ollama_int "${M[tier_standard_min_mem_mib]:-}" 22528)
+  mem=$(ollama_int "${MEM_MIB:-0}" 0)
+  slot=$(ollama_slot_mib)
+  gpu=$(ollama_gpu_usable_mib)
+  had=$(sed -n 's/^Environment=OLLAMA_NUM_PARALLEL=\([0-9]*\)$/\1/p' "$UNIT_DIR/ollama.service" 2>/dev/null) || had=""
+  if [ -n "$gpu" ] && [ "$gpu" -ge $(( OLLAMA_GPU_WEIGHTS_MIB + 4 * slot )) ]; then
+    n=4
+  elif [ "$had" = 4 ] && { [ -z "$gpu" ] || [ "$gpu" -ge $(( OLLAMA_GPU_WEIGHTS_MIB + 2 * slot )) ]; }; then
+    n=4
+  else
+    if [ "$mem" -ge "$OLLAMA_PARALLEL_3_MIN_MEM_MIB" ]; then n=3
+    elif [ "$TIER_EFF" = standard ]; then n=2
+    fi
+    while [ "$n" -gt 1 ] && [ "$mem" -lt $(( line + (n - 1) * slot )) ]; do n=$((n - 1)); done
+  fi
+  echo "$n"
+}
+
 # The unit docs/LINUX_HOST.md gives ("the unit install.sh writes"); the
-# Python test holds the two together.
+# Python test holds the two together. One Environment= line more when
+# Ollama answers more than one request at once (ollama_parallel); if that
+# can't be worked out, none, never a broken unit.
 ollama_unit_text() {
+  local n
+  n=$(ollama_parallel) || n=1
+  [[ "$n" =~ ^[1-4]$ ]] || n=1
   cat <<'EOF'
 [Unit]
 Description=Ollama Service
@@ -3171,6 +4493,9 @@ After=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/ollama serve
+EOF
+  if [ "$n" -gt 1 ]; then echo "Environment=OLLAMA_NUM_PARALLEL=$n"; fi
+  cat <<'EOF'
 User=ollama
 Group=ollama
 Restart=always
@@ -3226,6 +4551,7 @@ fetch_pinned() {
   local url=$1 dest=$2 sha=$3 label=$4 part=$2.part total attempt got
   install -d -m 0755 "$(dirname "$dest")"
   if sha_ok "$dest" "$sha"; then log "using the cached $dest"; return 0; fi
+  no_net "the download of $label ($url)"
   rm -f "$dest"
   total=$(curl -fsSLI --max-time 30 "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="content-length:" {n=$2} END {print n+0}') || total=0
   for attempt in 1 2; do
@@ -3253,29 +4579,62 @@ fetch_pinned() {
   emit_bytes "$(path_bytes "$dest")" "$(path_bytes "$dest")" "Downloaded $label"
 }
 
+skip_ollama() {
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then echo "--ollama-url: Ollama runs outside this machine, at $OLLAMA_API"; return 0; fi
+  return 1
+}
 inputs_ollama() {
   load_ollama_pin
   echo "$OLLAMA_VERSION $OLLAMA_SHA256"
   ollama_unit_text
 }
+# The core's account reads Ollama's models folder (the server's offline
+# kit builder copies the models this server has instead of downloading
+# them again, domovoi/kit_builder/ollama_store.py): the service user joins
+# the ollama group, and the ollama account's home (0750 from useradd on
+# Ubuntu) lets that group in. Ollama writes its models 0755/0644 itself.
+# Nothing is opened to other accounts; ollama's own key (~/.ollama/id_*,
+# 0600) stays its own.
+ollama_home() { getent passwd ollama 2>/dev/null | cut -d: -f6; }
+ollama_models_readable() {
+  local h
+  if ! in_group ollama; then
+    usermod -aG ollama "$SVC_USER" || die "usermod -aG ollama $SVC_USER failed"
+    log "added $SVC_USER to the ollama group: the core reads Ollama's models folder (for the offline kit)"
+  fi
+  h=$(ollama_home)
+  if [ -n "$h" ] && [ -d "$ROOT$h" ]; then chmod g+rx "$ROOT$h" || warn "can't let the ollama group into $h"; fi
+}
 check_ollama() {
   load_ollama_pin
-  [ -x "$OLLAMA_BIN" ] && [ "$(cat "$OLLAMA_STAMP" 2>/dev/null)" = "$OLLAMA_VERSION $OLLAMA_SHA256" ] \
+  in_group ollama && [ -x "$OLLAMA_BIN" ] && [ "$(cat "$OLLAMA_STAMP" 2>/dev/null)" = "$OLLAMA_VERSION $OLLAMA_SHA256" ] \
     && ollama_unit_text | cmp -s - "$UNIT_DIR/ollama.service" \
     && systemctl is-active --quiet ollama.service \
     && [ "$(ollama_served_version)" = "$OLLAMA_VERSION" ]
 }
 plan_ollama() {
-  if [ -n "$OLLAMA_VERSION" ]; then echo "Ollama $OLLAMA_VERSION, SHA-256 $OLLAMA_SHA256 (docs/LINUX_HOST.md)"
+  if [ -n "$OLLAMA_VERSION" ]; then echo "Ollama $OLLAMA_VERSION ($OLLAMA_ASSET), SHA-256 $OLLAMA_SHA256 (docs/LINUX_HOST.md)"
   else echo "the Ollama release docs/LINUX_HOST.md pins, checked against its SHA-256"; fi
 }
 do_ollama() {
   local changed=0 url tarball v i
   load_ollama_pin
   if [ ! -x "$OLLAMA_BIN" ] || [ "$(cat "$OLLAMA_STAMP" 2>/dev/null)" != "$OLLAMA_VERSION $OLLAMA_SHA256" ]; then
-    url=https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/ollama-linux-amd64.tar.zst
-    tarball=$CACHE_DIR/ollama-linux-amd64-v$OLLAMA_VERSION.tar.zst
-    fetch_pinned "$url" "$tarball" "$OLLAMA_SHA256" "Ollama $OLLAMA_VERSION"
+    url=https://github.com/ollama/ollama/releases/download/v$OLLAMA_VERSION/$OLLAMA_ASSET
+    tarball=$CACHE_DIR/${OLLAMA_ASSET%.tar.zst}-v$OLLAMA_VERSION.tar.zst
+    if kit; then
+      # The kit's copy of the same release asset, held to the same pin.
+      install -d -m 0755 "$CACHE_DIR"
+      kit_has "ollama/$OLLAMA_ASSET" || die "The offline kit has no Ollama $OLLAMA_VERSION (ollama/$OLLAMA_ASSET), the one this release pins: the kit is not right; make it again"
+      emit_frac 100 "Copying Ollama $OLLAMA_VERSION off the offline kit"
+      kit_py copy "ollama/$OLLAMA_ASSET" "$tarball" || die "offline kit: ollama/$OLLAMA_ASSET can't be copied off the stick"
+      if ! sha_ok "$tarball" "$OLLAMA_SHA256"; then
+        rm -f "$tarball"
+        die "the offline kit's ollama/$OLLAMA_ASSET is not the Ollama $OLLAMA_VERSION docs/LINUX_HOST.md pins (SHA-256 $OLLAMA_SHA256); nothing was installed"
+      fi
+    else
+      fetch_pinned "$url" "$tarball" "$OLLAMA_SHA256" "Ollama $OLLAMA_VERSION"
+    fi
     systemctl stop ollama.service >/dev/null 2>&1 || true
     # docs/LINUX_HOST.md: replace lib/ollama whole, then unpack bin/ and lib/.
     rm -rf "$OLLAMA_PREFIX/lib/ollama"
@@ -3288,6 +4647,7 @@ do_ollama() {
   if ! id -u ollama >/dev/null 2>&1; then
     useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
   fi
+  ollama_models_readable
   if write_if_changed "$UNIT_DIR/ollama.service" 0644 < <(ollama_unit_text); then changed=1; fi
   systemctl daemon-reload
   systemctl enable --quiet ollama.service
@@ -3397,6 +4757,7 @@ pull_model() {
   local tag=$1 i=$2 n=$3 line status="" last_status="" ok=0 now last=0 d sum_t sum_c f
   local re_err='"error":"([^"]*)"' re_st='"status":"([^"]*)"' re_dg='"digest":"([^"]*)"' re_t='"total":([0-9]+)' re_c='"completed":([0-9]+)'
   local -A tot=() com=()
+  no_net "ollama pull $tag"
   while IFS= read -r line; do
     if [[ $line =~ $re_err ]]; then echo "ollama: ${BASH_REMATCH[1]}" >&2; return 1; fi
     status=""
@@ -3461,6 +4822,37 @@ plan_models() {
   if [ "$PULL_VISION" = 0 ]; then echo "(--no-vision-model: $(tier_vision) is not pulled)"; fi
   echo "(--no-ai-models: none of these is pulled; Ollama itself is still installed)"
 }
+# version_at_least HAVE WANT: X.Y.Z HAVE is WANT or newer (a suffix such
+# as -rc0 is ignored, as domovoi/clients/ollama.py reads it).
+version_at_least() {
+  local -a h w
+  local i
+  [[ $1 =~ ^v?([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || return 1
+  h=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]:-0}")
+  [[ $2 =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  w=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+  for i in 0 1 2; do
+    if [ "$((10#${h[$i]}))" -gt "$((10#${w[$i]}))" ]; then return 0; fi
+    if [ "$((10#${h[$i]}))" -lt "$((10#${w[$i]}))" ]; then return 1; fi
+  done
+  return 0
+}
+
+# An Ollama at --ollama-url is the household's or the host's, not this
+# script's pin: it must answer, and be OLLAMA_MIN_VERSION or newer, before
+# anything is pulled into it.
+check_external_ollama() {
+  local v
+  v=$(ollama_served_version) || v=""
+  [ -n "$v" ] || die "no Ollama answers at $OLLAMA_API (--ollama-url): start it, or check the address, then run this again"
+  if [ "$v" = 0.0.0 ]; then
+    warn "the Ollama at $OLLAMA_API reports version 0.0.0 (a build from source): its features can't be told from that; Domovoi needs $OLLAMA_MIN_VERSION or newer"
+  elif ! version_at_least "$v" "$OLLAMA_MIN_VERSION"; then
+    die "the Ollama at $OLLAMA_API is version $v; Domovoi needs $OLLAMA_MIN_VERSION or newer: update that Ollama, then run this again"
+  fi
+  log "Ollama $v at $OLLAMA_API (Domovoi needs $OLLAMA_MIN_VERSION or newer)"
+}
+
 # remove_model TAG: DELETE /api/delete, so a build that failed its pin is
 # not left where chat would use it. True once Ollama no longer lists TAG.
 remove_model() {
@@ -3469,6 +4861,57 @@ remove_model() {
   local left
   left=$(model_digest "$1") || return 1
   [ -z "$left" ]
+}
+
+# Kit mode: where the kit keeps a model's manifest (Ollama's own layout,
+# ollama/models/manifests/registry.ollama.ai/<namespace>/<model>/<tag>),
+# and the models folder of this machine's Ollama (the ollama user's home,
+# as the unit runs it).
+kit_model_manifest() {
+  local tag=$1 name ver
+  name=${tag%%:*} ver=${tag#*:}
+  [[ $name == */* ]] || name=library/$name
+  printf 'ollama/models/manifests/registry.ollama.ai/%s/%s' "$name" "$ver"
+}
+ollama_models_dir() {
+  local h
+  h=$(getent passwd ollama 2>/dev/null | cut -d: -f6) || h=""
+  printf '%s%s/.ollama/models' "$ROOT" "${h:-/usr/share/ollama}"
+}
+as_ollama() { runuser -u ollama -- "$@"; }
+# kit_install_model TAG DIGEST I N: TAG from the kit into Ollama's models
+# folder. Status 1 when the kit doesn't have it. Its manifest must be the
+# pinned build (the digest Ollama reports is the manifest's SHA-256) before
+# anything is copied; each blob it names must be the blob of that name;
+# then Ollama must list TAG at DIGEST. Written as the ollama user, blobs
+# first, the manifest last (until then Ollama doesn't know the model).
+kit_install_model() {
+  local tag=$1 want=$2 i=$3 n=$4 mpath man dir d blob name k=0 nblobs
+  mpath=$(kit_model_manifest "$tag")
+  kit_has "$mpath" || return 1
+  emit_frac $(( i * 1000 / n )) "Copying $tag off the offline kit"
+  man=$(kit_stage "$mpath")
+  [ "$(sha256_of "$man")" = "$want" ] \
+    || die "the offline kit's $tag is not the build this release pins (its manifest's SHA-256 is $(sha256_of "$man"), the pin is $want); nothing of it was installed"
+  dir=$(ollama_models_dir)
+  name=${mpath#ollama/models/manifests/}
+  as_ollama mkdir -p "$dir/blobs" "$dir/manifests/$(dirname "$name")" || die "can't create Ollama's models folder $dir as the ollama user"
+  nblobs=$(grep -o 'sha256:[0-9a-f]\{64\}' "$man" | sort -u | grep -c .) || nblobs=0
+  [ "$nblobs" -gt 0 ] || die "the offline kit's manifest of $tag names no blobs"
+  for d in $(grep -o 'sha256:[0-9a-f]\{64\}' "$man" | sort -u | cut -d: -f2); do
+    k=$((k + 1))
+    if [ -f "$dir/blobs/sha256-$d" ] && [ "$(sha256_of "$dir/blobs/sha256-$d")" = "$d" ]; then continue; fi
+    emit_frac $(( (i * 1000 + k * 1000 / (nblobs + 1)) / n )) "Copying $tag off the offline kit ($k of $nblobs)"
+    blob=$(kit_stage "ollama/models/blobs/sha256-$d")
+    [ "$(sha256_of "$blob")" = "$d" ] || die "the offline kit's blob sha256-$d of $tag is not the blob of that name; nothing more was installed"
+    as_ollama cp "$blob" "$dir/blobs/.sha256-$d.part" && as_ollama mv -f "$dir/blobs/.sha256-$d.part" "$dir/blobs/sha256-$d" \
+      || die "can't write $dir/blobs/sha256-$d as the ollama user (is the disk full?)"
+    rm -f -- "$blob"
+  done
+  as_ollama cp "$man" "$dir/manifests/$name.part" && as_ollama mv -f "$dir/manifests/$name.part" "$dir/manifests/$name" \
+    || die "can't write $tag's manifest into $dir as the ollama user"
+  kit_stage_clear
+  log "$tag copied from the offline kit (manifest ${want:0:12}, $nblobs blobs, each checked)"
 }
 
 # The tier's QA model and router are the voice assistant itself, so a pull
@@ -3482,6 +4925,7 @@ remove_model() {
 # it; the next provision run tries the pinned build again.
 do_models() {
   local tag want got i=0 n vision_off=""
+  if [ "$OLLAMA_EXTERNAL" = 1 ]; then check_external_ollama; fi
   n=$(model_pairs | grep -c .)
   if [ "$PULL_VISION" = 1 ]; then
     log "the vision model $(tier_vision) reads pictures in chat (about 1.9 GB; --no-vision-model leaves it out)"
@@ -3493,11 +4937,36 @@ do_models() {
     if [ "$got" = "$want" ]; then
       log "$tag is present (digest ${want:0:12})"
     else
-      [ -z "$got" ] || warn "$tag is present with digest ${got:0:12}, not the pinned ${want:0:12}: pulling it again"
-      log "pulling $tag"
-      pull_model "$tag" "$i" "$n" || die "ollama pull $tag failed"
-      got=$(model_digest "$tag") || die "Ollama did not list its models (GET $OLLAMA_API/api/tags) after pulling $tag"
-      [ -n "$got" ] || die "$tag is not among Ollama's models after the pull"
+      [ -z "$got" ] || warn "$tag is present with digest ${got:0:12}, not the pinned ${want:0:12}: $(kit && echo "copying it from the offline kit" || echo "pulling it again")"
+      if kit; then
+        local copied=1
+        if [ "$OLLAMA_EXTERNAL" = 1 ]; then
+          # A Mac's VM: the Mac's setup copies the kit's models into its own
+          # Ollama before this runs. One on the kit and not there is a fault.
+          if kit_has "$(kit_model_manifest "$tag")"; then
+            die "$tag is on the offline kit but not in the Ollama at $OLLAMA_API at the pinned build (${want:0:12}): the Mac's setup copies the kit's models into its Ollama before this runs. Run Setup again (Repair) with the stick plugged in."
+          fi
+          copied=0
+        elif ! kit_install_model "$tag" "$want" "$i" "$n"; then
+          copied=0
+        fi
+        if [ "$copied" = 0 ]; then
+          # Not on the kit. Only the vision model may be missing (pictures
+          # in chat unticked): the install goes on without it, as online
+          # when the registry serves another build.
+          [ "$PULL_VISION" = 1 ] && [ "$tag" = "$(tier_vision)" ] \
+            || die "The offline kit has no $tag, the model this tier needs. Install with --no-ai-models, or make a kit with AI chat ticked."
+          warn "the offline kit has no $tag (pictures in chat were not ticked when it was made): Domovoi is installed without the vision model, so chat can't read pictures. An admin can add it later in the dashboard, Settings, Models, with internet."
+          vision_off=$tag
+          i=$((i + 1))
+          continue
+        fi
+      else
+        log "pulling $tag"
+        pull_model "$tag" "$i" "$n" || die "ollama pull $tag failed"
+      fi
+      got=$(model_digest "$tag") || die "Ollama did not list its models (GET $OLLAMA_API/api/tags) after $(kit && echo "copying" || echo "pulling") $tag"
+      [ -n "$got" ] || die "$tag is not among Ollama's models after the $(kit && echo "copy from the offline kit" || echo "pull")"
       if [ "$got" != "$want" ] && [ "$PULL_VISION" = 1 ] && [ "$tag" = "$(tier_vision)" ]; then
         remove_model "$tag" || die "$tag has digest $got after the pull, the manifest pins $want, and removing it from Ollama failed"
         warn "$tag has digest ${got:0:12} after the pull, the manifest pins ${want:0:12}: the registry now serves another build under that tag, so it was removed. Domovoi is installed without the vision model: chat can't read pictures. An admin can add it in the dashboard, Settings, Models (that pull is not checked against the pin)."
@@ -3531,6 +5000,41 @@ import_faster_whisper()
 from faster_whisper.utils import download_model
 print(download_model(sys.argv[1], revision=sys.argv[2]))'
 
+# kit_whisper DIR: the pinned snapshot from the kit (speech/whisper-MODEL/:
+# model.bin and the small files beside it, as the online download brings
+# them from the pinned revision) into DIR/snapshots/<revision>, laid out as
+# that download lays it out (one snapshot, no refs/main: the core loads it
+# by path). model.bin is held to its pin before anything is put there.
+kit_whisper() {
+  local dir=$1 prefix p staged snap
+  prefix=speech/whisper-${M[whisper_model]}/
+  kit_has "${prefix}model.bin" || die "The offline kit has no speech recognition model (${prefix}model.bin): the kit is not right; make it again"
+  emit_frac 100 "Copying Whisper ${M[whisper_model]} off the offline kit"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [[ ${p#"$prefix"} != */* ]] || continue
+    # Only the files a Whisper model folder holds (L39): whatever else a
+    # stick carries there is never put beside the model.
+    case ${p#"$prefix"} in
+      model.bin|config.json|tokenizer.json|preprocessor_config.json|vocabulary.json|vocabulary.txt) ;;
+      *) continue ;;
+    esac
+    kit_stage "$p" >/dev/null
+  done < <(kit_py list "$prefix")
+  staged=$KIT_STAGE/$prefix
+  if [ "$(sha256_of "${staged}model.bin")" != "${M[whisper_model_bin_sha256]}" ]; then
+    kit_stage_clear
+    die "the offline kit's Whisper model.bin is not the one this release pins (SHA-256 ${M[whisper_model_bin_sha256]}); nothing was installed"
+  fi
+  snap=$dir/snapshots/${M[whisper_revision]}
+  as_svc mkdir -p "$snap" || die "can't create $snap as $SVC_USER"
+  for p in "$staged"*; do
+    [ -f "$p" ] || continue
+    as_svc cp "$p" "$snap/.$(basename "$p").part" && as_svc mv -f "$snap/.$(basename "$p").part" "$snap/$(basename "$p")" \
+      || die "can't write $snap/$(basename "$p") as $SVC_USER"
+  done
+  kit_stage_clear
+}
 skip_whisper() { if [ "$SKIP_MODELS" = 1 ]; then echo "--skip-models: the Whisper model is not downloaded"; return 0; fi; return 1; }
 inputs_whisper() {
   local k
@@ -3543,9 +5047,14 @@ do_whisper() {
   local dir bin got snaps
   dir=$(hf_repo_dir)
   bin=$(whisper_bin)
-  start_watch "$dir" "${M[whisper_model_bin_bytes]}" "Downloading Whisper ${M[whisper_model]}"
-  svc_py -c "$PY_WHISPER" "${M[whisper_model]}" "${M[whisper_revision]}" >/dev/null || { stop_watch; die "the Whisper download failed"; }
-  stop_watch
+  if kit; then
+    kit_whisper "$dir"
+  else
+    no_net "the Whisper download"
+    start_watch "$dir" "${M[whisper_model_bin_bytes]}" "Downloading Whisper ${M[whisper_model]}"
+    svc_py -c "$PY_WHISPER" "${M[whisper_model]}" "${M[whisper_revision]}" >/dev/null || { stop_watch; die "the Whisper download failed"; }
+    stop_watch
+  fi
   [ -f "$bin" ] || die "no model.bin at $bin after the download"
   got=$(sha256_of "$bin")
   if [ "$got" != "${M[whisper_model_bin_sha256]}" ]; then
@@ -3586,6 +5095,114 @@ d.mkdir(parents=True, exist_ok=True)
 with egress.override_policy("always"):
     print(tts._piper_download(sys.argv[1], d))'
 
+# Voice ID's speaker model, beside the voices: its file name, SHA-256 and
+# size (domovoi/clients/speaker_encoder.py), and the fetch, held open like
+# the voices' (download_model checks the size and digest before it moves
+# the file into place).
+PY_SPEAKER_INFO='#provision:speaker-info
+from domovoi.clients import speaker_encoder as se
+print(se.MODEL_FILE)
+print(se.MODEL_SHA256)
+print(se.MODEL_BYTES)'
+PY_SPEAKER_DOWNLOAD='#provision:speaker-download
+import sys
+from pathlib import Path
+from domovoi import egress
+from domovoi.clients import speaker_encoder as se
+with egress.override_policy("always"):
+    print(se.download_model(Path(sys.argv[1])))'
+# Kit mode (see The offline kit): the same files from the stick, copied off
+# it into root's stage first, then checked here, as the service user,
+# against the same pins as a download, and moved into place the same way:
+# nothing unchecked where the core looks. Each takes the staged file(s).
+PY_PIPER_FROM_KIT='#provision:piper-from-kit
+import hashlib, os, shutil, sys
+from pathlib import Path
+from domovoi.clients import tts
+voice, onnx_src, json_src, d = sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])
+onnx_sha, onnx_size, json_blob, json_size = tts.PIPER_PINS[voice]
+data = Path(json_src).read_bytes()
+if len(data) != json_size or tts._git_blob_sha1(data) != json_blob:
+    sys.exit("%s.onnx.json on the offline kit does not match its pin" % voice)
+h = hashlib.sha256()
+n = 0
+with open(onnx_src, "rb") as f:
+    for b in iter(lambda: f.read(1 << 20), b""):
+        h.update(b)
+        n += len(b)
+if n != onnx_size or h.hexdigest() != onnx_sha:
+    sys.exit("%s.onnx on the offline kit does not match its pin %s" % (voice, onnx_sha))
+d.mkdir(parents=True, exist_ok=True)
+po, pj = d / (".%s.onnx.part" % voice), d / (".%s.onnx.json.part" % voice)
+try:
+    shutil.copyfile(onnx_src, po)
+    pj.write_bytes(data)
+    os.replace(po, d / (voice + ".onnx"))
+    os.replace(pj, d / (voice + ".onnx.json"))
+finally:
+    po.unlink(missing_ok=True)
+    pj.unlink(missing_ok=True)
+print(d / (voice + ".onnx"))'
+PY_SPEAKER_FROM_KIT='#provision:speaker-from-kit
+import hashlib, os, shutil, sys
+from pathlib import Path
+from domovoi.clients import speaker_encoder as se
+src, d = sys.argv[1], Path(sys.argv[2])
+h = hashlib.sha256()
+n = 0
+with open(src, "rb") as f:
+    for b in iter(lambda: f.read(1 << 20), b""):
+        h.update(b)
+        n += len(b)
+if n != se.MODEL_BYTES or h.hexdigest() != se.MODEL_SHA256:
+    sys.exit("%s on the offline kit does not match its pin %s" % (se.MODEL_FILE, se.MODEL_SHA256))
+d.mkdir(parents=True, exist_ok=True)
+part = d / ("." + se.MODEL_FILE + ".part")
+try:
+    shutil.copyfile(src, part)
+    os.replace(part, d / se.MODEL_FILE)
+finally:
+    part.unlink(missing_ok=True)
+print(d / se.MODEL_FILE)'
+# Domovoi's wake word, the household default a new install starts with
+# (domovoi/wake_default.py): online the core downloads it itself, through
+# the internet gate; from a kit it is put where that download puts it, held
+# to the same pin. "check" says whether it is there (status 0), "install
+# SRC" puts SRC there.
+PY_WAKE_FROM_KIT='#provision:wake-from-kit
+import hashlib, os, shutil, sys
+from domovoi import wake_default as wd
+w = wd.PUBLISHED[wd.NEW_INSTALL_WORD]
+if sys.argv[1] == "check":
+    sys.exit(0 if wd.published_ready(w.slug) else 1)
+src = sys.argv[2]
+h = hashlib.sha256()
+n = 0
+with open(src, "rb") as f:
+    for b in iter(lambda: f.read(1 << 20), b""):
+        h.update(b)
+        n += len(b)
+if not w.pinned or n != w.size or h.hexdigest() != w.sha256:
+    sys.exit("%s on the offline kit does not match its pin %s" % (w.file, w.sha256))
+dest = wd.published_path(w)
+dest.parent.mkdir(parents=True, exist_ok=True)
+part = dest.with_name("." + dest.name + ".part")
+try:
+    shutil.copyfile(src, part)
+    os.replace(part, dest)
+finally:
+    part.unlink(missing_ok=True)
+print(dest)'
+SPEAKER_FILE="" SPEAKER_SHA="" SPEAKER_SIZE=0
+speaker_info() {
+  local -a lines
+  mapfile -t lines < <(svc_py -c "$PY_SPEAKER_INFO") || return 1
+  SPEAKER_FILE=${lines[0]:-} SPEAKER_SHA=${lines[1]:-} SPEAKER_SIZE=${lines[2]:-0}
+  [[ $SPEAKER_SIZE =~ ^[0-9]+$ ]] || SPEAKER_SIZE=0
+  [ -n "$SPEAKER_FILE" ] && [ -n "$SPEAKER_SHA" ]
+}
+speaker_ok() { sha_ok "$ROOT$PIPER_DIR/$SPEAKER_FILE" "$SPEAKER_SHA"; }
+
 # piper_info: PIPER_DIR, and per voice (the configured one first, then the
 # three Domovoi offers) PIPER_VOICES / PIPER_SHAS ("-": no pin) / PIPER_SIZES.
 # One value per line, three lines a voice, so a name with spaces (the path
@@ -3607,7 +5224,11 @@ piper_info() {
   done
   [ -n "$PIPER_DIR" ] && [ ${#PIPER_VOICES[@]} -gt 0 ]
 }
-inputs_piper() { piper_info || return 1; printf '%s\n' "$PIPER_DIR" "${PIPER_VOICES[@]}" "${PIPER_SHAS[@]}"; }
+inputs_piper() {
+  piper_info || return 1
+  speaker_info || return 1
+  printf '%s\n' "$PIPER_DIR" "${PIPER_VOICES[@]}" "${PIPER_SHAS[@]}" "$SPEAKER_SHA"
+}
 piper_voice_ok() {  # piper_voice_ok I: voice I is on disk and matches its pin
   sha_ok "$ROOT$PIPER_DIR/${PIPER_VOICES[$1]}.onnx" "${PIPER_SHAS[$1]}" \
     && [ -f "$ROOT$PIPER_DIR/${PIPER_VOICES[$1]}.onnx.json" ]
@@ -3619,11 +5240,30 @@ check_piper() {
     [ "${PIPER_SHAS[$i]}" = - ] && continue
     piper_voice_ok "$i" || return 1
   done
+  speaker_info && speaker_ok || return 1
+  # Kit mode: the wake word too, when the kit has it.
+  ! kit || ! kit_has "wake/$WAKE_WORD_FILE" || svc_py -c "$PY_WAKE_FROM_KIT" check >/dev/null 2>&1
+}
+# The wake word a new install starts with (wake_default.NEW_INSTALL_WORD),
+# as the kit names its file.
+WAKE_WORD_FILE=domovoi_v1.onnx
+kit_wake_word() {
+  if svc_py -c "$PY_WAKE_FROM_KIT" check >/dev/null 2>&1; then return 0; fi
+  if ! kit_has "wake/$WAKE_WORD_FILE"; then
+    warn "the offline kit has no Domovoi wake word (wake/$WAKE_WORD_FILE): new rooms wake on \"Hey Jarvis\" until it is here (the dashboard says so; an admin can add it later)"
+    return 0
+  fi
+  svc_py -c "$PY_WAKE_FROM_KIT" install "$(kit_stage "wake/$WAKE_WORD_FILE")" >/dev/null \
+    || die "the Domovoi wake word on the offline kit failed its check; nothing of it was installed"
+  kit_stage_clear
+  log "the Domovoi wake word from the offline kit (checked against its pin)"
 }
 do_piper() {
   local i v total=0 done_bytes=0 got=()
   piper_info || die "could not read the Piper voice setting"
+  speaker_info || die "could not read voice ID's speaker model pin"
   for i in "${!PIPER_VOICES[@]}"; do total=$((total + PIPER_SIZES[i])); done
+  total=$((total + SPEAKER_SIZE))
   for i in "${!PIPER_VOICES[@]}"; do
     v=${PIPER_VOICES[$i]}
     if [ "${PIPER_SHAS[$i]}" = - ]; then
@@ -3631,20 +5271,241 @@ do_piper() {
       continue
     fi
     if ! piper_voice_ok "$i"; then
-      start_watch "$ROOT$PIPER_DIR/.$v.onnx.part" "${PIPER_SIZES[$i]}" "Downloading the voice $v"
-      svc_py -c "$PY_PIPER_DOWNLOAD" "$v" "$PIPER_DIR" >/dev/null || { stop_watch; die "the Piper voice download failed ($v)"; }
-      stop_watch
+      if kit; then
+        kit_has "speech/piper/$v.onnx" && kit_has "speech/piper/$v.onnx.json" \
+          || die "The offline kit has no voice $v (speech/piper/$v.onnx and .onnx.json): the kit is not right; make it again"
+        svc_py -c "$PY_PIPER_FROM_KIT" "$v" "$(kit_stage "speech/piper/$v.onnx")" "$(kit_stage "speech/piper/$v.onnx.json")" "$PIPER_DIR" >/dev/null \
+          || die "the voice $v on the offline kit failed its check; nothing of it was installed"
+        kit_stage_clear
+      else
+        no_net "the Piper voice download ($v)"
+        start_watch "$ROOT$PIPER_DIR/.$v.onnx.part" "${PIPER_SIZES[$i]}" "Downloading the voice $v"
+        svc_py -c "$PY_PIPER_DOWNLOAD" "$v" "$PIPER_DIR" >/dev/null || { stop_watch; die "the Piper voice download failed ($v)"; }
+        stop_watch
+      fi
     fi
     sha_ok "$ROOT$PIPER_DIR/$v.onnx" "${PIPER_SHAS[$i]}" || die "$v.onnx does not match its pin ${PIPER_SHAS[$i]}"
     done_bytes=$((done_bytes + PIPER_SIZES[i]))
     emit_bytes "$done_bytes" "$total" "Downloaded the voice $v"
     got+=("$v")
   done
+  if ! speaker_ok; then
+    if kit; then
+      kit_has "speech/speaker/$SPEAKER_FILE" || die "The offline kit has no voice ID model (speech/speaker/$SPEAKER_FILE): the kit is not right; make it again"
+      svc_py -c "$PY_SPEAKER_FROM_KIT" "$(kit_stage "speech/speaker/$SPEAKER_FILE")" "$PIPER_DIR" >/dev/null \
+        || die "voice ID's model on the offline kit failed its check; nothing of it was installed"
+      kit_stage_clear
+    else
+      no_net "the voice ID model download"
+      start_watch "$ROOT$PIPER_DIR/.$SPEAKER_FILE.part" "$SPEAKER_SIZE" "Downloading the voice ID model"
+      svc_py -c "$PY_SPEAKER_DOWNLOAD" "$PIPER_DIR" >/dev/null || { stop_watch; die "the voice ID model download failed"; }
+      stop_watch
+    fi
+  fi
+  speaker_ok || die "$SPEAKER_FILE does not match its pin $SPEAKER_SHA"
+  emit_bytes "$((done_bytes + SPEAKER_SIZE))" "$total" "Downloaded the voice ID model"
+  # From a kit also the wake word: online the core downloads it itself on
+  # first need, which an offline house never could.
+  if kit; then kit_wake_word; fi
   if [ ${#got[@]} -eq 0 ]; then
     STEP_DONE_MSG="Voice ${PIPER_VOICES[0]} left to the core"
   else
     STEP_DONE_MSG="Voices ${got[*]}"
   fi
+}
+
+# ─── phone-app ───────────────────────────────────────────────────────────
+
+# The Android app phones install from this server (domovoi/android_app.py):
+# the release android/release.json names, from the project's GitHub
+# release, each APK held to its pinned size, SHA-256 and release-key
+# signature (check_apk) before it is kept, into the core's own cache
+# (~/.domovoi/satellite_media/cache/android_app/<versionCode>/). Fetched
+# ahead like the voices, whatever the internet answer (owner decision
+# 2026-11-15): the egress gate is held open for this one call. Never
+# fatal: a box with no internet finishes its install without it, says so
+# here and in the finish step, and an admin downloads or uploads it later
+# from the dashboard (Settings, Phones & browsers, Get the Domovoi app).
+#
+# phone-app-info prints, one value a line: here, missing or none (no app
+# release yet); then, for here and missing, the version, the release's size
+# in bytes and the cache folder.
+PY_PHONE_APP_INFO='#provision:phone-app-info
+from domovoi import android_app as aa
+m = aa.load_manifest()
+rel = m.get("release")
+if not rel:
+    print("none")
+else:
+    print("here" if aa._complete(m) else "missing")
+    print(rel["version_name"])
+    print(sum(int(a["size"]) for a in rel["apks"]))
+    print(aa._bucket_path(m))'
+# Kit mode: each APK on the stick (staged by root) as an admin's upload,
+# through accept_upload: kept only if it is one of the release's files
+# (size, SHA-256) and signed with the release key (check_apk). The upload
+# is a copy in the cache, which accept_upload removes either way.
+PY_PHONE_APP_FROM_KIT='#provision:phone-app-from-kit
+import shutil, sys, tempfile
+from pathlib import Path
+from domovoi import android_app as aa
+m = aa.load_manifest()
+ok = bad = 0
+for src in sys.argv[1:]:
+    tmp = tempfile.NamedTemporaryFile(dir=aa._bucket(m), prefix=".kit-", suffix=".apk", delete=False)
+    tmp.close()
+    shutil.copyfile(src, tmp.name)
+    try:
+        aa.accept_upload(m, Path(tmp.name))
+        ok += 1
+    except aa.ApkRefused as e:
+        bad += 1
+        print("refused %s: %s" % (src.rsplit("/", 1)[-1], e))
+print("%d app files from the offline kit kept, %d refused" % (ok, bad))
+raise SystemExit(0 if aa._complete(m) else 1)'
+PY_PHONE_APP_DOWNLOAD='#provision:phone-app-download
+import logging
+from domovoi import egress
+from domovoi import android_app as aa
+logging.basicConfig(level=logging.WARNING, format="%(message)s")
+m = aa.load_manifest()
+with egress.override_policy("always"):
+    ok, message = aa.fetch(m)
+print(message)
+raise SystemExit(0 if ok else 1)'
+# What the install says when the app couldn't be put here: the step's
+# summary and warning, and again in the finish step.
+PHONE_APP_MISSING_MSG="The phone app couldn't be downloaded: this server needs the internet once, at some point, to put it here (or upload it in Settings)"
+# yes (on this server), no (couldn't be downloaded) or empty (unknown, or
+# no app release yet): the final line's "phone_app".
+PHONE_APP=""
+PHONE_APP_STATE="" PHONE_APP_VERSION="" PHONE_APP_BYTES=0 PHONE_APP_DIR=""
+phone_app_info() {
+  local -a lines
+  mapfile -t lines < <(svc_py -c "$PY_PHONE_APP_INFO" 2>/dev/null) || return 1
+  PHONE_APP_STATE=${lines[0]:-} PHONE_APP_VERSION=${lines[1]:-} PHONE_APP_BYTES=${lines[2]:-0} PHONE_APP_DIR=${lines[3]:-}
+  [[ $PHONE_APP_BYTES =~ ^[0-9]+$ ]] || PHONE_APP_BYTES=0
+  case $PHONE_APP_STATE in
+    none) return 0 ;;
+    here|missing) [ -n "$PHONE_APP_VERSION" ] && [ -n "$PHONE_APP_DIR" ] ;;
+    *) return 1 ;;
+  esac
+}
+phone_app_mb() { echo "$((($1 + 524288) / 1048576)) MB"; }
+inputs_phone_app() { file_sig "$CHECKOUT/android/release.json"; echo "$SVC_HOME"; }
+# Already here (a re-run, or an install over an earlier one), or no release
+# to fetch: skipped. Missing: fetched again, every run, until it is here.
+check_phone_app() {
+  # Kit mode: the rooms' files from the kit too (kit_rooms), once per kit.
+  if kit && ! kit_rooms_done; then return 1; fi
+  phone_app_info || return 1
+  case $PHONE_APP_STATE in
+    here) PHONE_APP=yes; return 0 ;;
+    none) return 0 ;;
+  esac
+  return 1
+}
+plan_phone_app() {
+  if [ -x "$VENV_PY" ] && phone_app_info; then
+    case $PHONE_APP_STATE in
+      none) echo "no app release yet (android/release.json): nothing to download" ;;
+      here) echo "Domovoi $PHONE_APP_VERSION for phones is already in $PHONE_APP_DIR" ;;
+      *) echo "Domovoi $PHONE_APP_VERSION for phones ($(phone_app_mb "$PHONE_APP_BYTES")) from the project's GitHub release into $PHONE_APP_DIR,"
+         echo "each APK checked against its pinned size, SHA-256 and the release key; whatever the internet answer; never fatal" ;;
+    esac
+  else
+    echo "the phone app android/release.json names (about 100 MB) from the project's GitHub release, into the core's cache,"
+    echo "each APK checked against its pinned size, SHA-256 and the release key; whatever the internet answer; never fatal"
+  fi
+}
+# kit_phone_app OUT: the kit's APKs (phone/*.apk) through accept_upload.
+# Status 0 when the release is complete here afterwards; OUT gets what the
+# snippet said.
+kit_phone_app() {
+  local out=$1 p
+  local -a apks=()
+  while IFS= read -r p; do
+    case $p in phone/*.apk) apks+=("$(kit_stage "$p")") ;; esac
+  done < <(kit_py list phone/)
+  if [ ${#apks[@]} -eq 0 ]; then
+    echo "the offline kit has no phone app (phone/)" >"$out"
+    return 1
+  fi
+  emit_frac 300 "Putting the phone app from the offline kit on this server"
+  if svc_py -c "$PY_PHONE_APP_FROM_KIT" "${apks[@]}" >"$out" 2>&1 && phone_app_info && [ "$PHONE_APP_STATE" = here ]; then
+    kit_stage_clear
+    PHONE_APP=yes
+    STEP_DONE_MSG="Phone app Domovoi $PHONE_APP_VERSION, from the offline kit"
+    log "phone app: $(tail -n 1 "$out")"
+    return 0
+  fi
+  kit_stage_clear
+  return 1
+}
+# ─── rooms from the kit (offline kit P6) ─────────────────────────────────
+# What an offline server needs to add rooms (docs/OFFLINE_KIT.md, "Adding
+# rooms with no internet"): every file the kit has under rooms/ and the
+# openWakeWord models in wake/, staged off the stick by root (checked
+# against kit.json), handed to the service user, then put where the core
+# serves them by domovoi.kit_rooms, each held to its pin in this checkout
+# (a file that isn't is refused and named). Never fatal: a kit made without
+# Rooms ticked installs a server that can't add rooms until it is updated
+# from one that has them, or gets internet; the dashboard says so.
+kit_rooms_done() { svc_py -m domovoi.kit_rooms done "$KIT_VERSION" >/dev/null 2>&1; }
+kit_rooms() {
+  local p out=$TMP_DIR/kit-rooms.out
+  kit_stage_clear
+  while IFS= read -r p; do
+    case $p in
+      rooms/*|release/SHA256SUMS|wake/embedding_model.onnx|wake/melspectrogram.onnx|wake/silero_vad.onnx|wake/hey_jarvis_v0.1.onnx)
+        kit_stage "$p" >/dev/null ;;
+    esac
+  done < <(kit_py list "")
+  install -d -m 0755 "$KIT_STAGE"
+  chown -R "$SVC_USER" "$KIT_STAGE"
+  if svc_py -m domovoi.kit_rooms install "$KIT_STAGE" --version "$KIT_VERSION" --includes "$KIT_INCLUDES" >"$out" 2>&1; then
+    log "rooms: $(tail -n 1 "$out" | scrub_log | cut -c1-400)"
+    kit_includes rooms || warn "the offline kit was made without Rooms ticked: this server can't add rooms (Raspberry Pis, spare computers) until it is updated from a kit with Rooms, or has internet for a while"
+  else
+    warn "the rooms' files from the offline kit couldn't be put on this server ($(grep -v '^[[:space:]]*$' "$out" 2>/dev/null | tail -n 1 | scrub_log | cut -c1-300)); adding a room needs internet until it is updated from a kit"
+  fi
+  kit_stage_clear
+}
+do_phone_app() {
+  local out=$TMP_DIR/phone-app.out why
+  if kit; then kit_rooms; fi
+  if ! phone_app_info; then
+    PHONE_APP=no
+    warn "$PHONE_APP_MISSING_MSG (android/release.json could not be read)"
+    STEP_DONE_MSG=$PHONE_APP_MISSING_MSG
+    return 0
+  fi
+  case $PHONE_APP_STATE in
+    none) PHONE_APP=""; STEP_DONE_MSG="No phone app release yet"; return 0 ;;
+    here) PHONE_APP=yes; STEP_DONE_MSG="Phone app Domovoi $PHONE_APP_VERSION already here"; return 0 ;;
+  esac
+  if kit; then
+    kit_phone_app "$out" && return 0
+    why=$(grep -v '^[[:space:]]*$' "$out" 2>/dev/null | tail -n 1 | scrub_log | cut -c1-300) || why=""
+    PHONE_APP=no
+    warn "The phone app couldn't be put on this server from the offline kit${why:+ ($why)}; an admin can upload it later (Settings, Phones & browsers)"
+    STEP_DONE_MSG="The phone app isn't on this server: the offline kit's copy couldn't be used"
+    return 0
+  fi
+  no_net "the phone app download"
+  start_watch "$ROOT$PHONE_APP_DIR" "$PHONE_APP_BYTES" "Downloading the phone app (Domovoi $PHONE_APP_VERSION)"
+  if svc_py -c "$PY_PHONE_APP_DOWNLOAD" >"$out" 2>&1 && phone_app_info && [ "$PHONE_APP_STATE" = here ]; then
+    stop_watch
+    emit_bytes "$PHONE_APP_BYTES" "$PHONE_APP_BYTES" "Downloaded the phone app"
+    PHONE_APP=yes
+    STEP_DONE_MSG="Phone app Domovoi $PHONE_APP_VERSION"
+    return 0
+  fi
+  stop_watch
+  why=$(grep -v '^[[:space:]]*$' "$out" 2>/dev/null | tail -n 1 | scrub_log | cut -c1-300) || why=""
+  PHONE_APP=no
+  warn "$PHONE_APP_MISSING_MSG${why:+ ($why)}"
+  STEP_DONE_MSG=$PHONE_APP_MISSING_MSG
 }
 
 # ─── images ──────────────────────────────────────────────────────────────
@@ -3776,15 +5637,96 @@ check_images() {
   as_svc docker image inspect "$(mpd_tag)" >/dev/null 2>&1
 }
 plan_images() {
+  if kit; then
+    echo "docker load of the offline kit's images; each one domovoi/docker-compose.yml pins for ${DB_SERVICES[*]} must then be there by its digest"
+    echo "the music player image ($(mpd_tag)) loaded from the kit when it is missing (a box with no internet can't build it)"
+    return 0
+  fi
   echo "docker compose pull ${DB_SERVICES[*]} (the digests domovoi/docker-compose.yml pins)"
   echo "docker build -t $(mpd_tag) -f domovoi/Dockerfile.mpd domovoi (only when $(mpd_tag) is missing, or Dockerfile.mpd changed since this script built it)"
+}
+# Kit mode. The kit's images (images/, `docker save` files) are loaded,
+# each copied off the stick first and checked against kit.json; then every
+# image the compose file pins for the database must be there by its digest
+# (`docker image inspect NAME:TAG@sha256:...` answers only for that image),
+# as after a pull. The kit's component names say which is which: the
+# compose reference for a pinned image; the music player is the one that
+# isn't one (its MPD_IMAGE_TAG on the server that made it, saved under it).
+# Digests survive `docker save` / `docker load` only on Docker's containerd
+# image store (the default of the Docker 29 this installs; not of a Docker
+# upgraded from an older one): kit_image_store checks before loading.
+kit_image_store() {
+  local st
+  st=$(as_svc docker info -f '{{json .DriverStatus}}' 2>/dev/null) || st=""
+  [[ $st == *io.containerd.snapshotter* ]] && return 0
+  die "Docker on this computer keeps images in its older image store, where the offline kit's images lose the digests this release pins (they are checked by digest). Turn on Docker's containerd image store (\"features\": {\"containerd-snapshotter\": true} in /etc/docker/daemon.json, then sudo systemctl restart docker), then run this again. A new Docker 29 uses it already."
+}
+kit_mpd_name() {
+  local refs=$1 name
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$refs" | grep -qxF -- "$name" || { printf '%s' "$name"; return 0; }
+  done < <(kit_py names container-image)
+  return 1
+}
+kit_load_image() {
+  local name=$1 p f out
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    f=$(kit_stage "$p")
+    out=$(as_svc docker load -i "$f" 2>&1) || die "docker load of the offline kit's $p failed: $(printf '%s' "$out" | tail -n 1)"
+    log "docker load $p: $(printf '%s' "$out" | tr '\n' ' ')"
+    rm -f -- "$f"
+  done < <(kit_py files container-image "$name")
+}
+kit_images() {
+  local name ref refs
+  emit_frac 50 "Loading the database images from the offline kit"
+  refs=$(compose_refs "${DB_SERVICES[@]}") && [ -n "$refs" ] || die "docker compose config --images named no database images"
+  kit_image_store
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    # Only what this release pins: anything else on the kit stays there.
+    if printf '%s\n' "$refs" | grep -qxF -- "$name"; then kit_load_image "$name"; fi
+  done < <(kit_py names container-image)
+  for ref in $refs; do
+    as_svc docker image inspect "$ref" >/dev/null 2>&1 \
+      || die "The offline kit has no $ref (or it is not that image: its digest is not the one domovoi/docker-compose.yml pins): the kit is not right; make it again"
+    log "$ref is here, at the digest the compose file pins"
+  done
+  kit_stage_clear
+}
+# kit_mpd_image: the music player image the house that made the kit built
+# (pinned by nothing but its Dockerfile.mpd, the same release's), loaded
+# and tagged as this box names it. Prints its image ID.
+kit_mpd_image() {
+  local tag loaded name comp
+  tag=$(mpd_tag)
+  comp=$(kit_mpd_name "$(compose_refs "${DB_SERVICES[@]}")") \
+    || die "The offline kit has no music player image (images/), and without internet it can't be built here: make the kit again"
+  name=$comp
+  [[ $name == *:* ]] || name=$name:latest
+  kit_load_image "$comp" >&2
+  loaded=$(as_svc docker image inspect -f '{{.Id}}' "$name" 2>/dev/null | tr -d '[:space:]') \
+    || die "the offline kit's music player image loaded, but there is no $name"
+  [ -n "$loaded" ] || die "the offline kit's music player image loaded, but there is no $name"
+  if [ "$tag" != "$name" ]; then
+    as_svc docker tag "$name" "$tag" || die "docker tag $name $tag failed"
+  fi
+  kit_stage_clear
+  printf '%s' "$loaded"
 }
 do_images() {
   local tag cur new why built iiddir
   # Pulled here rather than at domovoi-db's first start, where the download
   # would have no progress and the start step would wait on it.
-  emit_frac 50 "Downloading the database images"
-  (cd "$CHECKOUT/domovoi" && as_svc docker compose pull "${DB_SERVICES[@]}") || die "docker compose pull ${DB_SERVICES[*]} failed"
+  if kit; then
+    kit_images
+  else
+    no_net "docker compose pull ${DB_SERVICES[*]}"
+    emit_frac 50 "Downloading the database images"
+    (cd "$CHECKOUT/domovoi" && as_svc docker compose pull "${DB_SERVICES[@]}") || die "docker compose pull ${DB_SERVICES[*]} failed"
+  fi
   tag=$(mpd_tag)
   cur=$(mpd_image_id)
   if ! why=$(mpd_build_reason "$cur"); then
@@ -3793,6 +5735,23 @@ do_images() {
     STEP_DONE_MSG="Images ready ($tag kept)"
     return 0
   fi
+  if kit; then
+    log "loading $tag from the offline kit: $why"
+    emit_frac 500 "Loading the music player from the offline kit"
+    built=$(kit_mpd_image)
+    check_images || die "the database images or $tag are not there after loading them from the offline kit"
+    if new=$(built_image_id "$built"); then
+      write_mpd_record "$new"
+    else
+      rm -f "$MPD_RECORD"
+      new=$(mpd_image_id)
+      warn "the music player image loaded from the offline kit is $built and root's docker says $tag names ${new:-no image}; not recorded for the container guard, which will report the image"
+    fi
+    if [ -n "$new" ] && [ "$new" != "$cur" ]; then mpd_move_rooms "$new"; fi
+    STEP_DONE_MSG="Images ready (loaded from the offline kit)"
+    return 0
+  fi
+  no_net "docker build of $tag"
   log "building $tag: $why"
   # Exactly what domovoi/mpd_provisioner.py _build_image runs, ahead of the
   # core's first boot (which would build it with no progress, and not at
@@ -3854,6 +5813,7 @@ SEARXNG_READONLY_OVERRIDE='services:
 
 inputs_searxng() { internet_policy || echo unknown; file_sig "$CHECKOUT/domovoi/docker-compose.yml"; }
 check_searxng() {
+  if kit; then ! searxng_running; return; fi
   case $(internet_policy) in
     always|sometimes) searxng_running && [ "$(searxng_mount_rw)" != true ] ;;
     never) ! searxng_running ;;
@@ -3864,8 +5824,15 @@ plan_searxng() { echo "started for always and sometimes (the compose file's pinn
 do_searxng() {
   local policy
   policy=$(internet_policy) || policy=""
+  if kit && [ "$policy" != never ]; then
+    # Not on an offline kit (AGPL, and of no use without internet).
+    log "the search helper is not on the offline kit, so it stays off; Domovoi's web answers need it (an update with internet brings it)"
+    STEP_DONE_MSG="Search helper not installed (not on the offline kit)"
+    return 0
+  fi
   case $policy in
     always|sometimes)
+      no_net "the search helper's image (docker compose up searxng)"
       # The compose file's own digest-pinned image; restart: unless-stopped
       # keeps it up across reboots (LINUX_HOST.md, Internet or not).
       if searxng_entry_fixed; then
@@ -3883,7 +5850,7 @@ do_searxng() {
       STEP_DONE_MSG="Search helper off (internet: never)"
       ;;
     *)
-      log "the internet question is unanswered: the search helper is left to Settings, Internet"
+      log "the internet question is unanswered: the search helper is left to Settings, Privacy, Internet"
       STEP_DONE_MSG="Search helper left as it is"
       ;;
   esac
@@ -4005,6 +5972,56 @@ install_cache_trim() {
   fi
 }
 
+# Friend Houses' firewall (scripts/linux/fh-firewall.sh; docs/LINUX_HOST.md,
+# "Friend Houses' firewall"): root's copy of the script and its unit, the
+# unit enabled and started. It keeps the Tor container Friend Houses runs
+# (when an admin turns it on) off this box's own ports and the home
+# network: threat-model finding 22. Installed whether or not Friend Houses
+# is ever turned on, so the fence is there before the network is. The
+# update unit installs the same files (apply-update.sh,
+# reconcile_fh_firewall). DOMOVOI_MANAGE_FH_FIREWALL=0 (or false/no/off)
+# in /etc/default/domovoi-update leaves them to the administrator.
+FH_FIREWALL_LIB=$ROOT/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh
+FH_FIREWALL_UNIT=domovoi-fh-firewall.service
+manage_fh_firewall() {
+  local v
+  v=$(update_default DOMOVOI_MANAGE_FH_FIREWALL)
+  case ${v,,} in 0|false|no|off) return 1 ;; esac
+  return 0
+}
+fh_firewall_inputs() {
+  if ! manage_fh_firewall; then echo "fh firewall: left alone"; return 0; fi
+  cat "$(src_file scripts/linux/fh-firewall.sh)" 2>/dev/null
+  cat "$(src_file "scripts/linux/units/$FH_FIREWALL_UNIT")" 2>/dev/null
+}
+fh_firewall_in_place() {
+  manage_fh_firewall || return 0
+  cmp -s "$(src_file scripts/linux/fh-firewall.sh)" "$FH_FIREWALL_LIB" || return 1
+  cmp -s "$(src_file "scripts/linux/units/$FH_FIREWALL_UNIT")" "$UNIT_DIR/$FH_FIREWALL_UNIT" || return 1
+  if systemd_running; then systemctl is-enabled --quiet "$FH_FIREWALL_UNIT" 2>/dev/null || return 1; fi
+}
+install_fh_firewall() {
+  local src changed=0
+  if ! manage_fh_firewall; then log "Friend Houses' firewall left as it is (DOMOVOI_MANAGE_FH_FIREWALL in /etc/default/domovoi-update)"; return 0; fi
+  src=$(src_file scripts/linux/fh-firewall.sh)
+  [ -f "$src" ] || die "the checkout has no scripts/linux/fh-firewall.sh"
+  [ -f "$(src_file "scripts/linux/units/$FH_FIREWALL_UNIT")" ] || die "the checkout has no scripts/linux/units/$FH_FIREWALL_UNIT"
+  install -d -m 0755 "$(dirname "$FH_FIREWALL_LIB")" || die "can't create $(dirname "$FH_FIREWALL_LIB")"
+  chmod 0755 "$(dirname "$FH_FIREWALL_LIB")" && chown root:root "$(dirname "$FH_FIREWALL_LIB")"     || die "can't make $(dirname "$FH_FIREWALL_LIB") root's alone"
+  if write_if_changed "$FH_FIREWALL_LIB" 0755 <"$src"; then changed=1; fi
+  if write_if_changed "$UNIT_DIR/$FH_FIREWALL_UNIT" 0644 <"$(src_file "scripts/linux/units/$FH_FIREWALL_UNIT")"; then changed=1; fi
+  if [ "$changed" = 1 ]; then
+    log "installed Friend Houses' firewall (/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh, $FH_FIREWALL_UNIT)"
+  fi
+  # Enabled (and its rules applied) whenever it isn't, and started again
+  # when a file changed so the new rules apply now.
+  if systemd_running && { [ "$changed" = 1 ] || ! systemctl is-enabled --quiet "$FH_FIREWALL_UNIT" 2>/dev/null; }; then
+    # enable --now starts it when it isn't running; try-restart applies
+    # changed rules when it already was (a first run restarts nothing).
+    { systemctl daemon-reload && systemctl enable --now "$FH_FIREWALL_UNIT"         && { [ "$changed" = 0 ] || systemctl try-restart "$FH_FIREWALL_UNIT"; }; }       || warn "$FH_FIREWALL_UNIT could not be started; Friend Houses' Tor container is not fenced off until it is"
+  fi
+}
+
 # A shipped unit with this box's checkout, home and user (docs/LINUX_HOST.md,
 # Make it an appliance: "change User=, WorkingDirectory=, ExecStart=,
 # Environment=HOME= and the ReadWritePaths= / BindPaths= lines").
@@ -4104,6 +6121,7 @@ inputs_units() {
   printf '%s\n' "${SLEEP_TARGETS[@]}"
   if manage_journal; then cat "$(journald_dropin_src)" 2>/dev/null; else echo "journal: left alone"; fi
   cache_trim_inputs
+  fh_firewall_inputs
 }
 check_units() {
   local u d
@@ -4120,6 +6138,7 @@ check_units() {
   masks_in_place "${SLEEP_TARGETS[@]}" || return 1
   if manage_journal; then cmp -s "$(journald_dropin_src)" "$JOURNALD_DROPIN" || return 1; fi
   cache_trim_in_place || return 1
+  fh_firewall_in_place || return 1
 }
 plan_units() {
   printf '%s\n' "${SHIPPED_UNITS[@]/#//etc/systemd/system/}"
@@ -4131,6 +6150,8 @@ plan_units() {
   else echo "the journal left as it is (DOMOVOI_MANAGE_JOURNAL in /etc/default/domovoi-update)"; fi
   if manage_cache_trim; then echo "/usr/local/lib/domovoi-cache-trim/cache-trim.py and domovoi-cache-trim.{service,timer} (the file-cache trim), the timer enabled"
   else echo "the file-cache trim left as it is (DOMOVOI_MANAGE_CACHE_TRIM in /etc/default/domovoi-update)"; fi
+  if manage_fh_firewall; then echo "/usr/local/lib/domovoi-fh-firewall/fh-firewall.sh and $FH_FIREWALL_UNIT (Friend Houses' firewall), enabled and started"
+  else echo "Friend Houses' firewall left as it is (DOMOVOI_MANAGE_FH_FIREWALL in /etc/default/domovoi-update)"; fi
 }
 do_units() {
   local u d out changed=() reload=0
@@ -4179,6 +6200,7 @@ do_units() {
   mask_units "${SLEEP_TARGETS[@]}"
   install_journald_dropin
   install_cache_trim
+  install_fh_firewall
   if [ "${#changed[@]}" -gt 0 ]; then
     printf '%s\n' "${changed[@]}" >>"$UNITS_CHANGED_FILE"
     systemctl daemon-reload
@@ -4437,6 +6459,39 @@ do_start() {
   STEP_DONE_MSG="Domovoi is running"
 }
 
+# ─── --restore-identity ──────────────────────────────────────────────────
+
+# Make the backup this server's identity before the core first starts
+# (load_or_create would otherwise make a new one). Root reads the file and
+# hands its bytes to the checkout's python as the service user on stdin, so
+# root never writes into that user's home and never runs its code: the
+# service user's own python checks the backup (format, the key pair, a
+# signature that verifies) and writes ~/.domovoi/server-identity.json, 0600,
+# itself. Exactly this key already there: nothing to do. A different one:
+# the run stops, nothing replaced (python -m domovoi.server_identity
+# --restore-identity FILE --replace-existing does that by hand). The key is
+# never printed or logged; its fingerprint is.
+restore_identity() {
+  local out rc
+  if dry; then
+    log "would make the house identity backup $RESTORE_IDENTITY this server's identity (checked first)"
+    return 0
+  fi
+  [ -x "$VENV_PY" ] || die "--restore-identity: the checkout's python ($VENV_PY) is missing, so the backup can't be checked"
+  set +e
+  out=$(svc_py -m domovoi.server_identity --restore-identity - <"$RESTORE_IDENTITY" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then
+    die "--restore-identity: the backup was not used: $(printf '%s' "$out" | tail -n 1 | cut -c1-400)"
+  fi
+  log "house identity: $(printf '%s' "$out" | head -n 1)"
+  if printf '%s' "$out" | grep -q '^restored' && systemctl is-active --quiet domovoi-core.service; then
+    log "restarting the core so it signs with the restored identity"
+    systemctl restart domovoi-core.service --no-block
+  fi
+}
+
 # ─── update-unit ─────────────────────────────────────────────────────────
 
 # This box was installed from the hash-pinned lock (the venv step), so its
@@ -4583,6 +6638,12 @@ do_finish() {
   else
     log "AI chat and questions: on"
   fi
+  # The phone-app step's word again, at the end where it is read: the
+  # install is done either way.
+  case $PHONE_APP in
+    yes) log "phone app: on this server, for phones that have no internet" ;;
+    no) log "$PHONE_APP_MISSING_MSG" ;;
+  esac
   detect_gpus
   if [ "$RESTART_REQUIRED" = true ]; then
     log "restart required: /etc/wsl.conf changed. Run 'wsl --terminate <this distro>' and start it again."
@@ -4598,9 +6659,12 @@ do_finish() {
 # docker) inherits the lock, and a run killed even with SIGKILL frees it
 # within a second, whatever of its children outlive it. on_exit
 # (release_lock) frees it at once on every other way out.
+# "/dev/null" stays quoted: OpenSSF Scorecard counts a curl's 2>/dev/null
+# as a downloaded file, so a bare `exec ... /dev/null` read to it as
+# running that download (Pinned-Dependencies, downloadThenRun).
 take_lock() {
   local ok=$TMP_DIR/lock-held rc i
-  flock -n -E 75 -o "$LOCK_FILE" sh -c ': >"$1"; exec tail --pid="$2" -f /dev/null' lock-holder "$ok" "$$" \
+  flock -n -E 75 -o "$LOCK_FILE" sh -c ': >"$1"; exec tail --pid="$2" -f "/dev/null"' lock-holder "$ok" "$$" \
     </dev/null >/dev/null 2>&1 &
   LOCK_PID=$!
   for i in $(seq 1 400); do
@@ -4650,8 +6714,9 @@ ask_ai() {
 
 # decide_ai: settle AI and AI_WHY. The option given; else the answer a box
 # set up before has in its domovoi/.env (as the household left it: Settings
-# may have changed it), never asked again; else the question, when it can
-# be asked; else yes.
+# may have changed it), never asked again; else, from an offline kit made
+# without AI models, no (not asked: there is nothing to install); else the
+# question, when it can be asked; else yes.
 decide_ai() {
   local prev=""
   if [ -n "$AI_FLAG" ]; then
@@ -4666,6 +6731,11 @@ decide_ai() {
     true|1|yes|on) AI=yes; AI_WHY="AI_FEATURES=true in domovoi/.env"; AI_FROM_ENV=1; return 0 ;;
     false|0|no|off) AI=no; AI_WHY="AI_FEATURES=false in domovoi/.env"; AI_FROM_ENV=1; return 0 ;;
   esac
+  if kit && ! kit_includes ai; then
+    AI=no
+    AI_WHY="the offline kit has no AI models"
+    return 0
+  fi
   if ! dry && stdin_is_tty; then
     if ask_ai; then AI=yes; AI_WHY="answered yes"; else AI=no; AI_WHY="answered no"; fi
     return 0
@@ -4713,9 +6783,13 @@ fi
 
 SVC_HOME=$(svc_home) || SVC_HOME=""
 [ -n "$SVC_HOME" ] || SVC_HOME=/home/$SVC_USER
+# An offline kit that doesn't fit stops here, before anything is changed
+# (and before the AI question: a kit without AI models answers it).
+if kit; then kit_check; fi
 # Before the run lock: a run waiting at the question keeps no other one
 # waiting, and one stopped there (Ctrl-C) leaves result.json as it was.
 decide_ai
+if kit; then kit_ai_check; fi
 
 TMP_DIR=$(mktemp -d)
 
@@ -4769,6 +6843,7 @@ for step in "${STEP_IDS[@]:1}"; do
     final_line stopped 0 "Stopped before: ${STEP_TITLE[$step]} (--stop-before $step)"
     exit 0
   fi
+  if [ "$step" = start ] && [ -n "$RESTORE_IDENTITY" ]; then restore_identity; fi
   run_step "$step"
   case $step in
     user) SVC_HOME=$(svc_home) || true; [ -n "$SVC_HOME" ] || SVC_HOME=/home/$SVC_USER ;;

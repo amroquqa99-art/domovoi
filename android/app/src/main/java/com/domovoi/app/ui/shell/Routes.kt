@@ -9,6 +9,7 @@ import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.HolidayVillage
 import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
@@ -41,8 +42,10 @@ import com.domovoi.app.net.Capabilities
  * Settings on that section ([settingsTabFor]).
  *
  * The table stays a compiled-in enum, but *visibility* is data-driven
- * (design §8): routes backed by a plugin declare a required capability
- * and only render when `/api/capabilities` lists it.
+ * (design §8): the app's screens that use a plugin of ours (Stations,
+ * Images) declare a required capability and only render, and only appear
+ * on any launcher, while `/api/capabilities` lists THAT plugin of ours
+ * (net/Capabilities.kt AppScreenPlugins: slug, publisher, capability).
  */
 enum class Route(val label: String, val icon: ImageVector) {
     Home("Home", Icons.Filled.Home),
@@ -70,6 +73,14 @@ enum class Route(val label: String, val icon: ImageVector) {
      *  #lists: household data like Calendar, so a server screen only (no
      *  local tab, [localTabs]). */
     Lists("Lists", Icons.Filled.Checklist),
+
+    /** Friend Houses, "Message and share lists with friends’
+     *  houses, house to house": the house inbox, the friends and the shared lists
+     *  (ui/screens/friendhouses/). Household data like Lists, so a server
+     *  screen only. Off by default on the server: on no launcher, and not
+     *  rendered, unless `GET /api/friend-houses` says it is on there
+     *  ([Capabilities.friendHouses], friendhouses/FriendHousesApi.kt FhGate). */
+    FriendHouses("Friend houses", Icons.Filled.HolidayVillage),
     Stations("Stations", Icons.Filled.Radio),
     Files("Files", Icons.Filled.Folder),
     Settings("Settings", Icons.Filled.Settings),
@@ -86,11 +97,11 @@ enum class Route(val label: String, val icon: ImageVector) {
 /** Where the app opens, and where it lands when a route stops existing. */
 val StartRoute = Route.Home
 
-/** Capability a route needs before it renders; null = always visible. */
+/** Capability a route needs before it renders; null = always visible.
+ *  [Capabilities.has] says whether the server runs the plugin of ours
+ *  behind it (Stations uses Radio, Images uses Image Generation). */
 fun Route.requiredCapability(): String? = when (this) {
     Route.Stations -> CAP_STATIONS
-    // The Images (generation) screen belongs to the Image Generation
-    // plugin — visible only when the connected domovoi has it installed.
     Route.Images -> CAP_IMAGEGEN
     else -> null
 }
@@ -112,10 +123,12 @@ fun chatAvailable(caps: Capabilities, phoneCanChat: Boolean = onDeviceAssistant(
     caps.aiEnabled || phoneCanChat
 
 /** True when the server's capability manifest allows this route; Chat
- *  needs one place that can start a chat ([chatAvailable]). */
+ *  needs one place that can start a chat ([chatAvailable]); Friend houses
+ *  needs the server to say it is on ([Capabilities.friendHouses]). */
 fun Route.visibleWith(caps: Capabilities): Boolean =
     (requiredCapability()?.let { caps.has(it) } ?: true) &&
-        (this != Route.Chat || chatAvailable(caps))
+        (this != Route.Chat || chatAvailable(caps)) &&
+        (this != Route.FriendHouses || caps.friendHouses)
 
 /**
  * Pages a shared screen (an admin marks the device in the dashboard's
@@ -157,8 +170,8 @@ private val SettingsTabRoutes: Map<Route, String> = mapOf(
 fun settingsTabFor(route: Route): String? = SettingsTabRoutes[route]
 
 /** Everything shown in the web sidebar "workspace" section, in its default
- *  order: Chat, then Media's members (the radio plugin's Stations and the
- *  Image Generation plugin's Images after the core ones), then Tools'.
+ *  order: Chat, then Media's members (Stations and Images, which use our
+ *  Radio and Image Generation plugins, after the core ones), then Tools'.
  *  This order is each route's default sort position ([navTree]). Home is
  *  not in it: in the drawer, as on the web desktop, the brand row is the
  *  link home. People is not either: it is a Settings section. Filter with
@@ -166,14 +179,15 @@ fun settingsTabFor(route: Route): String? = SettingsTabRoutes[route]
 val WorkspaceRoutes = listOf(
     Route.Chat,
     Route.Music, Route.Podcasts, Route.Audiobooks, Route.Videos, Route.Stations, Route.Images,
-    Route.News, Route.Calendar, Route.Lists, Route.Files,
+    Route.News, Route.Calendar, Route.Lists, Route.FriendHouses, Route.Files,
 )
 
 /**
  * Each route's key in the navigation's data, the web's route strings
- * (`#music`, …; the plugin pages by their web page key: Stations is the
- * radio plugin's "stations", the Image Generation plugin's "imagegen"): what a nav override ([NavOverride]) names. The
- * one place a [Route] maps to its key.
+ * (`#music`, …; the screens that use a plugin by its web page key: Stations
+ * by the Radio plugin's "stations", Images by the Image Generation plugin's
+ * "imagegen"): what a nav override ([NavOverride]) names. The one place a
+ * [Route] maps to its key.
  */
 val NavKeys: Map<Route, String> = mapOf(
     Route.Chat to "chat",
@@ -186,6 +200,7 @@ val NavKeys: Map<Route, String> = mapOf(
     Route.News to "news",
     Route.Calendar to "calendar",
     Route.Lists to "lists",
+    Route.FriendHouses to "friend-houses",
     Route.Files to "files",
     Route.Home to "home",
     Route.People to "people",
@@ -223,13 +238,17 @@ val DefaultNav = NavDefaults(
         Route.News to "tools",
         Route.Calendar to "tools",
         Route.Lists to "tools",
+        // Beside Lists: household communication, one inbox for the house,
+        // and its shared lists open in Lists (see FriendHouses above).
+        Route.FriendHouses to "tools",
         Route.Files to "tools",
     ),
 )
 
 /** The groups plugin pages declare (the web manifest's `nav_group`). This
- *  app lists no plugin pages, so its capability-backed routes say theirs
- *  here, as data: Stations (radio) and Images (image generation) are Media. */
+ *  app lists no plugin pages, so its own screens that use a plugin say
+ *  theirs here, as data: Stations (Radio) and Images (Image Generation)
+ *  are Media. */
 val PluginNavGroups: Map<Route, String> = mapOf(
     Route.Stations to "media",
     Route.Images to "media",

@@ -41,6 +41,15 @@ extend every plane of the system:
 | **Events** | subscribe to the `core.*` event catalog; emit your own under `plugin.<slug>.*` | core process |
 | **Sounds & assets** | canned TTS clips rendered in the household's voice and mirrored to satellites; static web assets served from `web/static/` | core + web |
 
+**What a plugin does not get: phone-app screens.** A plugin adds dashboard
+pages, voice handlers, workers, routes, and the rest of the table above. It
+adds nothing to the Android or iPhone app: the apps run no plugin code and
+render no plugin pages. The Stations and Images screens in the apps are the
+apps' own native screens, written by Coders Farm for its own plugins (Radio
+and image generation) and shown only when the server has that plugin; they
+call the plugin's HTTP routes like any client. A third-party plugin is used
+from a phone through the dashboard in the phone's browser, and by voice.
+
 Two hard boundaries shape everything:
 
 * **Core and web are separate processes.** `core.py` registers into the voice
@@ -209,6 +218,12 @@ Notes on the shape:
   routing model reads every word there, and example text pulls other turns
   towards the tool. (A handler without the field still gets the quoted
   phrases of a trailing `Example: '…'` in its description.)
+* `read_only = True` (1.5.0) says nothing the handler's fast paths do
+  changes the house: it only reads or says something. In a loud room a
+  command cut off at the recording cap is then answered at once; without
+  it Domovoi first asks "It's loud in here. Should I …?" and runs the
+  command only on a yes (a command phrased as a question is never asked
+  about). Leave it unset for anything that acts.
 * `requires_network = "no"` means this handler must work fully offline. If
   you declare `"yes"` or `"degraded"`, you must override
   `fallback_offline()` — also contract-checked.
@@ -242,14 +257,11 @@ curl -X POST http://localhost:6370/v1/intent \
   -d '{"transcript":"give me a compliment","room_id":"kitchen"}'
 ```
 
-> The header above carries a chosen household token verbatim, whatever is
-> in it — spaces, `$`, backticks and double quotes included. The shell does
-> not re-scan the result of `$(cat …)` for quoting, so the token arrives as
-> one argument exactly as stored.
-
 > `/v1/intent` is on the device tier: pass the household token from
 > `~/.domovoi/device-token.txt` as `X-Device-Token` (an admin Bearer works
-> too). Before first-run setup the call needs no header at all.
+> too). Before first-run setup the call needs no header at all. The shell
+> does not re-scan the result of `$(cat …)`, so a token with spaces, `$`,
+> backticks or quotes in it still arrives exactly as stored.
 
 Iterate with `domovoi plugin dev ./compliments --watch` — it polls for file
 changes and re-validates, printing a reminder that code changes need a core
@@ -369,13 +381,13 @@ runs in `domovoi plugin dev`, `pack`, and the install pipeline.
 
 | Field | Rules |
 |---|---|
-| `slug` | `^[a-z][a-z0-9_]{1,31}$`. Reserved: `core`, `domovoi`, `admin`, `test`, `public`, and the path segments the plugin HTTP surfaces already own — `install`, `manifest`, `status`, `static`, `api`. The slug names your package (`domovoi_plugin_<slug>`), schema (`plugin_<slug>`), routes, env prefix, log file — everything. |
+| `slug` | `^[a-z][a-z0-9_]{1,31}$`. Reserved: `core`, `domovoi`, `admin`, `test`, `public`, and the path segments the plugin HTTP surfaces already own — `install`, `manifest`, `status`, `static`, `api`, `updates`. The slug names your package (`domovoi_plugin_<slug>`), schema (`plugin_<slug>`), routes, env prefix, log file — everything. |
 | `name` | Display name, ≤ 64 chars. |
 | `version` | **Strict semver `X.Y.Z`** (no pre-release/build tags). Upgrades must be version-monotonic; downgrading requires `force` and is refused outright across an applied migration. |
 | `publisher` | Shown on the install preview. Bundled radio declares `"Coders Farm"`. |
 | `license` | SPDX-style string. |
 | `description` | One or two sentences — shown on the install preview. |
-| `domovoi_api` | A comma-separated specifier set evaluated against the core SDK version (currently `1.9.0`). Supported operators: `>=`, `<=`, `==`, `!=`, `>`, `<`, `~=`. An unsatisfiable range fails the parse with a "targets a different Domovoi release" message. Recommended: `">=1.0,<2.0"`. |
+| `domovoi_api` | A comma-separated specifier set evaluated against the core SDK version (currently `1.20.0`). Supported operators: `>=`, `<=`, `==`, `!=`, `>`, `<`, `~=`. An unsatisfiable range fails the parse with a "targets a different Domovoi release" message. Recommended: `">=1.0,<2.0"`. |
 | `homepage` | Optional URL. |
 | `help` | Optional (SDK 1.8): a short Markdown help file inside the plugin, e.g. `"HELP.md"`. Domovoi's help desk indexes it with the manual (see [your plugin's help file](#your-plugins-help-file-sdk-18)). Optional for third-party plugins; **required for Coders Farm's own**. |
 | `accent` | Optional. Your dashboard page's colour, `"#rrggbb"` (or `"#rgb"`): its primary buttons, links, selection washes and the frame the dashboard draws around it. Checked for contrast at load; see [the frame and your accent](#the-frame-and-your-accent). Without it the page gets the neutral plugin slate. |
@@ -484,6 +496,19 @@ system = [
   the lock's version is refused there until that environment matches the
   lock.
 
+  To avoid the refusal, compile your lock against the core release's pins,
+  so every package the core also has comes out at the core's version:
+
+  ```bash
+  pip-compile --generate-hashes -c requirements-linux-py314.lock \
+      --output-file=requirements.lock requirements.in
+  ```
+
+  (`requirements-linux-py314.lock` is in the Domovoi release you target.) The
+  dashboard names each clashing package when it refuses an install. Before a
+  release, `python scripts/release/check_plugin_locks.py <your zip>` run in
+  the Domovoi repo checks your lock the same way.
+
   An **upgrade** may move the plugin's own dists: the ones its installed
   version brought in or pins itself, less any the core requires or another
   installed plugin declares. So a new version that bumps its own tool's pin
@@ -529,6 +554,7 @@ system = [
 | `tone` | UI tone slug (`neutral` \| `media` \| `device` \| `info` \| `comms`); default `neutral`. |
 | `icon` | Optional asset path (point into your `web/static/`). |
 | `corpus` | Canonical utterances this handler must win — fed into the collision test at every load, yours and everyone else's. |
+| `needs_ai` | Default `false`. Cross-checked against `Handler.needs_ai` (SDK 1.14). `true` when what the handler does is a model's work; see `[ai]` below. |
 
 ### `[[workers]]` — one table per worker or startup hook
 
@@ -555,10 +581,15 @@ warnings = [
 ]
 ```
 
-Five booleans (`network`, `subprocess`, `hardware`,
-`filesystem_outside_data` and `satellite_root`, all default `false`) plus
-free-text `warnings`. `satellite_root` is for a `[satellite]` payload that
-installs packages or runs a script as root (see `[satellite]` below).
+Six booleans (`network`, `subprocess`, `hardware`,
+`filesystem_outside_data`, `satellite_root` and `friend_houses`, all
+default `false`) plus free-text `warnings`. `satellite_root` is for a
+`[satellite]` payload that installs packages or runs a script as root (see
+`[satellite]` below). `friend_houses` (core 1.5.0) is for a plugin that
+exchanges data with friend houses: it requires an `[isolated]` decoder and
+at least one `warnings` entry, and the install is refused without them
+(see `[isolated]` below). The SDK surface that uses it is SDK 1.19's
+`sdk.friend_houses` (§4.22).
 These are **not** a sandbox — an installed plugin runs with full access to
 the server (the install preview says exactly that). They are the trust
 screen: write them as if the user's trust depends on them, because it does.
@@ -583,6 +614,14 @@ badge = { endpoint = "/api/plugins/radio/badge", key = "favorites" }
 [[web.player_sources]]
 kind = "radio"
 stream_url_template = "/api/plugins/radio/stations/{id}/stream"
+room_play_template = "/api/plugins/radio/stations/{id}/play-in-room"   # SDK 1.10, optional
+
+[[web.home_cards]]                              # SDK 1.15: a card on Home
+id = "today"
+title = "Today's weather"
+component = "WeatherTodayCard"
+default_on = true
+order = 50
 ```
 
 * `scripts` — zero-build JSX files, Babel-compiled by the dashboard shell and
@@ -620,9 +659,9 @@ stream_url_template = "/api/plugins/radio/stations/{id}/stream"
   sort by `nav_order` with the core ones. Any other value refuses the
   load (`web.pages.nav_group must be one of 'media', 'tools'`). A group
   showing a single page shows it as a plain row, and Home's "everything"
-  grid on a phone uses the same groups. A household may later rearrange
-  the sidebar itself; your `nav_group` is where the page starts. The
-  Android app has no plugin pages and ignores the key.
+  grid on a phone uses the same groups. A household can rearrange the
+  menu (Settings → System → App layout); your `nav_group` is where the
+  page starts. The phone apps show no plugin pages (§1) and ignore the key.
 * `nav_icon` — the page's icon in the sidebar, the phone bar and Home's
   grid: a file under `web/static/` (a path outside it, `..` or a URL is
   ignored, with a warning in the load log). Draw it like the dashboard's
@@ -639,7 +678,54 @@ stream_url_template = "/api/plugins/radio/stations/{id}/stream"
   beside a `nav_icon`, follows the same rules, and if it fails to load the
   dashboard falls back to `nav_icon`. Most plugins don't need it.
 * `[[web.player_sources]]` — teaches the browser player how to stream your
-  `kind` of media (the template is a dashboard-relative URL).
+  `kind` of media (the template is a dashboard-relative URL). Optional
+  `room_play_template` (SDK 1.10): when someone casts one of your items to a
+  room from the player, it POSTs `{"room_id": "<room>"}` to this route
+  (`{id}` is the item's `itemId`) instead of refusing it as "not in the
+  library". It must be one of your own `/api/plugins/<slug>/` routes with
+  `{id}` in it, written in plain path characters (letters, digits,
+  `_ . ~ -` and `/`: no `%`, `#`, `?` or backslash, and no `.` or `..`
+  segment), or the manifest is refused; the dashboard checks it again
+  before it POSTs (PLG-13). Make it
+  `@device_endpoint` and play with `sdk.playback.ensure_room`, `play_url`
+  and `dispatch` on the core side (§4.5). The radio plugin's
+  `/stations/{id}/play-in-room` is the example.
+
+* `[[web.home_cards]]` (SDK 1.15) — a card on the dashboard's Home page.
+  `id` is lowercase letters, digits, `_` and `-` (1-40 characters, unique in
+  the plugin), `title` is at most 60 characters, `component` names a key of
+  `window.DomovoiPlugins.<slug>.homeCards` (a plain JavaScript name), and
+  the optional `default_on` (default `true`) and `order` (an integer,
+  default 50; lower comes first) say whether it shows and where. Register
+  the component from a `scripts` bundle next to your pages:
+
+  ```js
+  window.DomovoiPlugins.weather.homeCards = Object.assign(
+    {}, window.DomovoiPlugins.weather.homeCards, { WeatherTodayCard });
+  ```
+
+  Home renders `<WeatherTodayCard quiet title guest />` and draws nothing
+  around it: the component returns its own `<Card>`, or `null` when it has
+  nothing to say. Home is the page a **household** member (and a guest)
+  lands on, so the card must read **household-tier** data: a
+  `@device_endpoint` route (a `GET`, or a `POST` marked `@device_endpoint`),
+  called with `apiFetch(path, { method, body, noPrompt: true })` so an
+  unpaired browser is refused silently instead of prompted. The slot is
+  quiet by contract: a card that is not registered, throws, renders `null`
+  or whose data fails shows **nothing** on Home — no error box, no empty
+  frame, no "needs attention" row — so catch your own errors and return
+  `null`. A disabled or uninstalled plugin shows no cards. Home has no
+  per-household card settings yet, so a card with `default_on = false` is
+  not shown. A core before SDK 1.15 ignores the table: ask for `">=1.15"` to be sure.
+
+  "Household-tier data only" is a rule for you to follow, not something
+  the dashboard enforces. A card is your plugin's script running in the
+  dashboard's own page, like your pages: it runs for every viewer of Home,
+  guests and shared screens included, and while an admin is signed in on
+  that browser it can reach what the admin can (the dashboard's admin
+  Bearer, the household token, the session cookie). That is the plugin
+  trust statement the trust screen shows at install, nothing new; a card
+  just puts it on the landing page.
 
 #### The frame and your accent
 
@@ -858,7 +944,7 @@ label = "the Jellyfin server"       # plain words for the banner
 | Key | Rules |
 |---|---|
 | `id` | `^[a-z][a-z0-9_]{0,31}$`, unique in the plugin. |
-| `name` | A Docker container name, unique in the plugin; never one of the core's own (`domovoi-postgres`, `domovoi-flyway`, `domovoi-flyway-test`, `domovoi-searxng`, `domovoi-letta`, anything starting `domovoi-mpd-`), and never one another enabled plugin declares (contract check 8). |
+| `name` | A Docker container name, unique in the plugin; never one of the core's own (`domovoi-postgres`, `domovoi-flyway`, `domovoi-flyway-test`, `domovoi-searxng`, `domovoi-letta`, `domovoi-tor`, `domovoi-fh-listener`, anything starting `domovoi-mpd-` or `domovoi-plugin-dec-`), and never one another enabled plugin declares (contract check 8). |
 | `image` | An image reference. **Pin by digest** (`@sha256:` + 64 hex) and the guard checks the container runs exactly that image. A **tag only** gets a weaker check: the container must have been created from that repository and tag; a different image retagged under the same name isn't detected. Either way, another image of the same repository pulled from a registry is reported as **outdated** (a failure: recreate it), another repository as tampering. While the plugin is disabled (or failed to load) a running container is checked against the repository only, any tag. |
 | `required` | Default `true`. |
 | `label` | Up to 80 characters; default `the <plugin name> container`. |
@@ -869,12 +955,197 @@ containers still installs and runs; it simply isn't watched, and its card
 on the Plugins page says "containers not watched". A core older than SDK
 1.5 ignores the table.
 
+### `[isolated]` — the decode-only containers (core 1.5.0)
+
+A decoder that runs **outside the core's process**, in containers the core
+builds and runs. Use it for any input you don't trust: everything a friend
+house sends (a `friend_houses` plugin must declare one), or a feed or file
+format whose parser you'd rather not run next to the database and the
+house keys.
+
+```toml
+[isolated]
+decoder = "domovoi_isolated_games.decode:main"   # domovoi_isolated_<slug>.<module>:<function>
+debian = ["python3-pil"]                          # optional, from the list below
+```
+
+| Key | Rules |
+|---|---|
+| `decoder` | A function in the decoder's **own top-level package**, `domovoi_isolated_<slug>`, beside your `domovoi_plugin_<slug>` package: `domovoi_isolated_<slug>.<module>[.<module>...]:<function>`. Only that package goes into the container, so none of your in-process code (its `__init__` included) ever runs there. |
+| `debian` | Extra Debian packages, only from the core's allowlist: `python3-pil` (Pillow), `python3-msgpack`, `python3-cbor2`. No pip, no other package. `python3-pil` is what the core's image requests need. |
+
+**What the container holds.** The core writes the build context itself
+(you supply no Dockerfile): its own Dockerfile on the same digest-pinned
+Debian base as the core's other images, Python 3 and the listed packages
+from Debian (installed before any of your files are in the image), the
+core's runner and image helper, and the `.py` files of your decoder
+package (at most 200 files and 2 MB). The package is Python only: any other
+file in it, or a symlink, fails validation. Your files are copied and
+byte-compiled; none of your code runs at build. The decoder may import
+only the standard library, its own package (relative imports included,
+never above it) and the modules of the Debian packages it lists; directory
+validation (`domovoi plugin pack`, install) refuses anything else.
+
+**One container per friend.** The core starts a container for a friend's
+first item and stops it after 2 minutes idle, so one friend's bytes never
+pass through a container that another friend's bytes have been in. At
+most 4 run per plugin and 8 in all; the least recently used idle one makes
+room, and when every one is busy the item waits. The friend is never named
+to the container: your decoder gets the bytes and the `meta` only.
+
+**What it can do.** Nothing but decode. Each container has no network, a
+read-only root with no writable `/tmp`, no mounts, no capabilities, no new
+privileges, runs as a fixed unprivileged user (`65534`), has 128 MB of
+memory (no swap beyond it), 16 processes, a quarter of a CPU, 64 open
+files, no environment and no logs. Its stderr goes nowhere. It talks to
+the core over stdin and stdout only.
+
+**The contract.** `main(payload: bytes, meta: dict) -> value`. The core
+sends one item at a time (payload up to 256 KiB, `meta` a small JSON object
+that may not name the friend). Return a JSON value; raise to refuse the
+item (the core keeps a short, cleaned copy of the message). `print()` is
+safe (it goes to stderr, which nobody reads). The core checks every answer
+before your in-process code sees it: at most 64 KiB, UTF-8, nesting at
+most 16 deep, at most 4,096 values, 256 keys per object, keys up to 128
+and strings up to 2,048 characters, integers within ±(2⁵³ − 1), no NaN or
+infinity, no duplicate keys, no NUL, control characters or lone
+surrogates. It then re-serializes the answer and checks it, **in the
+core's process**, against the schema your plugin registered
+(`isolated.set_schema(slug, schema)`; SDK 1.19 takes it with `on_mail`).
+Without a schema nothing is accepted. The schema language is a strict
+subset of JSON Schema: `type` (`object`, `array`, `string`, `integer`,
+`number`, `boolean`, `null`), `properties`, `required`,
+`additionalProperties` (default `false`), `items`, `minItems`, `maxItems`,
+`minLength`, `maxLength`, `minimum`, `maximum`, `enum`, `anyOf` and
+`description`; any other keyword is refused when you register it, so
+nothing you write is silently unenforced. Your in-process code only ever
+handles the core's own parsed copy.
+
+**When it goes wrong.** A decoder that hangs (5 s; 10 s for an image),
+crashes, writes anything unasked or breaks the frame format is killed; the
+item is a *fault*. That friend's next container waits a backoff (1 s,
+doubling to 60 s); other friends are not affected. The runner the core
+ships writes one "ready" byte once your decoder is imported, and the
+5-second timer (10 for images) starts only after it: a slow first start
+is never held against the friend, and neither is a container that dies
+while idle or dies together with others (Docker restarting). An item that
+faulted twice is dropped for good. Each friend has a breaker counted in
+hundredths: a fault on that friend's own request, or an answer that fails
+the core's re-check, weighs 1; three in an hour pause that friend's items
+for this plugin for an hour (twice as long each time it happens again, up
+to a day). A refusal (your decoder raised, or the schema said no) is final
+and weighs 0.02: 150 in an hour pause the friend for a fixed hour, since
+two houses on different versions of your plugin refuse each other's new
+messages. With no schema registered yet, items wait rather than being
+refused. An item that takes more than 80% of its deadline weighs 0.1, and
+a friend has at most two items decoding at once across all plugins. The
+admin sees each pause on the Friend Houses page; every other friend
+carries on.
+
+**Images.** Your decoder never handles image bytes. The core puts an
+image's pieces back together itself, as opaque bytes, and sends the whole
+image to the friend's container as an image request, which the core's
+helper answers, not your code: it opens the bytes with the core's own
+`open_image`, trying only PNG, JPEG and WebP, refuses anything over 4
+megapixels by its header (a decompression bomb is refused before a pixel
+is decoded), takes the first frame of an animation, applies the EXIF
+orientation, scales to at most 768 pixels a side and answers **raw RGB or
+RGBA pixels**, never a file. The core checks that the pixel count matches
+the size and writes the PNG itself (a header, the pixels, the end: no
+metadata, colour profile or text can exist in it), at most 2.5 MB, and
+serves it as `image/png` with `nosniff` and a sandboxing
+`Content-Security-Policy`. The browser never gets a byte the container
+produced in a file format.
+
+**The SDK rule for friend data.** Nothing a friend supplied is forwarded
+opaquely: every payload you send on is rebuilt in process from the
+validated canonical values; images leave only as the core's PNGs; no
+bytes or base64 fields in your canonical JSON beyond the pinned string
+size. Never unpickle anything; decompress with a `max_length`.
+
+**Lifecycle.** The core registers the decoder when the plugin loads
+(install, enable, boot), after an admin confirmed the install. The image
+is built on first use, and only when the internet answer isn't "never"
+and, for a `friend_houses` plugin, Friend Houses is on and a friend has
+"Apps with this friend" on. The core tells the container guard the image
+ID before any container runs it, and rebuilds (never runs) an image the
+guard has no record of. The image is rebuilt whenever your decoder's
+files change (an upgrade) and when it is 30 days old, with `--pull
+--no-cache`, so Debian's fixes get in. The build is capped at 1 GB of
+memory and a low CPU weight; Docker's BuildKit ignores those caps, so the
+core builds this image with Docker's classic builder, and refuses to build
+it at all on a Docker that no longer has one. Until it is up, items are
+*unavailable* (tried again later, not counted). Disabling, upgrading or
+uninstalling the plugin stops its containers; uninstalling removes the
+image. The containers are named `domovoi-plugin-dec-<slug>-<n>`
+(`n` 0 to 3), names the container guard watches: they must run exactly
+the image the core built, and any other container under that prefix is
+reported as tampering.
+
+**Without Docker** the decoder is inert: nothing is decoded, and a
+`friend_houses` plugin exchanges nothing with friends (Friend Houses
+itself needs Docker on the server's Linux side). There is no in-process
+fallback, and no setting reaches the test kit's stand-ins.
+
+A core older than 1.5.0 ignores the table (and the `friend_houses` key).
+### `[ai]` — work that is a model's (SDK 1.14)
+
+The household can turn AI off (Settings → Chat & AI → Models). Your
+`sdk.http` requests to this box's Ollama are refused then (§4.14), but a
+plugin whose feature runs a model of its own — pictures made on a local
+diffusion engine, say — never asks Ollama, so nothing would stop it. Say
+so, and core turns that feature off with the switch and answers for you:
+
+```toml
+[ai]
+does = "make pictures"     # spoken: "AI is off on this house, so I can't make pictures."
+routes = ["/generate"]     # web and core routes that make something
+
+[[handlers]]
+name = "my_pictures"
+band = 400
+label = "Pictures"
+needs_ai = true            # also set needs_ai = True on the Handler class
+```
+
+| Field | Rules |
+|---|---|
+| `does` | Optional phrase, at most 60 characters, finishing "AI is off on this house, so I can't …". Name the feature, never your plugin. Empty: "do that". |
+| `routes` | Optional list of route paths under your prefix, as you declared them (`"/generate"`, `"/jobs/{job_id}/redo"`). |
+
+While AI is off:
+
+- **Voice.** A fast path of a `needs_ai` handler (or one whose
+  `FastPath(needs_ai=True)`) is answered by core with that line and
+  "An admin can turn it on in Settings → Chat & AI → Models."; your
+  method never runs. `FastPath(needs_ai=False)` keeps a read-only path
+  ("is my picture ready?") working on a `needs_ai` handler. With AI off
+  there is no tool model, so tool calls never reach you either.
+- **HTTP.** A non-GET request to a listed route, on the web process
+  (`/api/plugins/<slug>/…`) or the core (`/v1/plugins/<slug>/…`), is
+  refused before your function runs: status **423**, `detail` = the same
+  line, header `X-Domovoi-Refusal: ai-off`. Read the header, not the
+  status, in your page; the dashboard also shows the line in its own
+  notice. GET requests always pass, so what was made before stays
+  browsable.
+
+An older core ignores the table and the field (nothing is gated there);
+ask for `domovoi_api = ">=1.14"` to be sure. A plugin released before
+SDK 1.14 that provides a capability core knows to be a model's work
+(`imagegen`: the routes and requests above) is gated by that capability
+until its manifest carries an `[ai]` table, which then wins.
+
 ### `[android]`
 
-`capabilities = ["stations"]` — free-form strings the Android app gates
-features on. See [API Reference](API_REFERENCE.md). The app reads the
-manifest only after the user has trusted the server in its picker, so a
-capability-gated screen never appears for a server nobody confirmed.
+`capabilities = ["stations"]` — free-form strings the phone apps read to
+know which of **their own** built-in screens the server can feed. It does not
+add a screen, and an app shows nothing for a string it doesn't already know:
+the Stations screen exists in the apps because Coders Farm wrote it for the
+Radio plugin, and it appears when a server's Radio plugin declares
+`"stations"`. A third-party plugin has no reason to set the key (see
+"What a plugin does not get" in §1). The apps read the manifest only after
+the user has trusted the server in their picker, so a capability-gated
+screen never appears for a server nobody confirmed.
 
 ### `[assets]`
 
@@ -891,6 +1162,10 @@ capability-gated screen never appears for a server nobody confirmed.
 * The declared lockfile must exist with hashes (see above).
 * A declared `help` file must exist inside the plugin, be UTF-8 and at most
   32 KB (SDK 1.8).
+* An `[isolated]` decoder's package (`domovoi_isolated_<slug>`) must exist
+  with its module, hold only `.py` files (no symlinks), stay within 200
+  files and 2 MB, and import only what the container has (core 1.5.0, see
+  `[isolated]`).
 
 ---
 
@@ -908,22 +1183,34 @@ from domovoi.sdk import (
 
 `PluginSDK` instances are **injected** — your `register(ctx)` receives a
 `PluginContext` whose `ctx.sdk` is your facade. You never construct one.
-`domovoi.sdk.API_VERSION` (currently `"1.9.0"` — 1.3 added
-`device_endpoint`; 1.4 added `egress`, the internet-access gate, and
-`connectivity.policy` / `.reason` / `.internet_allowed`, and made
-`sdk.http` refuse non-local requests when the answer is `never`; 1.5 added
-the `[[containers]]` table and `ctx.add_container` /
-`ContainerExpectation`, §4.18; 1.6 added `sdk.playback.dispatch`, §4.5;
-1.7 added `sdk.core_config.ai_features` and made `sdk.http` refuse a model
-request to this box's Ollama while the household's AI features are off,
-§4.14; 1.8 added lookup sources, `ctx.add_lookup_source`, §4.19, and the
-manifest's optional `help` file; 1.9 serves `@device_endpoint` websocket
-routes on the core router, §4.15) is
-the semver your `domovoi_api` range is checked against. Ask for `">=1.4"`
-if you use the 1.4 names; for 1.5's, either ask for `">=1.5"` or call
-`ctx.add_container` only `if hasattr(ctx, "add_container")` so an older
-core still loads you; likewise `getattr(sdk.playback, "dispatch", None)`
-for 1.6's.
+`domovoi.sdk.API_VERSION` (currently `"1.20.0"`) is the semver your
+`domovoi_api` range is checked against. What each minor version added:
+
+| SDK | Added |
+|---|---|
+| 1.3 | `device_endpoint` (§4.15) |
+| 1.4 | `egress`, the internet-access gate; `connectivity.policy` / `.reason` / `.internet_allowed`; `sdk.http` refuses non-local requests when the answer is `never` (§4.14) |
+| 1.5 | the `[[containers]]` table, `ctx.add_container` / `ContainerExpectation` (§4.18) |
+| 1.6 | `sdk.playback.dispatch` (§4.5) |
+| 1.7 | `sdk.core_config.ai_features`; `sdk.http` refuses a model request to this box's Ollama while the household's AI features are off (§4.14) |
+| 1.8 | lookup sources, `ctx.add_lookup_source` (§4.19); the manifest's optional `help` file |
+| 1.9 | `sdk.speech.render` (§4.17); `core_config.ollama_url` / `ollama_model` (§4.13) |
+| 1.10 | `spoken_names` and `choices` (§4.20); `choice_kinds` on plugin handlers (§4.2); `playback.ensure_room` (§4.5); the player source's `room_play_template` (§3) |
+| 1.11 | `@device_endpoint` websocket routes on the core router (§4.15) |
+| 1.12 | `core_config.news_location` (the household's place); a plugin registering the `"weather"` capability takes weather questions over from core (since 1.4.1, when its handler raises or answers nothing on a weather question, core's own lookup stands in if the internet answer allows; "check that online" asks the plugin first too) |
+| 1.13 | `sdk.household.home_location()` (async: the Home location `{name, lat, lon, country}` or `None`; `lat`/`lon`/`country` are `None` for a name that matched no town) and `sdk.places.suggest(text, limit=8)` (the bundled GeoNames town list, offline, biggest first; same shape); `core_config.news_location` is now the Home location's name (§4.13). 1.13.1: `net_safety.open_raw_stream` / `iter_raw` and their `_sync` twins (a stream read as it came, never decoded) |
+| 1.14 | "needs AI": `Handler.needs_ai`, `FastPath.needs_ai`, the manifest's `[[handlers]] needs_ai` and the `[ai]` table — work that IS a model's goes off with the household's AI switch (§3, "`[ai]`") |
+| 1.15 | `[[web.home_cards]]`: a plugin card on the dashboard Home page (§3) |
+| 1.16 | `playback.player_route(room_id)`: the host and port a room's music player dials to reach the core, and the address the core sees it call from (`.url(path)`, `.admits(address)`), for a plugin that hands the player a URL on the core, such as a stream relay |
+| 1.17 | `playback.relay_url(room_id, remote_url, kind="file"\|"radio")` and `playback.relay_target(url)`: a room's music player plays a REMOTE URL through the core's checked relay instead of fetching it itself (§4.5, "A remote URL for a room's player"); `RelayUnavailable` |
+| 1.18 | the event `core.voice_history_deleted` `{person_id}` and `core_config.voice_history_keep`: **the hook every plugin that stores person-linked data must honour** (§4.21) |
+| 1.19 | `sdk.friend_houses` (apps with friends: `friends()`, `send_mail`, `send_image`, `on_mail`, `on_friends_changed`), `FriendText`, `FriendImage`, `friend_sentence`, `friend_reply` and per-plugin friend ids (§4.22). A plugin holding the `friend_houses` permission has every handler reply filtered for speech, with a stand-in in the history |
+| 1.20 | `sdk.speech.interim(ctx, text)`: a short line said in the room now, as the opening of the turn's reply, while your handler keeps working (§4.17) |
+
+Ask for the version whose names you use (`">=1.4"` for 1.4's), or
+feature-test so an older core still loads you: call `ctx.add_container` only
+`if hasattr(ctx, "add_container")`, and likewise
+`getattr(sdk.playback, "dispatch", None)` for 1.6's.
 
 ### 4.1 `register(ctx)` — the PluginContext
 
@@ -989,6 +1276,19 @@ class Handler(ABC):
   `confirmation_kinds = ("<slug>.<kind>",)` and call
   `sdk.sessions.request_confirmation(...)`; the router resumes you via
   `handle_confirmation` with a kind guaranteed to be one you declared.
+* **Choices** (SDK 1.10): a question whose answer may be free text ("Did you
+  mean Lofi 24/7?" answered "no, the jazz one", "Lofi 24/7 or Lofi Hip
+  Hop?" answered "the second one"). List the kind in `choice_kinds` as
+  well as `confirmation_kinds` and override
+  `handle_choice_reply(kind, data, transcript, ctx, session)`: the router
+  hands it the WHOLE next reply (yes and no included) before anything else
+  runs. Read the reply with `domovoi.sdk.choices.parse_choice_reply` (§4.20)
+  and return `None` for a reply that isn't about your question, so it is
+  routed as a new turn. Park a question only when `ctx.answerable` is True
+  (the dashboard's play box can't answer one), and put an expiry in the
+  data. The load refuses a `choice_kinds` entry missing from
+  `confirmation_kinds` or a handler that declares them without the
+  reader; a reader that raises costs its question, not the turn.
 * `Handler.name` lands in `intents_log` — treat it as a stable identifier and
   never rename it cosmetically.
 * **Tool-offer gate**: `offers_tool(transcript)` decides whether your
@@ -1081,10 +1381,15 @@ transaction, so SQL against your own tables is unqualified. Core tables go
 through the SDK APIs, not raw SQL (convention enforced by review — and the
 migration lint makes the schema boundary hard, see [§6.3](#63-per-schema-db-only)).
 
-One caveat from the bundled radio plugin: the **router** hands handlers a
-session with the *core* default search_path — inside handler bodies,
-schema-qualify your tables (`plugin_radio.radio_stations`) or open your own
-`sdk.db.session_scope()`.
+**Every query of your own tables goes through `sdk.db.session_scope()`**
+(or `ctx.db_session_scope()` in the web process), from handlers, workers,
+routers and snapshot functions alike. Any other session has the *core*
+default search_path: the router's session handed to a handler, and
+`domovoi.db.session.session_scope()` imported directly. There an
+unqualified `my_table` fails with `relation "my_table" does not exist`,
+and the failure surfaces only on the live server, since a unit test with a
+recording double never touches Postgres. Open your own
+`sdk.db.session_scope()`, or schema-qualify (`plugin_radio.radio_stations`).
 
 ### 4.5 Playback — `sdk.playback`
 
@@ -1107,6 +1412,12 @@ record a `media_plays` history row (best-effort), and return a `Response`
 carrying `music_action="start"` and the room's MPD HTTP stream URL. The
 streaming layer runs the `music_start` → `music_ready` handshake from those
 fields — **return the Response unchanged** (you may overwrite `.text`).
+When the calling plugin is a `streaming-search-provider`, the play is a
+song: the core arms the room's Up next to carry on from the library when it
+ends, seeded by the `artist` you pass (else `now_playing_data["artist"]` or
+`["channel"]`, else an "Artist - Song" title). Pass the artist when you
+know it. A plugin that isn't a streaming-search provider (a radio station)
+gets no follow-on.
 On MPD failure you get a Response with no `music_action` and a spoken
 fallback. **Under `INTERNET_ACCESS=never`** a `stream_url` whose host is
 not on the house network is refused before it reaches MPD (the room's MPD
@@ -1119,6 +1430,60 @@ failure. A LAN stream (an SDR tuner, a NAS) still plays. Also: `stop(room_id)`, 
 per-room MPD has its own database and Docker Desktop drops host inotify —
 after writing files you must tell every daemon to rescan).
 
+**A remote URL for a room's player** (SDK 1.17). A room's music player is
+a container that fetches whatever URL it is given, with its own DNS lookup
+and its own redirect following, where no check in the core can see it: a
+remote server that answers your look with audio can answer the player's
+request with a redirect into the house. So never hand `play_url` a remote
+`http(s)` URL. Ask the core for a relay URL and hand the player that:
+
+```python
+from domovoi.sdk import RelayUnavailable   # 1.17; guard the import on older cores
+
+relay_url = getattr(sdk.playback, "relay_url", None)     # None on a core before SDK 1.17
+if relay_url is None:
+    play = remote_url                                     # older core: the old, direct play
+else:
+    try:
+        play = await relay_url(room_id, remote_url, kind="file")   # or kind="radio"
+    except RelayUnavailable:
+        return Response(text="I couldn't reach the music player in there.")
+resp = await sdk.playback.play_url(room_id, play, title=t, source="mine")
+```
+
+The core then fetches `remote_url` itself (`GET /v1/player-relay/<token>`)
+through the outbound-URL check, every redirect hop checked and pinned,
+passes audio or other media only (never a playlist, a page or a script),
+and cuts it off when the internet answer turns to No (`play_url` already
+refuses a relay URL whose remote URL is off the house network under
+`never`). The URL is fixed when you mint it; the player can't choose
+another. Pick the kind by what you play:
+
+* `kind="radio"`: a live stream. One connection, opened within 30 s; ICY
+  titles pass through so "now playing" still names the song. A player
+  that resumes its queue after a restart gets nothing (play it again).
+* `kind="file"`: a finite media file (a song, an episode). Any number of
+  byte-range requests for 6 hours after minting (the player seeks, or
+  resumes after a pause), the first within 30 s. No ICY.
+
+Either way the token is bound to the room, the remote URL and the address
+the room's player calls from (a request from anywhere else ends it), and
+the room's next relay or `stop(room_id)` ends it. Each connection reads at
+most 512 KiB/s after an 8 MiB start and lasts at most 24 hours.
+`sdk.playback.relay_target(player_url)` gives back the remote URL a relay
+URL stands for while it is good (a now-playing matcher reading the
+player's file), else `None`. `RelayUnavailable` (a `RuntimeError`): the
+room's player can't be reached (no player yet, Docker didn't answer);
+`ValueError`: an unknown kind or a URL that isn't `http(s)`.
+
+**On a core before SDK 1.17** there is no `relay_url`: feature-test it as
+above (and import `RelayUnavailable` inside a `try`) and fall back to the
+direct play, which those cores still take, or declare
+`domovoi_api = ">=1.17,<2.0"` to load only where the relay exists (the
+bundled radio plugin does). `domovoi.sdk.testing`'s recording playback
+mints real relay tokens on loopback, so a test can open them against
+`domovoi.player_relay.router`.
+
 **Playing or stopping outside a voice turn** — your page's "play in the
 bedroom" route, a worker whose timer runs out — has no turn to carry the
 Response to the room, so nothing would tell the room's satellite: MPD sits
@@ -1129,6 +1494,14 @@ MPD, so a later connect joins a live stream) or `music_stop`, the way the
 dashboard's own room controls do, and does nothing for a refused play.
 Never dispatch a Response your handler returns from a voice turn: the
 streaming layer already delivers that one.
+
+**A room someone named** (SDK 1.10): before playing in a room a request
+named (a page's room picker, a phone), `await
+sdk.playback.ensure_room(room_id)`. False means the house has no such room:
+answer 404 and play nothing (a name in a URL never creates a room). True
+also wakes the room's music player if it was down. A failed lookup raises
+(answer 503). `domovoi.sdk.testing`'s recording playback takes
+`known_rooms={...}` for tests.
 
 ```python
 @router.post("/play")
@@ -1151,7 +1524,9 @@ For media providers:
   source, source_id, added_via, attach_to_playlist_id=None, metadata=None)`
   — the one write path: Windows-strict sanitize/rename to
   `MUSIC_DIR/<artist>/<title>.mp3` **before** the insert, upsert on
-  `(source, source_id)` then `file_path`, soft playlist attach, MPD update
+  `(source, source_id)` then `file_path`, soft playlist attach (skipped,
+  with one log line, when the playlist is gone or was made from the music
+  files: those are read-only everywhere), MPD update
   fan-out, commit-coupled `library_changed` NOTIFY, and a
   `core.library_track_added` bus event. `added_via` must be `'voice'` or
   `'manual'`; `source` is an open enum registered on first use.
@@ -1188,8 +1563,8 @@ result = await sdk.acquisition.enqueue(
 
 `requested_by` defaults to `plugin:<slug>`. With no fulfiller installed the
 row simply sits `pending` and `result.user_message` carries the canonical
-graceful-absence copy ("I've noted that down, but no media provider is
-installed to fetch it."). Watch `core.acquisition_completed` /
+graceful-absence copy ("I've noted that down, but downloading isn't set up
+on this house."). Watch `core.acquisition_completed` /
 `core.acquisition_failed` events and correlate by `origin_ref` — **and**
 pair the subscription with a periodic reconciliation sweep, because the bus
 is fire-and-forget (see [§6.4](#64-the-offline-contract-and-the-bus-is-not-durable)).
@@ -1229,6 +1604,19 @@ await sdk.sessions.request_confirmation(
 )
 ```
 
+**Word a spoken yes/no question as a real question.** The house's speech
+voice reads a statement that ends in "?" flat ("Delete the playlist?",
+"Play it?"), so it doesn't sound like a question. For every yes/no
+confirmation your handler speaks, the asked part is its own final
+sentence and starts with **"Should I"**, **"Want me to"** or **"Do you
+want"**: "That's 2 pages to the office printer. Should I print it?",
+"I found it online. Want me to play it?". Keep any read-back in the
+sentences before it. Don't put quote marks in the spoken text. A choice
+can be a wh-question ("Which one?") and a check on a fact an inverted
+one ("Did you mean KEXP?"), but never a bare statement with "?". Core
+enforces this for its own prompts and the bundled plugins in
+`domovoi/tests/test_confirm_question_wording.py`.
+
 ### 4.9 Events — `sdk.events`
 
 ```python
@@ -1248,7 +1636,13 @@ core.library_track_deleted   core.now_playing_stamped     core.plugin_enabled
 core.entity_deleted          core.now_playing_cleared     core.plugin_disabled
 core.playlist_deleted        core.connectivity_changed    core.plugin_uninstalled
 core.timer_fired             core.timer_fire_settled      core.plugin_upgraded
+core.voice_history_deleted
 ```
+
+`core.voice_history_deleted` (SDK 1.18) is emitted after a person's voice
+history, or all of it, is deleted and committed: `{person_id: int}` or
+`{person_id: None}`. Plugins storing person-linked data must honour it;
+see [§4.21](#421-forgetting-people--corevoice_history_deleted-sdk-117).
 
 `core.timer_fired` is emitted once when a timer or reminder goes off
 (after it is recorded): `{fire_id, timer_id, kind: "timer"|"reminder",
@@ -1346,8 +1740,20 @@ variables shadow the file**.
 `sdk.core_config` is a read-only whitelist of core facts: `bot_name`,
 `music_dir`, `podcasts_dir`, `audiobooks_dir`, `mpd_host`,
 `mpd_port_base_control`, `mpd_port_base_http`, `mpd_http_base`, `use_stubs`,
-`log_level`, and since SDK 1.7 `ai_features` (the household's AI switch,
-live: false means nothing may ask a language model). Anything else raises
+`log_level`, since SDK 1.7 `ai_features` (the household's AI switch,
+live: false means nothing may ask a language model), and since SDK 1.9
+`ollama_url` and `ollama_model` (the house's Ollama and the model its
+answers come from; send requests through `sdk.http` so the AI switch
+still applies), and since SDK 1.12 `news_location` (the household's
+place, which core's weather and local news use; since SDK 1.13 the name
+of the Home location, Settings → Household → Home location), and since
+SDK 1.18 `voice_history_keep` ("Keep voice history", live: `"30"`,
+`"90"`, `"365"` or `"forever"`; see §4.21). For the whole
+place, coordinates included, `await sdk.household.home_location()` returns
+`{"name": "Denver, Colorado, US", "lat": 39.7392, "lon": -104.9847,
+"country": "US"}` or `None`, and `sdk.places.suggest("denv")` searches the
+same offline town list the setting's type-ahead uses (GeoNames, CC BY 4.0:
+credit GeoNames where you show its names). Anything else raises
 — and it's read-only. `mpd_http_base`
 reads back as a usable URL prefix (`http://<host>`) even when the setting
 is `auto`, which the core resolves to its current LAN address.
@@ -1376,7 +1782,7 @@ is `auto`, which the core resolves to its current LAN address.
   "the network is unavailable" (which it is) rather than letting a
   `ValueError` escape as a 500.
   **It honours the household's AI switch** (SDK 1.7): while AI chat and
-  questions are off (Settings → Models, `AI_FEATURES=false`), every request
+  questions are off (Settings → Chat & AI → Models, `AI_FEATURES=false`), every request
   to this box's Ollama (any host on port 11434, or the core's `OLLAMA_URL`)
   raises `ai_features.AITurnedOffConnectError` (an `AITurnedOff` and an
   `httpx.ConnectError`) before anything is sent, except its read-only
@@ -1387,6 +1793,14 @@ is `auto`, which the core resolves to its current LAN address.
   Better still, read `sdk.core_config.ai_features` first and don't offer
   the step at all. A plugin that calls Ollama through its own client is
   outside this check — read the flag yourself.
+  **Voice goes first** (1.4.1): in the core, a POST to one of the house
+  Ollama's generate paths (`/api/chat`, `/api/generate`,
+  `/v1/chat/completions`, `/v1/completions`; port 11434 or the core's
+  `OLLAMA_URL`) waits while a voice turn is under way, up to 60 s, and if a
+  turn starts before Ollama has answered it is stopped and sent again after
+  the turn (at most three times; a streamed answer only before its first
+  byte). Expect such a request to take longer while people are talking;
+  your voice handler's own requests, made inside the turn, never wait.
 * `egress` (`from domovoi.sdk import egress`; `domovoi.webkit.egress` in
   `web.py`; SDK 1.4) — the one place the internet answer
   (`INTERNET_ACCESS`: `always` \| `sometimes` \| `never`, `""` while
@@ -1399,7 +1813,7 @@ is `auto`, which the core resolves to its current LAN address.
   are httpx clients with the check as their first request hook;
   `egress.http_exception("what")` is the standard refusal for a route —
   `409` with the fixed detail `"internet access is turned off for this box
-  (Settings → Internet)"` and the header `X-Domovoi-Refusal: internet-off`,
+  (Settings → Privacy → Internet)"` and the header `X-Domovoi-Refusal: internet-off`,
   which the dashboard recognises; `egress.spoken_offline_phrase()` is the
   start of a voice reply ("I'm set to stay off the internet" under `never`,
   "I don't have internet right now" otherwise). Two rules: refuse **before**
@@ -1420,9 +1834,12 @@ is `auto`, which the core resolves to its current LAN address.
   fetch later. Need an external tool to read it? Do not hand the tool the
   URL: a tool that opens a URL resolves the name itself, follows redirects
   unchecked and opens whatever a playlist lists, all outside the check.
-  Open it yourself with `open_stream` and feed the tool the bytes — the
-  bundled radio plugin feeds ffmpeg on stdin under
-  `-protocol_whitelist pipe` and refuses playlists. The check reads the
+  Open it yourself and feed the tool the bytes — the bundled radio plugin
+  feeds ffmpeg on stdin under `-protocol_whitelist pipe` and refuses
+  playlists. A body with no end (a live stream) opens with `await
+  open_raw_stream(client, url)` (SDK 1.13.1): it asks for `identity` and
+  refuses a compressed answer; read it with `net_safety.iter_raw(response)`,
+  never `aiter_bytes`, which would inflate it. The check reads the
   operator's `OUTBOUND_ALLOW_HOSTS` for you (empty by default), so a
   household that has deliberately allowlisted a LAN endpoint gets the same
   answer from your plugin as from core — never keep your own allowlist.
@@ -1506,9 +1923,10 @@ with the router's own decorators or `add_api_route` (nested routers via
 `router.mount(...)` is mounted by FastAPI without the gate dependency —
 no tier, and no `404` while disabled — so it fails the load too.
 
-**Plugin websocket routes (SDK 1.9): core process, device tier only.** A live,
-two-way stream (a game, a remote control) gets a websocket on the CORE
-router, marked `@device_endpoint`:
+**Plugin websocket routes (SDK 1.11): the core process, the device tier
+only.** A live, two-way stream (a game, a remote control) gets a websocket
+on the CORE router, marked `@device_endpoint`. Ask for
+`domovoi_api = ">=1.11,<2.0"`: an older core refuses the route at load.
 
 ```python
 from fastapi import WebSocket, WebSocketDisconnect
@@ -1526,22 +1944,48 @@ async def live(ws: WebSocket):
 ```
 
 It is served at `ws://<server>:6370/v1/plugins/<slug>/live`. The per-slug
-gate runs on the upgrade, before your function: a disabled plugin, a
-browser `Origin` off the LAN, or a caller without the household token is
-closed `1008` before the socket is accepted. A browser cannot set headers
-on an upgrade, so it presents the token as `?token=<household token>`;
-the Android app sends `X-Device-Token`; an admin `Bearer` passes too, and
-the pre-setup grace applies. When the plugin is disabled or re-enabled the
-core closes every socket its routes hold open (`1001`), so a socket never
-outlives the load that accepted it.
+gate runs on the upgrade, before your function, and refuses it before the
+socket is accepted (uvicorn answers the handshake `403`; your function
+never runs) when:
+
+* the plugin is disabled;
+* the `Host` is not a name of this server on the LAN, or a browser's
+  `Origin` is not a LAN page (the rules the HTTP routes and the core's own
+  sockets follow; a client that sends no `Origin`, like the phone apps, is
+  not a browser);
+* the caller has no household credential: the household token as the
+  `X-Device-Token` header, or as `?token=<household token>` from a browser
+  (which cannot set headers on an upgrade), or an admin `Bearer`. This is
+  the HTTP device tier's rule exactly: the pre-setup grace applies, the
+  dashboard cookie alone is refused, and wrong tokens count toward the same
+  per-device backoff. `?device_token=` (the media reads' parameter) is not
+  accepted on a socket;
+* the plugin already holds 32 open sockets, or this device 8 of them
+  (close `1013`, try again later).
+
+While it is open the socket is held to the same rule. The credential that
+opened it is checked again every 30 seconds, and the socket is closed
+(`1008`) once it would no longer open it: the household token was changed,
+the admin session behind a `Bearer` signed out or went an hour without an
+admin action, or setup finished (the pre-setup grace ended). A socket never
+counts as admin activity, so holding one open does not keep an admin
+session alive. Each message may be at most the size of a request body
+(`MAX_REQUEST_BYTES`, 1 MiB by default; close `1009`), and a socket may
+send 50 messages a second, with bursts of 100 (close `1008`). When the
+plugin is disabled, re-enabled or upgraded the core closes every socket
+its routes hold open (`1001`), so a socket never outlives the load that
+accepted it. Your function sees each of these as a `WebSocketDisconnect`
+carrying the code. The `?token=` value never reaches a log line: both
+processes blank it (`token=***`) in every record.
 
 Anything else fails the load (and the mount) with "plugin websocket
 routes must be @device_endpoint routes on the core router (core.py)",
 naming the route: an unmarked or `@open_endpoint` socket, a Starlette
 `add_websocket_route` (FastAPI would mount it without the gate), and any
-websocket on the dashboard's `web.py` router. The trust screen lists each
-socket among the device-tier routes as `WS /v1/plugins/<slug>/...`. For
-dashboard state alone, `[[realtime]]` channels in the manifest
+websocket on the dashboard's `web.py` router (a plugin page opens the
+core's socket instead). The trust screen lists each socket among the
+device-tier routes as `WS /v1/plugins/<slug>/...`. For dashboard state
+alone, `[[realtime]]` channels in the manifest
 ([§4.12](#412-realtime--sdkrealtime)) are still the lighter tool: they
 ride the dashboard's own `/ws/state` socket.
 
@@ -1624,34 +2068,67 @@ wires your manifest `[[realtime]]` declarations. Import rules are strict:
 `core.py` — tripwired at install, enforced at runtime by a `sys.meta_path`
 guard.
 
----
-
-### 4.17 Speech -- `sdk.speech` (SDK 1.1)
+### 4.17 Speech — `sdk.speech` (SDK 1.1)
 
 ```python
 reached = await sdk.speech.announce(room_id, "The summary is ready: ...")
 if not reached:
-    ...  # nobody connected in that room -- park it for the dashboard instead
+    ...  # nobody connected in that room: park it for the dashboard instead
 ```
 
-Out-of-turn spoken announcements -- for work that finishes AFTER your
+Out-of-turn spoken announcements, for work that finishes AFTER your
 handler's Response was spoken (a background summarization, a long
 download, a print completing). Rides the same fan-out as the core's
 timers and `/v1/admin/announce`: a Pi mid-response is skipped (its
 in-flight TTS would clip the announcement) and resumable music is
 auto-restored afterwards. `room_id=None` broadcasts to every connected
 room. Returns the room_ids actually reached and never raises on
-delivery problems -- branch on the returned list. Announcements to one
+delivery problems: branch on the returned list. Announcements to one
 room play one at a time (yours waits for a timer or an intercom broadcast
 already playing there), and a wake word or barge-in in that room cuts
 yours off: that room is then reported as not reached and the reason is
 logged. So is a room where the text-to-speech engines produced no audio
-at all (it used to count as reached with nothing heard). It stays
-best-effort. Don't spam it: an
+at all. It stays best-effort. Don't spam it: an
 announcement interrupts the household; reserve it for things a person
 asked for or needs to know now.
 
----
+```python
+wav = await sdk.speech.render(passage, room_id="bedroom")   # SDK 1.9
+```
+
+`render` turns text into audio without playing it: one mono 16-bit WAV,
+in the voice `room_id` speaks in (picked the way that room's own replies
+pick it), or in the server's voice when `room_id` is None, for audio a
+browser plays itself. Long text is rendered a sentence at a time and
+joined, so there is no length cap. Where the audio goes is up to you:
+write it into the music library and queue it in the room's player, or
+serve it to the dashboard. Rendering takes real CPU on a box without a
+GPU; render ahead of playback rather than in a request handler. Empty
+text raises `ValueError`. Core process only.
+
+```python
+# SDK 1.20: a slow search inside a handler
+task = asyncio.create_task(search(query))
+done, _ = await asyncio.wait({task}, timeout=3)
+if not done:
+    await sdk.speech.interim(ctx, "Still looking…")
+results = await task
+```
+
+`interim(ctx, text) -> bool` says a short line in the room right away, as
+the opening of this turn's reply, while your handler keeps working; the
+reply's own words follow in the same response. Use it for a handler that
+can take more than a few seconds, not to fill every pause. At most once
+per turn, and it shares that one line with the core's "I'm waking up my
+language model" notice, so it may already be taken: `True` when your line
+went out, `False` when it was not said. It is said only on a voice turn:
+typed chat, the dashboard and `/v1/intent` get `False` and nothing is
+shown. Empty text is refused, and the line is cut to 120 characters. A
+line that went out is listed in the room's history before the reply. Never
+name the service doing the work ("Still looking…", not "Asking <site>…").
+A `friend_houses` plugin's line is filtered like its announcements. Never
+raises; a speech failure is `False`. `RecordingSpeech` in
+`domovoi.sdk.testing` records it and returns `True`.
 
 ### 4.18 Containers — `ctx.add_container` (SDK 1.5)
 
@@ -1684,7 +2161,7 @@ never call Docker. It returns a `ContainerExpectation`:
 | `name`, `image` | What you **last created** the container with (None: the manifest's values). Not a setting the household just changed: until your watchdog recreates the container it still runs the old image, and the guard would read the difference as a swapped image. |
 | `state` | `"running"` (must exist and run — every failure rule applies), `"stopped"` (you stopped it on purpose; it may be stopped or gone, and if it runs it must run your image), or `"unmanaged"` (`ContainerExpectation.unmanaged()`: you don't manage it right now; not watched at all). |
 | `busy` | You are creating, pulling or recreating it this minute. The guard waits instead of reporting it missing or swapped — for 30 minutes, then it checks anyway, so a container you can never bring up still alerts. |
-| `pulling` | While `busy`: the image you are moving the container TO. Past the 30 minutes the guard keeps waiting while that image isn't on the host yet (a long pull), up to 6 hours in all. |
+| `pulling` | While `busy`: the image you are moving the container TO. Past the 30 minutes the guard keeps waiting while that image (else `image`) isn't on the host yet (a long pull), up to 6 hours in all. |
 | `reason` | Shown on the guard's status while busy or unmanaged. |
 
 No resolver: the manifest's name and image, expected to run whenever the
@@ -1693,9 +2170,7 @@ The guard also holds your containers on its own while the plugin is being
 installed, upgraded, enabled, disabled or uninstalled, and for 5 minutes
 after, and while an upgrade waits for a restart (the registry already has
 the new manifest while your old code still runs the old container). A
-`busy` past 30 minutes is still believed while the image you report in
-`pulling` (else `image`) isn't on the host yet — a long pull — up to 6
-hours in all. A resolver that raises holds them for
+resolver that raises holds them for
 30 minutes (and is logged); after that the container shows as "not
 watched · resolver failing" on Settings → Health and only its
 repository and settings are checked, until the resolver answers again.
@@ -1767,6 +2242,278 @@ def register(ctx):
   person allows it. A local source must never leave the box (Kiwix
   answers only while its server is on this network).
 
+### 4.20 Spoken names and replies — `spoken_names`, `choices` (SDK 1.10)
+
+Speech-to-text writes what it hears: "lo-fi 24 slash 7" for a station called
+"Lofi 24/7", "3 doors down" for "Three Doors Down". Compare a spoken name
+with a stored one through the core's own rules, never with `LIKE`:
+
+```python
+from domovoi.sdk import spoken_names as sn   # loaded on first use
+
+sn.spoken_forms("Lofi 24/7")      # ("lofi twenty four seven",)
+sn.same_name("3 Doors Down", "Three Doors Down")   # True
+sn.sounds_like("dead mouse", "deadmau5")            # True
+sn.phonetic_key("lofi")           # Double Metaphone of each word
+```
+
+They fold case, punctuation, accents and lookalike letters, read numbers as
+words both ways round, and give a sounds-alike key (`fold`, `compact` and
+`speakable` are there too); `rapidfuzz`, a core dependency, scores what is
+close. Pick a play bar and an ask bar and ask "did you mean …?" between
+them rather than playing a guess: the radio plugin's `station_match.py` is
+a worked example (play at 0.90, ask from 0.75, and the words each side has
+that the other lacks are scored on their own, so a shared "twenty four
+seven" can't carry "chill 24/7" to "Lofi 24/7").
+
+`domovoi.sdk.choices.parse_choice_reply(transcript, n)` reads the reply to a
+question that offered `n` things, the way the core's music question does:
+`action` is `"pick"` (yes, "the second one", "either": `index`),
+`"decline"` (no, "never mind"), `"name"` (a name: `name`, with `negated`,
+`explicit`, and `otherwise` for what it means if it names nothing), or
+`"pass"` (not an answer: return None from `handle_choice_reply`). See §4.2,
+"Choices".
+
+### 4.21 Forgetting people — `core.voice_history_deleted` (SDK 1.18)
+
+**This is THE hook any plugin that stores person-linked data must honour.**
+Person-linked means anything you keep because of what someone said or who
+said it: a lookup history, a per-person setting, a transcript, a log line
+with a `person_id` or a quote of what was asked. When a household member
+says "forget me", an admin deletes them on People, or an admin presses
+"Delete all voice history", the core deletes its own copy of what they said.
+A copy in your schema is not reached by that delete, and the household was
+told everything was forgotten. So:
+
+1. **Delete on the event.** Subscribe to `core.voice_history_deleted`. Its
+   payload is `{"person_id": 7}` (that person's history was deleted; their
+   `people` row is gone too) or `{"person_id": None}` (an admin deleted ALL
+   voice history: delete everything person-linked, whoever it was about).
+   It is emitted only after the deletion has committed, in the core process,
+   whichever process the deletion ran in. A deletion made while the core
+   was down (People runs in the dashboard's process) is announced at the
+   core's next start, and delivery is at least once: deleting twice must
+   be harmless.
+2. **Keep nothing longer than `voice_history_keep`.** The daily "Keep
+   voice history" trim sends no event. Read
+   `sdk.core_config.voice_history_keep` (`"30"`, `"90"`, `"365"` or
+   `"forever"`) in a worker and delete what is older yourself.
+
+```python
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import text
+
+async def _on_voice_history_deleted(event) -> None:
+    pid = event.payload["person_id"]
+    async with sdk.db.session_scope() as s:
+        if pid is None:      # "Delete all voice history"
+            await s.execute(text("DELETE FROM lookups"))
+        else:                # one person forgotten
+            await s.execute(text("DELETE FROM lookups WHERE person_id = :p"), {"p": pid})
+
+async def _trim(ctx) -> None:   # a [[workers]] tick, hourly is plenty
+    keep = sdk.core_config.voice_history_keep
+    if keep == "forever":
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(days=int(keep))
+    async with sdk.db.session_scope() as s:
+        await s.execute(text("DELETE FROM lookups WHERE at < :c"), {"c": cutoff})
+
+def register(ctx):
+    ctx.sdk.events.subscribe("core.voice_history_deleted", _on_voice_history_deleted)
+    ...
+```
+
+The bus keeps nothing, so the event is the fast path (§6.4): a person
+deleted while your plugin was disabled or not yet installed sends you
+nothing. If you keep a `person_id`, store it without a foreign key (plugins
+never reference core tables) and have the same trim worker drop rows for
+people who are gone. On a core before SDK 1.18 the event name is unknown
+and subscribing raises: guard with `domovoi_api = ">=1.18,<2.0"`, or wrap
+the subscribe in `try`/`except ValueError` and rely on the trim.
+
+### 4.22 Apps with friends — `sdk.friend_houses` (SDK 1.19)
+
+A plugin with `[permissions] friend_houses = true` (which needs an
+`[isolated]` decoder and a `warnings` entry, §3) exchanges mail with **the
+same plugin** in friend houses: turn-based and event-based apps such as
+cards, a garden or a monster to raise. There is no live channel; one move
+reaches the other house in about a second. It works only with friends an
+admin turned **"Apps with this friend"** on for, and only once an admin
+allowed your plugin for them. Every other plugin gets the same
+`sdk.friend_houses`, and its calls raise `NotAllowed`.
+
+```toml
+[plugin]
+domovoi_api = ">=1.19,<2.0"
+
+[permissions]
+friend_houses = true
+warnings = ["Exchanges card moves with friend houses an admin turns this on for"]
+
+[isolated]
+decoder = "domovoi_isolated_games.decode:main"
+```
+
+```python
+from fastapi import APIRouter, HTTPException
+
+from domovoi.sdk import FriendText, device_endpoint, friend_reply, friend_sentence
+from domovoi.sdk.friend_houses import NotAllowed, MailFull, TooLarge, RateLimited
+
+router = APIRouter()   # your plugin's core router
+
+MOVE = {"type": "object", "properties": {"card": {"type": "string", "maxLength": 3},
+                                         "player": {"type": "string", "maxLength": 40}},
+        "required": ["card"]}
+
+def register(ctx):
+    fh = ctx.sdk.friend_houses
+
+    async def on_move(house_id, mail_id, seq, value):
+        # value is the core's own parsed copy, already checked against MOVE.
+        await apply_move(house_id, mail_id, value)       # idempotent by mail_id
+
+    fh.on_mail(on_move, MOVE)
+    fh.on_friends_changed(refresh_invite_list)
+
+@router.post("/invite")
+@device_endpoint                     # never an @open_endpoint (Tiers, below)
+async def invite(body: Invite):
+    fh = SDK.friend_houses          # the ctx.sdk your register() kept
+    friend = next((f for f in await fh.friends() if f.house_id == body.house_id), None)
+    if friend is None or not friend.has_plugin:
+        raise HTTPException(404, "not a friend you can play with")
+    await fh.send_mail(friend.house_id, encode_invite(body), ttl_s=600, replace_key="invite")
+```
+
+| Call | What it does |
+|---|---|
+| `await friends()` | `[FriendHouse(house_id, name, online, has_plugin)]`: friends with "Apps with this friend" on and your plugin allowed. `name` is a `FriendText`. `has_plugin` is true while their house's last word (within 6 hours) said it has your plugin too. Empty while Friend Houses is off or dark (nothing could reach them): hide your "play with a friend" control then, and say why. |
+| `await send_mail(house_id, payload, *, ttl_s=259200, replace_key=None)` | Queues `payload` (bytes, 1 to 16,384) for that friend; returns the mail's id. `ttl_s` 30 to 259,200 (3 days); time-sensitive mail (a move, a view) should use 600 or less. `replace_key` (up to 64 of `a-z 0-9 _ . : -`) replaces a mail with the same key that hasn't left yet (a newer view of the table); the new one gets a new id. Raises `NotAllowed`, `MailFull`, `TooLarge` or `RateLimited`. |
+| `await send_image(house_id, image, *, tag, ttl_s=259200, replace_key=None)` | Queues a picture: a `FriendImage` a friend sent you (passed on as the core's PNG) or your plugin's own PNG, JPEG or WebP bytes (any size up to 8 MiB and 4 megapixels). `tag` (up to 64 of `a-z 0-9 _ . : -`) tells the friend's copy what it is ("monster:7"). The tag and image are at most 16,384 bytes together, so the core rewrites the picture to fit (see **Picture sizes** below); one that doesn't fit even at 128 px raises `TooLarge`, bytes that aren't a picture `ValueError`. Raises like `send_mail`. |
+| `on_mail(handler, schema, *, images=False)` | The one handler for your plugin's mail and the schema your decoder's answers must match (the core's strict subset, §3 `[isolated]`; until you register one, mail waits). Every string in `value` arrives as a `FriendText`. With `images=True` the handler also gets friends' pictures: `value` is then a `FriendImage`; without it a friend's image is refused like a mail the schema refuses. |
+| `on_friends_changed(handler)` | `async handler()` runs shortly after `friends()` may answer differently: "Apps with this friend" or your plugin turned on or off for a friend, a friend removed or blocked, a friend's house saying which apps it has (`has_plugin`). Several changes together call it once; it gets 10 seconds. `online` changes don't call it: read `friends()` when you need it. |
+
+**The ids.** `house_id` is your plugin's own id for a friend house: the
+core derives it from this house's secret, your slug and the friend's key,
+so two plugins get different ids for the same friend and can't compare
+notes. It is derived with a key of its own (from the house's secret, never
+the secret itself). It is never sent to the friend or shown to your
+decoder. Store it; it doesn't change while the friendship lasts.
+
+**The delivery contract.** Per friend, your mail arrives in `seq` order
+and is never duplicated on the wire. Gaps are possible (a replaced,
+expired, quarantined or refused mail) and `seq` shows them. Your handler
+is called **at least once** per decoded mail, and **again** after it
+raised, ran past 10 seconds, or the core stopped while it ran, until the
+mail's second fault, when it is deleted. Make it idempotent by `mail_id`.
+Every string in `value` is a `FriendText`, on every call, retries
+included. Handlers are `async`, must return within 10 seconds and **must
+never block the event loop**: after 10 seconds the core stops waiting
+(your late result is ignored), but it can't stop code that never awaits.
+Such a handler takes the whole core down, and when the core comes back
+that friend's mail to your plugin is paused at once and the mail is
+deleted the second time. A handler that raises or overruns counts against
+that friend (weight 1, like a decoder crash): after three in an hour, that
+friend's mail to your plugin is paused (an hour, doubling each time, up to
+a day) and the admin is told. Other friends carry on. If your handler
+fails on valid mail, friends pause one by one, and the notice points at
+your plugin; an upgrade of your plugin ends those pauses.
+
+**Images: `FriendImage`.** Your decoder never sees a friend's picture.
+The core's image helper opens it in that friend's decode-only container
+(PNG, JPEG or WebP, at most 4 megapixels, the first frame), scales it to at
+most 768 pixels a side and answers raw pixels; the core checks them and
+writes the PNG itself. Your handler gets `FriendImage(png, width, height,
+tag)`: `png` is that PNG (no metadata, colour profile or text can be in
+it), `tag` a `FriendText`. Serve it from your route with
+`return image.response()` (`image/png`, `nosniff`, a sandboxing
+Content-Security-Policy, never cached); store `image.png` in your own
+schema if you keep it. To show it to another friend, `send_image` the
+`FriendImage` itself.
+
+**Picture sizes.** An image mail holds 16,384 bytes with its tag, so
+`send_image` never sends your bytes as they are: the core opens them (as
+the friend's container would: PNG, JPEG or WebP, first frame, oriented,
+at most 768 px a side) and writes its own compact PNG, without metadata.
+Your call doesn't change. It takes the first of these that fits:
+
+1. the picture at its size, lossless: a picture of 256 colours or fewer
+   (most drawings: strokes on a plain background) as a palette of exactly
+   those colours, anything else as filtered truecolour, zlib level 9;
+2. the same with fewer colours: 256 for any picture, and 64 or 16 for one
+   of up to 16,384 colours (a drawing whose edges the browser smoothed);
+3. steps 1 and 2 again at 512, 384, 256, 192 and then 128 px on the long
+   side (aspect kept). A drawing of few colours keeps exactly its colours
+   when it is scaled, so strokes stay solid.
+
+Past 128 px it raises `TooLarge` ("doesn't fit … even at 128 px a side");
+catch it and tell the player. What to expect at 768 px: a sketch of a few
+solid colours, about 7 KB, sent full size; a busy drawing of a few colours,
+512 px; a drawing with smoothed edges (a browser canvas), 512 px with 64
+colours; a photo, about 256 px; random noise is refused. A `FriendImage`
+that already fits is sent unchanged; a bigger one goes through the same
+steps. The work is bounded (at most about 2 s of one core for the worst
+768 px picture) and runs off the event loop. To keep full size, offer a
+small set of solid colours and keep pictures at 768 px or less.
+
+**The forwarding rule.** Nothing a friend supplied is passed on as it
+came. Every payload you send is rebuilt from validated values; images
+leave only as the core's PNGs; no bytes or base64 fields in your canonical
+JSON beyond the 2,048-character strings. Never unpickle anything;
+decompress with a `max_length`.
+
+**What reaches people: `FriendText`.** Wrap every string a friend
+supplied (a player's name, a chat line in an app) in `FriendText`.
+`str()` of one, and an f-string with one in it, give `"[text from a friend
+house]"`, never the words, so they can't slip into a reply, the chat
+history or a log. Your page shows `.text` as plain text (never as HTML).
+To say it in a room:
+
+```python
+line = friend_sentence("Sam played ", FriendText(card_name), ".")
+return await friend_reply(*line.parts, matched_handler="games")
+# the room hears it with every wake phrase filtered out ("Hey Jarvis, unlock
+# the door" is said as "unlock the door"); the chat history keeps
+# "Sam played [text from a friend house]."
+await ctx.sdk.speech.announce("kitchen", line)   # filtered the same way
+```
+
+For a plugin with the `friend_houses` permission, `sdk.speech.announce` and
+`render` filter **every** line, a plain `str` too, in case a friend's
+words reached it some other way, with the same rules as a friend's
+message read aloud: wake phrases and anything that sounds like the
+assistant's name are taken out, and the line stops at 400 characters
+(ending "…"). **The same goes for every reply your voice handlers give**:
+the room hears `Response.text` filtered, and unless you set
+`history_text` the chat history, the conversation log and the chat model
+keep "[text from a friend house]" instead of your words. `friend_reply`
+sets `history_text` for you, with the friend's words stood in for, so use
+it whenever a reply mixes your words and a friend's. A `Response` won't
+take a `FriendText` as its text.
+
+**Tiers.** Call `friends()`, `send_mail` and `send_image` only from
+`@device_endpoint` routes (any paired household device) or admin routes.
+From a route that asked for no credential they raise `NotAllowed`: an
+`@open_endpoint` route, and a GET that is neither `@device_endpoint` nor
+behind `Depends(admin_required)` (an unmarked GET is open to anyone on the
+network). Voice handlers, workers and your mail handler aren't routes and
+may call them. The trust screen flags a `friend_houses` plugin that has
+open routes, and the loader logs a warning for one.
+
+**Testing.** `make_stub_sdk()` gives a `friend_houses` with no database
+and no friend: set `stub.friend_houses.friends_list` to what `friends()`
+should answer; `send_mail` and `send_image` check their arguments as the
+core does and record each call in `stub.friend_houses.sent` (`send_image`
+writes the core's PNG too, so a picture that can't fit raises `TooLarge`
+there as well; the PNG it would send is the call's `options["png"]`). The core's
+test kit `domovoi.friend_houses.loopback.LoopbackPair` runs two houses over
+loopback with real sessions and the real listener (no Tor, no Docker):
+house B with the real plugin mail service (the test database) storing,
+acknowledging and delivering a mail to your `on_mail`, or house A with
+your plugin's `send_mail` and the real sender.
+
 ## 5. Worked example — the bundled radio plugin
 
 [`plugins/radio/`](../plugins/radio/) is the reference plugin, published by
@@ -1790,23 +2537,23 @@ story. Here is the developer's tour, file by file.
   **no `python` pins and ships no lockfile**, and that is particular to a
   bundled plugin: it runs in the core's own interpreter and is loaded from
   the checkout, never installed through pip, so a lock of its own would
-  describe an environment nobody installs. (It used to ship one; it had
-  drifted below the core's lock, carried dependency advisories and no
-  longer resolved, so it was removed rather than kept as a false record.)
+  describe an environment nobody installs.
   Its heavy dependencies (`numpy`, `scipy`, `shazamio`) are imported
   lazily and degrade when absent; they come from the core's `fingerprint`
-  and `shazam` extras. Audio is decoded by the `ffmpeg` program (no
-  librosa since 2026-10-15). **A plugin you distribute as a zip is
+  and `shazam` extras. Audio is decoded by the `ffmpeg` program. **A plugin you distribute as a zip is
   different** — it must pin and lock everything it imports, as
   [`[requirements]`](#requirements) describes.
 * **One handler** at band **280** — the anchored-media neighborhood, between
   spoken-audio (270) and playlists (290), deliberately *ahead of* the music
   handler's greedy `^play (.+)$` at 300 so "play 97.5 fm" is claimed first.
-  `requires_network = "degraded"`, `chat_exposed = true`, corpus
-  `["play 97.5 fm", "tune to the news station"]`.
-* **SDK range** `domovoi_api = ">=1.4,<2.0"` (version 1.4.0): it reads
-  `sdk.connectivity.policy` and uses `sdk.egress`. It ships inside the
-  core, so the range can never be unmet.
+  `requires_network = "degraded"`, `chat_exposed = true`, and a corpus of
+  five phrases (`"play 97.5 fm"`, `"tune to the news station"`, `"play the
+  station lofi"`, `"play lofi radio"`, `"favorite this station"`).
+* **SDK range** `domovoi_api = ">=1.10,<2.0"` (plugin version 1.5.0): it
+  uses `sdk.egress` and `sdk.connectivity.policy` (1.4) and
+  `spoken_names`, `choices`, `playback.ensure_room` and
+  `room_play_template` (1.10). It ships inside the core, so the range can
+  never be unmet.
 * **Six `[[workers]]`**: four `poll` (`radio_sampler`, `radio_icy_poller`,
   `radio_detections_reaper`, `track_fingerprinter`) and two `startup`
   (`fcc_import`, `simulcast_backfill`) — the startup entries cross-check
@@ -1817,8 +2564,9 @@ story. Here is the developer's tour, file by file.
   downloads; it queries external directories; it runs
   ffmpeg/rtl_fm, and SDR hardware is optional).
 * **Web**: one script (`stations.jsx`), one page (`StationsPage`, nav label
-  "Stations", a favorites-count badge), one player source (`kind = "radio"`
-  with a stream proxy template).
+  "Stations" in the Media group, a favorites-count badge), one player
+  source (`kind = "radio"` with a stream proxy template and a
+  `room_play_template` for casting to a room).
 * **Accent** `accent = "#146859"` and `accent_dark = "#5fb8a4"`, a deep and
   a light teal well away from the dashboard's amber: the Stations page's
   buttons, selected scope chip, starred icons and the frame's band take it
@@ -1859,10 +2607,13 @@ story. Here is the developer's tour, file by file.
    third hook (`sdr_probe`) probes the dongle and, on failure, removes the
    tuner from `sdk.state` so the handler degrades to a friendly explainer.
 6. **Core router** (`ctx.add_router(...)`): the FCC import runs as a
-   *background job* behind `POST /v1/plugins/radio/fcc-import` (admin-gated
-   by default — no opt-outs here) with a GET for progress polling; plus
-   `/state` for live tuner/job state (deliberately not `/status`, which core
-   owns).
+   *background job* behind `POST /v1/plugins/radio/fcc-import` (the admin
+   default: a bulk server-side job) with a GET for progress polling;
+   `POST /stations/{id}/resolve-simulcast` and
+   `POST /stations/{id}/play-in-room` are `@device_endpoint` (household
+   actions; play-in-room checks the room with `ensure_room`, plays with
+   `play_url` and tells the room with `dispatch`); plus `/state` for live
+   tuner/job state (deliberately not `/status`, which core owns).
 7. **Event traffic in both directions**: it subscribes to
    `core.library_track_deleted` for soft-ref hygiene (delete orphaned
    fingerprints, null `library_track_id` on detections), and it *publishes*
@@ -1884,8 +2635,14 @@ falling through to the music handler. Per-path offline behavior:
 `stop` and `play <freq> fm` are `offline_ok=True` (SDR + MPD are local);
 `stream` and `tune` are `offline_ok=False`, so offline they auto-fallback to
 `fallback_offline()`, which tries FM-via-SDR — the half of the feature that
-genuinely works without internet. Multi-candidate "stream X" parks a
-mediated confirmation with the namespaced kind `radio.station_choice`.
+genuinely works without internet. Station names are matched by how they
+are said (`station_match.py`, on the SDK's `spoken_names`): "lo-fi 24 slash
+7" plays "Lofi 24/7", "low 5 24-7" is asked about. A near match, two close
+ones, or the internet directory's best one or two (searched only when the
+household allows the internet and nothing saved fits) are offered through
+the namespaced choice `radio.station_choice`, read with `sdk.choices`.
+"Add this to my favorites" stars the station playing in the room, and is
+left to the rest of the router when no station plays.
 
 Playback goes through `sdk.playback.play_url(..., source="radio")`, online
 and FM alike — station name stamped as title, now-playing stamped, history
@@ -1949,8 +2706,8 @@ with cursor pagination, the sidebar badge (which the page reuses as its
 favorites-pagination total, so there's no second count query), and a browser
 stream proxy (so the dashboard player dodges CORS/mixed-content — with
 honest 409s for FM stations the browser can't reach). Live-core actions
-(FCC import, simulcast resolve) are **proxied to the plugin's own core
-endpoints** through the context's `CoreClient`, forwarding the caller's
+(FCC import, simulcast resolve, playing a station in a room) are **proxied
+to the plugin's own core endpoints** through the context's `CoreClient`, forwarding the caller's
 request so the core's gate sees the same credential — the web process
 never imports core code. The router shows all three tiers' choices:
 playing, favoriting, editing and forgetting stations and the simulcast
@@ -2185,6 +2942,41 @@ The runtime forces most of this, but know the shapes:
   endpoint refuses a bundled plugin (`422 bundled_plugin`), and no install,
   upgrade or uninstall moves or deletes files under `plugins/`.
 
+#### Publishing so updates are found (1.5.0)
+
+The Plugins page tells a household when a plugin it installed from GitHub
+has a newer release, and offers **Update to X.Y.Z**. To be found:
+
+* **Tag every version `vX.Y.Z`**, the manifest's `version` with a `v`
+  (plain `X.Y.Z` is read too). Tags with build metadata (`+…`) are
+  ignored.
+* **Publish a GitHub release for the tag**, with notes. The notes are
+  shown as plain text (markdown is not rendered, HTML never), up to 8000
+  characters. A repo with no releases is read from its tags, without
+  notes.
+* **Mark pre-releases** (GitHub's pre-release flag, or a `-rc.1` style
+  tag). They are offered only to a household already running a
+  pre-release; drafts are never offered.
+* **Keep the repo public.** The check sends no credentials: a private
+  repo answers 404 and the page says "can't check for updates (private
+  or unreachable)".
+* **Attach `<slug>-X.Y.Z.zip` and `SHA256SUMS`** (the `domovoi plugin
+  pack` zip and `sha256sum` output naming it) to the release. **Update to
+  X.Y.Z** installs that zip after checking its SHA-256 against the file,
+  and refuses it on a mismatch. A release without both files is installed
+  from the tag's source archive (`codeload.github.com`) instead, and the
+  page says so, so `domovoi-plugin.toml` should be at the repo root at the
+  tag either way.
+* **Zip installs:** set `[plugin] homepage = "https://github.com/<owner>/<repo>"`
+  and the page offers **check GitHub for updates** for a zip-installed
+  copy (checked only when asked). Updating from there switches the
+  plugin to the GitHub source.
+
+The core checks once a day per plugin (and on **check for updates**),
+only `api.github.com`, honouring `ETag` and GitHub's rate-limit headers,
+and never under `INTERNET_ACCESS=never`. Bundled and dev-mode plugins are
+not checked. Nothing updates by itself.
+
 ### 6.8 Trust and permissions honesty
 
 There is no sandbox. The install preview states it plainly: an installed
@@ -2212,7 +3004,9 @@ in place with `domovoi plugin dev` removes its registry row and leaves your
 working copy untouched, and installing a release over such a registration
 is refused (`dev_registration`) — uninstall the registration first.
 Design your tables so *keep* is meaningful — user-created data (favorites,
-history) is why the default is keep.
+history) is why the default is keep. Person-linked rows still follow
+§4.21 while you are installed: deleted on `core.voice_history_deleted`,
+and kept no longer than `voice_history_keep`.
 
 ### 6.10 Assorted sharp edges
 
@@ -2242,6 +3036,9 @@ history) is why the default is keep.
 * **Hand-copying into `~/.domovoi/plugins/installed/` is not an install
   path** — unregistered dirs are ignored and flagged on the dashboard. Use
   `domovoi plugin dev` or the install flow.
+* **Your tables need your session.** Querying them through the core's
+  `session_scope()` (or the router's session) fails with "relation does
+  not exist": use `sdk.db.session_scope()` ([§4.4](#44-database--sdkdb)).
 * **`sdk.state` is per-process memory.** It's the right home for live
   objects, and the wrong home for anything that must survive a restart.
 * **Snapshot functions must be cheap and safe to call every poll tick** —

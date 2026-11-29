@@ -182,12 +182,23 @@ def test_they_come_first_with_an_open_slot() -> None:
     # the artist forms: after those two, before "play X by Y" splits them
     patterns = [p.pattern for p in paths]
     assert patterns.index(_LYRIC_PLAY_BY_RE) == 2 and patterns.index(_LYRIC_PLAY_ARTISTS_RE) == 3
-    # then the commands that end with a place (music_rooms.py: a lyric is
-    # read whole, "… in the garage" included), then "play X by Y"
-    assert [p.method.__name__ for p in paths[4:7]] == [
-        "_room_play_from_match", "_room_control_from_match", "_room_first_from_match"]
-    assert patterns.index(_PLAY_ARTIST_RE) == 7
-    assert all(p.early_commit is None for p in paths[2:7])
+    # then the groups' closed phrasings and the commands that end with a
+    # place (music_rooms.py: a lyric is read whole, "… in the garage"
+    # included), a named group last, then "play X, the song Y" and "play X
+    # by Y"
+    # ("stop here" stops this room only, before the place paths read
+    # "here" as a room: owner, 2026-11-15)
+    assert [p.method.__name__ for p in paths[4:14]] == [
+        "_group_share_from_match", "_group_join_from_match", "_group_leave_from_match",
+        "_group_which_from_match", "_stop_here_from_match", "_stop_only_from_match",
+        "_room_play_from_match",
+        "_room_control_from_match", "_room_first_from_match", "_room_group_from_match"]
+    # then the queue's commands (music_queue_voice.py: "play X next" before
+    # "play X by Y" splits it), then "play X, the song Y" and "play X by Y"
+    queue = len(_music().queue_fast_paths())
+    assert paths[14 + queue].method.__name__ == "_play_artist_song_from_match"
+    assert patterns.index(_PLAY_ARTIST_RE) == 15 + queue
+    assert all(p.early_commit is None for p in paths[2:14 + queue])
 
 
 def test_an_explicit_request_is_read_with_and_without_the_artist() -> None:
@@ -324,7 +335,7 @@ def _ctx(**kw) -> Context:
 
 
 NONE_TEXTS = [
-    ("disabled", "Finding songs by their words is turned off."),
+    ("disabled", "Finding songs by their words is turned off. An admin can turn it on in Settings → System → Advanced → Library."),
     ("no_lyrics", "I don't have the words to your songs yet."),
     ("too_short", "Tell me a few more of the words and I'll look."),
     ("too_common", "A lot of your songs have those words. Tell me a few more of them."),
@@ -791,9 +802,9 @@ async def test_play_x_from_y_is_read_as_it_was_said(db_session, lyric_library, p
 async def test_anything_else_falls_through_to_the_old_cascade(db_session, lyric_library, player) -> None:
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "play quartz meridian lantern dusk")
-    assert resp.text == "I couldn't find anything called quartz meridian lantern dusk."
+    assert resp.text == 'I couldn\'t find "quartz meridian lantern dusk" in the library.'
     resp = await _say(db_session, sid, "play the river")                     # too short to look
-    assert resp.text == "I couldn't find anything called the river."
+    assert resp.text == 'I couldn\'t find "the river" in the library.'
     resp = await _say(db_session, sid, "play glass harbor")                  # a name still wins
     assert resp.text.startswith("Playing ") and "the song with those words" not in resp.text
     assert player.files_calls
@@ -805,11 +816,11 @@ async def test_allow_choice_and_avoid_are_respected(db_session, lyric_library, p
     ctx = Context(session_id=sid, room_id=ROOM, online=False)
     handler = _music()
     resp = await handler._play({"any": "a sleepy heron counts the"}, ctx, db_session, allow_choice=False)
-    assert resp.text == "I couldn't find anything called a sleepy heron counts the."
+    assert resp.text == 'I couldn\'t find "a sleepy heron counts the" in the library.'
     first = await library_match.resolve_lyrics(db_session, SIX_WORDS, mode="fallback")
     resp = await handler._play({"any": SIX_WORDS}, ctx, db_session, avoid=(first.best.ref,))
     await db_session.commit()
-    assert resp.text == f"I couldn't find anything called {SIX_WORDS}."
+    assert resp.text == f'I couldn\'t find "{SIX_WORDS}" in the library.'
     assert player.files_calls == []
 
 
@@ -818,9 +829,9 @@ async def test_switched_off(db_session, lyric_library, player, monkeypatch) -> N
     monkeypatch.setattr(settings, "lyrics_search_enabled", False)
     sid = await _session(db_session)
     resp = await _say(db_session, sid, f"play {SIX_WORDS}")
-    assert resp.text == f"I couldn't find anything called {SIX_WORDS}."      # never looks in lyrics
+    assert resp.text == f'I couldn\'t find "{SIX_WORDS}" in the library.'      # never looks in lyrics
     resp = await _say(db_session, sid, f"play the song that goes {CHORUS_1}")
-    assert resp.text == "Finding songs by their words is turned off."
+    assert resp.text == "Finding songs by their words is turned off. An admin can turn it on in Settings → System → Advanced → Library."
     assert player.files_calls == []
 
 

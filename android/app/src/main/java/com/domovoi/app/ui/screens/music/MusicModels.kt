@@ -30,6 +30,9 @@ data class NowPlayingRoom(
     // The library row the room's song resolves to; null for a stream or a
     // file outside the library. The room card's lyric line reads it.
     @SerialName("track_id") val trackId: Long? = null,
+    /** The shared queue the room hears (V060); null outside a group. The
+     *  stop button names it ([groupStopLabel]). */
+    val group: NowPlayingGroup? = null,
 )
 
 @Serializable
@@ -46,6 +49,15 @@ data class LibraryTrack(
     @SerialName("enriched_at") val enrichedAt: String? = null,
     @SerialName("file_path") val filePath: String? = null,
     val favorited: Boolean = false,
+    // Every artist the file credits, in its order (its ARTISTS tag, V058);
+    // [] when nobody beyond `artist`, which stays the primary credit. Shown
+    // as "with B, C" (Credits.kt).
+    val artists: List<String> = emptyList(),
+    // The cover's version (V059) and the server's versioned cover path
+    // (`/api/music/library/{id}/cover?v={cover_v}`); absent from an older
+    // server: null, and the cover is checked by its ETag (player/CoverArt.kt).
+    @SerialName("cover_v") val coverV: Int? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
 )
 
 @Serializable
@@ -72,6 +84,10 @@ data class Playlist(
     @SerialName("is_virtual") val isVirtual: Boolean = false,
     @SerialName("cover_emoji") val coverEmoji: String? = null,
     @SerialName("cover_color") val coverColor: String? = null,
+    // Made from the music files (an .m3u file or the songs' own PLAYLIST
+    // tags, V058): read-only in Domovoi, copied to be changed
+    // (PlaylistReadOnly.kt). Absent from an older server: false.
+    val imported: Boolean = false,
 )
 
 @Serializable
@@ -105,6 +121,24 @@ data class QueueItem(
     @SerialName("added_by_device_id") val addedByDeviceId: String? = null,
     @SerialName("added_at") val addedAt: String? = null,
     val playing: Boolean = false,
+    // Up next (P4): `auto` for a song the room's Up next picked, with why
+    // ("same artist", "90s", "from road trip") and its number in the
+    // session (for "less like this"); `explicit` for one somebody asked for.
+    val origin: String = "explicit",
+    @SerialName("reason_label") val reasonLabel: String? = null,
+    // "Why this song?" (1.3.0): the server's sentence for a pick, null for
+    // anything else or a pick from before. Shown as it is.
+    val why: String? = null,
+    @SerialName("up_next_seq") val upNextSeq: Int? = null,
+    // The library song the entry is; null for a stream, a podcast or a
+    // file the library doesn't know.
+    @SerialName("track_id") val trackId: Long? = null,
+    // For a library song, the library track's credited artists, cover
+    // version and versioned cover path (V059, as on LibraryTrack); [] /
+    // null / null for anything else, and from an older server.
+    val artists: List<String> = emptyList(),
+    @SerialName("cover_v") val coverV: Int? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
 )
 
 @Serializable
@@ -117,4 +151,16 @@ data class RoomQueue(
     // discovering the 403 on first tap.
     val editable: Boolean = true,
     @SerialName("blocked_reason") val blockedReason: String? = null,
+    // True when the answer went to a GUEST (no household credential): no
+    // clear, no save, no autoplay switch, no "less like this".
+    val guest: Boolean = false,
+    // The room's Up next session (P4), all null without one: its id (for
+    // PATCH / feedback on /api/music/up-next/sessions/{id}), autoplay, and
+    // what the mix is built from (RoomUpNext.kt).
+    @SerialName("session_id") val sessionId: String? = null,
+    val autoplay: Boolean? = null,
+    @SerialName("up_next") val upNext: RoomUpNext? = null,
+    // The group this room is in (V060), null outside one: the queue shown
+    // is then the host's, heard in every room of `group.rooms`.
+    val group: NowPlayingGroup? = null,
 )

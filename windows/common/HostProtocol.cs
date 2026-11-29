@@ -38,6 +38,12 @@ namespace Domovoi.Windows
         public const string AccountName = "domovoi-svc";
         public const string DistroName = "domovoi";
         public const string UnregisterArg = "unregister";
+        // The keep-data uninstall (S3-4): stop the distro and end the
+        // account's WSL session, but don't unregister it, so its disk (the
+        // database, settings and the server's identity) survives for the
+        // uninstaller to keep aside. The registration lives in the account's
+        // own profile and goes with it.
+        public const string KeepArg = "release-keep";
 
         public static string ProgramData
         {
@@ -63,6 +69,12 @@ namespace Domovoi.Windows
         public static string CoreLogFile { get { return Path.Combine(Logs, CoreLog.FileName); } }
         public static string SwapFile { get { return Path.Combine(Wsl, "swap.vhdx"); } }
         public static string DistroDisk { get { return Path.Combine(Distro, "ext4.vhdx"); } }
+        // A house identity backup Setup was given (S3-4), for provision.sh
+        // --restore-identity: in host\in, so the account can read it and
+        // not change it.
+        public static string RestoreIdentityFile { get { return Path.Combine(HostIn, "restore-identity.json"); } }
+        // Where an uninstall keeps a distro disk: C:\ProgramData\Domovoi-kept-<time>.
+        public static string KeptPrefix { get { return ProgramData + "-kept-"; } }
 
         // The install record (the ledger): admin-written, readable by all,
         // outside ProgramData so it outlives a half-finished uninstall.
@@ -91,6 +103,18 @@ namespace Domovoi.Windows
         public string ProvisionSha256;
         public List<string> ProvisionArgs = new List<string>();
         public string WslConfig;
+        // The offline kit's folder on Windows (E:\, or a folder), which the
+        // host mounts in the distro at OfflineKit.MountPoint for each
+        // provision.sh run; null online.
+        public string Kit;
+        // S3-4. A house identity backup for provision.sh --restore-identity:
+        // Paths.RestoreIdentityFile and its SHA-256, or null.
+        public string RestoreIdentity;
+        public string RestoreIdentitySha256;
+        // The distro disk in Paths.Distro is one an earlier install kept
+        // (Setup's "use the kept data"): the host imports it in place
+        // instead of importing the Ubuntu image.
+        public bool ImportInPlace;
 
         public Dictionary<string, object> ToJson()
         {
@@ -106,6 +130,13 @@ namespace Domovoi.Windows
             d["provision_sha256"] = ProvisionSha256;
             d["provision_args"] = ProvisionArgs.ToArray();
             d["wslconfig"] = WslConfig;
+            if (Kit != null) d["kit"] = Kit;
+            if (RestoreIdentity != null)
+            {
+                d["restore_identity"] = RestoreIdentity;
+                d["restore_identity_sha256"] = RestoreIdentitySha256;
+            }
+            if (ImportInPlace) d["import_in_place"] = true;
             return d;
         }
 
@@ -121,6 +152,18 @@ namespace Domovoi.Windows
             j.ProvisionSha256 = Json.Str(d, "provision_sha256");
             j.ProvisionArgs = Json.StrList(d, "provision_args") ?? new List<string>();
             j.WslConfig = Json.Str(d, "wslconfig");
+            j.Kit = Json.Str(d, "kit");
+            if (j.Kit != null)
+            {
+                try { OfflineKit.DrvfsSource(j.Kit); }
+                catch (ArgumentException e) { throw new FormatException("job.json: " + e.Message); }
+            }
+            j.RestoreIdentity = Json.Str(d, "restore_identity");
+            j.RestoreIdentitySha256 = Json.Str(d, "restore_identity_sha256");
+            if (j.RestoreIdentity != null
+                && (!string.Equals(j.RestoreIdentity, Paths.RestoreIdentityFile, StringComparison.OrdinalIgnoreCase) || !Sha256.IsHex(j.RestoreIdentitySha256)))
+                throw new FormatException("job.json: restore_identity must be " + Paths.RestoreIdentityFile + " with its SHA-256");
+            j.ImportInPlace = Json.Bool(d, "import_in_place") == true;
             if (string.IsNullOrEmpty(j.Image) || string.IsNullOrEmpty(j.Provision) || string.IsNullOrEmpty(j.WslConfig))
                 throw new FormatException("job.json: missing image, provision or wslconfig");
             if (!Sha256.IsHex(j.ImageSha256) || !Sha256.IsHex(j.ProvisionSha256))
@@ -155,9 +198,18 @@ namespace Domovoi.Windows
         // questions on (true) or left out (false); null: unknown (no run
         // yet, or one that didn't say).
         public bool? Ai;
+        // provision.sh's final "phone_app" in this host's run: the Android app
+        // on the server (true), or the install couldn't download it (false);
+        // null: unknown.
+        public bool? PhoneApp;
         // The network name DomovoiHost holds ("domovoi2.local"), for Setup's
         // last page; null when none (MdnsResponder.cs).
         public string LanName;
+        // This job's provision.sh found the server's code already checked
+        // out and left it where it was (InstalledHead.Kept): Setup's last
+        // page says the code updates through Update Domovoi. Null: unknown
+        // (no run in this host, or a HEAD that couldn't be compared).
+        public bool? CheckoutKept;
         public string Updated;
         public string Holder = "stopped";
         public int HostPid;
@@ -181,7 +233,9 @@ namespace Domovoi.Windows
             d["tier"] = Tier;
             d["gpu"] = GpuKnown && Gpu != null ? (object)Gpu.ToArray() : null;
             d["ai"] = Ai == null ? null : (object)Ai.Value;
+            d["phone_app"] = PhoneApp == null ? null : (object)PhoneApp.Value;
             d["lan_name"] = LanName;
+            d["checkout_kept"] = CheckoutKept == null ? null : (object)CheckoutKept.Value;
             d["updated"] = Updated;
             d["holder"] = Holder;
             d["host_pid"] = HostPid;
@@ -207,9 +261,11 @@ namespace Domovoi.Windows
             s.Gpu = Json.StrList(d, "gpu");
             s.GpuKnown = s.Gpu != null;
             s.Ai = Json.Bool(d, "ai");
+            s.PhoneApp = Json.Bool(d, "phone_app");
             string ln = Json.Str(d, "lan_name");
             s.LanName = ln != null && ln.EndsWith(".local", StringComparison.Ordinal)
                 && Domovoi.Windows.LanName.Exact(ln.Substring(0, ln.Length - 6)) != null ? ln : null;
+            s.CheckoutKept = Json.Bool(d, "checkout_kept");
             s.Updated = Json.Str(d, "updated");
             s.Holder = Json.Str(d, "holder") ?? "";
             s.HostPid = Json.Int(d, "host_pid") ?? 0;

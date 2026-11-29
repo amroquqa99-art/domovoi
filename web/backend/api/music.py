@@ -28,13 +28,24 @@ import zipfile
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
-from domovoi.admin_auth import check_device_request, require_admin_mutation, require_device
+from domovoi.room_ids import require_room_id_path
+from domovoi.admin_auth import (
+    check_device_request,
+    require_admin_mutation,
+    require_admin_security,
+    require_admin_security_read,
+    require_device,
+)
+from domovoi.cover_art_writer import cover_cache_file
+from domovoi.library_cover_version import cover_url
+from domovoi.player_relay import redact as redact_relay
 from web.backend.api import music_search, paging
 from web.backend.api.files_security import is_sensitive_name, unstorable_reason
 from web.backend.api.paging import SortKey
@@ -45,6 +56,7 @@ from web.backend.db import session_scope
 from web.backend.domovoi_client import (
     auth_forward_headers,
     bridge_response,
+    get_admin,
     get_cached_snapshot,
     post_admin,
 )
@@ -67,7 +79,10 @@ from web.backend.schemas import (
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/music", tags=["music"])
+router = APIRouter(
+    prefix="/api/music", tags=["music"],
+    dependencies=[Depends(require_room_id_path)],
+)
 
 # ─── Auth tiers (REV-1) ────────────────────────────────────────────────────
 # Playing, queueing, tagging and uploading music are ORDINARY household
@@ -90,6 +105,10 @@ router = APIRouter(prefix="/api/music", tags=["music"])
 # ``domovoi/tests/test_kiosk_surface_is_documented.py``.
 DEVICE = [Depends(require_device)]
 ADMIN = [Depends(require_admin_mutation)]
+# The re-match and the undo of song recognition's name changes (2026-11-28):
+# the security tier at both hops, no pre-setup grace.
+SECURITY = [Depends(require_admin_security)]
+SECURITY_READ = [Depends(require_admin_security_read)]
 
 
 # ─── Library ───────────────────────────────────────────────────────────────
@@ -118,10 +137,23 @@ _SORT_KEYS: dict[str, list[SortKey]] = {
               SortKey("id", kind="int")],
 }
 
-_TRACK_COLUMNS = """id, file_path, title, artist, album, duration_sec,
-                       source, source_id, musicbrainz_recording_id,
-                       added_at, added_via, enriched_at, favorited"""
-_TRACK_COLUMN_COUNT = 13
+# What every Track answer reads, in _row_to_track's order. ``track_columns``
+# prefixes them for a join (web/backend/api/playlists.py).
+_TRACK_COLUMN_NAMES = (
+    "id", "file_path", "title", "artist", "album", "duration_sec",
+    "source", "source_id", "musicbrainz_recording_id",
+    "added_at", "added_via", "enriched_at", "favorited",
+    "artist_credits", "cover_rev",
+)
+
+
+def track_columns(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return ", ".join(prefix + c for c in _TRACK_COLUMN_NAMES)
+
+
+_TRACK_COLUMNS = track_columns()
+_TRACK_COLUMN_COUNT = len(_TRACK_COLUMN_NAMES)
 
 
 @router.get("/library", response_model=LibraryPage)
@@ -343,14 +375,7 @@ async def library_stats() -> LibraryStats:
 async def get_track(track_id: int) -> Track:
     async with session_scope() as s:
         row = await s.execute(
-            text(
-                """
-                SELECT id, file_path, title, artist, album, duration_sec,
-                       source, source_id, musicbrainz_recording_id,
-                       added_at, added_via, enriched_at, favorited
-                FROM library_tracks WHERE id = :id
-                """
-            ),
+            text(f"SELECT {_TRACK_COLUMNS} FROM library_tracks WHERE id = :id"),
             {"id": track_id},
         )
         result = row.first()
@@ -387,9 +412,7 @@ async def patch_track(track_id: int, payload: TrackPatch) -> Track:
                 UPDATE library_tracks
                 SET {', '.join(set_fragments)}
                 WHERE id = :id
-                RETURNING id, file_path, title, artist, album, duration_sec,
-                          source, source_id, musicbrainz_recording_id,
-                          added_at, added_via, enriched_at, favorited
+                RETURNING {_TRACK_COLUMNS}
                 """
             ),
             params,
@@ -480,6 +503,7 @@ async def list_track_playlists(track_id: int) -> list[Playlist]:
 )
 async def delete_track(
     track_id: int,
+    request: Request,
     also_file: bool = Query(
         default=False,
         description=(
@@ -506,13 +530,25 @@ async def delete_track(
     Returns 404 if no row matches. With ``also_file=true``, the
     file-not-found case is treated as success (the user wanted it
     gone; it already is) — just a debug log.
+
+    Then the song leaves every room's player (S2-18, the owner's rule):
+    a room playing it goes on to the next song in its queue, or stops when
+    nothing comes after it (the core's ``/v1/admin/music/tracks-removed``,
+    best-effort: the delete stands either way). The dashboard's own player
+    drops it on the library change this makes.
     """
     import os
     from pathlib import Path
 
     from domovoi.config import settings as core_settings
 
+    removed_path: str | None = None
     async with session_scope() as s:
+        if not also_file:
+            row = (await s.execute(
+                text("SELECT file_path FROM library_tracks WHERE id = :id"), {"id": track_id},
+            )).first()
+            removed_path = row[0] if row is not None else None
         if also_file:
             row = await s.execute(
                 text(
@@ -526,6 +562,7 @@ async def delete_track(
                     status_code=404, detail=f"track {track_id} not found"
                 )
             file_path_str = existing[0]
+            removed_path = file_path_str
             music_dir = Path(core_settings.music_dir).expanduser().resolve(strict=False)
             target = Path(file_path_str).resolve(strict=False)
             try:
@@ -561,8 +598,30 @@ async def delete_track(
         result = await s.execute(
             text("DELETE FROM library_tracks WHERE id = :id"), {"id": track_id}
         )
+        if (result.rowcount or 0) > 0:
+            # The Library tab and every open player hear of it at once.
+            await s.execute(text("SELECT pg_notify('library_changed', 'deleted')"))
     if (result.rowcount or 0) == 0:
         raise HTTPException(status_code=404, detail=f"track {track_id} not found")
+    if removed_path:
+        await tell_rooms_tracks_removed(request, [removed_path])
+
+
+async def tell_rooms_tracks_removed(request: Request, file_paths: list[str]) -> None:
+    """Ask the core to take these library files out of every room's player
+    (``/v1/admin/music/tracks-removed``). Never raises: the delete already
+    happened, and a room's player that can't be reached plays on until its
+    song ends."""
+    try:
+        status, payload = await post_admin(
+            "/v1/admin/music/tracks-removed",
+            {"file_paths": [p for p in file_paths if p][:200]},
+            headers=auth_forward_headers(request),
+        )
+        if status >= 400:
+            log.warning("tracks removed: the core answered %s: %s", status, payload)
+    except Exception as e:  # noqa: BLE001
+        log.warning("tracks removed: the core wasn't told: %s", e)
 
 
 # ─── Upload ────────────────────────────────────────────────────────────────
@@ -926,10 +985,19 @@ async def now_playing(request: Request) -> list[NowPlaying]:
     rooms = await _list_provisioned_rooms()
     cards = [await _now_playing_for(r) for r in rooms]
     await _attach_queue_provenance(cards)
-    if any(c.added_by is not None for c in cards):
+    # The phones listening along are named the same way (1.5.0): to the
+    # household, never to the open kiosk read.
+    names_devices = any(
+        c.added_by is not None or c.listeners or (c.group is not None and c.group.listeners)
+        for c in cards
+    )
+    if names_devices:
         if await check_device_request(request) not in _READS_QUEUE_PROVENANCE:
             for card in cards:
                 card.added_by = None
+                card.listeners = []
+                if card.group is not None:
+                    card.group.listeners = []
     return cards
 
 
@@ -942,7 +1010,12 @@ async def _attach_queue_provenance(cards: list[NowPlaying]) -> None:
     a cheap readout turns into a query flood. Silently leaves ``added_by``
     null on any failure; it's a nicety, never a reason to fail the readout.
     """
-    wanted = {(c.room_id, c.song_id) for c in cards if c.song_id is not None}
+    # A room in a group plays its host's queue: who added a song is kept
+    # under the host (V060).
+    def _queue_room(c: NowPlaying) -> str:
+        return c.group.host_room if c.group is not None else c.room_id
+
+    wanted = {(_queue_room(c), c.song_id) for c in cards if c.song_id is not None}
     if not wanted:
         return
     rooms = sorted({room for room, _ in wanted})
@@ -975,7 +1048,7 @@ async def _attach_queue_provenance(cards: list[NowPlaying]) -> None:
         return
     for card in cards:
         if card.song_id is not None:
-            card.added_by = by_key.get((card.room_id, card.song_id))
+            card.added_by = by_key.get((_queue_room(card), card.song_id))
 
 
 @router.post(
@@ -1080,6 +1153,44 @@ async def _note_room_start(
         await note_room_start(request, body_device_id, room_id)
 
 
+async def _room_up_next_fields(request: Request, body: Any) -> dict[str, Any]:
+    """What a play that replaces a room's queue tells the core about the
+    room's Up next (phase P4): whose taste the mix follows (worked out here,
+    where the calling device is known; a person nobody has is a 422), the
+    list, autoplay. Only what differs from the core's defaults is sent."""
+    from web.backend.api.up_next import room_listener_for
+
+    if not body.up_next:
+        return {"up_next": False}
+    out: dict[str, Any] = {}
+    person = await room_listener_for(request, device_id=body.device_id,
+                                     listener_person_id=body.listener_person_id,
+                                     as_household=body.as_household)
+    if person is not None:
+        out["person_id"] = person
+    context = getattr(body, "context", None)  # play-playlist: the core names the list
+    if context is not None:
+        out["context"] = context.model_dump(exclude_none=True)
+    if body.autoplay is not None:
+        out["autoplay"] = body.autoplay
+    return out
+
+
+async def _callers_session(request: Request, session_id: str) -> bool:
+    """Is ``session_id`` an active Up next session of the device asking?
+    A cast hands the caster's own session to the room, never another
+    device's (403). An unknown or ended one is just not carried (False)."""
+    from domovoi.up_next import store as up_next_store
+    from web.backend.api import up_next as up_next_api
+
+    async with session_scope() as s:
+        st = await up_next_store.get(s, session_id)
+    if st is None or st.ended_at is not None or st.sess.target_kind != "device":
+        return False
+    up_next_api._check_caller(request, st.sess.target_id)
+    return True
+
+
 @router.post("/play", dependencies=DEVICE)
 async def play(body: PlayRequest, request: Request):
     await _assert_may_replace_queue(request, body.device_id, body.room_id)
@@ -1094,20 +1205,22 @@ async def play(body: PlayRequest, request: Request):
 
 @router.post("/play-playlist", dependencies=DEVICE)
 async def play_playlist(body: PlayPlaylistRequest, request: Request):
-    """Start a playlist (real or the Favorites virtual one) in a
-    room. Proxies to the Domovoi server's
-    ``/v1/admin/music/play-playlist`` which handles the SELECT,
-    hands the first/picked track to MPD, and stamps
-    ``app.state.current_playlist`` so subsequent ``next`` calls
-    stay inside the playlist."""
+    """Play a playlist (real or the Favorites virtual one) in a room.
+    Proxies to the Domovoi server's ``/v1/admin/music/play-playlist``,
+    which loads the WHOLE playlist into the room's queue (in order or
+    shuffled) and arms the room's Up next with the playlist as its
+    source. The answer adds ``total`` / ``queued`` / ``skipped`` /
+    ``loading`` / ``up_next`` to the fields it always had."""
     await _assert_may_replace_queue(request, body.device_id, body.room_id)
+    payload_out: dict[str, Any] = {
+        "room_id": body.room_id,
+        "playlist_id": body.playlist_id,
+        "shuffle": body.shuffle,
+    }
+    payload_out.update(await _room_up_next_fields(request, body))
     status, payload = await post_admin(
         "/v1/admin/music/play-playlist",
-        {
-            "room_id": body.room_id,
-            "playlist_id": body.playlist_id,
-            "shuffle": body.shuffle,
-        },
+        payload_out,
         headers=auth_forward_headers(request),
     )
     await _note_room_start(status, request, body.device_id, body.room_id)
@@ -1166,11 +1279,19 @@ async def play_track(body: PlayTrackRequest, request: Request):
     file straight to MPD without going through the router — so a UI
     click doesn't write to ``conversation_log`` and never falls
     through to an external streaming provider the way the fuzzy
-    ``/play`` text-query path can."""
+    ``/play`` text-query path can.
+
+    The song starts the room's Up next (phase P4): ``list`` mode when
+    ``context`` names the list it was clicked in, else ``library``; the
+    mix follows the listener this phone or browser sends, else its claimed
+    person (not on a shared screen), else the household. ``up_next:
+    false`` plays the song alone."""
     await _assert_may_replace_queue(request, body.device_id, body.room_id)
+    out: dict[str, Any] = {"room_id": body.room_id, "track_id": body.track_id}
+    out.update(await _room_up_next_fields(request, body))
     status, payload = await post_admin(
         "/v1/admin/music/play-track",
-        {"room_id": body.room_id, "track_id": body.track_id},
+        out,
         headers=auth_forward_headers(request),
     )
     await _note_room_start(status, request, body.device_id, body.room_id)
@@ -1194,10 +1315,23 @@ async def resume(room_id: str, request: Request):
 
 
 @router.post("/stop/{room_id}")
-async def stop(room_id: str, request: Request):
-    status, payload = await post_admin(
-        f"/v1/admin/music/stop/{room_id}", headers=auth_forward_headers(request)
-    )
+async def stop(
+    room_id: str,
+    request: Request,
+    scope: Literal["group", "room"] | None = Query(
+        None,
+        description=(
+            "`group` (the default): a room in a group stops the whole group; "
+            "`room`: this room alone stops (it leaves the group)."
+        ),
+    ),
+):
+    """Stop a room's music. A room in a group stops its whole group unless
+    ``scope=room`` (2026-11-15)."""
+    path = f"/v1/admin/music/stop/{room_id}"
+    if scope is not None:
+        path += f"?scope={scope}"
+    status, payload = await post_admin(path, headers=auth_forward_headers(request))
     return bridge_response(status, payload)
 
 
@@ -1245,6 +1379,100 @@ async def enrich(request: Request):
     at both hops, like the reindex it follows."""
     status, payload = await post_admin(
         "/v1/admin/library/enrich", headers=auth_forward_headers(request)
+    )
+    return bridge_response(status, payload)
+
+
+class EnrichRequeueWindow(BaseModel):
+    """``since <= enriched_at < until``, ISO 8601 with a timezone (the
+    core checks the order)."""
+
+    model_config = ConfigDict(extra="forbid")
+    since: AwareDatetime
+    until: AwareDatetime
+
+
+class EnrichRepairBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requeue_disagreed: EnrichRequeueWindow | None = None
+
+
+@router.post("/library/enrich/repair", dependencies=ADMIN)
+async def enrich_repair(request: Request, body: EnrichRepairBody | None = None):
+    """Without a body: RETIRED (2026-11-28), the core answers ``410``
+    pointing at ``/library/enrich/rematch`` (a dry run the owner approves).
+    With ``requeue_disagreed: {since, until}``: put the tracks marked
+    ``disagreed`` in that window back in the enrichment queue (the undo
+    for a repair that marked tracks wrongly). Admin tier at both hops."""
+    forward = body.model_dump(mode="json", exclude_none=True) if body is not None else None
+    status, payload = await post_admin(
+        "/v1/admin/library/enrich/repair", forward, headers=auth_forward_headers(request)
+    )
+    return bridge_response(status, payload)
+
+
+class EnrichRematchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    apply: bool = False
+    batch_id: UUID | None = None
+    track_ids: list[int] | None = Field(default=None, min_length=1, max_length=20000)
+
+
+#: The core answers a re-match or an undo within about 20 s (a job still
+#: running then is "202, ask the status route"), so this hop waits a little
+#: longer than that, never minutes.
+REMATCH_TIMEOUT_SEC = 60.0
+
+
+@router.post("/library/enrich/rematch", dependencies=SECURITY)
+async def enrich_rematch(request: Request, body: EnrichRematchBody | None = None):
+    """Hold every track song recognition matched to the strict name check.
+    No body: the dry run (changes nothing; lists each failing track with
+    its proposed action and a ``batch_id``). ``{"apply": true,
+    "batch_id": ..., "track_ids": [...]?}``: apply exactly that list, or
+    those tracks of it. ``202`` while the job still runs (see
+    ``/library/enrich/rematch/status``). Security tier at both hops."""
+    forward = body.model_dump(mode="json", exclude_none=True) if body is not None else None
+    status, payload = await post_admin(
+        "/v1/admin/library/enrich/rematch", forward, timeout=REMATCH_TIMEOUT_SEC,
+        headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.get("/library/enrich/rematch/status", dependencies=SECURITY_READ)
+async def enrich_rematch_status(request: Request):
+    """The running or last re-match job (dry run, apply or undo) and, once
+    done, its answer. Security read at both hops."""
+    status, payload = await get_admin(
+        "/v1/admin/library/enrich/rematch/status", headers=auth_forward_headers(request)
+    )
+    return bridge_response(status, payload)
+
+
+class TagChangesUndoBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    batch_id: UUID
+
+
+@router.post("/library/tag-changes/undo", dependencies=SECURITY)
+async def tag_changes_undo(request: Request, body: TagChangesUndoBody):
+    """Undo one batch of song-recognition name changes (a sweep, a repair,
+    a re-match or an undo); tracks edited by hand are never touched.
+    ``202`` while the job still runs. Security tier at both hops."""
+    status, payload = await post_admin(
+        "/v1/admin/library/tag-changes/undo", body.model_dump(mode="json"),
+        timeout=REMATCH_TIMEOUT_SEC, headers=auth_forward_headers(request),
+    )
+    return bridge_response(status, payload)
+
+
+@router.get("/library/tag-changes", dependencies=SECURITY_READ)
+async def tag_changes(request: Request, limit: int = Query(50, ge=1, le=500)):
+    """The most recent batches of song-recognition name changes, for the
+    undo. Security read at both hops."""
+    status, payload = await get_admin(
+        f"/v1/admin/library/tag-changes?limit={int(limit)}", headers=auth_forward_headers(request)
     )
     return bridge_response(status, payload)
 
@@ -1762,8 +1990,57 @@ def _no_cover() -> JSONResponse:
     )
 
 
+def _cover_thumb_source(
+    embedded: tuple[bytes, str] | None,
+    folder: tuple[Path, os.stat_result, str] | None,
+    cached: tuple[Path, os.stat_result, str] | None,
+) -> bytes | Path | None:
+    """The picture a sized cover is made from: the one the full route would
+    serve, in the same order (embedded, then the folder image, then
+    Domovoi's own copy)."""
+    if embedded is not None:
+        return embedded[0]
+    if folder is not None:
+        return folder[0]
+    if cached is not None:
+        return cached[0]
+    return None
+
+
+def _make_cover_thumb(src: bytes | Path, dest: Path, max_edge: int) -> bool:
+    """A cover shrunk to ``max_edge`` as WebP, written whole or not at all.
+
+    The same Pillow path as the picture library's thumbnails
+    (:func:`web.backend.api.images._make_thumb`: only the library picture
+    formats, nothing over ``image_safety.MAX_IMAGE_PIXELS``), into a
+    temporary name that is renamed into place, so a second request for the
+    same cover never reads a half-written file. Blocking: the ``pictures``
+    pool."""
+    from web.backend.api.images import _make_thumb
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+    source = io.BytesIO(src) if isinstance(src, bytes) else src
+    try:
+        if not _make_thumb(source, tmp, max_edge):  # type: ignore[arg-type]
+            return False
+        os.replace(tmp, dest)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @router.get("/library/{track_id}/cover")
-async def track_cover(track_id: int, request: Request):
+async def track_cover(
+    track_id: int,
+    request: Request,
+    size: str | None = Query(
+        default=None,
+        description="A small copy for a list or a player: s (160 px), m (320), "
+                    "l (512) or xl (768) on the long edge, as WebP. Omitted: the "
+                    "picture as it is, which can be several megabytes.",
+    ),
+):
     """A library track's cover art, read from the file on request: the
     picture built into it (ID3 APIC — the front cover when it marks one —
     MP4 ``covr``, FLAC pictures, Vorbis/Opus ``METADATA_BLOCK_PICTURE`` or
@@ -1779,10 +2056,23 @@ async def track_cover(track_id: int, request: Request):
     phone's lock screen can't send a credential. The id resolves the path
     from the database, containment-checked inside MUSIC_DIR (400 outside
     it, as for ``/audio``); nothing is stored on disk. Tags are read in the
-    two-thread ``tags`` pool, once per file version (:func:`_embedded_cover`)."""
+    two-thread ``tags`` pool, once per file version (:func:`_embedded_cover`).
+
+    ``size`` (2026-11-22): a list draws a cover at about 50 points, and the
+    picture inside a file is often a 1-2 MB scan, so a page of 50 rows
+    fetched tens of megabytes to show thumbnails. With a size the answer is
+    a WebP no bigger than that edge, made once per cover version and kept
+    under ``image_thumbs_dir/covers/<size>`` (named by the full cover's
+    ETag, so a new picture makes a new file), with its own ETag. A picture
+    that can't be shrunk is served as it is."""
     import anyio
 
+    from domovoi import executors
     from domovoi.config import settings as core_settings
+    from web.backend.api.images import THUMB_SIZES
+
+    if size is not None and size not in THUMB_SIZES:
+        raise HTTPException(status_code=400, detail=f"size must be one of {sorted(THUMB_SIZES)}")
 
     target = await _library_file_path(track_id)
     music_root = Path(core_settings.music_dir).expanduser().resolve(strict=False)
@@ -1790,11 +2080,37 @@ async def track_cover(track_id: int, request: Request):
     if probe is None:
         return _no_cover()
     etag, folder = probe
+    # Domovoi's own copy of the Cover Art Archive's cover, for a file it
+    # doesn't write into (V058): shown only when the file has no art of its
+    # own; part of the ETag so its arrival or its Undo shows at once.
+    cached = await anyio.to_thread.run_sync(cover_cache_file, track_id)
+    if cached is not None:
+        etag = etag[:-1] + "-c%d" % cached[1].st_mtime_ns + '"'
+    full_etag = etag
+    thumb: Path | None = None
+    if size is not None:
+        etag = etag[:-1] + f"-{size}" + '"'
+        thumb = (
+            Path(core_settings.image_thumbs_dir).expanduser() / "covers" / size
+            / f"{hashlib.sha1(full_etag.encode()).hexdigest()}.webp"
+        )
     headers = {"ETag": etag, "Cache-Control": _COVER_CACHE_CONTROL}
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
 
-    embedded = await _embedded_cover(target, etag)
+    if thumb is not None and thumb.is_file():
+        return FileResponse(thumb, media_type="image/webp", headers=headers)
+
+    embedded = await _embedded_cover(target, full_etag)
+    if thumb is not None and size is not None:
+        source = _cover_thumb_source(embedded, folder, cached)
+        if source is not None and await executors.run(
+            "pictures", _make_cover_thumb, source, thumb, THUMB_SIZES[size],
+        ):
+            return FileResponse(thumb, media_type="image/webp", headers=headers)
+        # Not decodable as a library picture: the cover as it is, under the
+        # full picture's own ETag (what is sent is that picture).
+        headers["ETag"] = full_etag
     if embedded is not None:
         data, mime = embedded
         return Response(content=data, media_type=mime, headers=headers)
@@ -1804,6 +2120,13 @@ async def track_cover(track_id: int, request: Request):
             _iter_file(path, 0, fst.st_size - 1),
             media_type=mime,
             headers={**headers, "Content-Length": str(fst.st_size)},
+        )
+    if cached is not None:
+        cpath, cst, cmime = cached
+        return StreamingResponse(
+            _iter_file(cpath, 0, cst.st_size - 1),
+            media_type=cmime,
+            headers={**headers, "Content-Length": str(cst.st_size)},
         )
     return _no_cover()
 
@@ -1824,6 +2147,10 @@ async def play_tracks(body: CastTracksRequest, request: Request):
         payload_out["start_sec"] = body.start_sec
     if body.start_paused:
         payload_out["start_paused"] = True
+    payload_out.update(await _room_up_next_fields(request, body))
+    if body.up_next and body.up_next_session_id:
+        if await _callers_session(request, body.up_next_session_id):
+            payload_out["up_next_session_id"] = body.up_next_session_id
     status, payload = await post_admin(
         "/v1/admin/music/play-tracks",
         payload_out,
@@ -1925,7 +2252,27 @@ def _music_roots(music_dir: str) -> list[str]:
     return roots
 
 
+def credited_artists(credits: Any, artist: str | None) -> list[str]:
+    """``library_tracks.artist_credits`` as a Track's ``artists``: the
+    file's order, blanks and repeats dropped; [] when the file credits
+    nobody beyond the primary ``artist``."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in credits or ():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        key = name.strip().casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(name.strip())
+    primary = (artist or "").strip().casefold()
+    if all(n.casefold() == primary for n in out):
+        return []
+    return out
+
+
 def _row_to_track(r: Any) -> Track:
+    cover_v = int(r[14] or 0)
     return Track(
         id=int(r[0]),
         file_path=public_track_path(r[1]),
@@ -1940,6 +2287,9 @@ def _row_to_track(r: Any) -> Track:
         added_via=r[10],
         enriched_at=r[11],
         favorited=bool(r[12]),
+        artists=credited_artists(r[13], r[3]),
+        cover_v=cover_v,
+        cover_url=cover_url(int(r[0]), cover_v),
     )
 
 
@@ -1955,10 +2305,40 @@ async def _list_provisioned_rooms() -> list[tuple[str, int, int]]:
         return [(r[0], int(r[1]), int(r[2])) for r in rows.all()]
 
 
+async def _host_ports(room_id: str) -> tuple[int, int] | None:
+    """The ``mpd_rooms`` ports of ``room_id``, or None."""
+    try:
+        async with session_scope() as s:
+            row = (await s.execute(
+                text("SELECT control_port, http_port FROM mpd_rooms WHERE room_id = :r"),
+                {"r": room_id},
+            )).first()
+    except Exception as e:  # noqa: BLE001
+        log.debug("now-playing: no ports for host %s: %s", room_id, e)
+        return None
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    return int(row[0]), int(row[1])
+
+
 async def _now_playing_for(room: tuple[str, int, int]) -> NowPlaying:
     room_id, control_port, http_port = room
     from domovoi import lan_address
     from domovoi.config import settings as core_settings
+    from web.backend.api.music_groups import live_groups, live_listeners
+
+    # A room in a shared queue (a group) hears its host's player: the card
+    # is the host's song, with the group named (V060).
+    group = (await live_groups()).get(room_id)
+    # The phones listening along (V089) hear the host's player too.
+    host_room = group["host_room"] if group is not None else room_id
+    listeners = list((await live_listeners()).get(host_room, []))
+    stamp_room = room_id
+    if group is not None and group["host_room"] != room_id:
+        ports = await _host_ports(group["host_room"])
+        if ports is not None:
+            control_port, http_port = ports
+            stamp_room = group["host_room"]
 
     # Built the way the core builds the URL it hands the satellite
     # (clients/mpd.py:mpd_stream_url_for), so MPD_HTTP_BASE=auto shows the
@@ -1988,14 +2368,15 @@ async def _now_playing_for(room: tuple[str, int, int]) -> NowPlaying:
         except (TypeError, ValueError):
             duration_sec = None
         song_model = NowPlayingSong(
-            file=str(song_dict.get("file", "")),
+            # A relay entry's token is never in this open read (L23).
+            file=redact_relay(str(song_dict.get("file", ""))),
             title=song_dict.get("Title") or song_dict.get("title"),
             artist=song_dict.get("Artist") or song_dict.get("artist"),
             album=song_dict.get("Album") or song_dict.get("album"),
             duration_sec=duration_sec,
         )
         favorited, track_id = await _lookup_library_row(song_model)
-        source, source_url, source_ref = _lookup_source_stamp(room_id, song_model)
+        source, source_url, source_ref = _lookup_source_stamp(stamp_room, song_model)
 
     return NowPlaying(
         room_id=room_id,
@@ -2009,6 +2390,8 @@ async def _now_playing_for(room: tuple[str, int, int]) -> NowPlaying:
         source_url=source_url,
         source_ref=source_ref,
         song_id=song_id,
+        group=group,
+        listeners=listeners,
     )
 
 

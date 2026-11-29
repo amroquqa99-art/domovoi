@@ -15,14 +15,21 @@
   admin is here only for one.
 * ``POST /api/help/report`` — household tier: "Report a problem", the
   redacted summary the person reviews, then copies or saves. Nothing is
-  sent anywhere and nothing is kept.
-* ``GET /api/help/deliveries`` — household READ: help steps sent by voice
-  to a person's phones (V035), for the app's catch-up read.
+  sent anywhere and nothing is kept. A signed-in admin may tick "include
+  recent problems" (``include_recent_problems``): the newest of the lines
+  Settings → System → Health → Recent problems shows are added, already
+  redacted. Ignored for anyone else, the cookie alone and the box before
+  setup included (the tier of that route).
+* ``GET /api/help/deliveries`` — household READ: results sent by voice
+  to a person's phones (V035), for the app's catch-up read. Since 1.5.0
+  only a voice photo search sends ("Photos: …"); voice help answers aloud
+  and sends nothing. The path keeps its name for the apps that read it.
 
 Chat answers help questions through the same pieces
 (``web/backend/api/chat.py``, :func:`help_turn_for`): a thread titled
 "Help: …" is a help chat; in any other thread, a question about Domovoi
-whose answer the help holds is answered from it too.
+whose answer the help holds is answered from it too, and so is a question
+about an admin's job (``domovoi/help_desk/admin_tasks.py``).
 """
 
 from __future__ import annotations
@@ -38,6 +45,8 @@ from sqlalchemy import text
 
 from domovoi import admin_auth, ai_features, egress
 from domovoi.admin_auth import require_device, require_device_read
+from domovoi.chat_access import VIEWER, Viewer
+from domovoi.help_desk import admin_tasks
 from domovoi.help_desk import answer as help_answer
 from domovoi.help_desk import delivery, diagnostics
 from domovoi.help_desk import facts as help_facts
@@ -92,6 +101,10 @@ def index_for(rows: list[dict[str, Any]]) -> HelpIndex:
 
 
 async def caller_is_admin(request: Request | None) -> bool:
+    """May this request READ what Home shows only to an admin (the checks
+    page, the report): a live sign-in, the dashboard cookie (it renders),
+    or a box with no admin yet. Not what a chat answer's wording follows:
+    that is :func:`request_is_proven_admin`."""
     if request is None:
         return False
     try:
@@ -99,6 +112,15 @@ async def caller_is_admin(request: Request | None) -> bool:
     except Exception:  # noqa: BLE001 — can't tell: not an admin
         return False
     return result in ("ok", "cookie-only", "pre-setup")
+
+
+async def request_is_proven_admin(request: Request | None) -> bool:
+    """Whether a chat turn's asker is a PROVEN admin, for the answer's
+    words only (N1): a live admin sign-in on this request (the Bearer,
+    ``check_admin_request == "ok"``). Never the cookie alone, never "no
+    admin set up yet", and False when the check can't run. Asked per
+    turn, never cached (``admin_auth.request_is_proven_admin``)."""
+    return await admin_auth.request_is_proven_admin(request)
 
 
 # ── live state ──────────────────────────────────────────────────────────
@@ -131,13 +153,13 @@ async def _room_records() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str
     try:
         async with session_scope() as s:
             for r in (await s.execute(text(
-                "SELECT DISTINCT ON (room_id) room_id, received_at, sample FROM satellite_health "
-                "ORDER BY room_id, received_at DESC"
+                "SELECT DISTINCT ON (satellite_id) satellite_id, received_at, sample "
+                "FROM satellite_health ORDER BY satellite_id, received_at DESC"
             ))).all():
                 samples[r[0]] = {"received_at": r[1], "sample": r[2] or {}}
             for r in (await s.execute(text(
-                "SELECT DISTINCT ON (room_id) room_id, reported_at, report FROM satellite_outages "
-                "ORDER BY room_id, reported_at DESC"
+                "SELECT DISTINCT ON (satellite_id) satellite_id, reported_at, report "
+                "FROM satellite_outages ORDER BY satellite_id, reported_at DESC"
             ))).all():
                 outages[r[0]] = {"reported_at": r[1], "report": r[2] or {}}
     except Exception as e:  # noqa: BLE001 — V022 missing: no records yet
@@ -213,23 +235,35 @@ async def household_findings(rooms: list[dict[str, Any]], plugins: list[dict[str
 # ── chat's help turn ────────────────────────────────────────────────────
 
 
-async def help_turn_for(question: str, *, help_thread: bool,
+async def help_turn_for(question: str, *, help_thread: bool, admin: bool = False,
                         has_screenshot: bool = False, extra_query: str = "") -> help_answer.HelpTurn | None:
     """The help turn for a chat message, or None when it isn't one (a
     message in an ordinary chat that isn't about Domovoi, or that the help
     holds nothing for: that chat goes on as before).
 
-    Always the HOUSEHOLD view, whoever asks: a chat on the home server is
-    shared with every paired device, so what Home shows only to an admin
-    (the update's details, the internet question) never goes into it; the
-    finding says where an admin reads it instead."""
+    ``admin``: the asker is a PROVEN admin on this turn
+    (:func:`request_is_proven_admin`). It changes one thing: a question
+    about an admin's job (admin_tasks: add a room, update, install a
+    plugin, the admin password, deleting files) is answered with the
+    steps instead of who can do it and where. Those steps are the public
+    manual's, so any chat may hold them (owner D1, part a).
+
+    Everything else stays the HOUSEHOLD view, whoever asks, a proven admin
+    included (D1, part b): a chat on the home server is shared with every
+    paired device, or (1.5.0) private to one device and readable by every
+    admin and that device, which may not be an admin's, so what Home shows
+    only to an admin (the update's details, the internet question,
+    approvals) never goes into it; the finding says where an admin reads it
+    instead."""
     rooms: list[dict[str, Any]] | None = None
     plugins = await _plugins()
     index = index_for(plugins)
-    if not help_thread:
+    provided = admin_tasks.provided_by(plugins)
+    task = admin_tasks.match(question, provided=provided)
+    if not help_thread and task is None:
         # An ordinary chat: only a question about Domovoi itself (its rooms
         # count: "why is the kitchen offline"), never one merely worded
-        # like one ("how do I train a model").
+        # like one ("how do I train a model"); or one about an admin's job.
         rooms = await _rooms()
         names = [r.get("room_id") for r in rooms]
         if not help_answer.looks_like_help(question, index, anchors=names):
@@ -241,9 +275,11 @@ async def help_turn_for(question: str, *, help_thread: bool,
     if rooms is None:
         rooms = await _rooms() if (want_facts or want_checks) else []
     facts_text = help_facts.render(await gather_facts(rooms, plugins)) if want_facts else None
+    # admin=False, always (D1, part b): admin-only state never enters a chat.
     found = await household_findings(rooms, plugins, admin=False) if want_checks else None
     turn = help_answer.plan(question, index, facts_text=facts_text, findings=found,
-                            has_screenshot=has_screenshot, extra_query=extra_query)
+                            has_screenshot=has_screenshot, extra_query=extra_query,
+                            admin=admin, provided=provided)
     if not help_thread and not turn.covered:
         return None
     return turn
@@ -287,6 +323,10 @@ async def checks(request: Request) -> dict[str, Any]:
 class ReportBody(BaseModel):
     what_happened: str = Field("", max_length=4000)
     include_room_names: bool = False
+    #: A signed-in admin's choice: add the recent warnings and errors (the
+    #: web's and the core's, web/backend/api/recent_problems.py). Ignored for
+    #: anyone else and before setup: they can't read those lines on Health either.
+    include_recent_problems: bool = False
 
 
 @router.post("/report", dependencies=DEVICE)
@@ -299,24 +339,35 @@ async def report(body: ReportBody, request: Request) -> dict[str, Any]:
     admin = await caller_is_admin(request)
     status = (state.last_update or {}).get("status") if admin else None
     facts_ = await gather_facts(rooms, plugins)
+    problems = None
+    # The tier GET /api/health/recent-problems wears (require_admin_security_read):
+    # a signed-in admin's Bearer only, so never before setup nor on the cookie alone.
+    if body.include_recent_problems and await request_is_proven_admin(request):
+        from web.backend.api import recent_problems
+
+        problems = (await recent_problems.merged(request, limit=diagnostics.RECENT_PROBLEMS_MAX))["lines"]
     with known_values(await known_for(rooms)):
         found = troubleshoot.findings(state, admin=admin)
         text_ = diagnostics.build(
             facts_, found, what_happened=body.what_happened,
             include_room_names=body.include_room_names, last_update_status=status,
+            recent_problems=problems,
         )
     return {"text": text_, "filename": "domovoi-problem-report.md"}
 
 
 @router.get("/deliveries", dependencies=READ)
 async def deliveries(person_id: int | None = Query(None, ge=1), since_id: int | None = Query(None, ge=0),
-                     limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
-    """Help steps sent by voice (V035): newest first, or after ``since_id``
-    oldest first. The app reads its owner's on start and after a
-    ``help_deliveries.changed`` event."""
+                     limit: int = Query(20, ge=1, le=100),
+                     viewer: Viewer = VIEWER) -> dict[str, Any]:
+    """Results sent by voice to a person's phones (V035; a voice photo
+    search's since 1.5.0): newest first, or after ``since_id`` oldest
+    first. The app reads its owner's on start and after a
+    ``help_deliveries.changed`` event. A delivery made to one phone (1.5.0,
+    V086) is listed only to that phone (by its device key) and to admins."""
     try:
         async with session_scope() as s:
-            rows = await delivery.recent(s, person_id=person_id, since_id=since_id, limit=limit)
+            rows = await delivery.recent(s, person_id=person_id, since_id=since_id, limit=limit, viewer=viewer)
     except Exception as e:  # noqa: BLE001 — V035 missing: nothing was ever sent
         log.info("help: deliveries unreadable: %s", e)
         rows = []

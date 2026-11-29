@@ -13,8 +13,10 @@ import XCTest
 /// `Rooms` — is a single word in a single place.
 final class RouteTests: XCTestCase {
 
+    /// Our plugin for each capability (`OurPluginsFixture.swift`): only ours
+    /// lights a screen up (``requiredPlugins``).
     private func caps(_ capabilities: String...) -> Capabilities {
-        Capabilities(plugins: [CapabilityPlugin(slug: "p", appCapabilities: capabilities)])
+        Capabilities.ours(capabilities)
     }
 
     /// The visibility inputs, with the two that are usually not the point
@@ -58,13 +60,17 @@ final class RouteTests: XCTestCase {
 
     func testTheTableIsTheKotlinsTableReadFromTheKotlin() {
         let entries = Self.kotlinEntries
-        XCTAssertEqual(16, entries.count, "the Kotlin enum was not parsed; the table below proves nothing")
+        // 18 since Friend houses (Android 394473e2, `FriendHouses("Friend
+        // houses", …)` after `Lists`): the two land together.
+        XCTAssertEqual(18, entries.count, "the Kotlin enum was not parsed; the table below proves nothing")
         XCTAssertEqual(entries.map(\.name), Route.allCases.map(\.name), "names, in declaration order")
         XCTAssertEqual(entries.map(\.label), Route.allCases.map(\.label), "labels, in declaration order")
         // The one place the two diverge, said out loud so a change to either
         // side is a failure rather than a surprise.
         XCTAssertEqual("Satellites", Route.satellites.name)
         XCTAssertEqual("Rooms", Route.satellites.label)
+        XCTAssertEqual("FriendHouses", Route.friendHouses.name)
+        XCTAssertEqual("Friend houses", Route.friendHouses.label)
     }
 
     /// The parse can fail, and if it could not, the test above would pass
@@ -119,7 +125,9 @@ final class RouteTests: XCTestCase {
     func testTheNavigationTablesCoverEveryDestinationExactlyOnce() {
         XCTAssertEqual([.home, .music, .videos, .chat], defaultPhoneBar)
         let reachable = Set([Route.home] + everythingRoutes)
-        XCTAssertEqual(Set(Route.allCases).subtracting(launcherlessRoutes), reachable)
+        // People is a Settings section since the nav regroup: on the bar only
+        // if a phone picks it, never on the grid.
+        XCTAssertEqual(Set(Route.allCases).subtracting(launcherlessRoutes).subtracting([.people]), reachable)
         XCTAssertEqual(1 + everythingRoutes.count, reachable.count, "no duplicates")
         XCTAssertTrue(defaultPhoneBar.allSatisfy { $0 == .home || everythingRoutes.contains($0) })
         XCTAssertTrue(everythingRoutes.contains(.settings))
@@ -147,7 +155,9 @@ final class RouteTests: XCTestCase {
     func testRoomsIsASettingsSectionAndOnNoLauncher() {
         XCTAssertEqual("rooms", settingsTabFor(.satellites))
         XCTAssertEqual("health", settingsTabFor(.containers))
-        for route in Route.allCases where route != .satellites && route != .containers {
+        // People is Settings → Household → People (the nav regroup).
+        XCTAssertEqual("people", settingsTabFor(.people))
+        for route in Route.allCases where ![.satellites, .containers, .people].contains(route) {
             XCTAssertNil(settingsTabFor(route), route.name)
         }
         XCTAssertFalse(workspaceRoutes.contains(.satellites))
@@ -158,6 +168,7 @@ final class RouteTests: XCTestCase {
         // interception land somewhere.
         XCTAssertNotNil(SettingsSection.named("rooms"))
         XCTAssertNotNil(SettingsSection.named("health"))
+        XCTAssertNotNil(SettingsSection.named("people"))
     }
 
     /// `sharedScreenLeavesPersonalScreensOffEveryLauncher`
@@ -254,7 +265,7 @@ final class RouteTests: XCTestCase {
             )
         }
         let radioAiOff = Capabilities(
-            plugins: [CapabilityPlugin(slug: "p", appCapabilities: [capStations])],
+            plugins: [OurPlugins.radio],
             features: [featureAI: false]
         )
         XCTAssertTrue(Route.stations.visibleWith(seen(radioAiOff)))
@@ -275,10 +286,14 @@ final class RouteTests: XCTestCase {
         let chat = Route.chat.unavailableNote(aiOff)
         XCTAssertEqual("chat is turned off", chat.title)
         XCTAssertEqual("this server has its AI features turned off", chat.detail)
-        XCTAssertEqual("stations isn't available", Route.stations.unavailableNote(aiOff).title)
-        // AI on and Chat somehow unreachable is the plugin wording, not the
+        // A plugin-backed screen names neither itself nor the plugin.
+        XCTAssertEqual("this screen isn't available", Route.stations.unavailableNote(aiOff).title)
+        XCTAssertEqual("this server doesn't offer it", Route.stations.unavailableNote(aiOff).detail)
+        XCTAssertEqual("this screen isn't available", Route.images.unavailableNote(.empty).title)
+        // AI on and Chat somehow unreachable is the generic wording, not the
         // switch's: `aiEnabled` is what picks between them.
         XCTAssertEqual("chat isn't available", Route.chat.unavailableNote(.empty).title)
+        XCTAssertEqual("this server doesn't offer it", Route.chat.unavailableNote(.empty).detail)
         // The label is lowercased, and `Rooms` is the label, not the name.
         XCTAssertEqual("rooms isn't available", Route.satellites.unavailableNote(.empty).title)
     }
@@ -295,13 +310,16 @@ final class RouteTests: XCTestCase {
         }
         XCTAssertFalse(tiles.contains(.satellites))
         XCTAssertFalse(tiles.contains(.containers))
+        XCTAssertFalse(tiles.contains(.people), "People is a Settings section")
         XCTAssertTrue(tiles.contains(.settings))
         XCTAssertTrue(tiles.contains(.manual))
-        // Together they are every route but the two launcherless ones.
+        // Together they are every route but the two launcherless ones and
+        // People — and the gated screens, which no manifest and no Friend
+        // Houses status leave hidden.
         XCTAssertEqual(
-            Set(Route.allCases).subtracting(launcherlessRoutes).subtracting([.stations, .images]),
+            Set(Route.allCases).subtracting(launcherlessRoutes).subtracting([.stations, .images, .people, .friendHouses]),
             Set(tiles + bar),
-            "with no manifest the two gated screens are the only ones missing"
+            "with no manifest the gated screens are the only ones missing"
         )
     }
 
@@ -315,7 +333,9 @@ final class RouteTests: XCTestCase {
         XCTAssertEqual(.home, Route.fromOutside("home"))
         XCTAssertEqual(.chat, Route.fromOutside("chat"))
         XCTAssertEqual(.containers, Route.fromOutside("containers"))
-        XCTAssertEqual(["home", "containers", "chat"], AppContainer.routesFromOutside)
+        // A message from a friend house (Android 394473e2's fourth).
+        XCTAssertEqual(.friendHouses, Route.fromOutside("friend-houses"))
+        XCTAssertEqual(["home", "containers", "chat", "friend-houses"], AppContainer.routesFromOutside)
         for name in ["settings", "people", "files", "picker", "Home", "", "manual"] {
             XCTAssertNil(Route.fromOutside(name), name)
         }

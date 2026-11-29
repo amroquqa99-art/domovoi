@@ -48,7 +48,10 @@ Metadata strategy:
   2. If title or artist is empty, parse the filename. Reuses the core
      ``library_naming.parse_title_artist`` so the "Artist - Title.mp3"
      parsing rules are consistent across every ingest path (this
-     indexer + provider plugins via ``sdk.library``).
+     indexer + provider plugins via ``sdk.library``). One exception
+     (2026-11-13): "A - B" where B is an artist the library already has
+     and A isn't is read "Title - Artist" (:func:`_fallback_filename_parse`;
+     the library's artists are loaded once per sweep).
   3. Last-resort fall back: title = filename stem, artist = NULL.
 
 Files are recorded under ``added_via='manual'`` so the audit trail
@@ -70,6 +73,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -80,6 +84,7 @@ from domovoi.config import settings
 from domovoi.db.session import session_scope
 from domovoi.library_genres import TAGS_VERSION
 from domovoi.library_naming import parse_title_artist as _parse_title_artist
+from domovoi.library_naming import split_dashed, strip_trailing_modifier
 from domovoi.mpd_library_sync import update_rooms_for
 
 log = logging.getLogger(__name__)
@@ -170,6 +175,80 @@ def _no_nul(text: str | None) -> str | None:
     return cleaned or None
 
 
+# A lone UTF-16 surrogate (U+D800-U+DFFF): what Python's surrogateescape
+# makes of a byte that isn't UTF-8 in a POSIX file name ("Ne\udc90Yo"). No
+# database can store one (Postgres refuses it, so the row isn't written).
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+# A C1 control character (U+0080-U+009F): never text. One in a tag means
+# the tagger wrote UTF-8 or Windows-1252 bytes into a frame marked
+# Latin-1 ("Neâ\x80\x90Yo" is "Ne‐Yo" in UTF-8, "Don\x92t" is "Don’t" in
+# Windows-1252).
+_C1_RE = re.compile("[\x80-\x9f]")
+_REPLACEMENT = "�"
+
+
+def clean_tag_text(text: str | None) -> tuple[str | None, bool]:
+    """A tag or file-name string as it may be stored: ``(text, bad)``.
+
+    * Lone surrogates from surrogateescape are turned back into their
+      bytes and decoded as UTF-8 (then Windows-1252); what still doesn't
+      decode becomes U+FFFD.
+    * Latin-1 text that is really UTF-8 ("Neâ\\x80\\x90Yo") is decoded as
+      UTF-8 ("Ne‐Yo").
+    * A remaining C1 control character is read as Windows-1252 ("\\x92" →
+      "’") where that names a character, else becomes U+FFFD.
+
+    ``bad`` is True when anything had to become U+FFFD: the text lost a
+    character, and the row is listed as "bad encoding" by the re-match's
+    dry run. Never returns a lone surrogate. Pure."""
+    if text is None:
+        return None, False
+    s, bad = text, False
+    if _SURROGATE_RE.search(s):
+        try:
+            raw = s.encode("utf-8", "surrogateescape")
+        except UnicodeError:
+            raw = None
+        if raw is None:
+            s, bad = _SURROGATE_RE.sub(_REPLACEMENT, s), True
+        else:
+            for codec in ("utf-8", "cp1252"):
+                try:
+                    s = raw.decode(codec)
+                    break
+                except UnicodeError:
+                    continue
+            else:
+                s, bad = raw.decode("utf-8", "replace"), True
+    if _C1_RE.search(s) or (s and max(s) <= "\xff" and any(ch >= "\x80" for ch in s)):
+        try:
+            fixed = s.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            fixed = None
+        if fixed is not None and fixed != s and not _C1_RE.search(fixed):
+            s = fixed
+    if _C1_RE.search(s):
+        out = []
+        for ch in s:
+            if "\x80" <= ch <= "\x9f":
+                try:
+                    out.append(bytes([ord(ch)]).decode("cp1252"))
+                except UnicodeError:
+                    out.append(_REPLACEMENT)
+                    bad = True
+            else:
+                out.append(ch)
+        s = "".join(out)
+    return s, bad
+
+
+#: What :func:`_read_tags` gives for a file with none of the V058 fields.
+_NO_IDS: dict[str, Any] = {
+    "mb_recording_id": None, "mb_release_id": None, "mb_release_group_id": None,
+    "artist_credits": None, "file_playlists": None,
+}
+
+
 def _read_tags(path: Path) -> dict[str, Any]:
     """Pull title / artist / album / duration_sec / genre / genre_keys /
     year from a file's tags (genre and year since V050; the rules are
@@ -199,7 +278,7 @@ def _read_tags(path: Path) -> dict[str, Any]:
         return {}
 
     out: dict[str, Any] = {"title": None, "artist": None, "album": None, "duration_sec": None,
-                           "genre": None, "genre_keys": None, "year": None}
+                           "genre": None, "genre_keys": None, "year": None, **_NO_IDS}
 
     if f.duration is not None and f.duration > 0:
         out["duration_sec"] = int(f.duration)
@@ -208,12 +287,24 @@ def _read_tags(path: Path) -> dict[str, Any]:
     if tags is None:
         return out
 
-    out["title"] = _no_nul(tags.first("TIT2", "title", "©nam", "Title"))
+    bad = False
+
+    def _text(*keys: str) -> str | None:
+        nonlocal bad
+        cleaned, lost = clean_tag_text(_no_nul(tags.first(*keys)))
+        bad = bad or lost
+        return cleaned
+
+    out["title"] = _text("TIT2", "title", "©nam", "Title")
     # WMA keeps the artist in Author and the album in WM/AlbumTitle, and
     # MP4 the album artist in aART (read since 2026-10-15).
-    out["artist"] = _no_nul(tags.first("TPE1", "artist", "©ART", "Artist", "Author", "albumartist",
-                                       "TPE2", "aART", "WM/AlbumArtist"))
-    out["album"] = _no_nul(tags.first("TALB", "album", "©alb", "Album", "WM/AlbumTitle"))
+    out["artist"] = _text("TPE1", "artist", "©ART", "Artist", "Author", "albumartist",
+                          "TPE2", "aART", "WM/AlbumArtist")
+    out["album"] = _text("TALB", "album", "©alb", "Album", "WM/AlbumTitle")
+    if bad:
+        out["bad_encoding"] = True
+        log.warning("library indexer: %s: a tag held text that couldn't be decoded "
+                    "(kept with U+FFFD in its place)", path.name)
     # A file whose genre or date is malformed still gives its title.
     try:
         from domovoi.library_genres import display_genre, genre_keys
@@ -224,14 +315,96 @@ def _read_tags(path: Path) -> dict[str, Any]:
         out["year"] = _year_of(tags)
     except Exception as e:  # noqa: BLE001 — best-effort, like the read itself
         log.debug("genre/year read failed for %s: %s", path, e)
+    # The file's own MusicBrainz ids, every credited artist and the
+    # playlists it names (TAGS_VERSION 2, V058; domovoi/library_file_ids.py).
+    try:
+        from domovoi.library_file_ids import read_ids
+
+        out.update(read_ids(tags))
+    except Exception as e:  # noqa: BLE001 — best-effort, like the read itself
+        log.debug("id/credit read failed for %s: %s", path, e)
     return out
 
 
-def _fallback_filename_parse(path: Path) -> tuple[str | None, str | None]:
+#: Artist credits that name nobody ("Unknown Artist"), by alias_key: never
+#: evidence that one side of a file name is an artist.
+_NOT_AN_ARTIST_KEYS = frozenset({"unknownartist", "variousartists", "unknown", "va"})
+#: A trailing "(...)" on a file name that is upload decoration, not part of
+#: the song's title ("(Official Video)", "[HD]", "(Lyrics)").
+_DECORATION_RE = re.compile(
+    r"official|video|audio|lyrics?|visuali[sz]er|\bhd\b|\bhq\b|\b4k\b", re.I,
+)
+
+
+def artist_keys(credit: str | None) -> set[str]:
+    """The keys an artist credit is known by: the whole credit's and each
+    performer's (``spoken_names.alias_key`` over ``split_credit``, the same
+    keys the library's name tables use), without the ones naming nobody."""
+    from domovoi.handlers.shared.spoken_names import alias_key, split_credit
+
+    raw = (credit or "").strip()
+    if not raw:
+        return set()
+    keys = {alias_key(raw), *(alias_key(p) for p in split_credit(raw))}
+    return {k for k in keys if k and k not in _NOT_AN_ARTIST_KEYS}
+
+
+def known_artist_keys_of(credits: Iterable[str | None]) -> frozenset[str]:
+    """Pure: every :func:`artist_keys` of ``credits``."""
+    out: set[str] = set()
+    for credit in credits:
+        out |= artist_keys(credit)
+    return frozenset(out)
+
+
+async def known_artist_keys(session: Any) -> frozenset[str] | None:
+    """The keys of every artist already in the library (one query; the
+    keys are worked out in a worker thread), for reading an untagged
+    file's name the right way round. Loaded once per sweep, and only when
+    the sweep has a new file to read. None when there are none or the read
+    fails: the file name is then read as "Artist - Title", as before."""
+    try:
+        result = await session.execute(text(
+            "SELECT DISTINCT artist FROM library_tracks "
+            "WHERE artist IS NOT NULL AND artist <> ''"
+        ))
+        credits = [r[0] for r in result]
+        keys = await asyncio.to_thread(known_artist_keys_of, credits)
+    except Exception as e:  # noqa: BLE001 — a nicety; the old reading still works
+        log.debug("library indexer: couldn't load the library's artists: %s", e)
+        return None
+    return keys or None
+
+
+def _fallback_filename_parse(
+    path: Path, known_artists: frozenset[str] | None = None,
+) -> tuple[str | None, str | None]:
     """When tags are missing, parse "Artist - Title.mp3" via the same
     helper every ingest path uses. Returns (artist, title); either may
     be None if the filename doesn't fit the pattern.
+
+    ``known_artists`` (:func:`known_artist_keys`): when the part AFTER the
+    dash names an artist the library already has (the whole credit, or one
+    performer of an "X & Y" / "feat." credit) and the part before it
+    doesn't, the name is "Title - Artist" and is read that way round. A
+    trailing "(...)" that isn't upload decoration stays on the title: "I
+    against I - Massive Attack & Mos Def (Blade II version)" is the title
+    "I against I (Blade II version)" by "Massive Attack & Mos Def". Pure.
     """
+    if known_artists:
+        parts = split_dashed(path.stem)
+        if parts is not None:
+            first, rest = parts
+            second, modifier = strip_trailing_modifier(rest)
+            if (
+                first and second
+                and artist_keys(second) & known_artists
+                and not artist_keys(first) & known_artists
+            ):
+                title = first
+                if modifier and not _DECORATION_RE.search(modifier):
+                    title = f"{first} {modifier}"
+                return second, title
     artist, title = _parse_title_artist(path.stem)
     if title is None:
         # No "Artist - Title" structure. Use the bare stem as title;
@@ -240,34 +413,51 @@ def _fallback_filename_parse(path: Path) -> tuple[str | None, str | None]:
     return artist, title
 
 
-def _resolve_metadata_for(path: Path) -> dict[str, Any]:
+def _resolve_metadata_for(
+    path: Path, known_artists: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Best-effort metadata pulled from tags first, filename fallback
     second. Always returns a dict with at least ``title`` populated
     (worst case: the bare filename stem). Blocking: the indexer runs it in
-    the ``tags`` pool (:func:`read_metadata`)."""
+    the ``tags`` pool (:func:`read_metadata`). ``known_artists``: see
+    :func:`_fallback_filename_parse`."""
     tags = _read_tags(path)
     title = tags.get("title")
     artist = tags.get("artist")
+    bad = bool(tags.get("bad_encoding"))
     if not title or not artist:
-        fn_artist, fn_title = _fallback_filename_parse(path)
+        fn_artist, fn_title = _fallback_filename_parse(path, known_artists)
+        # A POSIX file name that isn't UTF-8 reaches Python with lone
+        # surrogates (surrogateescape): never stored as they are.
+        fn_artist, lost_a = clean_tag_text(fn_artist)
+        fn_title, lost_t = clean_tag_text(fn_title)
+        if (not title and lost_t) or (not artist and lost_a):
+            bad = True
         title = title or fn_title
         artist = artist or fn_artist
     if not title:
-        title = path.stem
+        title, lost = clean_tag_text(path.stem)
+        bad = bad or lost
     return {
         "title": title,
         "artist": artist,
+        "bad_encoding": bad,
         "album": tags.get("album"),
         "duration_sec": tags.get("duration_sec"),
         "genre": tags.get("genre"),
         "genre_keys": tags.get("genre_keys"),
         "year": tags.get("year"),
+        **{k: tags.get(k) for k in _NO_IDS},
     }
 
 
-async def read_metadata(path: Path) -> dict[str, Any]:
+async def read_metadata(
+    path: Path, known_artists: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """:func:`_resolve_metadata_for`, in the ``tags`` pool: off the event
     loop, two files at a time at most."""
+    if known_artists:
+        return await executors.run("tags", _resolve_metadata_for, path, known_artists)
     return await executors.run("tags", _resolve_metadata_for, path)
 
 
@@ -285,12 +475,16 @@ async def _indexed_paths(session: Any) -> set[str]:
     return {r[0] for r in rows}
 
 
-async def _insert_track(session: Any, path: Path, *, known_new: bool = False) -> bool:
+async def _insert_track(
+    session: Any, path: Path, *, known_new: bool = False,
+    known_artists: frozenset[str] | None = None,
+) -> bool:
     """INSERT one audio file into ``library_tracks``; no-op when its
     ``file_path`` is already there, which is checked BEFORE the file's
     tags are read (``known_new``: the caller just checked). Returns True
     when a row was really added (so callers can tell inserted from
-    skipped).
+    skipped). ``known_artists``: :func:`known_artist_keys`, loaded once by
+    the caller.
 
     Split out of :func:`index_music_dir` so the bounded post-write path
     (:func:`index_paths`) writes rows exactly the way the full sweep
@@ -315,18 +509,27 @@ async def _insert_track(session: Any, path: Path, *, known_new: bool = False) ->
     """
     if not known_new and await _is_indexed(session, path):
         return False
-    meta = await read_metadata(path)
+    meta = await read_metadata(path, known_artists)
     result = await session.execute(
         text(
             """
             INSERT INTO library_tracks
               (file_path, title, artist, album, duration_sec, added_via,
-               genre, genre_keys, genre_source, year, year_source, tags_version)
+               genre, genre_keys, genre_source, year, year_source, tags_version,
+               musicbrainz_recording_id, musicbrainz_release_id,
+               musicbrainz_release_group_id, artist_credits, file_playlists,
+               enriched_at, enrich_outcome)
             SELECT :fp, :t, :a, :al, :d, 'manual',
                    :g, CAST(:gk AS text[]),
                    CASE WHEN CAST(:gk AS text[]) IS NULL THEN NULL ELSE 'tag' END,
                    CAST(:y AS smallint),
-                   CASE WHEN CAST(:y AS smallint) IS NULL THEN NULL ELSE 'tag' END, :tv
+                   CASE WHEN CAST(:y AS smallint) IS NULL THEN NULL ELSE 'tag' END, :tv,
+                   CAST(:mb AS text), CAST(:mbr AS text), CAST(:mbg AS text),
+                   CAST(:ac AS text[]), CAST(:fpl AS text[]),
+                   -- A file that names its own recording is identified: it
+                   -- is never fingerprinted (outcome 'file', V058).
+                   CASE WHEN CAST(:mb AS text) IS NULL THEN NULL ELSE NOW() END,
+                   CASE WHEN CAST(:mb AS text) IS NULL THEN NULL ELSE 'file' END
             WHERE NOT EXISTS (
               SELECT 1 FROM library_tracks WHERE file_path = :fp
             )
@@ -342,6 +545,11 @@ async def _insert_track(session: Any, path: Path, *, known_new: bool = False) ->
             "gk": meta.get("genre_keys"),
             "y": meta.get("year"),
             "tv": TAGS_VERSION,
+            "mb": meta.get("mb_recording_id"),
+            "mbr": meta.get("mb_release_id"),
+            "mbg": meta.get("mb_release_group_id"),
+            "ac": meta.get("artist_credits"),
+            "fpl": meta.get("file_playlists"),
         },
     )
     return (result.rowcount or 0) > 0
@@ -365,6 +573,10 @@ def _under_music_dir(path: Path) -> Path | None:
         return None
     if resolved.suffix.lower() not in _AUDIO_EXTENSIONS:
         return None
+    from domovoi.library_trash import TRASH_DIR_NAME
+
+    if TRASH_DIR_NAME in resolved.relative_to(root).parts:
+        return None  # a copy the duplicates finder moved out of the library
     if not resolved.is_file():
         return None
     return resolved
@@ -405,9 +617,10 @@ async def index_paths(paths: Iterable[Path | str]) -> dict[str, int]:
     added: list[Path] = []
     if wanted:
         async with session_scope() as session:
+            known_artists = await known_artist_keys(session)
             for path in wanted:
                 try:
-                    if await _insert_track(session, path):
+                    if await _insert_track(session, path, known_artists=known_artists):
                         inserted += 1
                         added.append(path)
                     else:
@@ -441,10 +654,53 @@ async def index_paths(paths: Iterable[Path | str]) -> dict[str, int]:
     }
 
 
+async def _sweep_cover_versions(found: list[Path], skip: set[str]) -> int:
+    """Compare each already-indexed file's cover signature
+    (:func:`domovoi.library_cover_version.cover_signature`: stats of the
+    file and its album-folder image, never a tag read) with the one stored,
+    move ``cover_rev`` where it changed (one NOTIFY for all) and record
+    first readings silently. Its own transaction, after the walk's: it
+    never touches the walk's inserts, and a failure here costs nothing but
+    the cover check. ``skip``: files this walk just inserted (their first
+    reading comes next walk). Returns how many tracks moved."""
+    from domovoi import library_cover_version as cover_version
+
+    async with session_scope() as session:
+        known_rows = {
+            r[1]: (int(r[0]), r[2]) for r in await session.execute(
+                text("SELECT id, file_path, cover_sig FROM library_tracks"))
+        }
+        paths = [p for p in found if str(p) in known_rows and str(p) not in skip]
+        if not paths:
+            return 0
+        sigs = await asyncio.to_thread(cover_version.cover_signatures, paths)
+        first: dict[int, str | None] = {}
+        changed: dict[int, str | None] = {}
+        for path_str, sig in sigs.items():
+            if sig is None:
+                continue
+            track_id, stored = known_rows[path_str]
+            if stored is None:
+                first[track_id] = sig
+            elif stored != sig:
+                changed[track_id] = sig
+        # Rows whose art didn't change are not written at all.
+        await cover_version.record_signatures(session, first)
+        moved = await cover_version.bump(session, changed, changed)
+        await session.commit()
+    if moved:
+        log.info("library indexer: cover art changed on %d track(s)", moved)
+    return moved
+
+
 def _audio_files(music_dir: Path) -> list[Path]:
-    """Every audio file under ``music_dir`` (blocking: a worker thread)."""
+    """Every audio file under ``music_dir`` (blocking: a worker thread),
+    except what is in Domovoi's trash folder (``domovoi/library_trash.py``)."""
+    from domovoi.library_trash import TRASH_DIR_NAME
+
     return [p for p in music_dir.rglob("*")
-            if p.suffix.lower() in _AUDIO_EXTENSIONS and p.is_file()]
+            if p.suffix.lower() in _AUDIO_EXTENSIONS and TRASH_DIR_NAME not in p.parts
+            and p.is_file()]
 
 
 async def index_music_dir() -> dict[str, int]:
@@ -474,13 +730,20 @@ async def index_music_dir() -> dict[str, int]:
 
     async with session_scope() as session:
         known = await _indexed_paths(session)
+        # The library's artists, for reading untagged file names the right
+        # way round: one query, and only once there is a new file to read.
+        known_artists: frozenset[str] | None = None
+        artists_loaded = False
         for path in found:
             scanned += 1
             if str(path) in known:
                 skipped += 1        # already indexed: its tags are not read again
                 continue
+            if not artists_loaded:
+                artists_loaded = True
+                known_artists = await known_artist_keys(session)
             try:
-                if await _insert_track(session, path, known_new=True):
+                if await _insert_track(session, path, known_new=True, known_artists=known_artists):
                     inserted += 1
                     added.append(path)
                 else:
@@ -509,8 +772,24 @@ async def index_music_dir() -> dict[str, int]:
         "library indexer: scanned=%d inserted=%d skipped=%d errors=%d",
         scanned, inserted, skipped, errors,
     )
+    # Art that changed since the last walk (V059): the file itself
+    # (re-tagged, a new embedded picture) or its album-folder image. Stats
+    # only, each folder listed once, never a tag read; a first reading is
+    # recorded without counting as a change.
+    try:
+        await _sweep_cover_versions(found, {str(p) for p in added})
+    except Exception as e:  # noqa: BLE001 — covers wait for the next walk
+        log.warning("library indexer: couldn't check cover art versions: %s", e)
     if added:
         # Each room's MPD plays from its own database, which a Windows or
         # network music folder never tells about new files (F-V023).
         await update_rooms_for(added, reason="library indexer")
+    # Playlists the files name (.m3u files, PLAYLIST tags; V058): synced on
+    # every walk, so a rescan picks up a changed playlist file.
+    try:
+        from domovoi.library_playlists_import import sync_file_playlists
+
+        await sync_file_playlists()
+    except Exception as e:  # noqa: BLE001 — the playlists wait for the next walk
+        log.warning("library indexer: couldn't sync playlists from files: %s", e)
     return {"scanned": scanned, "inserted": inserted, "skipped": skipped, "errors": errors}

@@ -4,7 +4,7 @@ What it owns (plan part 8), all anchored:
 
 * "print my cover letter", "print two copies of the lease, double-sided",
   "print a test page" — every voice print confirms first: "That's 2 pages
-  to the office printer. Print it?";
+  to the office printer. Should I print it?";
 * "print it" (or "print the letter", "print the draft") said into the
   app's chat mic in a home-server chat with a draft (documents plan D4):
   that chat's latest draft version, as its PDF, confirmed the same way;
@@ -54,6 +54,7 @@ PRINTER_PICK = "core.printer_pick"
 SCAN_READY = "core.scan_ready"
 SCAN_MORE = "core.scan_more"
 SCAN_READ = "core.scan_read"
+SCAN_READ_ALL = "core.scan_read_all"
 PRINT_TEST = "core.print_test"
 
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
@@ -108,6 +109,20 @@ def _said(text: str) -> str:
     return sanitize_for_speech(text)
 
 
+#: Where printers and scanners are added (house_facts.PLACE_PRINTERS).
+PRINTERS_PLACE = "Settings → Household → Printers & scanners"
+
+
+def _how_to_add_printer(*, admin: bool = False) -> str:
+    """Where a printer (or scanner) is added: the one line every "none set
+    up" answer ends with. Who and where for a member; the steps for a
+    proven admin (``Context.proven_admin``: the play box with a live
+    sign-in, never voice), from :func:`domovoi.off_answers.how_to_turn_on`."""
+    from domovoi import off_answers
+
+    return off_answers.how_to_turn_on("one", place=PRINTERS_PLACE, add=True, admin=admin)
+
+
 def _list_words(names: list[str]) -> str:
     if len(names) == 1:
         return names[0]
@@ -147,7 +162,7 @@ class PrintingHandler(Handler):
     display = HandlerDisplay(label="Printing", tone="device")
     requires_network = "no"
     confirmation_kinds = (PRINT_CONFIRM, PRINT_PICK, PRINT_PRINTER, PRINTER_ADD, PRINTER_PICK,
-                          SCAN_READY, SCAN_MORE, SCAN_READ, PRINT_TEST)
+                          SCAN_READY, SCAN_MORE, SCAN_READ, SCAN_READ_ALL, PRINT_TEST)
     choice_kinds = (PRINT_PICK, PRINT_PRINTER, PRINTER_PICK, SCAN_MORE)
     example_phrases = (
         "print my cover letter",
@@ -273,20 +288,23 @@ class PrintingHandler(Handler):
         except devices.AmbiguousPrinter as e:
             return self._reply(ctx, _said("Which printer? Say print a test page on the %s." % e.names[0]))
         except devices.DeviceError as e:
-            return self._reply(ctx, _said(self._no_printer_text(str(e))))
+            return self._reply(ctx, _said(self._no_printer_text(str(e), admin=ctx.proven_admin)))
         try:
             devices.ipp_printer(row)
         except devices.DeviceError as e:
             return self._reply(ctx, _said(str(e)))
         # Every voice print confirms first, a test page too (owner rule).
         return await self._ask(ctx, session, PRINT_TEST,
-                               _said("Print a test page on %s?" % devices.the(row["name"])),
+                               _said("Should I print a test page on %s?" % devices.the(row["name"])),
                                {"printer_id": row["id"]})
 
     async def _print_from_match(self, m, ctx, session):
         what = (m.group("what") or "").strip()
         if _NOT_SCAN_RE.search(what):
             return None
+        # No printer: say so first, not "which document?" (finding N14).
+        if not await self._any_printer():
+            return self._reply(ctx, self._no_printer_text("No printer", admin=ctx.proven_admin))
         wanted: dict[str, Any] = {}
         copies = m.group("copies")
         if copies:
@@ -329,7 +347,7 @@ class PrintingHandler(Handler):
             return self._reply(ctx, _said("Which printer? Print it from the draft in the chat, or say print and the "
                                           "document's name on %s." % devices.the(e.names[0])))
         except devices.DeviceError as e:
-            return self._reply(ctx, _said(self._no_printer_text(str(e))))
+            return self._reply(ctx, _said(self._no_printer_text(str(e), admin=ctx.proven_admin)))
         title = "%s v%d" % (d.title, d.version)
         path = drafts.pdf_to_temp(d)
         try:
@@ -342,7 +360,7 @@ class PrintingHandler(Handler):
             path.unlink(missing_ok=True)
         if over:
             return self._reply(ctx, _said(over))
-        text = "That's %s, %s, to %s. Print it?" % (title, ", ".join(self._settings_said(pages, r, row)),
+        text = "That's %s, %s, to %s. Should I print it?" % (title, ", ".join(self._settings_said(pages, r, row)),
                                                     self._printer_phrase(row))
         return await self._ask(ctx, session, PRINT_CONFIRM, _said(text),
                                {"draft": d.draft_id, "version": d.version, "printer_id": row["id"],
@@ -370,10 +388,22 @@ class PrintingHandler(Handler):
     # ─── printing ────────────────────────────────────────────────────────
 
     @staticmethod
-    def _no_printer_text(reason: str) -> str:
+    async def _any_printer() -> bool:
+        """A printer is set up that can print. A failed read says yes: the
+        print path then answers with what it finds."""
+        from domovoi.printing import store
+
+        try:
+            return any(r.get("ipp_address") for r in await store.list_printers())
+        except Exception as e:  # noqa: BLE001
+            log.warning("printing: the printers could not be read: %s", e)
+            return True
+
+    @staticmethod
+    def _no_printer_text(reason: str, *, admin: bool = False) -> str:
         if reason.startswith("No printer"):
-            return ("There's no printer set up. Say set up the printer, or add one in Settings, "
-                    "Printers and scanners.")
+            return ("There's no printer set up. " + _how_to_add_printer(admin=admin)
+                    + " Or say set up the printer to look for one.")
         return reason
 
     async def _print(self, what: str, wanted: dict, ctx: Context, session: AsyncSession,
@@ -401,11 +431,11 @@ class PrintingHandler(Handler):
             names = e.names[:3]
             return await self._ask(
                 ctx, session, PRINT_PRINTER,
-                _said("To %s?" % " or ".join(devices.the(n) for n in names)),
+                _said("Which printer, %s?" % " or ".join(devices.the(n) for n in names)),
                 {"doc": doc_rel, "wanted": wanted, "printers": names},
             )
         except devices.DeviceError as e:
-            return self._reply(ctx, _said(self._no_printer_text(str(e))))
+            return self._reply(ctx, _said(self._no_printer_text(str(e), admin=ctx.proven_admin)))
         return await self._confirm_print(doc_rel, row, wanted, ctx, session)
 
     async def _confirm_print(self, doc_rel: str, row: dict, wanted: dict, ctx: Context,
@@ -426,7 +456,7 @@ class PrintingHandler(Handler):
         if over:
             return self._reply(ctx, _said(over))
         parts = self._settings_said(pages, r, row)
-        text = "That's %s%s to %s. Print it?" % (", ".join(parts), "," if len(parts) > 1 else "",
+        text = "That's %s%s to %s. Should I print it?" % (", ".join(parts), "," if len(parts) > 1 else "",
                                                   self._printer_phrase(row))
         return await self._ask(ctx, session, PRINT_CONFIRM, _said(text),
                                {"doc": doc_rel, "printer_id": row["id"], "wanted": r.as_json(), "title": title})
@@ -493,7 +523,7 @@ class PrintingHandler(Handler):
 
         rows = await self._printers_for_status(ctx)
         if not rows:
-            return self._reply(ctx, self._no_printer_text("No printer"))
+            return self._reply(ctx, self._no_printer_text("No printer", admin=ctx.proven_admin))
         lines = []
         for row in rows[:3]:
             status = await devices.refresh_status(row)
@@ -508,7 +538,7 @@ class PrintingHandler(Handler):
 
         rows = await self._printers_for_status(ctx)
         if not rows:
-            return self._reply(ctx, self._no_printer_text("No printer"))
+            return self._reply(ctx, self._no_printer_text("No printer", admin=ctx.proven_admin))
         lines = []
         asked_paper = "paper" in said
         asked_jam = "jam" in said
@@ -544,12 +574,13 @@ class PrintingHandler(Handler):
         if not fresh:
             if any(f["already_added"] for f in result["found"]):
                 return self._reply(ctx, "Every printer I can find is already set up.")
-            return self._reply(ctx, "I couldn't find a printer. Make sure it's switched on and on the same Wi-Fi, "
+            return self._reply(ctx, "I couldn't find a printer. Domovoi works with Wi-Fi and network printers, "
+                                    "not USB ones. Make sure it's switched on and on the same Wi-Fi, "
                                     "or add it by its address in Settings, Printers and scanners.")
         if len(fresh) == 1:
             f = fresh[0]
             return await self._ask(ctx, session, PRINTER_ADD,
-                                   _said("I found %s. Add it and print a test page?"
+                                   _said("I found %s. Should I add it and print a test page?"
                                          % _a(f["make_and_model"])),
                                    {"key": f["key"], "model": f["make_and_model"]})
         names = [f["make_and_model"] for f in fresh[:3]]
@@ -588,8 +619,8 @@ class PrintingHandler(Handler):
                                           "I can scan on %s." % " or ".join(devices.the(n) for n in e.names[:3])))
         except devices.DeviceError as e:
             if "no scanner" in str(e).lower():
-                return self._reply(ctx, "There's no scanner set up. You can add one in Settings, Printers and "
-                                        "scanners.")
+                return self._reply(ctx, "There's no scanner set up. "
+                                   + _how_to_add_printer(admin=ctx.proven_admin))
             return self._reply(ctx, _said(str(e)))
         except (escl.EsclError, http11.HttpError):
             return self._reply(ctx, "The scanner isn't answering. Is it switched on?")
@@ -653,7 +684,9 @@ class PrintingHandler(Handler):
                                                            else "s")
         if s.incomplete:
             text += " Some pages may be missing."
-        if scans.reader() is not None and s.path:
+        # Offered only when the scan reader took the scan (read_id: this
+        # server can read scans), never as a question it can't answer.
+        if scans.reader() is not None and s.path and getattr(s, "read_id", None):
             return await self._ask(ctx, session, SCAN_READ, text + " Want me to tell you what it says?",
                                    {"path": s.path})
         return self._reply(ctx, text)
@@ -693,12 +726,26 @@ class PrintingHandler(Handler):
             reader = scans.reader()
             if reader is None:
                 return self._reply(ctx, "It's in Documents, under Scans.")
+            path = str(data.get("path") or "")
             try:
-                said = await reader(str(data.get("path") or ""), {"room_id": ctx.satellite_room_id})
-            except Exception as e:  # noqa: BLE001 — the reader belongs to another feature
-                log.warning("printing: the scan reader failed: %s", e)
+                said = await reader(path, {"room_id": ctx.satellite_room_id})
+            except Exception as e:  # noqa: BLE001 — the reader is its own feature
+                log.warning("printing: the scan reader failed: %s", type(e).__name__)
                 return self._reply(ctx, "I couldn't read it just now. It's in Documents, under Scans.")
+            # The scan reader answers (spoken summary, whether there's more).
+            said, more = said if isinstance(said, tuple) else (said, False)
+            if more and path and ctx.session_id is not None and ctx.answerable:
+                return await self._ask(ctx, session, SCAN_READ_ALL, said + " Want me to read all of it?",
+                                       {"path": path})
             return self._reply(ctx, said)
+        if kind == SCAN_READ_ALL:
+            if not affirmative:
+                return self._reply(ctx, "OK. It's in Documents, under Scans.")
+            # The whole text, read aloud the way "read me ..." reads any
+            # document (it now has the scan's text: domovoi/doc_extract/runner.py).
+            from domovoi.handlers.documents import DocumentsHandler
+
+            return await DocumentsHandler()._open(str(data.get("path") or ""), ctx, session)
         if kind in (PRINT_PICK, PRINT_PRINTER, PRINTER_PICK):
             if not affirmative:
                 return self._reply(ctx, "OK.")

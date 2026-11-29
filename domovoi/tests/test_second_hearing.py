@@ -75,7 +75,8 @@ FRAME_BYTES = 960
         "Could you put on something relaxing?",
         "What is the capital of France?",         # "what" fronts commands: routed
         "Remind me to call mom sometime.",          # no time the reminder fast path reads
-        "Please let the kitchen know dinner is ready.",
+        # ("let the kitchen know …" is a fast path since 1.5.0's room tells.)
+        "Please make it a little warmer in here.",
     ],
 )
 def test_these_go_to_the_tool_model(transcript: str) -> None:

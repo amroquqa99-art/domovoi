@@ -17,6 +17,7 @@ The DB-backed tests carry ``requires_db`` (a lane with V051 applied).
 from __future__ import annotations
 
 import re
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -60,6 +61,11 @@ def test_outcome_rule() -> None:
     assert o(30, 200, False) == "stopped"
     assert o(30, None, False) == "stopped"            # no length: never "finished"
     assert o(30, None, True) == "skipped"
+    # A natural end is finished however little was really heard (a seek to
+    # the last seconds): played is real time, never padded (2026-11-14).
+    assert o(20, 360, False, True) == "finished"
+    assert o(20, None, True, True) == "finished"
+    assert o(20, 360, False, False) == "stopped"
 
 
 def test_keep_setting_never_deletes_more_than_asked() -> None:
@@ -177,9 +183,14 @@ async def _seed() -> dict:
 
 
 async def _register(c, device_id: str, **extra) -> dict:
+    """Register as an app from before 1.5.0 would: the device key the
+    server mints (V086) is not kept, so these tests exercise the claim key
+    (X-Domovoi-Claim-Key), which stays accepted for such apps. The device
+    key's own path is test_private_chats.py's."""
     r = await c.post("/api/devices/register",
                      json={"device_id": device_id, "platform": "browser", **extra})
     assert r.status_code == 200, r.text
+    c.cookies.delete("domovoi-device-key")
     return r.json()
 
 
@@ -648,13 +659,18 @@ def _play(stub, file: str, songid: int, elapsed: float = 0.0, duration: float | 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_room_listens_finished_skipped_stopped(clean, room_player) -> None:
+async def test_room_listens_finished_skipped_stopped(clean, room_player, monkeypatch) -> None:
     from domovoi.workers.listen_logger import ListenLogger
 
     ids = await _seed()
     async with engine.begin() as conn:
         await music_listens.set_room_listener(conn, "kitchen", ids["alex"])
     clock = _Clock()
+    # note_skip stamps with time.monotonic(): put it on the worker's clock,
+    # or the skip compares a real stamp with a fake song start (it passed
+    # only on a box up longer than the fake clock's ~20 min, never on a
+    # fresh CI runner).
+    monkeypatch.setattr(music_listens, "time", types.SimpleNamespace(monotonic=clock))
     worker = ListenLogger(clock=clock)
 
     # A song the player moves on from by itself near its end: finished.
@@ -715,7 +731,7 @@ async def test_room_song_that_ran_out_between_looks_finished(clean, room_player,
     from domovoi.config import settings
     from domovoi.workers.listen_logger import ListenLogger
 
-    ids = await _seed()
+    await _seed()
     clock = _Clock()
     worker = ListenLogger(clock=clock)
     _play(room_player, "Otis/Dock.mp3", 7, elapsed=94.0)    # 100 s song, 94 s in
@@ -781,7 +797,12 @@ async def test_a_device_replacing_a_rooms_queue_makes_it_theirs(_db, clean, monk
         return 404, {"detail": "no"}
 
     async with _dev(token, "browser-alex") as c:
-        await _register(c, "browser-alex")
+        # A 1.5.0 browser: it keeps its device key (the cookie), which is how
+        # the room's music is known to be its person's (caller_device_row;
+        # an id alone names no keyed device).
+        r = await c.post("/api/devices/register", json={"device_id": "browser-alex", "platform": "browser",
+                                                             "want_device_key": True})
+        assert r.status_code == 200 and r.json()["device_key"]
         await c.put("/api/devices/browser-alex/person", json={"person_id": ids["alex"]})
         monkeypatch.setattr(music_api, "post_admin", _refused)
         await c.post("/api/music/play-track", json={"room_id": "office", "track_id": ids["t1"]})
@@ -816,7 +837,7 @@ async def test_two_devices_claiming_one_person_at_once_get_one_yes(_db, clean) -
 
 @requires_db
 @pytest.mark.asyncio
-async def test_the_server_works_out_the_outcome_and_ignores_a_shared_screens_pick(_db, clean) -> None:
+async def test_the_server_keeps_a_natural_end_and_ignores_a_shared_screens_pick(_db, clean) -> None:
     ids = await _seed()
     admin, token = await _setup_household()
     async with _dev(token, "browser-tab") as tab, \
@@ -825,7 +846,8 @@ async def test_the_server_works_out_the_outcome_and_ignores_a_shared_screens_pic
         await adm.patch("/api/devices/browser-tab/shared-screen", json={"shared_screen": True})
         now = datetime.now(timezone.utc)
         r = await tab.post("/api/music/listens", json={"listens": [
-            # says finished at 10 of 200 s: stopped
+            # says finished (it ran to its end) at 10 s really heard of
+            # 200: kept, the player alone saw the end (2026-11-14)
             _listen(ids["t1"], "browser-tab", played_sec=10, outcome="finished",
                     listener_person_id=ids["sam"], started_at=(now - timedelta(minutes=30)).isoformat()),
             # says stopped at 195 of 200: finished
@@ -838,7 +860,32 @@ async def test_the_server_works_out_the_outcome_and_ignores_a_shared_screens_pic
         assert r.json()["accepted"] == 3
     rows = await _listens()
     assert [(r.outcome, r.person_id) for r in rows] == [
-        ("stopped", None), ("finished", None), ("skipped", None)]
+        ("finished", None), ("finished", None), ("skipped", None)]
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_lone_seeked_song_that_ran_to_its_end_is_accepted_as_finished(_db, clean) -> None:
+    """0:10 heard, a seek to 5:50 of 6:00, the song ends: about 20 s of real
+    time. Sent alone, soon after it began, it fits the played-seconds check
+    and counts as finished. Padded to the full 360 s (the old players), the
+    same row is more played than time passed: the batch is refused."""
+    ids = await _seed()
+    admin, token = await _setup_household()
+    async with _dev(token, "browser-seek") as c:
+        await _register(c, "browser-seek")
+        began = (datetime.now(timezone.utc) - timedelta(seconds=25)).isoformat()
+        padded = await c.post("/api/music/listens", json={"listens": [
+            _listen(ids["t1"], "browser-seek", started_at=began, played_sec=360,
+                    duration_sec=360, outcome="finished")]})
+        assert padded.status_code == 422
+        r = await c.post("/api/music/listens", json={"listens": [
+            _listen(ids["t1"], "browser-seek", started_at=began, played_sec=20,
+                    duration_sec=360, outcome="finished")]})
+        assert r.status_code == 200, r.text
+        assert r.json()["accepted"] == 1
+    rows = await _listens()
+    assert [(r.outcome, float(r.played_sec)) for r in rows] == [("finished", 20.0)]
 
 
 @requires_db
@@ -865,6 +912,26 @@ async def test_volume_caps(_db, clean, monkeypatch) -> None:
             _listen(ids["t2"], "browser-a1", played_sec=10, started_at=(now - timedelta(minutes=9)).isoformat())]})
         assert r.json()["accepted"] == 0
     assert len(await _listens()) == 2
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_new_device_id_per_batch_still_meets_the_house_cap(_db, clean, monkeypatch) -> None:
+    ids = await _seed()
+    _, token = await _setup_household()
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(listens_api, "HOUSE_DAILY_CAP", 3)
+    accepted = 0
+    for n in range(5):
+        dev = f"browser-h{n}"
+        async with _dev(token, dev) as c:
+            r = await c.post("/api/music/listens", json={"listens": [
+                _listen(ids["t1"], dev, played_sec=10,
+                        started_at=(now - timedelta(minutes=50 - n)).isoformat())]})
+            assert r.status_code == 200, r.text
+            accepted += r.json()["accepted"]
+    assert accepted == 3
+    assert len(await _listens()) == 3
 
 
 @requires_db
@@ -933,8 +1000,14 @@ async def test_dont_keep_prunes_again_a_minute_later(clean, monkeypatch) -> None
     assert await _listens() == []
     # A row a player landed after the first prune...
     await _insert(ids["t2"], ids["sam"])
-    await asyncio.sleep(0.6)
-    # ...goes with the second.
-    assert await _listens() == []
+    # ...goes with the second (waited for, not slept on: a busy CI runner
+    # ran the second prune later than a fixed 0.6 s).
+    left = await _listens()
+    for _ in range(100):
+        if not left:
+            break
+        await asyncio.sleep(0.05)
+        left = await _listens()
+    assert left == []
     for t in list(music_listens._PRUNE_TASKS):
         await t

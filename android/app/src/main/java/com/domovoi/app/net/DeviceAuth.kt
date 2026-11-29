@@ -96,24 +96,51 @@ class DeviceAuthInterceptor(
      *  it refused is not sent again, and while it asks the phone to wait,
      *  nothing that would carry the token is sent at all. */
     private val health: TokenHealth? = null,
+    /** The device key for the server at a saved address (net/DeviceKey.kt),
+     *  looked up by the base the request is scoped to, like the token. */
+    private val deviceKeyFor: (base: String) -> String? = { null },
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        // Whatever a caller set, the decision is made here.
-        val bare = request.newBuilder().removeHeader(DEVICE_TOKEN_HEADER).build()
-        // Room mode: the household token goes nowhere (net/HouseholdLock.kt).
-        if (HouseholdLock.roomModeActive) return chain.proceed(bare)
+        // Whatever a caller set, the decision is made here: the token and
+        // the device key are only ever this interceptor's.
+        val stripped = request.newBuilder().removeHeader(DEVICE_TOKEN_HEADER).removeHeader(DEVICE_KEY_HEADER).build()
+        // The claim key a caller set (DeviceRegistry) goes only where the
+        // token would: to the active server, once it has proved who it is.
+        // A request the token skips (room mode, another host, no token, a
+        // refused one) carries it only after that same proof, and never off
+        // the active server (security review 2026-11-22, L56).
+        val claimed = request.header(CLAIM_KEY_HEADER) != null
+        val unclaimed = if (claimed) stripped.newBuilder().removeHeader(CLAIM_KEY_HEADER).build() else stripped
+        // Room mode: the household token goes nowhere (net/HouseholdLock.kt),
+        // and neither does the device key.
+        if (HouseholdLock.roomModeActive) return chain.proceed(unclaimed)
         val raw = baseUrlProvider()
         val base = TokenScope.baseOf(raw)
         val wsUpgrade = request.tag(TokenScope.WsUpgrade::class.java) != null
-        if (!TokenScope.admits(base, request.url, wsUpgrade)) return chain.proceed(bare)
-        val token = headerSafeToken(raw?.let(tokenFor)) ?: return chain.proceed(bare)
-        val server: String = raw ?: return chain.proceed(bare)
+        if (!TokenScope.admits(base, request.url, wsUpgrade)) return chain.proceed(unclaimed)
+        // The device key (1.5.0): the active server itself (its exact port:
+        // never the drop-in socket's), on the routes that read it, the key
+        // that server issued. Like the claim key it goes only once the
+        // server has proved who it is, token or not.
+        val deviceKey = if (TokenScope.sameServer(base, request.url) && DeviceKeyRoutes.carries(request.url.encodedPath)) {
+            headerSafeDeviceKey(raw?.let(deviceKeyFor))
+        } else {
+            null
+        }
+        val bare = if (deviceKey != null) stripped.newBuilder().header(DEVICE_KEY_HEADER, deviceKey).build() else stripped
+        /** Sent without the token: a claim or device key only once the server proved itself. */
+        fun withoutToken(): Response {
+            if (claimed || deviceKey != null) gate?.requireAdmitted(base!!)
+            return chain.proceed(bare)
+        }
+        val token = headerSafeToken(raw?.let(tokenFor)) ?: return withoutToken()
+        val server: String = raw ?: return chain.proceed(unclaimed)
         if (health != null) {
             // Refused once: never again, until a new token (or the person)
             // says otherwise. Without it the request is an unpaired phone's,
             // which the server's wrong-token count never sees.
-            if (health.isRejected(server)) return chain.proceed(bare)
+            if (health.isRejected(server)) return withoutToken()
             val wait = health.waitMs(server)
             if (wait > 0) throw TokenThrottledException(wait)
         }
@@ -169,4 +196,28 @@ fun isServerDeviceRefusal(status: Int, body: String?): Boolean {
             ?.takeIf { it.isString }?.content
     }.getOrNull() ?: return false
     return detail in SERVER_DEVICE_REFUSALS
+}
+
+/** What the phone says when the server refuses an action because only an
+ *  admin may take it: the phone has no admin session, so the raw
+ *  `401 … {"detail":"admin session required"}` is never shown (the phone
+ *  admin audit, 22 Nov 2026). The same sentence as Friend Houses'. */
+const val ADMIN_ONLY = "Only an admin can do that, on the dashboard."
+
+/** The admin tiers' own refusals, word for word (domovoi/admin_auth.py
+ *  require_admin_mutation / _security / _security_read, and
+ *  domovoi/auth.py require_admin for plugins). Matched whole, never as a
+ *  substring: the device tier's "X-Device-Token or admin session required"
+ *  ends with the same words and means "pair this phone". */
+private const val ADMIN_SESSION_REQUIRED = "admin session required"
+private const val ADMIN_COOKIE_ONLY = "mutations require Authorization: Bearer"
+
+fun isAdminRefusal(status: Int, body: String?): Boolean {
+    if (status != 401 && status != 403) return false
+    val detail = runCatching {
+        (DomovoiJson.parseToJsonElement(body.orEmpty()) as? kotlinx.serialization.json.JsonObject)
+            ?.get("detail")?.let { it as? kotlinx.serialization.json.JsonPrimitive }
+            ?.takeIf { it.isString }?.content
+    }.getOrNull()?.trim() ?: return false
+    return detail == ADMIN_SESSION_REQUIRED || detail.startsWith(ADMIN_COOKIE_ONLY)
 }

@@ -7,7 +7,7 @@ of the core that knows which of those containers should be running, checks
 them every 30 seconds, and says so loudly when one fails or when something
 about them looks tampered with.
 
-Two kinds of problem, two responses (the owner's choice, 2026-10-11):
+Two kinds of problem, two responses:
 
 * **A failure** — a container is missing, stopped, keeps restarting or is
   unhealthy, runs an older image of its own repository than the one
@@ -222,6 +222,54 @@ then on the tag and every room's container are compared to it on every
 check, so a swap while the core runs is still tampering. A room being
 started, warmed or retired is held (below).
 
+### Friend Houses' Tor daemon
+
+`domovoi-tor` runs C tor for Friend Houses ("serverless messaging and
+friend system between households"; `domovoi/friend_houses/`). The core
+builds its image itself from `domovoi/Dockerfile.tor` (a digest-pinned
+Debian base and Debian's `tor` package) and runs it by image ID, so the
+guard pins it to **the exact image ID the core built**, recorded in
+`container_guard_baselines` under `friend_houses_tor_image_id` at each
+build (`engine.note_tor_image`). Only the core builds it, so any other
+image under that name is T1.
+
+It is expected **running** only while Friend Houses wants it: an admin
+turned Friend Houses on, the internet answer isn't No, and the house has
+a friend or an open friend file, or (away chat, 1.5.0) "Chat from away"
+is on, the internet answer isn't No and a phone has set it up, whether or
+not Friend Houses is on (`friend_houses.service.tor_wanted`). Otherwise it is expected **stopped**: no failure if it is gone or
+stopped, but if it runs it must still run the core's image. While the
+core starts, restarts or reloads it, it is held (`core:friend-houses`).
+The core rebuilds the image when `Dockerfile.tor` changes and when it is
+30 days old, so Debian's tor security fixes get in; each rebuild moves the
+baseline.
+
+`domovoi-fh-listener` is Friend Houses' inbound listener: the code that
+reads what other houses send, walled off in a container with no network
+(docs/SECURITY_PRIVACY.md). The core builds its image itself from
+`domovoi/Dockerfile.fh-listener` and a copy of the listener's modules,
+and the guard pins it the same way, under
+`friend_houses_listener_image_id` (`engine.note_listener_image`). The core
+starts and stops the listener with itself and starts it again when it
+stops, so the guard expects it **stopped**: no failure when it is gone,
+but whenever it runs it must run the core's image. The image is rebuilt
+when the listener's code or its Dockerfile changes (an update of
+Domovoi) and when it is 30 days old.
+
+`domovoi-plugin-dec-<slug>-<n>` (`n` 0 to 3) are a plugin's decode-only
+containers (core 1.5.0, the manifest's `[isolated]` table;
+docs/PLUGIN_DEVELOPMENT.md): one per friend whose items are being
+decoded, at most four per plugin. The core builds their image from its own
+Dockerfile and the plugin's decoder files, and records it with the guard
+under `plugin_decoder_image_id:<slug>` (`engine.note_decoder_image`)
+before any container runs it; an image without that record is rebuilt,
+never run. The guard expects each slot of every installed plugin with the
+table **stopped**: no failure when it is gone, but whenever it runs it
+must run the core's image. Any other running container whose name starts
+with `domovoi-plugin-dec-` is reported as tampering. An installer hold on
+the plugin (`plugin:<slug>`) holds them too. No plugin may declare a
+container whose name starts with `domovoi-plugin-dec-`.
+
 ### Plugins
 
 Every **loaded** plugin's declared containers (`[[containers]]` in its
@@ -264,6 +312,10 @@ the Plugins page says "containers not watched".
   The guard lists them on Settings → Health as "unrecognized" and never
   opens an incident for them: on a shared or development host there are
   always some, and an alarm that always rings is no alarm.
+* The wake-word trainer's containers (`domovoi-wake-train`,
+  `domovoi-wake-warm`, `domovoi-wake-preview`), which come and go with training and
+  its setup: Settings → Health lists one that is running as
+  "unrecognized".
 * Anything at all while `CONTAINER_GUARD_ENABLED=false`.
 
 ## The rules
@@ -327,8 +379,9 @@ conservative about what counts and loud about what does
 * **Docker coming back.** For 2 minutes after Docker answers again its
   containers are left to come back up by themselves.
 * **Work in progress** (`domovoi/container_guard/holds.py`): a room's music
-  player while it is started, warmed or removed, and a minute after; a
-  plugin while it is installed, upgraded, enabled, disabled or uninstalled,
+  player while it is started, warmed, made again with a changed `mpd.conf`
+  (the same name and image, a new container ID) or removed, and a minute
+  after; a plugin while it is installed, upgraded, enabled, disabled or uninstalled,
   and 5 minutes after (its own watchdog recreates its containers then),
   and while its upgrade waits for a restart; a plugin's container while
   the plugin says it is recreating it (believed for 30 minutes, longer

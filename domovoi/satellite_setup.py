@@ -43,9 +43,9 @@ This module is the core's half:
   ``DomovoiSatelliteSetup.exe`` is attached to Domovoi's GitHub releases
   by scripts/release/finish-release.ps1, beside ``DomovoiSetup.exe``, and
   listed in that release's ``SHA256SUMS``. Only when an admin presses the
-  dashboard's button, this server downloads it from the release that
-  ``android/release.json`` names (the release this checkout belongs to),
-  else from the latest release, through the outbound gate
+  dashboard's button, this server downloads it from the release this
+  checkout is (``v`` + its pyproject.toml version), else from the latest
+  release, through the outbound gate
   (domovoi/net_safety.py), and keeps it only if its SHA-256 is the one that
   release's ``SHA256SUMS`` lists and it is a Windows program. It is not
   code-signed yet (owner decision 2026-10-21), so what vouches for it is
@@ -94,12 +94,12 @@ ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LEN = 12
 #: What the identity key signs for the Setup (:func:`setup_message`).
 SETUP_CONTEXT = b"domovoi-satellite-setup-v1"
-_CHALLENGE_RE = re.compile(r"^[0-9a-f]{32}$")
+_CHALLENGE_RE = re.compile(r"^[0-9a-f]{32}\Z")
 _LOOKALIKES = str.maketrans({"O": "0", "I": "1", "L": "1"})
-_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}\Z")
 #: A host the file name may carry: an IPv4 address or a DNS name (no IPv6,
 #: whose colons a Windows file name can't hold).
-_NAME_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+_NAME_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\Z")
 
 
 class SetupCodeError(ValueError):
@@ -253,16 +253,14 @@ def _bucket() -> Path:
 
 
 def release_tag() -> str | None:
-    """The release this checkout belongs to: the tag android/release.json
-    names (the release scripts write it at the tag), or None before the
-    first release."""
+    """The release this checkout belongs to: ``v`` + its pyproject.toml
+    version (domovoi.android_app.release_tag), or None. Not the tag
+    android/release.json names: that is the release holding the Android
+    app's APKs, which a server-only release leaves pointing at an older
+    one (owner decision 2026-11-14), whose Setup is older than this one."""
     from domovoi import android_app
 
-    try:
-        rel = android_app.load_manifest().get("release")
-    except android_app.ManifestError:
-        return None
-    return rel.get("tag") if isinstance(rel, dict) else None
+    return android_app.release_tag()
 
 
 def sources(tag: str | None) -> list[tuple[str, str]]:
@@ -304,13 +302,13 @@ def _get(url: str, dest: Path | None, limit: int) -> bytes | str:
     body = bytearray()
     written = 0
     with _client() as client:
-        response = net_safety.open_stream_sync(client, url)
+        response = net_safety.open_raw_stream_sync(client, url)
         try:
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
             f = open(dest, "wb") if dest is not None else None
             try:
-                for chunk in response.iter_bytes(1 << 20):
+                for chunk in net_safety.iter_raw_sync(response, 1 << 20):
                     written += len(chunk)
                     if written > limit:
                         raise ValueError(f"larger than {limit} bytes")
@@ -428,8 +426,15 @@ def status(*, probe: bool = True) -> dict[str, Any]:
         "windows_install": windows,
         "fetchable": fetchable,
         "internet_off": egress.internet_turned_off(),
+        "kit_note": None if windows else _kit_note(rec is not None),
         "fetch": dict(_job),
     }
+
+
+def _kit_note(ready: bool) -> str | None:
+    from domovoi import kit_rooms
+
+    return kit_rooms.note("the Windows room Setup", ready=ready)
 
 
 def fetch() -> tuple[bool, str]:
@@ -442,8 +447,8 @@ def fetch() -> tuple[bool, str]:
         return False, ("this server came with Domovoi's Windows Setup, which brings the spare-PC room Setup "
                        "with it: run the newest DomovoiSetup.exe to update it")
     if egress.internet_turned_off():
-        return False, ("internet access is off (Settings → Internet), so this server can't download "
-                       "the Windows Setup")
+        return False, (_kit_note(False) or "internet access is off (Settings → Privacy → Internet), so this "
+                       "server can't download the Windows Setup")
     dest = _bucket()
     problems: list[str] = []
     for label, base in sources(release_tag()):

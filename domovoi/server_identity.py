@@ -37,8 +37,9 @@ What the key signs:
   endpoint keeps serving the old unsigned shape for devices that predate
   all of this.
 
-Backend: ``cryptography`` when it is installed, else the vendored pure
-implementation in :mod:`domovoi._ed25519`. Same keys, same signatures.
+Backend: ``cryptography``, through :mod:`domovoi.crypto_backend`. The
+server never signs with the pure-Python code in :mod:`domovoi._ed25519`;
+without ``cryptography`` no key is made and nothing is signed.
 """
 
 from __future__ import annotations
@@ -58,6 +59,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from domovoi import crypto_backend
+
 log = logging.getLogger(__name__)
 
 ALGORITHM = "ed25519"
@@ -72,6 +75,15 @@ MANIFEST_CONTEXT = b"domovoi-manifest-v1"
 # The freshness-carrying manifest signature. A different separator from the
 # v1 one, so neither signature can stand in for the other.
 MANIFEST_CONTEXT_V2 = b"domovoi-manifest-v2"
+# Support-session control frames (1.5.0, domovoi/support_sessions.py): the
+# open, each input frame and the per-connection allow state. Its own
+# separator, so no health answer or manifest signature can stand in for one
+# and a support signature can never pass as either of those.
+SUPPORT_CONTEXT = b"domovoi-support-v1"
+# What a satellite signs about a support session carries this direction
+# label after the context (satellite/server_identity.py holds the same), so
+# a frame signed one way can never pass as one signed the other way.
+SUPPORT_FROM_SATELLITE = b"satellite-to-server"
 
 CODE_CHANNEL = "satellite-code"
 PLUGIN_CHANNEL = "satellite-plugins"
@@ -92,8 +104,8 @@ ADDR_MAX_LEN = 300
 # exactly the relay the binding exists to stop. Neither field may contain
 # whitespace or anything outside a URL-safe alphabet. Genuine satellites
 # send hex nonces and ``host:port``; anything else is refused unsigned.
-_CHALLENGE_RE = re.compile(rf"^[A-Za-z0-9._~-]{{1,{CHALLENGE_MAX_LEN}}}$")
-_ADDR_RE = re.compile(rf"^[A-Za-z0-9.:\[\]_~%-]{{1,{ADDR_MAX_LEN}}}$")
+_CHALLENGE_RE = re.compile(rf"^[A-Za-z0-9._~-]{{1,{CHALLENGE_MAX_LEN}}}\Z")
+_ADDR_RE = re.compile(rf"^[A-Za-z0-9.:\[\]_~%-]{{1,{ADDR_MAX_LEN}}}\Z")
 
 # Where the per-channel manifest serials live: beside the key, so a test
 # that points the key at a tmp dir gets its serials there too.
@@ -101,63 +113,28 @@ MANIFEST_SERIALS_NAME = "manifest-serials.json"
 
 
 # ─── backend ──────────────────────────────────────────────────────────────
+# The arithmetic is domovoi.crypto_backend's: ``cryptography`` signs and
+# verifies, and signing never falls back to the pure-Python code.
 
 def _backend() -> str:
-    """Which implementation signs and verifies here: ``"cryptography"`` or
-    ``"pure"``. Resolved per call so a test can see both."""
-    try:
-        import cryptography.hazmat.primitives.asymmetric.ed25519  # noqa: F401
-    except Exception:      # noqa: BLE001 — any import failure means "not available"
-        return "pure"
-    return "cryptography"
+    """Which implementation does the arithmetic here: ``"cryptography"``,
+    or ``"pure"`` on a broken install (then nothing is signed)."""
+    return crypto_backend.backend()
 
 
 def public_key_for(seed: bytes) -> bytes:
-    if _backend() == "cryptography":
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import ed25519
-
-        key = ed25519.Ed25519PrivateKey.from_private_bytes(seed)
-        return key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
-    from domovoi import _ed25519
-
-    return _ed25519.public_key(seed)
+    return crypto_backend.ed25519_public_key(seed)
 
 
 def sign(seed: bytes, message: bytes) -> bytes:
-    if _backend() == "cryptography":
-        from cryptography.hazmat.primitives.asymmetric import ed25519
-
-        return ed25519.Ed25519PrivateKey.from_private_bytes(seed).sign(message)
-    from domovoi import _ed25519
-
-    return _ed25519.sign(seed, message)
+    return crypto_backend.ed25519_sign(seed, message)
 
 
 def verify(public: bytes, message: bytes, signature: bytes) -> bool:
     """Whether ``signature`` is ``public``'s signature over ``message``.
     Never raises — a bad key, a bad signature and a wrong signature are one
     answer."""
-    from domovoi import _ed25519 as _pure
-
-    if _pure.small_order_part(public, signature):
-        return False   # a key or R of small order proves nothing, whichever backend
-    if _backend() == "cryptography":
-        from cryptography.hazmat.primitives.asymmetric import ed25519
-
-        try:
-            ed25519.Ed25519PublicKey.from_public_bytes(public).verify(
-                signature, message
-            )
-            return True
-        except Exception:      # noqa: BLE001 — InvalidSignature and malformed input alike
-            return False
-    from domovoi import _ed25519
-
-    return _ed25519.verify(public, message, signature)
+    return crypto_backend.ed25519_verify(public, message, signature)
 
 
 # ─── encoding ─────────────────────────────────────────────────────────────
@@ -192,7 +169,8 @@ def canonical_json(doc: Any) -> bytes:
     ).encode("utf-8")
 
 
-def health_message(challenge: str, addr: str | None = None) -> bytes:
+def health_message(challenge: str, addr: str | None = None,
+                   pairing_proof: int | None = None) -> bytes:
     """The bytes signed in a ``/v1/health`` challenge answer. The satellite
     builds this string too; they must agree byte for byte.
 
@@ -200,10 +178,20 @@ def health_message(challenge: str, addr: str | None = None) -> bytes:
     bound into the message, so the signature proves not only "the key
     holder saw this nonce" but "the key holder agreed it is reachable at
     that address". See :data:`_CHALLENGE_RE` for why neither part may
-    carry a newline."""
+    carry a newline.
+
+    With ``pairing_proof`` as well (only for a challenge that asks,
+    :data:`PAIRING_PROOF_CHALLENGE_PREFIX`, and only bound to an address) a
+    last line ``pairing_proof=N`` says which approval exchange this server
+    speaks, 0 for none: a host in the middle that strips the answer's
+    ``pairing_proof`` field breaks the signature instead of passing this
+    server off as an older one. No address can contain ``=`` or a newline,
+    so the three shapes never collide."""
     message = HEALTH_CONTEXT + b"\n" + challenge.encode("utf-8")
     if addr is not None:
         message += b"\n" + addr.encode("utf-8")
+        if pairing_proof is not None:
+            message += b"\npairing_proof=" + str(int(pairing_proof)).encode("ascii")
     return message
 
 
@@ -233,14 +221,39 @@ def manifest_message_v2(
     return MANIFEST_CONTEXT_V2 + b"\n" + canonical_json(signed)
 
 
+def support_message(doc: Any) -> bytes:
+    """The bytes signed for a support-session control frame: the context,
+    then the canonical document (its ``kind``, the satellite's id, the
+    connection's nonce, the issue time and the frame's own fields). The
+    satellite (satellite/server_identity.py) builds the identical bytes."""
+    return SUPPORT_CONTEXT + b"\n" + canonical_json(doc)
+
+
+def support_reply_message(doc: Any) -> bytes:
+    """The bytes a satellite signs, with its own support key, for a frame
+    it sends about a support session: the context, the direction label,
+    then the canonical document."""
+    return SUPPORT_CONTEXT + b"\n" + SUPPORT_FROM_SATELLITE + b"\n" + canonical_json(doc)
+
+
 def manifest_digest(manifest: Any) -> str:
     """sha256 of the canonical manifest — the key the serial store is kept
     by, so an unchanged list keeps its serial."""
     return hashlib.sha256(canonical_json(manifest)).hexdigest()
 
 
+#: A satellite whose challenge starts with this asks for the approval-proof
+#: advert to be SIGNED (satellite/server_identity.py says why it rides in
+#: the challenge rather than in a query flag of its own).
+PAIRING_PROOF_CHALLENGE_PREFIX = "pairing-proof."
+
+
 def new_challenge() -> str:
     return secrets.token_hex(_CHALLENGE_BYTES)
+
+
+def asks_for_pairing_proof(challenge: object) -> bool:
+    return isinstance(challenge, str) and challenge.startswith(PAIRING_PROOF_CHALLENGE_PREFIX)
 
 
 def valid_challenge(challenge: object) -> bool:
@@ -317,7 +330,78 @@ def _configured_host_entries() -> list[tuple[str, int | None]]:
 _WILDCARD_WARNED: set[str] = set()
 
 
-def dialed_address_is_ours(addr: str, *, can_bind=None) -> bool:
+def _lan_name_report_addresses() -> list[str]:
+    """The LAN addresses in the host's network-name report — the
+    root-owned file the machine hosting this core writes when the core
+    itself is not the one on the home network (DomovoiHost on Windows,
+    whose core runs in a private WSL distro; a Mac host adds its own file
+    to ``domovoi.lan_name.service.REPORT_FILES``). Already checked there:
+    believed only while root owns it, every address a usable LAN one."""
+    from domovoi.lan_name import service
+
+    report = service.read_report()
+    return list(report[1].get("addresses") or []) if report else []
+
+
+#: Where "addresses the host vouches for" come from: functions returning IP
+#: literals that reach THIS core although no interface here owns them —
+#: the host's own LAN address when the core runs inside a VM or a NAT'd
+#: distro behind a port-forward. Each source must be something only the
+#: host (root) can write: an address in here is one the core will sign
+#: its identity proof for. A host integration appends its source; a source
+#: that fails is skipped.
+#:
+#: An entry is an IP literal (``192.168.1.30``), which vouches for that
+#: address at the port the core itself listens on — a forward that keeps
+#: the port, like the Windows host's — or ``ip:port`` (``[v6]:port``),
+#: which vouches for exactly that port, for a forward that changes it.
+VOUCHED_ADDRESS_SOURCES: list[Any] = [_lan_name_report_addresses]
+
+#: The port the core serves on (``main.main`` runs uvicorn there). The
+#: identity proof is signed for an address of this box only at a port the
+#: core really listens on: the one the question arrived at, else this.
+CORE_PORT = 6370
+
+
+def _vouched_entry(value: object) -> str | None:
+    text = str(value).strip()
+    host, port = split_host_port(text)
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if ip.is_unspecified or ip.is_multicast:
+        return None
+    if port is None:
+        return str(ip)
+    if not 0 < port < 65536:
+        return None
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def host_vouched_addresses() -> set[str]:
+    """Every address some :data:`VOUCHED_ADDRESS_SOURCES` entry vouches
+    for, normalised: a bare IP (``192.168.1.30``, at the core's own port)
+    or ``ip:port``. Names are dropped: a name is never vouched for here,
+    for the same reason it is never resolved."""
+    out: set[str] = set()
+    for source in list(VOUCHED_ADDRESS_SOURCES):
+        try:
+            values = list(source() or [])
+        except Exception as e:  # noqa: BLE001 — one broken source vouches for nothing
+            log.debug("vouched-address source %r failed: %s", source, e)
+            continue
+        for value in values:
+            entry = _vouched_entry(value)
+            if entry is not None:
+                out.add(entry)
+    return out
+
+
+def dialed_address_is_ours(addr: str, *, can_bind=None, vouched=None,
+                           listen_ports=None) -> bool:
     """Whether ``addr`` — the ``host:port`` a satellite says it dialed — is
     an address this server is actually reachable at, and so one it may
     sign for.
@@ -336,8 +420,23 @@ def dialed_address_is_ours(addr: str, *, can_bind=None) -> bool:
     the Host-header guard keeps honouring it, but here it would sign for
     any name under the suffix — ``evil.local``, which anyone on the LAN can
     claim over mDNS — and reopen the relay. It is skipped, and said so once.
+
+    Last, an IP literal no interface here owns is still ours when the
+    machine hosting this core VOUCHES for it (:func:`host_vouched_addresses`,
+    ``vouched`` in tests): the host's LAN address in front of a core that
+    runs in a VM or a NAT'd distro, forwarded to it.
+
+    **The port counts** (SAT-13). An address this box owns, a loopback,
+    ``localhost`` or a bare vouched IP is ours only at a port the core
+    listens on — ``listen_ports``: the port the question arrived at (the
+    caller passes it), else :data:`CORE_PORT`. Anything else listening on
+    this machine at another port and forwarding to the core is a relay the
+    device must not mistake for its server. A vouched ``ip:port`` is ours
+    at exactly that port; a ``TRUSTED_HOSTS`` entry with a port at that
+    port, and one without a port — the operator's explicit word — at any.
     """
     can_bind = _can_bind if can_bind is None else can_bind
+    ports = {CORE_PORT} if listen_ports is None else {int(p) for p in listen_ports if p}
     host, port = split_host_port(addr)
     if not host:
         return False
@@ -356,17 +455,27 @@ def dialed_address_is_ours(addr: str, *, can_bind=None) -> bool:
             continue
         if host == ehost:
             return True
+    at_core_port = port is not None and port in ports
     if host in ("localhost", "localhost.localdomain"):
-        return True
+        return at_core_port
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False      # a name: only TRUSTED_HOSTS can vouch for it
-    if ip.is_loopback:
-        return True
     if ip.is_unspecified or ip.is_multicast:
         return False
-    return can_bind(ip)
+    if ip.is_loopback or can_bind(ip):
+        return at_core_port
+    if vouched is None:
+        known = host_vouched_addresses()
+    else:
+        known = {e for e in (_vouched_entry(v) for v in vouched) if e is not None}
+    if at_core_port and str(ip) in known:
+        return True
+    if port is None:
+        return False
+    exact = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+    return exact in known
 
 
 # ─── the identity itself ──────────────────────────────────────────────────
@@ -399,19 +508,35 @@ class ServerIdentity:
             "public_key": self.public_key_b64,
         }
 
-    def health_answer(self, challenge: str, addr: str | None = None) -> dict[str, str]:
+    def health_answer(self, challenge: str, addr: str | None = None,
+                      pairing_proof: int | None = None) -> dict[str, str]:
         """The identity block for ``/v1/health?challenge=…``.
 
         With ``addr`` the answer carries it back and the signature covers
         it: the caller checks that the address signed is the one it dialed.
         The caller (``main.health``) has already decided the address is
-        one of ours — this method only signs what it is handed."""
+        one of ours — this method only signs what it is handed. With
+        ``pairing_proof`` too (a bound answer only) the signature covers
+        ``pairing_proof=N`` (:func:`health_message`); the caller puts the
+        same N in the answer's ``pairing_proof``."""
         doc = self.public_document()
         doc["challenge"] = challenge
         if addr is not None:
             doc["addr"] = addr
-        doc["signature"] = b64(self.sign(health_message(challenge, addr)))
+        signed_proof = pairing_proof if addr is not None else None
+        doc["signature"] = b64(self.sign(health_message(challenge, addr, signed_proof)))
         return doc
+
+    def signed_support(self, doc: dict[str, Any]) -> dict[str, str | dict[str, Any]]:
+        """A support-session control document and this key's signature over
+        it (:func:`support_message`), as the ``signed`` field of the frame.
+        The satellite acts only on what is inside ``doc``."""
+        return {
+            "algorithm": ALGORITHM,
+            "public_key": self.public_key_b64,
+            "doc": doc,
+            "signature": b64(self.sign(support_message(doc))),
+        }
 
     def serials_path(self) -> Path:
         base = self.path if self.path is not None else identity_path()
@@ -770,15 +895,232 @@ def rotate_identity(
     return result
 
 
+# ─── backup and restore (1.5.0, S3-4) ─────────────────────────────────────
+#
+# A reinstall used to mint a new key, and every room set up for the old one
+# then refused the house — rightly, and with no way back but setting each
+# room up again. The way to avoid that is to keep the key: a keep-data
+# uninstall leaves this file where it is, and a backup taken from the
+# dashboard (or this module's CLI) can be handed to the next install.
+#
+# The backup IS the private key. It goes to nobody but an admin who just
+# typed the password, is never logged, and is in no household export. A
+# restore validates it completely before it is written — the format, the
+# key pair (the public key and fingerprint must be the ones the private
+# half makes, and it must sign something that verifies) — and never
+# replaces a different key that is already here unless told to, in which
+# case that key is retired beside it, not deleted. Nothing about a restore
+# changes what a satellite checks: it holds the server to a fingerprint,
+# and a restored key either is that fingerprint or it is refused.
+
+BACKUP_KIND = "domovoi-server-identity-backup"
+#: A real backup is well under a kilobyte; anything far past that is not one.
+BACKUP_MAX_BYTES = 16 * 1024
+BACKUP_FILENAME = "domovoi-house-identity.json"
+
+
+class IdentityRestoreError(ValueError):
+    """A backup that can't be used, with a reason a person can act on. The
+    message never carries any of the file's contents."""
+
+
+def backup_document(identity: ServerIdentity, *, now: float | None = None) -> dict[str, Any]:
+    """The backup file's document: everything the key file holds, labelled
+    as a backup, with when it was made. A secret."""
+    stamp = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now)
+    )
+    return {
+        "kind": BACKUP_KIND,
+        "schema": IDENTITY_SCHEMA,
+        "created_at": stamp,
+        "algorithm": ALGORITHM,
+        "private_key": b64(identity.seed),
+        "public_key": identity.public_key_b64,
+        "fingerprint": identity.fingerprint,
+        "note": (
+            "This file is the Domovoi server's private key. Anyone who has it "
+            "can pass for this house to its rooms. Keep it somewhere only you "
+            "can open, and never share it."
+        ),
+    }
+
+
+def backup_bytes(identity: ServerIdentity, *, now: float | None = None) -> bytes:
+    return (json.dumps(backup_document(identity, now=now), indent=2) + "\n").encode("utf-8")
+
+
+def validate_identity_document(doc: object) -> ServerIdentity:
+    """The identity a backup (or a core key file) holds, or
+    :class:`IdentityRestoreError`. Every check, none of them optional:
+
+    * a document of the right kind (a backup, or a core key file; never a
+      satellite's public record);
+    * the schema, the algorithm, a 32-byte private key and a public key;
+    * the key pair: the public key and the fingerprint are the ones the
+      private key makes;
+    * the key signs a fresh message and that signature verifies.
+    """
+    if not isinstance(doc, dict):
+        raise IdentityRestoreError("not a Domovoi house identity backup (not a JSON object)")
+    kind = doc.get("kind")
+    if kind == _SATELLITE_RECORD_KIND:
+        raise IdentityRestoreError(
+            "this is a room device's record of its server (public only), not a "
+            "house identity backup"
+        )
+    if kind is not None and kind != BACKUP_KIND:
+        raise IdentityRestoreError("not a Domovoi house identity backup (unknown kind)")
+    schema = doc.get("schema", IDENTITY_SCHEMA)
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema != IDENTITY_SCHEMA:
+        raise IdentityRestoreError(
+            "this backup was made by a different Domovoi version (unknown schema)"
+        )
+    if doc.get("algorithm") != ALGORITHM:
+        raise IdentityRestoreError("not a Domovoi house identity backup (wrong algorithm)")
+    seed = unb64(doc.get("private_key") or "")
+    if seed is None or len(seed) != 32:
+        raise IdentityRestoreError("the backup's private key is missing or damaged")
+    public_claimed = unb64(doc.get("public_key") or "")
+    if public_claimed is None or len(public_claimed) != 32:
+        raise IdentityRestoreError("the backup's public key is missing or damaged")
+    fingerprint_claimed = doc.get("fingerprint")
+    if not isinstance(fingerprint_claimed, str) or not fingerprint_claimed:
+        raise IdentityRestoreError("the backup has no fingerprint")
+    try:
+        public = public_key_for(seed)
+    except ValueError as e:
+        raise IdentityRestoreError("the backup's private key is damaged") from e
+    if public != public_claimed:
+        raise IdentityRestoreError(
+            "the backup's keys don't belong together (its public key is not "
+            "the one its private key makes): the file was changed or damaged"
+        )
+    identity = ServerIdentity(seed=seed, public=public)
+    if fingerprint_claimed != identity.fingerprint:
+        raise IdentityRestoreError(
+            "the backup's fingerprint is not its key's: the file was changed or damaged"
+        )
+    probe = b"domovoi-identity-restore-check\x00" + secrets.token_bytes(16)
+    if not verify(public, probe, sign(seed, probe)):
+        raise IdentityRestoreError("the backup's key does not sign correctly")
+    return identity
+
+
+def read_backup(path: Path) -> ServerIdentity:
+    """Read and validate a backup file. :class:`IdentityRestoreError` for
+    anything that is not a usable one."""
+    try:
+        if path.is_symlink():
+            raise IdentityRestoreError(f"{path} is a link; give the file itself")
+        size = path.stat().st_size
+    except OSError as e:
+        raise IdentityRestoreError(f"can't read {path}: {e.strerror or e}") from e
+    if size > BACKUP_MAX_BYTES:
+        raise IdentityRestoreError("not a Domovoi house identity backup (far too large)")
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise IdentityRestoreError(f"can't read {path}: {e.strerror or e}") from e
+    return read_backup_bytes(raw)
+
+
+def read_backup_bytes(raw: bytes) -> ServerIdentity:
+    """:func:`read_backup` for a backup already in memory (stdin)."""
+    if len(raw) > BACKUP_MAX_BYTES:
+        raise IdentityRestoreError("not a Domovoi house identity backup (far too large)")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise IdentityRestoreError("not a Domovoi house identity backup (not JSON)") from e
+    return validate_identity_document(doc)
+
+
+def restore_identity(
+    source: Path | bytes, path: Path | None = None, *, replace: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Install the identity in the backup at ``source`` (a file, or its
+    bytes) as this install's.
+
+    Returns ``{restored, fingerprint, replaced, retired_path}``.
+    ``restored`` is False when the install already has exactly this key
+    (nothing to do). A DIFFERENT working key already here is refused
+    unless ``replace``; then it is retired beside the new one (mode 0600,
+    like :func:`rotate_identity`), never deleted. A damaged key file of our
+    own is replaced, as :func:`load_or_create` would regenerate it; a
+    satellite's record there is refused, as everywhere else."""
+    target = identity_path() if path is None else path
+    incoming = read_backup_bytes(source) if isinstance(source, bytes) else read_backup(source)
+    current = _read_identity(target)
+    result: dict[str, Any] = {
+        "restored": False, "fingerprint": incoming.fingerprint,
+        "replaced": None, "retired_path": None,
+    }
+    if current is not None and current.seed == incoming.seed:
+        return result
+    if current is None and target.exists():
+        try:
+            _refuse_a_foreign_document(target)
+        except IdentityFileConflict as e:
+            raise IdentityRestoreError(str(e)) from e
+    retired = None
+    if current is not None:
+        if not replace:
+            raise IdentityRestoreError(
+                f"this install already has a different identity ({current.fingerprint}) "
+                f"and the backup is {incoming.fingerprint}. Replacing it means rooms set "
+                "up for the current one stop trusting this server: say so explicitly "
+                "(--replace-existing) if that is what you want"
+            )
+        stamp = time.strftime(
+            "%Y%m%dT%H%M%SZ", time.gmtime(time.time() if now is None else now)
+        )
+        retired = target.with_name(target.name + RETIRED_SUFFIX + stamp)
+        os.replace(target, retired)
+        try:
+            os.chmod(retired, 0o600)
+        except OSError:      # pragma: no cover — Windows dev boxes
+            pass
+        result["replaced"] = current.fingerprint
+        result["retired_path"] = str(retired)
+    tmp = target.with_name(target.name + ".restoring")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    _write_identity(tmp, ServerIdentity(seed=incoming.seed, public=incoming.public, path=target))
+    os.replace(tmp, target)
+    reset_cache()
+    result["restored"] = True
+    # The fingerprint is public; the key never reaches a log.
+    log.warning(
+        "restored this server's identity %s from a backup%s",
+        incoming.fingerprint,
+        f" (the previous {current.fingerprint} retired to {retired})" if retired else "",
+    )
+    return result
+
+
+def _stdin_backup() -> bytes:
+    import sys
+
+    return sys.stdin.buffer.read(BACKUP_MAX_BYTES + 1)
+
+
 def main(argv: list[str] | None = None) -> int:
     """``python -m domovoi.server_identity --rotate-identity
-    [--confirm-reprovision]`` — see :func:`rotate_identity`."""
+    [--confirm-reprovision]`` — see :func:`rotate_identity`; and the
+    backup verbs: ``--check-backup FILE``, ``--restore-identity FILE
+    [--replace-existing]`` (:func:`restore_identity`) and ``--write-backup
+    FILE``. Exit 0 done, 1 refused (the reason on stderr), 2 rotation not
+    confirmed."""
     import argparse
     import sys
 
     parser = argparse.ArgumentParser(
         prog="python -m domovoi.server_identity",
-        description="Show or rotate this install's server identity.",
+        description="Show, rotate, back up or restore this install's server identity.",
     )
     parser.add_argument(
         "--rotate-identity", action="store_true",
@@ -793,7 +1135,66 @@ def main(argv: list[str] | None = None) -> int:
         "--path", type=Path, default=None,
         help="the key file (default: the install's ~/.domovoi/server-identity.json)",
     )
+    parser.add_argument(
+        "--check-backup", type=Path, metavar="FILE",
+        help="check a house identity backup (format and key pair) and print "
+             "its fingerprint; changes nothing; - reads it from stdin",
+    )
+    parser.add_argument(
+        "--restore-identity", type=Path, metavar="FILE",
+        help="make the identity in this backup this install's (checked first); "
+             "- reads the backup from stdin",
+    )
+    parser.add_argument(
+        "--replace-existing", action="store_true",
+        help="with --restore-identity: replace a DIFFERENT identity this install "
+             "already has (it is retired beside the new one, not deleted)",
+    )
+    parser.add_argument(
+        "--write-backup", type=Path, metavar="FILE",
+        help="write a backup of this install's identity to FILE (a new file, "
+             "mode 0600). It is the private key: keep it safe",
+    )
     args = parser.parse_args(argv)
+    if args.check_backup is not None:
+        try:
+            identity = (read_backup_bytes(_stdin_backup()) if str(args.check_backup) == "-"
+                        else read_backup(args.check_backup))
+        except IdentityRestoreError as e:
+            print(f"not usable: {e}", file=sys.stderr)
+            return 1
+        print(f"fingerprint {identity.fingerprint}")
+        return 0
+    if args.restore_identity is not None:
+        try:
+            source = (_stdin_backup() if str(args.restore_identity) == "-"
+                      else args.restore_identity)
+            result = restore_identity(source, args.path, replace=args.replace_existing)
+        except IdentityRestoreError as e:
+            print(f"not restored: {e}", file=sys.stderr)
+            return 1
+        if not result["restored"]:
+            print(f"unchanged   this install already has {result['fingerprint']}")
+        else:
+            print(f"restored    {result['fingerprint']}")
+            if result["retired_path"]:
+                print(f"retired     {result['replaced']} -> {result['retired_path']}")
+        return 0
+    if args.write_backup is not None:
+        identity = load_or_create(args.path)
+        try:
+            fd = os.open(args.write_backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError as e:
+            print(f"can't write {args.write_backup}: {e.strerror or e} "
+                  "(it must be a new file)", file=sys.stderr)
+            return 1
+        try:
+            os.write(fd, backup_bytes(identity))
+        finally:
+            os.close(fd)
+        print(f"wrote a backup of {identity.fingerprint} to {args.write_backup}")
+        print("It is this server's private key: keep it where only you can open it.")
+        return 0
     if not args.rotate_identity:
         identity = load_or_create(args.path)
         print(f"fingerprint {identity.fingerprint}")

@@ -157,6 +157,31 @@ const Pill = ({ tone = 'idle', live = false, children }) => (
   </span>
 );
 
+/* ---- Up next: a pick's reason chip, with "why this song?" ---------
+ * `label` is the short reason chip ("same artist", "90s"); `why` is the
+ * plain sentence the server built from the signals the picker really used
+ * ("same artist as the last song · not played in 4 months"). With a `why`
+ * the chip is a button that shows or hides that line under the row; it
+ * never starts the row's own action (play now). No `why` (an older pick):
+ * just the chip. */
+const UpNextWhy = ({ label, why, className = 'mp-un-why' }) => {
+  const [open, setOpen] = React.useState(false);
+  if (!label && !why) return null;
+  if (!why) return <span className={className}>{label}</span>;
+  const stop = (e) => { if (e && e.stopPropagation) e.stopPropagation(); };
+  return (
+    <>
+      <button type="button" className={`${className} un-why-btn`} aria-expanded={open}
+              title="why this song?" aria-label={`why this song? ${label || ''}`.trim()}
+              onClick={(e) => { stop(e); setOpen((v) => !v); }}
+              onKeyDown={stop}>
+        {label || 'why?'}
+      </button>
+      {open && <span className="un-why-line" role="note">{why}</span>}
+    </>
+  );
+};
+
 /* ---- Preview tag -------------------------------------------- */
 /* "preview" beside something that ships with 1.0 but isn't yet held to its
    promise (owner decision 2, 2026-10-16): the Windows installer, the phone's
@@ -210,9 +235,10 @@ const useAdminSignedIn = () => {
 };
 
 /* The admin sign-in as THIS tab holds it, with the reload window (owner
- * decision 2026-10-14: a reload within an hour of signing in stays signed
- * in). What the Settings Admin card, the sidebar footer and the Advanced
- * note all read, so they never disagree:
+ * decision 2026-10-14: a reload within the hour stays signed in; counted
+ * from the last admin change since the idle timeout, 2026-11-16). What the
+ * Settings Admin card, the sidebar footer and the Advanced note all read,
+ * so they never disagree:
  *   live       — the Bearer is in this tab's memory;
  *   resumable  — not yet, but this browser's session cookie is inside its
  *                reload window: the first action takes the sign-in back
@@ -223,12 +249,19 @@ const useAdminSignedIn = () => {
  *   until      — "14:32", when a reload stops being signed in, while it
  *                still is (null otherwise); endsAt is the same instant;
  *   windowWords— the window's length ("an hour"), null when it is off or
- *                the server is too old to say.
+ *                the server is too old to say;
+ *   idleEndsAt / idleUntil — when the sign-in signs out with no further
+ *                admin change ("14:32"), while signed in;
+ *   idleWords  — the idle timeout in words ("1 hour");
+ *   signedOut  — "Signed out after 1 hour without admin activity" (or
+ *                that the sign-in ended), once this tab's sign-in was
+ *                dropped and until someone signs in or dismisses it.
  * Every Auth method is optional here: a page under an older auth.js (or a
  * test's stub) reads as it did before the window existed. */
 const adminReloadState = () => {
   const out = { live: false, resumable: false, signedIn: false, viewOnly: false,
-                endsAt: null, until: null, windowWords: null };
+                endsAt: null, until: null, windowWords: null,
+                idleEndsAt: null, idleUntil: null, idleWords: '1 hour', signedOut: null };
   try {
     if (typeof Auth === 'undefined') return out;
     const st = Auth.status;
@@ -243,6 +276,13 @@ const adminReloadState = () => {
       out.until = new Date(ends).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     }
     out.windowWords = (Auth.reloadWindowWords && Auth.reloadWindowWords()) || null;
+    out.idleWords = (Auth.idleWords && Auth.idleWords()) || out.idleWords;
+    const idleEnds = out.signedIn && Auth.idleEndsAt ? Auth.idleEndsAt() : null;
+    if (idleEnds) {
+      out.idleEndsAt = idleEnds;
+      out.idleUntil = new Date(idleEnds).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    }
+    out.signedOut = (!out.signedIn && Auth.signedOutNotice && Auth.signedOutNotice()) || null;
   } catch { /* auth.js absent or older: the defaults above */ }
   return out;
 };
@@ -262,10 +302,55 @@ const useAdminReloadState = () => {
     const t = setTimeout(force, Math.max(0, state.endsAt - Date.now()) + 500);
     return () => clearTimeout(t);
   }, [state.endsAt]);
+  // auth.js drops the sign-in itself when the idle hour runs out (and
+  // notifies); this only re-renders a resumable tab's "until" away.
+  React.useEffect(() => {
+    if (!state.idleEndsAt || state.live) return undefined;
+    const t = setTimeout(force, Math.max(0, state.idleEndsAt - Date.now()) + 500);
+    return () => clearTimeout(t);
+  }, [state.idleEndsAt, state.live]);
   return state;
 };
 
-/* ---- the internet answer (INTERNET_ACCESS, Settings → Internet) ----
+/* "Signed out after 1 hour without admin activity" (2026-11-16): said
+ * once, in the shared toast stack, when THIS tab's admin sign-in ends on
+ * its own (auth.js signedOutNotice), so the page dropping to signed out is
+ * explained rather than noticed. It stays until someone signs in or
+ * dismisses it; the login prompt says the same while it is open, so the
+ * toast steps aside for it. */
+const AdminSignedOutNotice = () => {
+  const { signedOut } = useAdminReloadState();
+  let modalOpen = false;
+  try { modalOpen = typeof Auth !== 'undefined' && !!Auth.modalOpen; } catch { /* older Auth */ }
+  if (!signedOut || modalOpen) return null;
+  return (
+    <ToastNotice text={signedOut}
+                 detail="Admin changes ask for the password again. Everyday use carries on as before."
+                 actions={[
+                   { label: 'sign in', onClick: () => Auth.openModal() },
+                   { label: 'not now', onClick: () => Auth.dismissSignedOutNotice() },
+                 ]}/>
+  );
+};
+
+/* "AI is off on this house, so I can't make pictures. An admin can turn it
+ * on in Settings → Chat & AI → Models." (2026-11-25): a plugin's action the
+ * core refused because the household's AI switch is off (data.js,
+ * PLUGIN_AI_OFF_EVENT). Said here, in the shared toast stack, because a
+ * plugin page released before the refusal existed shows only its own
+ * failure words. Stays until dismissed; a second refusal replaces it. */
+const PluginAiOffNotice = () => {
+  const [text, setText] = React.useState(null);
+  React.useEffect(() => {
+    const on = (ev) => setText((ev && ev.detail && ev.detail.text) || null);
+    window.addEventListener(PLUGIN_AI_OFF_EVENT, on);
+    return () => window.removeEventListener(PLUGIN_AI_OFF_EVENT, on);
+  }, []);
+  if (!text) return null;
+  return <ToastNotice text={text} tone="warn" onDismiss={() => setText(null)}/>;
+};
+
+/* ---- the internet answer (INTERNET_ACCESS, Settings → Privacy → Internet) ----
  * The household says once whether this box has internet: '' (not
  * answered yet — today's behaviour), 'always', 'sometimes' or 'never'.
  * Under 'never' the server refuses everything that would reach the
@@ -280,8 +365,8 @@ const useAdminReloadState = () => {
  * useInternetPolicy() is ONE shared read of /api/config for the whole
  * page (a module-level cache plus subscribers, re-read every 60 s and on
  * INTERNET_CHANGED_EVENT) — never one fetch per component. */
-const INTERNET_OFF_MESSAGE = 'internet access is turned off for this box (Settings → Internet)';
-const NEEDS_INTERNET_TEXT = 'needs internet · Settings → Internet';
+const INTERNET_OFF_MESSAGE = 'internet access is turned off for this box (Settings → Privacy → Internet)';
+const NEEDS_INTERNET_TEXT = 'needs internet · Settings → Privacy → Internet';
 const INTERNET_CHANGED_EVENT = 'domovoi:internet-changed';   // window CustomEvent, detail {access}
 const INTERNET_ANSWERS = ['always', 'sometimes', 'never'];
 const INTERNET_POLICY_REFRESH_MS = 60 * 1000;
@@ -350,7 +435,7 @@ const useInternetPolicy = () => {
   };
 };
 
-/* Tell every page the answer changed (Settings → Internet, the first-run
+/* Tell every page the answer changed (Settings → Privacy → Internet, the first-run
  * step): the shared read takes the new value at once and re-reads. */
 const announceInternetChange = (access) => {
   InternetPolicyStore.set(access);
@@ -493,7 +578,7 @@ const openSettingsTab = (tab) => {
   try { window.location.hash = `settings/${tab}`; } catch { /* no location */ }
 };
 
-/* "needs internet · Settings → Internet", the link opening that tab. */
+/* "needs internet · Settings → Privacy → Internet", the link opening that tab. */
 const NeedsInternetNote = ({ compact = false }) => (
   <span className={`needs-internet${compact ? ' compact' : ''}`} title={INTERNET_OFF_MESSAGE}
         style={{ display: 'inline-flex', alignItems: 'center', gap: 4,
@@ -501,7 +586,7 @@ const NeedsInternetNote = ({ compact = false }) => (
     <Icon name="wifi-off" size={compact ? 12 : 13}/>
     <span>needs internet · </span>
     <a href="#settings/internet" className="needs-internet-link">
-      Settings → Internet
+      Settings → Privacy → Internet
     </a>
   </span>
 );
@@ -603,10 +688,89 @@ const IconButton = ({ name, ...rest }) => (
  * A URL that failed is remembered for the life of the page (coverMisses),
  * so a re-render, a page flipped back to, or the same track in another
  * row never asks again: one request per artless track per visit, not one
- * per render, and nothing logged from here. */
+ * per render, and nothing logged from here. A library cover is remembered
+ * without its ?size= (coverMissKey): a track with no art has none at any
+ * size, so the 40px row's 404 also spares the 200px player its request.
+ *
+ * Sizes: the original picture can be 1.5 MB, so every library cover the
+ * dashboard draws asks for a thumbnail, `?size=` s (160px long edge), m
+ * (320), l (512) or xl (768), a WebP with its own ETag (track_cover). The
+ * bucket is the smallest whose edge covers the tile at 2x (coverBucket):
+ * table cells and cards (<= 80px) get s, the expanded player's 200px tile
+ * l, the OS media controls xl. A server too old to know `size` ignores it
+ * and sends the original, as before. */
 const coverMisses = new Set();
-const libraryCoverUrl = (trackId) => (trackId == null ? null
-  : `${typeof API_BASE === 'string' ? API_BASE : ''}/api/music/library/${encodeURIComponent(trackId)}/cover`);
+const COVER_BUCKETS = [['s', 160], ['m', 320], ['l', 512], ['xl', 768]];
+/* The bucket for a tile `css` px wide (or a bucket name, passed through). */
+const coverBucket = (css) => {
+  if (typeof css === 'string' && COVER_BUCKETS.some(([b]) => b === css)) return css;
+  const need = Number(css) * 2;
+  if (!Number.isFinite(need)) return 'xl';
+  const hit = COVER_BUCKETS.find(([, edge]) => edge >= need);
+  return hit ? hit[0] : 'xl';
+};
+const MUSIC_COVER_PATH = /\/api\/music\/library\/[^/?#]+\/cover(?:\?|$)/;
+/* `url` with its ?size= set to `css`'s bucket (or dropped, css == null),
+ * every other parameter (?v=) kept. Only a music library cover is touched:
+ * an audiobook's or a podcast's URL comes back as it was. */
+const coverUrlAtSize = (url, css) => {
+  if (typeof url !== 'string' || !MUSIC_COVER_PATH.test(url)) return url;
+  const at = url.indexOf('?');
+  const path = at < 0 ? url : url.slice(0, at);
+  const params = (at < 0 ? '' : url.slice(at + 1)).split('&')
+    .filter((p) => p && p !== 'size' && !p.startsWith('size='));
+  if (css != null) params.push(`size=${coverBucket(css)}`);
+  return params.length ? `${path}?${params.join('&')}` : path;
+};
+/* What a miss is remembered under: the URL without its size. */
+const coverMissKey = (url) => coverUrlAtSize(url, null);
+const coverMissed = (url) => !!url && coverMisses.has(coverMissKey(url));
+/* The cover's version (V059): a track row's `cover_v`, carried on the URL
+ * as ?v= so the browser's cached picture (and a remembered miss) is
+ * replaced exactly when the art changes. `library.cover.changed` names the
+ * tracks whose version just moved; remembered here, so a tile drawn from a
+ * row read before the change (the player bar, a room card) asks for the
+ * new picture on its next render too. */
+const coverVersions = new Map();
+let coverVersionsListening = false;
+/* Listen once the page's state socket is running anyway: never starts it
+ * (a page without live state, or a test harness, keeps none open). */
+const listenForCoverVersions = () => {
+  if (coverVersionsListening || typeof stateBus === 'undefined' || !stateBus
+      || !stateBus.shouldRun || !stateBus.subscribe) return;
+  coverVersionsListening = true;
+  stateBus.subscribe((ev) => {
+    if (!ev || ev.type !== 'library.cover.changed') return;
+    const tracks = (ev.data && Array.isArray(ev.data.tracks)) ? ev.data.tracks : [];
+    for (const t of tracks) {
+      if (t && t.id != null && Number.isFinite(t.cover_v)) {
+        coverVersions.set(t.id, Math.max(t.cover_v, coverVersions.get(t.id) || 0));
+      }
+    }
+  });
+};
+/* A track's cover URL. `size` is the tile's CSS px (or a bucket name) and
+ * adds ?size=; left out, the URL names the original picture (the player's
+ * queue items keep that form, and each place that draws one sizes it). */
+const libraryCoverUrl = (trackId, coverV, size) => {
+  if (trackId == null) return null;
+  listenForCoverVersions();
+  const known = coverVersions.get(trackId);
+  const v = Math.max(Number.isFinite(coverV) ? coverV : 0, known || 0);
+  const url = `${typeof API_BASE === 'string' ? API_BASE : ''}/api/music/library/${encodeURIComponent(trackId)}/cover`
+    + (v > 0 || Number.isFinite(coverV) ? `?v=${v}` : '');
+  return size == null ? url : coverUrlAtSize(url, size);
+};
+/* The artists a track credits beyond the one its artist line already
+ * names (schemas.Track `artists`, in the file's order): what the library
+ * shows, quietly, as "with B, C". '' when there are none. */
+const creditedWith = (t) => {
+  const names = (t && Array.isArray(t.artists)) ? t.artists : [];
+  const shown = String((t && t.artist) || '').toLowerCase();
+  const extra = names.filter((n) => typeof n === 'string' && n.trim()
+    && !shown.includes(n.trim().toLowerCase()));
+  return extra.length ? `with ${extra.join(', ')}` : '';
+};
 const CoverArt = ({ src, size = 40, radius = 'var(--r-sm)', icon = 'music',
                     background = 'var(--sunken)', iconColor = 'var(--fg-faint)' }) => {
   // 'loading' (the <img> is in, still invisible) · 'shown' · 'none', held
@@ -616,7 +780,7 @@ const CoverArt = ({ src, size = 40, radius = 'var(--r-sm)', icon = 'music',
   // from an effect, which drew the new URL under the last picture's 'shown'
   // and put a known-missing cover into an <img> (a second request and a
   // second 404 line on the console).
-  const fresh = src && !coverMisses.has(src) ? 'loading' : 'none';
+  const fresh = src && !coverMissed(src) ? 'loading' : 'none';
   const [held, setHeld] = React.useState({ src, state: fresh });
   if (held.src !== src) setHeld({ src, state: fresh });
   const state = held.src === src ? held.state : fresh;
@@ -631,7 +795,7 @@ const CoverArt = ({ src, size = 40, radius = 'var(--r-sm)', icon = 'music',
       {state !== 'none' && (
         <img src={src} alt="" width={size} height={size} loading="lazy" decoding="async" draggable={false}
              onLoad={() => setHeld({ src, state: 'shown' })}
-             onError={() => { coverMisses.add(src); setHeld({ src, state: 'none' }); }}
+             onError={() => { coverMisses.add(coverMissKey(src)); setHeld({ src, state: 'none' }); }}
              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%',
                       objectFit: 'cover', opacity: shown ? 1 : 0 }}/>
       )}
@@ -681,6 +845,75 @@ const DeleteConfirmDialog = ({ open = true, title = 'Delete?', busy = false, con
     </div>
   );
 };
+
+/* ---- In-page confirm / prompt -------------------------------- */
+/* The dashboard's own answer to window.confirm and window.prompt, which an
+ * embedded browser (and some phone webviews) dismisses without ever showing,
+ * so the press that asked did nothing. Both return a promise:
+ *
+ *   if (!await askConfirm('Restart now?', { confirmLabel: 'Restart' })) return;
+ *   const name = await askPrompt('Rename chat', { value: title });   // null = cancelled
+ *
+ * One dialog at a time; a second ask waits for the first. Escape and the
+ * backdrop cancel. `message` keeps its line breaks. */
+const InPageAsk = ({ ask, onDone }) => {
+  const [text, setText] = React.useState(ask.value || '');
+  const done = (ok) => onDone(ask.input ? (ok ? text : null) : !!ok);
+  React.useEffect(() => {
+    const h = (e) => { if (e.key === 'Escape') done(false); };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+  });
+  return (
+    <div style={{ position: 'fixed', inset: 0, zIndex: 110, background: 'rgba(0,0,0,0.45)',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}
+         onClick={() => done(false)}>
+      <div role="dialog" aria-modal="true" aria-label={ask.title} onClick={(e) => e.stopPropagation()}
+           style={{ width: 'min(480px, 100%)', background: 'var(--card)',
+                    border: '1px solid var(--border)', borderRadius: 'var(--r-lg)',
+                    boxShadow: 'var(--shadow-md), var(--inner-highlight)', overflow: 'hidden' }}>
+        <div style={{ padding: '13px 16px', borderBottom: '1px solid var(--border-soft)' }}>
+          <strong style={{ fontSize: 14 }}>{ask.title}</strong>
+        </div>
+        <div style={{ padding: '14px 16px', fontSize: 13, color: 'var(--fg-muted)',
+                      whiteSpace: 'pre-wrap', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>{ask.message}</div>
+          {ask.input && (
+            <input autoFocus value={text} onChange={(e) => setText(e.target.value)}
+                   onKeyDown={(e) => { if (e.key === 'Enter') done(true); }}
+                   style={{ font: 'inherit', padding: '6px 8px', borderRadius: 'var(--r-md)',
+                            border: '1px solid var(--border)', background: 'var(--bg)', color: 'var(--fg)' }}/>
+          )}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, padding: '12px 16px',
+                      borderTop: '1px solid var(--border-soft)' }}>
+          <Button onClick={() => done(false)}>Cancel</Button>
+          <Button variant="primary" onClick={() => done(true)}>{ask.confirmLabel}</Button>
+        </div>
+      </div>
+    </div>
+  );
+};
+const inPageAsks = { queue: [], root: null, host: null, busy: false };
+const inPageNext = () => {
+  const st = inPageAsks;
+  if (st.busy || !st.queue.length) return;
+  const ask = st.queue.shift();
+  st.busy = true;
+  if (!st.host) {
+    st.host = document.createElement('div');
+    document.body.appendChild(st.host);
+    st.root = ReactDOM.createRoot(st.host);
+  }
+  const finish = (v) => { st.root.render(null); st.busy = false; ask.resolve(v); inPageNext(); };
+  st.root.render(<InPageAsk ask={ask} onDone={finish}/>);
+};
+const inPageAsk = (message, o) => new Promise((resolve) => {
+  inPageAsks.queue.push({ message: String(message), title: 'Are you sure?', confirmLabel: 'OK', ...o, resolve });
+  inPageNext();
+});
+const askConfirm = (message, o = {}) => inPageAsk(message, o);
+const askPrompt = (message, o = {}) => inPageAsk(message, { title: message, confirmLabel: 'OK', ...o, input: true });
 
 /* The pending-delete state a list panel needs to put DeleteConfirmDialog
  * in front of its delete handler:
@@ -1205,7 +1438,7 @@ const restartDomovoiServer = async ({ core, fire, question, plain = false, confi
   });
   // What the confirm asks, from the panel's copy.
   const asked = fullBy(core);
-  if (!confirmed && !window.confirm(asked
+  if (!confirmed && !await askConfirm(asked
     ? fullUpdateText(asked, false)
     : plain
     ? `${question || 'Restart Domovoi now?'}\n\n` +
@@ -1242,7 +1475,7 @@ const restartDomovoiServer = async ({ core, fire, question, plain = false, confi
     // Asked as a quick restart, and the server as it is now says the unit
     // would run its full update (a pull landed after the panel read the
     // version, say): ask again, as that, before anything happens.
-    if (!window.confirm(fullUpdateText(full, true))) {
+    if (!await askConfirm(fullUpdateText(full, true))) {
       // Nothing was asked for, and the panel's copy is out of date.
       try { await onSettled(); } catch { /* the caller's re-read reports itself */ }
       return false;
@@ -1567,7 +1800,7 @@ const CoreRestart = ({ onBack, style }) => {
   }, [silent, busy, refresh]);
   if (!admin || !st || st.answering) return null;
   const press = async () => {
-    if (!window.confirm(
+    if (!await askConfirm(
       'Restart the Domovoi core?\n\n' +
       'It isn’t answering. The dashboard first makes sure it is really stuck ' +
       '(no answer at all for about a minute, longer than the core waits before ' +
@@ -1685,7 +1918,10 @@ const NavItem = ({ icon, label, badge, active, onClick }) => (
 
 /* Core nav items. `order` values are the published core_nav numbers
  * (design §5.2, echoed in /api/plugins/manifest) so plugin authors can
- * slot pages deliberately. `countKey` reads useSidebarCounts.
+ * slot pages deliberately. No core item shows a count (owner 2026-11-20):
+ * a number beside a nav item reads as "something new here", and a
+ * total of songs or people never is. Plugin badges stay, for things
+ * that are happening (downloads in progress).
  *
  * The phone strip (760px and below) is this device's phone bar
  * (PHONE_BAR_DEFAULT, home · music · videos · chat, unless someone here
@@ -1702,18 +1938,23 @@ const NavItem = ({ icon, label, badge, active, onClick }) => (
 const CORE_NAV_ITEMS = [
   { route: 'home',       icon: 'house',       label: 'Home',       order: 1, brandLink: true },
   { route: 'chat',       icon: 'message-square', label: 'Chat',    order: 8 },
-  { route: 'music',      icon: 'music',       label: 'Music',      order: 10, countKey: 'music' },
+  { route: 'music',      icon: 'music',       label: 'Music',      order: 10 },
   { route: 'podcasts',   icon: 'podcast',     label: 'Podcasts',   order: 12 },
   { route: 'audiobooks', icon: 'book-open',   label: 'Audiobooks', order: 14 },
   { route: 'videos',     icon: 'film',        label: 'Videos',     order: 15 },
   // order 16 is deliberately free — the Image Generation plugin's Images
   // page slots there (nav_order 16 in its manifest) when installed.
+  // Photos and Faces (1.5.0, photos.jsx): what is in the photos and videos,
+  // and the people in them. Faces is on a launcher only while faces are on
+  // (navItemsFor); 18 belongs to News, in Tools.
+  { route: 'photos',     icon: 'images',      label: 'Photos',     order: 17 },
+  { route: 'faces',      icon: 'scan-face',   label: 'Faces',      order: 19 },
   { route: 'news',       icon: 'newspaper',   label: 'News',       order: 18 },
   // A Settings section since 2026-11-09, on no launcher but the phone bar,
   // and there only when someone here picked it (Settings → App layout):
   // a bar saved with People keeps its tab, which opens Settings → People.
-  { route: 'people',     icon: 'users',       label: 'People',     order: 20, countKey: 'people', barOnly: true },
-  { route: 'calendar',   icon: 'calendar',    label: 'Calendar',   order: 40, countKey: 'calendar' },
+  { route: 'people',     icon: 'users',       label: 'People',     order: 20, barOnly: true },
+  { route: 'calendar',   icon: 'calendar',    label: 'Calendar',   order: 40 },
   // The household's lists (V048, lists.jsx): to-do, shopping, any list it names.
   { route: 'lists',      icon: 'list-checks', label: 'Lists',      order: 42 },
   { route: 'files',      icon: 'folder',      label: 'Files',      order: 45 },
@@ -1730,7 +1971,7 @@ const CORE_NAV_ITEMS = [
  * groups and a household's own layout into what every launcher draws. */
 const NAV_GROUPS = [
   { id: 'media', label: 'Media', icon: 'circle-play', open: true,
-    routes: ['music', 'podcasts', 'audiobooks', 'videos'] },
+    routes: ['music', 'podcasts', 'audiobooks', 'videos', 'photos', 'faces'] },
   { id: 'tools', label: 'Tools', icon: 'wrench', open: false,
     routes: ['news', 'calendar', 'lists', 'files'] },
 ];
@@ -2117,13 +2358,15 @@ const CapabilitiesStore = (() => {
   };
 })();
 
-/* The household's AI switch (Settings → Models; features.ai in
- * /api/capabilities, domovoi/ai_features.py). Off hides Chat from every
- * launcher (navItemsFor) — a page that can't work is not offered. Until
+/* The household's AI switch (Settings → Chat & AI → Models; features.ai in
+ * /api/capabilities, domovoi/ai_features.py). Chat stays on the launchers
+ * while it is off: typed house commands still work there (chat.jsx says
+ * so above its composer, owner 2026-11-28). AI_ONLY_ROUTES names a page
+ * that can't work at all with AI off, and is empty today. Until
  * the server answers, this browser's last answer (localStorage, a per-
  * device convenience) or on: a server too old to say has AI. */
 const AI_FEATURES_KEY = 'domovoi-ai-features';
-const AI_ONLY_ROUTES = new Set(['chat']);
+const AI_ONLY_ROUTES = new Set();
 const aiFeaturesOn = () => {
   const caps = CapabilitiesStore.get();
   const f = caps && caps.features;
@@ -2155,12 +2398,87 @@ const useAiFeatures = () => {
   return on;
 };
 
+/* The Faces page (1.5.0, photos.jsx; design MEDIA-UNDERSTANDING §6/§8) is
+ * on a launcher only while "Recognize faces" is on, and never for a guest
+ * or on a shared screen: no misleading controls, and the household's faces
+ * are nobody else's. GET /api/faces/status decides. It is the household
+ * tier and refuses a shared screen (403) and a guest (401), so a refusal
+ * means "not here"; a guest isn't asked at all. Unknown (not answered yet)
+ * is hidden. Asked again when a credential changes, the tab comes back
+ * into view, or `media_understanding.changed` arrives (the switch), at
+ * most once every few seconds (progress fires that event often). */
+const FACES_ROUTE = 'faces';
+const FACES_ASK_GAP_MS = 5000;
+const FacesPageStore = (() => {
+  let on = null;
+  let asking = null;
+  let last = 0;
+  let trailing = null;
+  let watching = false;
+  const subs = new Set();
+  const set = (v) => {
+    if (v === on) return;
+    on = v;
+    subs.forEach((fn) => { try { fn(on); } catch { /* one bad subscriber */ } });
+  };
+  const ask = () => {
+    if (asking) return asking;
+    let guest = false;
+    try { guest = typeof isGuestViewer === 'function' && isGuestViewer(); } catch { guest = false; }
+    if (guest) { set(false); return Promise.resolve(false); }
+    last = Date.now();
+    asking = Promise.resolve()
+      .then(() => apiGet('/api/faces/status', { quiet: true }))
+      .then((st) => set(!!(st && st.enabled === true)), () => set(false))
+      .then(() => { asking = null; return on; });
+    return asking;
+  };
+  // A later ask, no sooner than the gap after the last one.
+  const soon = () => {
+    if (trailing) return;
+    const wait = Math.max(0, FACES_ASK_GAP_MS - (Date.now() - last));
+    trailing = setTimeout(() => { trailing = null; ask(); }, wait);
+  };
+  const watch = () => {
+    if (watching) return;
+    watching = true;
+    try { document.addEventListener('visibilitychange', () => { if (!document.hidden) soon(); }); } catch { /* no document */ }
+    try { if (typeof Auth !== 'undefined' && Auth.subscribe) Auth.subscribe(soon); } catch { /* auth.js absent */ }
+    try {
+      if (typeof stateBus !== 'undefined') {
+        stateBus.subscribe((ev) => { if (ev && ev.type === 'media_understanding.changed') soon(); });
+      }
+    } catch { /* data.js absent */ }
+  };
+  return {
+    get: () => on === true,
+    ask, watch,
+    subscribe(fn) { subs.add(fn); return () => { subs.delete(fn); }; },
+  };
+})();
+const facesPageOn = () => FacesPageStore.get();
+// facesPageOn() that re-renders when the answer changes (asks once on mount).
+const useFacesPage = () => {
+  const [on, setOn] = useState(facesPageOn());
+  useEffect(() => {
+    const un = FacesPageStore.subscribe(() => setOn(facesPageOn()));
+    FacesPageStore.watch();
+    FacesPageStore.ask();
+    setOn(facesPageOn());
+    return un;
+  }, []);
+  return on;
+};
+
 // buildNavItems as a launcher shows it: on a shared screen, without the
 // SHARED_SCREEN_HIDDEN pages; with the household's AI features off,
-// without Chat (`ai`: the caller's useAiFeatures(), so it re-renders).
-const navItemsFor = (manifest, { shared = false, ai = aiFeaturesOn() } = {}) =>
+// without AI_ONLY_ROUTES (`ai`: the caller's useAiFeatures(), so it re-renders);
+// Faces only while faces are on here (`faces`: FacesPageStore, which the
+// caller's useFacesPage() keeps current), and never on a shared screen.
+const navItemsFor = (manifest, { shared = false, ai = aiFeaturesOn(), faces = facesPageOn() } = {}) =>
   buildNavItems(manifest).filter((it) => !(shared && SHARED_SCREEN_HIDDEN.has(it.route))
-    && !(!ai && AI_ONLY_ROUTES.has(it.route)));
+    && !(!ai && AI_ONLY_ROUTES.has(it.route))
+    && !(it.route === FACES_ROUTE && (shared || !faces)));
 
 /* ---- the phone bar ----------------------------------------------------
  * The tabs along the bottom of a phone-width screen (760px and below).
@@ -2500,6 +2818,7 @@ const Sidebar = ({ route, setRoute, counts, manifest, badges: given }) => {
   const badges = given || own;
   const shared = useSharedScreen();
   const ai = useAiFeatures();
+  useFacesPage();   // re-renders when Faces comes and goes (navItemsFor reads it)
   const items = navItemsFor(manifest, { shared, ai });
   const strip = phoneBarRoutes(items, usePhoneBar());
   const primaryRoutes = new Set(strip);
@@ -2590,9 +2909,92 @@ const Sidebar = ({ route, setRoute, counts, manifest, badges: given }) => {
   );
 };
 
+/* The address to share (share_address.js picks it): domovoi.local when the
+ * short address and the network name both work, else domovoi.local:6369,
+ * else the IP with :6369. One read of /api/lan-name and /api/short-address
+ * for the whole page (the topbar and the sidebar both show it), again every
+ * minute and when this browser pairs or signs in. Display only: it never
+ * changes which address the page talks to. null until known, and for a
+ * browser that may read neither: the header then shows ServerStore's label. */
+const ShareAddressStore = (() => {
+  let value = null;
+  let loading = null;
+  let timer = null;
+  const subs = new Set();
+  const here = () => {
+    try {
+      const base = ServerStore.current();
+      return { hostname: new URL(base || window.location.href).hostname };
+    } catch { return { hostname: window.location.hostname }; }
+  };
+  const load = () => {
+    if (loading) return loading;
+    loading = Promise.all([
+      apiGet('/api/lan-name', { quiet: true }).catch(() => null),
+      apiGet('/api/short-address', { quiet: true }).catch(() => null),
+    ]).then(([lan, short]) => {
+      let next = null;
+      try { next = window.ShareAddress ? window.ShareAddress.pick(lan, short, here()) : null; } catch { next = null; }
+      const changed = JSON.stringify(next) !== JSON.stringify(value);
+      value = next;
+      if (changed) subs.forEach((fn) => { try { fn(); } catch { /* one bad subscriber */ } });
+    }).finally(() => { loading = null; });
+    return loading;
+  };
+  return {
+    get: () => value,
+    refresh: load,
+    subscribe(fn) {
+      subs.add(fn);
+      if (subs.size === 1) {
+        load();
+        timer = setInterval(load, 60000);
+      }
+      return () => {
+        subs.delete(fn);
+        if (subs.size === 0 && timer) { clearInterval(timer); timer = null; }
+      };
+    },
+  };
+})();
+
+const useShareAddress = () => {
+  const [, force] = React.useReducer((n) => n + 1, 0);
+  React.useEffect(() => ShareAddressStore.subscribe(force), []);
+  // Pairing or signing in may make the reads possible.
+  React.useEffect(() => {
+    try { return Auth.subscribe(() => ShareAddressStore.refresh()); } catch { return undefined; }
+  }, []);
+  return ShareAddressStore.get();
+};
+
+// The address, click to copy ("copied" for a moment). `fallback` is shown
+// (and copied) while no shareable address is known.
+const ShareAddressButton = ({ className, fallback, style }) => {
+  const addr = useShareAddress();
+  const [copied, setCopied] = React.useState(false);
+  const text = addr ? addr.text : fallback;
+  const copyText = addr ? addr.url : fallback;
+  const onClick = async (e) => {
+    e.stopPropagation();
+    const ok = await copyToClipboard(copyText);
+    setCopied(ok ? 'copied' : 'couldn’t copy');
+    setTimeout(() => setCopied(false), 1500);
+  };
+  return (
+    <button type="button" className={`share-address ${className || ''}`} onClick={onClick} style={style}
+            title={`${copyText} · click to copy this address to share`}
+            aria-label={`copy the address ${text}`}>
+      <Icon name={copied === 'copied' ? 'check' : 'copy'} size={12} className="ic"/>
+      <span className="mono" aria-live="polite">{copied || text}</span>
+    </button>
+  );
+};
+
 // Who you are and which server you're pointed at.
 //
-//   * host — ServerStore.currentLabel(), the same origin the Topbar shows.
+//   * host — the address to share (ShareAddressButton), the same one the
+//     Topbar shows; ServerStore.currentLabel() until it is known.
 //   * name — Domovoi has no per-user login, only an admin gate. So report
 //     the auth state honestly rather than inventing a person: the sidebar
 //     doubles as the answer to "why is that page asking me to sign in?".
@@ -2615,7 +3017,7 @@ const SidebarFooter = () => {
         <Avatar name={signedIn || viewOnly ? 'Admin' : 'Guest'}/>
         <div>
           <div className="name">{signedIn ? 'Admin' : (viewOnly ? 'Admin (view only)' : 'Not signed in')}</div>
-          <div className="host" title={host}>{host}</div>
+          <ShareAddressButton className="host" fallback={host}/>
         </div>
       </div>
     </div>
@@ -2803,7 +3205,7 @@ const ConfigField = ({ f, value, onChange, internetOff = false }) => {
           ? <Pill tone={f.is_set ? 'ok' : 'idle'}>{f.is_set ? 'set' : 'not set'}</Pill>
           : f.masked && <Pill>hidden</Pill>}
         {f.follows_internet && (
-          <span className="config-follows-internet" title="its default follows the answer in Settings → Internet; saving a value here pins it"
+          <span className="config-follows-internet" title="its default follows the answer in Settings → Privacy → Internet; saving a value here pins it"
                 style={{ fontSize: 11, color: 'var(--fg-muted)' }}>follows the internet answer</span>
         )}
         {greyed && <NeedsInternetNote compact/>}
@@ -2858,10 +3260,13 @@ const Topbar = ({ route, setRoute, theme, setTheme }) => {
       {/* No search box here: there is no command palette yet, and a
           tab-focusable "search anything ⌘K" that did nothing advertised
           one (F-007). Add the control back together with the feature. */}
+      {/* Where this Domovoi is, to share (click copies it), and beside it
+          the switch to another Domovoi. */}
+      <ShareAddressButton className="theme-toggle" fallback={ServerStore.currentLabel()}
+                          style={{ fontSize: 12 }}/>
       <button className="theme-toggle" onClick={() => setShowServers(true)}
-              title="switch domovoi">
+              title="switch domovoi" aria-label="switch domovoi">
         <Icon name="server" size={14} className="ic"/>
-        <span style={{ fontSize: 12 }} className="mono">{ServerStore.currentLabel()}</span>
       </button>
       {/* Help (help.jsx): Domovoi's own help desk, about this page. */}
       <button className="theme-toggle" title="help: ask about this page" aria-label="help"
@@ -3097,10 +3502,11 @@ const loginErrorText = (e) => {
 };
 
 /* What kind of machine the Domovoi server is (GET /api/capabilities
- * host_kind: linux | wsl | windows | darwin, domovoi/host_kind.py), or null
- * until known and from a server too old to say. Asked once per page load
- * and shared; a failed ask is tried again by the next component that wants
- * it. "wsl" is the Linux system the Windows installer sets up. */
+ * host_kind: linux | wsl | windows | darwin | mac, domovoi/host_kind.py), or
+ * null until known and from a server too old to say. Asked once per page
+ * load and shared; a failed ask is tried again by the next component that
+ * wants it. "wsl" is the Linux system the Windows installer sets up, "mac"
+ * the one the Mac installer runs in its VM. */
 const HostKindStore = (() => {
   const kindOf = (caps) => (caps && typeof caps.host_kind === 'string' && caps.host_kind) || null;
   return {
@@ -3204,6 +3610,18 @@ const useFirstFieldFocus = (which) => {
   return ref;
 };
 
+/* The code a setup-code QR brought (setup_fragment.js: read from the
+ * address's #setup-code=... and already taken out of it), or ''. The
+ * claim form starts with it in its field and posts it exactly as a typed
+ * code. Never stored anywhere, never put in an address. */
+const setupFragmentCode = () => {
+  try { return (typeof window !== 'undefined' && window.SetupFragment) ? window.SetupFragment.code() : ''; }
+  catch { return ''; }
+};
+const forgetSetupFragment = () => {
+  try { if (typeof window !== 'undefined' && window.SetupFragment) window.SetupFragment.forget(); } catch { /* gone */ }
+};
+
 // The first-run form's own checks, before anything is sent: the same two
 // for the admin setup dialog and the welcome (FirstRunWelcome below).
 const setupFormError = (password, confirm) => {
@@ -3214,7 +3632,7 @@ const setupFormError = (password, confirm) => {
 
 const LoginModal = ({ onClose }) => {
   const [status, setStatus] = useState(Auth.status);
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(setupFragmentCode);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
@@ -3249,7 +3667,10 @@ const LoginModal = ({ onClose }) => {
   try { signingOut = !needsSetup && Auth.loginReason === 'sign-out'; } catch { /* older Auth */ }
   // Inside the reload window a sign-out never gets here (auth.js takes the
   // sign-in back and signs it out); past it, the hint says how long it was.
-  const reloadWords = signingOut ? adminReloadState().windowWords : null;
+  const authState = adminReloadState();
+  const reloadWords = signingOut ? authState.windowWords : null;
+  // This tab's sign-in ended on its own (the idle hour): said at the top.
+  const signedOutWhy = !needsSetup && !signingOut ? authState.signedOut : null;
   // The first field of the form on screen: the setup code on an unclaimed
   // box, the password otherwise. Once the status read says which, the
   // caret is there.
@@ -3279,7 +3700,7 @@ const LoginModal = ({ onClose }) => {
     // First-run setup done: "you're all set" and the household token next
     // (FirstRun below), then the internet question, when nobody (the
     // Windows installer, env_bootstrap) has answered it yet.
-    if (needsSetup) FirstRun.claimed();
+    if (needsSetup) { forgetSetupFragment(); FirstRun.claimed(); }
     // Signed in: auth.js has already taken the modal down. A host whose
     // onClose does more than that still hears about it — unless a NEW
     // prompt opened meanwhile, which is not this one to close.
@@ -3294,6 +3715,9 @@ const LoginModal = ({ onClose }) => {
           <IconButton name="x" onClick={onClose}/>
         </div>
         <div className="cal-modal-body">
+          {signedOutWhy && (
+            <div className="hint login-signed-out-why">{signedOutWhy}.</div>
+          )}
           {needsSetup ? (
             <>
               <div className="hint setup-code-where">
@@ -3302,6 +3726,7 @@ const LoginModal = ({ onClose }) => {
               <div className="field">
                 <label>setup code</label>
                 <input className="cal-inp" value={code} ref={firstField}
+                       autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                        placeholder="eight-words-separated-by-dashes"
                        onChange={(e) => setCode(e.target.value)}/>
               </div>
@@ -3335,7 +3760,7 @@ const LoginModal = ({ onClose }) => {
           {signingOut ? (
             <div className="hint login-sign-out-why">
               {reloadWords
-                ? `This page was reloaded more than ${reloadWords} after you signed in, so `
+                ? `This page was reloaded more than ${reloadWords} after your last admin change, so `
                 : 'This page was reloaded, so '}
               this tab no longer holds the admin sign-in, and the server ends
               a session only for a tab that can prove it holds one. Enter the
@@ -3345,6 +3770,7 @@ const LoginModal = ({ onClose }) => {
             <div className="hint">
               Admin actions (deleting files, settings, plugins, room
               upgrades) need this; saving, playback and browsing never do.
+              {' '}Signs out after {authState.idleWords} idle.
             </div>
           )}
         </div>
@@ -3483,7 +3909,7 @@ const PairModal = ({ onClose }) => {
  * Exactly one modal is ever on screen. */
 /* ---- First-run: "Will this Domovoi have internet?" -----------------
  * The third step of first-run setup, after the admin password: the same
- * three answers as Settings → Internet, plus "Decide later" (which leaves
+ * three answers as Settings → Privacy → Internet, plus "Decide later" (which leaves
  * the Home row asking). Offered only when /api/config says nobody has
  * answered — the Windows installer and `env_bootstrap --internet` answer
  * before the dashboard ever opens. The save is the same PATCH Settings →
@@ -3544,7 +3970,7 @@ const InternetFirstRunStep = ({ onClose }) => {
           <div className="hint">
             Domovoi understands everything you say right here on this box either way.
             The internet only adds extras — web answers, podcast downloads, finding
-            artists by the names people say. Change it any time in Settings → Internet.
+            artists by the names people say. Change it any time in Settings → Privacy → Internet.
           </div>
           {INTERNET_FIRST_RUN_CHOICES.map((c) => (
             <label key={c.value} className={`internet-choice${choice === c.value ? ' on' : ''}`} data-choice={c.value}
@@ -3636,7 +4062,9 @@ const copyToClipboard = async (text) => {
 const FirstRun = (() => {
   let claiming = false;   // a claim from the welcome is on its way
   let allSet = false;     // a claim just landed in this tab
-  let wanted = false;     // "claim it" asked for the welcome again
+  // "claim it" asked for the welcome again; so did scanning the setup-code
+  // QR (its code is in the form), past an earlier "Not now".
+  let wanted = setupFragmentCode() !== '';
   let putAway = null;     // "Not now" in this page (its key), whatever storage does
   let tokenVersion = 0;   // bumped by every household token saved from "you're all set"
   const subs = new Set();
@@ -3685,7 +4113,7 @@ const welcomeShows = (status, { dismissed = false, wanted = false, claiming = fa
 };
 
 const FirstRunWelcome = () => {
-  const [code, setCode] = useState('');
+  const [code, setCode] = useState(setupFragmentCode);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
@@ -3727,6 +4155,7 @@ const FirstRunWelcome = () => {
       setErr(loginErrorText(failed));
       return;
     }
+    forgetSetupFragment();
     FirstRun.claimed();
   };
   // Claimed elsewhere while this stood open: coming back to the tab asks
@@ -3773,7 +4202,7 @@ const FirstRunWelcome = () => {
           <div className="field">
             <label>setup code</label>
             <input className="cal-inp" value={code} ref={firstField}
-                   autoComplete="off" spellCheck={false}
+                   autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                    placeholder="eight-words-separated-by-dashes"
                    onChange={(e) => setCode(e.target.value)} onKeyDown={enter}/>
             <button type="button" className="home-link first-run-where-toggle"
@@ -4854,12 +5283,213 @@ const VoiceMatchLine = ({ vm, style }) => {
   );
 };
 
+/* ═══ Up next: the shared bits (V053 P3/P4) ════════════════════════════
+ * Used by the player (player.jsx), the Music page's Room queue tab
+ * (music.jsx) and a room's drawer (satellites.jsx). */
+/* The Up next header's "why": what the mix is built from. */
+const upNextBasis = (u) => {
+  if (!u || !u.seed) return '';
+  const list = u.seed.list && u.seed.list.name;
+  if (u.mode === 'list' && list) return `shuffled from ${list}`;
+  if (u.mode === 'continue' && list) return `more like ${list}`;
+  if (u.seed.title) return `based on ${u.seed.title}`;
+  return '';
+};
+
+/* ── A room's queue (Up next, phase P4) ─────────────────────────────────
+ * The room's own MPD queue (GET /api/music/queue/{room}): each entry says
+ * where it came from (`origin`: 'auto' for an Up next pick, with its
+ * `reason_label` and `up_next_seq`), and the queue its room's session
+ * (`session_id`, `autoplay`, `up_next`). These are the calls every room
+ * queue view makes: the Music page's Room queue tab, the player's queue
+ * while casting, a room's drawer. `send` is how a guest's page posts
+ * (music.jsx guestSend); apiPost otherwise. */
+const roomQueuePath = (room, suffix = '') => `/api/music/queue/${encodeURIComponent(room)}${suffix}`;
+/* Play one entry now: the real jump (MPD playid), not a re-cast. */
+const roomPlayEntry = (room, songId, send) => (send || apiPost)(
+  roomQueuePath(room, '/play'), { song_id: songId, device_id: DeviceIdentity.id() });
+/* The room's waiting Up next picks: auto entries after the one playing. */
+const roomUpNextRows = (items) => {
+  const list = items || [];
+  const cur = list.findIndex((it) => it && it.playing);
+  return list.map((it, i) => ({ it, i })).filter(({ it, i }) => it && it.origin === 'auto' && i > cur);
+};
+/* The Up next head's "why", from a room queue's `up_next`. */
+const roomUpNextBasis = (q) => (q && q.up_next ? upNextBasis({ mode: q.up_next.mode, seed: q.up_next.seed }) : '');
+/* The one muted line a room's Up next may show. */
+const roomUpNextLine = (q, rows) => {
+  if (!q || !q.session_id) return null;
+  const u = q.up_next || {};
+  if (!q.autoplay) {
+    const name = u.seed && u.seed.list ? u.seed.list.name : null;
+    return u.mode === 'list' && rows.length
+      ? `autoplay is off — stops after the last song of ${name || 'this list'}`
+      : 'autoplay is off — the queue stops at the end';
+  }
+  return rows.length ? null : 'similar songs join here when the queue is nearly over';
+};
+
+/* What saving a room's queue said: how many songs, and what was left out
+ * (streams, podcasts and files the library doesn't know aren't songs a
+ * playlist can hold). */
+const roomSaveNote = (r, fallbackName) => {
+  const n = (r && r.saved) || 0;
+  const left = (r && r.skipped) || 0;
+  const dup = (r && r.duplicates) || 0;
+  let out = `Saved as "${(r && r.name) || fallbackName}" (${n} song${n === 1 ? '' : 's'})`;
+  const why = [];
+  if (left) why.push(`${left} left out: not songs from the library`);
+  if (dup) why.push(`${dup} repeat${dup === 1 ? '' : 's'} saved once`);
+  return why.length ? `${out}; ${why.join(', ')}.` : `${out}.`;
+};
+
+/* ── Queue rows, shared (Feature B, P5) ─────────────────────────────────
+ * The player's queue (player.jsx PlayerQueueRows: the bar's floating
+ * queue and the expanded player) and a room's queue (music.jsx QueueTab:
+ * the Music page's Room queue, and the player's queue aimed at a room)
+ * draw their rows with the same parts, so both look and work alike:
+ *   * QueueGrip — drag it to reorder, or focus it and press Up / Down to
+ *     move the song one place (the Lists page's pattern);
+ *   * QueueSectionHead — "now playing", "next" (what somebody asked for);
+ *     "up next" (the picks) has its own head with the Autoplay switch.
+ * A tap on a row's title plays it now (a room: the real jump), the x
+ * removes it, the "play next" arrow moves it right after the song
+ * playing. */
+const QueueGrip = ({ index, count, onMove, label = 'this song', disabled = false, className = '' }) => (
+  <button type="button" className={`q-grip${className ? ` ${className}` : ''}`} disabled={disabled}
+          title="drag to move, or press the up and down arrow keys"
+          aria-label={`move ${label}: up and down arrow keys`}
+          onKeyDown={(e) => {
+            if (disabled || !onMove) return;
+            const to = e.key === 'ArrowUp' ? index - 1 : e.key === 'ArrowDown' ? index + 1 : null;
+            if (to == null) return;
+            if (e.preventDefault) e.preventDefault();
+            if (to < 0 || to >= count) return;
+            onMove(index, to);
+          }}>
+    <Icon name="grip-vertical" size={13}/>
+  </button>
+);
+const QueueSectionHead = ({ children, className = '' }) => (
+  <div className={`q-sec${className ? ` ${className}` : ''}`}>{children}</div>
+);
+
+/* ── "play next" / "add to queue" on a song row (P5) ────────────────────
+ * One menu for every library song row: Library and search, an artist's,
+ * album's or genre's songs, a playlist's songs, a room's Recently played.
+ * It acts on where the music plays: this browser, or the room the player
+ * casts to, and says which ("play next here", "play next in kitchen").
+ * `room` aims it at one room whatever the player does (a room's own
+ * drawer). `tracks` (default [track]) are library rows ({id, title, ...}).
+ * `fire` is the page's toast; without one the menu says it under itself.
+ *
+ * No misleading controls: nothing at all when neither works (no player
+ * in this page and no room to send to). A room's refusal (a guest on a
+ * room that isn't playing, an admin's block) is said in words. */
+let _songRowMenuSeq = 0;
+const SongRowMenu = ({ track, tracks = null, room = null, fire = null, label = null, className = '' }) => {
+  const p = typeof usePlayback === 'function' ? usePlayback() : null;
+  const [open, setOpen] = React.useState(false);
+  const [note, setNote] = React.useState('');
+  const wrapRef = React.useRef(null);
+  const btnRef = React.useRef(null);
+  const itemRefs = React.useRef([]);
+  const idRef = React.useRef(null);
+  if (idRef.current == null) { _songRowMenuSeq += 1; idRef.current = `song-menu-${_songRowMenuSeq}`; }
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const onDoc = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      setOpen(false);
+      if (btnRef.current) btnRef.current.focus();
+    };
+    document.addEventListener('pointerdown', onDoc);
+    document.addEventListener('keydown', onKey);
+    const t = setTimeout(() => { if (itemRefs.current[0]) itemRefs.current[0].focus(); }, 0);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener('pointerdown', onDoc);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+  const list = (tracks || [track]).filter((t) => t && t.id != null);
+  const casting = p && p.available && p.target && p.target.kind === 'room' ? p.target.roomId : null;
+  const where = room || casting;                 // a room, or null: this browser
+  const here = !where && !!(p && p.available);
+  if (!list.length || (!where && !here)) return null;
+  const name = label || (list.length === 1 ? (list[0].title || 'this song') : `${list.length} songs`);
+  const say = (msg) => { if (!msg) return; if (typeof fire === 'function') fire(msg); else setNote(msg); };
+  const act = async (next) => {
+    setOpen(false); setNote('');
+    try {
+      // The room the player casts to: its queue AND the copy this browser
+      // keeps of it (player.jsx playerAddTracks), as the queue's search does.
+      if (p && p.available && where && where === casting && typeof playerAddTracks === 'function') {
+        say(await playerAddTracks(p, list, next, name));
+        return;
+      }
+      if (where) {
+        await apiPost(roomQueuePath(where, '/add'), {
+          track_ids: list.map((t) => t.id), device_id: DeviceIdentity.id(), where: next ? 'next' : 'end',
+        });
+        say(`${next ? 'Playing next' : 'Added'} in ${where}: ${name}`);
+        return;
+      }
+      if (typeof playerAddTracks === 'function') say(await playerAddTracks(p, list, next, name));
+    } catch (e) {
+      if (typeof isAuthFailure === 'function' && isAuthFailure(e)) return;
+      say(`Couldn't add ${name}${where ? ` to ${where}` : ''}: ${apiErrorText(e)}`);
+    }
+  };
+  const items = [
+    { key: 'next', icon: 'list-start', text: where ? `play next in ${where}` : 'play next here' },
+    { key: 'end', icon: 'list-plus', text: where ? `add to ${where}'s queue` : 'add to queue here' },
+  ];
+  const onMenuKey = (e) => {
+    const els = itemRefs.current.filter(Boolean);
+    const i = els.indexOf(document.activeElement);
+    let to = null;
+    if (e.key === 'ArrowDown') to = els[(i + 1) % els.length];
+    else if (e.key === 'ArrowUp') to = els[(i - 1 + els.length) % els.length];
+    else if (e.key === 'Tab') { setOpen(false); return; }
+    if (to) { e.preventDefault(); to.focus(); }
+  };
+  return (
+    <span ref={wrapRef} className={`song-menu${className ? ` ${className}` : ''}`}
+          onClick={(e) => { if (e.stopPropagation) e.stopPropagation(); }}>
+      <button type="button" className="btn btn-ghost btn-icon" ref={btnRef}
+              title={where ? `play next or add to ${where}'s queue` : 'play next or add to the queue'}
+              aria-label={`queue ${name}`} aria-haspopup="menu" aria-expanded={open}
+              aria-controls={open ? idRef.current : undefined}
+              onClick={() => setOpen((o) => !o)}>
+        <Icon name="ellipsis" size={14}/>
+      </button>
+      {open && (
+        <span id={idRef.current} role="menu" aria-label={`queue ${name}`} className="song-menu-pop"
+              onKeyDown={onMenuKey}>
+          {items.map((it, i) => (
+            <button key={it.key} type="button" role="menuitem" tabIndex={-1} className="song-menu-item"
+                    ref={(el) => { itemRefs.current[i] = el; }}
+                    onClick={() => act(it.key === 'next')}>
+              <Icon name={it.icon} size={14}/>
+              {it.text}
+            </button>
+          ))}
+        </span>
+      )}
+      {note && <span className="song-menu-note" role="status">{note}</span>}
+    </span>
+  );
+};
+
 /* expose to other Babel scripts */
 Object.assign(window, {
   Icon, DomovoiGlyph, SleepingDomovoi, HeadphonesDomovoi, StatusDot, Pill, PreviewTag, PREVIEW_MEANS, RoomChip, Avatar,
   Card, Empty, Button, IconButton, Sidebar, Topbar, PageHeader, Stat, useToast, Tabs,
   CORE_NAV_ITEMS, NAV_GROUPS, resolveNavTree, NavGroupsStore,
-  NavLayoutStore, useNavLayout, navLayoutFull, navGroupId, navLayoutEdit, buildNavItems, navItemsFor, CapabilitiesStore, useAiFeatures, aiFeaturesOn, AI_ONLY_ROUTES, PluginNavIcon, useDarkTheme, usePluginBadges,
+  NavLayoutStore, useNavLayout, navLayoutFull, navGroupId, navLayoutEdit, buildNavItems, navItemsFor, FacesPageStore, facesPageOn, useFacesPage, CapabilitiesStore, useAiFeatures, aiFeaturesOn, AI_ONLY_ROUTES, PluginNavIcon, useDarkTheme, usePluginBadges,
   PluginPageFrame, pluginAccentStyle, ToastNotice,
   SHARED_SCREEN_HIDDEN, useSharedScreen,
   PHONE_BAR_DEFAULT, PHONE_BAR_MAX, PHONE_BAR_MIN, PhoneBarStore, usePhoneBar, phoneBarRoutes, phoneBarEdit,
@@ -4870,12 +5500,16 @@ Object.assign(window, {
   FirstRun, welcomeShows, FirstRunWelcome, FirstRunAllSet, copyToClipboard,
   ConnectAsk, connectShows, ConnectPrompt,
   satCan, satBoardLabel, SAT_BOARD_LABELS,
-  DeleteConfirmDialog, useDeleteConfirm, TrustServerPrompt, WriteBlockedNotice,
-  CaptureChip, useAdminSignedIn, adminReloadState, useAdminReloadState,
+  DeleteConfirmDialog, useDeleteConfirm, askConfirm, askPrompt, TrustServerPrompt, WriteBlockedNotice,
+  CaptureChip, useAdminSignedIn, adminReloadState, useAdminReloadState, AdminSignedOutNotice,
+  PluginAiOffNotice,
   TimerFireAlerts,
-  CoverArt, libraryCoverUrl, coverMisses,
+  CoverArt, libraryCoverUrl, coverMisses, coverVersions, creditedWith,
+  coverBucket, coverUrlAtSize, coverMissKey, coverMissed,
   ContainerGuardStore, useContainerGuard, containerGuardBanner, ContainerGuardBanner,
   CONTAINER_GUARD_GUEST_TEXT,
   DeviceTokenNotice, deviceTokenNoticeText, tokenWaitClock,
   VoiceMatchLine, voiceMatchText,
+  upNextBasis, roomQueuePath, roomPlayEntry, roomUpNextRows, roomUpNextBasis, roomUpNextLine, roomSaveNote,
+  QueueGrip, QueueSectionHead, SongRowMenu,
 });

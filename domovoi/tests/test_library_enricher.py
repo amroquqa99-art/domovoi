@@ -15,7 +15,6 @@ test_enricher_recovery.py. The sweep tests pin a provider as available
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -271,15 +270,18 @@ async def test_enrich_library_updates_with_acoustid_match(
     enricher_db, monkeypatch, tmp_path,
 ) -> None:
     """Happy path: AcoustID returns a match, the row gets canonical
-    title/artist/MB-ID, enriched_at is stamped."""
-    f = tmp_path / "ugly_filename.mp3"
+    title/artist/MB-ID, enriched_at is stamped. The file is named like a
+    phone's recording, which names no song: since 2026-11-28 a file name
+    that DOES look like a song's title is held to as one
+    (test_enricher_strict_titles.py)."""
+    f = tmp_path / "AUD-20190101-WA0003.mp3"
     f.write_bytes(b"")
     await enricher_db.execute(
         text(
             "INSERT INTO library_tracks (file_path, title, artist) "
             "VALUES (:fp, :t, :a)"
         ),
-        {"fp": str(f), "t": "ugly_filename", "a": None},
+        {"fp": str(f), "t": "AUD-20190101-WA0003", "a": None},
     )
     await enricher_db.commit()
 
@@ -416,8 +418,8 @@ async def test_enrich_library_coalesce_preserves_existing_data(
     await enricher_db.commit()
 
     async def _partial(file_path):
-        # Title-only result; artist/album NULL.
-        return _match(EnrichmentResult(title="New Title", source="acoustid"))
+        # Title-only result (agreeing with the row's title); artist/album NULL.
+        return _match(EnrichmentResult(title="Old Title (2011 Remaster)", source="acoustid"))
 
     async def _miss(file_path):
         return _NO_MATCH
@@ -434,7 +436,7 @@ async def test_enrich_library_coalesce_preserves_existing_data(
     row = (await enricher_db.execute(
         text("SELECT title, artist, album FROM library_tracks")
     )).first()
-    assert row.title == "New Title"   # updated
+    assert row.title == "Old Title (2011 Remaster)"   # updated
     assert row.artist == "Old Artist"  # preserved
     assert row.album == "Old Album"    # preserved
 

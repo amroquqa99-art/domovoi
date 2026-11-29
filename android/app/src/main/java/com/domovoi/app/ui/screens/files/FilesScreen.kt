@@ -59,6 +59,8 @@ import androidx.compose.foundation.layout.widthIn
 import com.domovoi.app.ui.screens.printing.PrintIo
 import com.domovoi.app.ui.screens.printing.PrintOffer
 import com.domovoi.app.ui.screens.printing.PrintSheet
+import com.domovoi.app.ui.screens.printing.ScanJob
+import com.domovoi.app.ui.screens.printing.ScanReadSheet
 import com.domovoi.app.ui.screens.printing.ScanSheet
 import com.domovoi.app.ui.screens.printing.printOffer
 import androidx.compose.material.icons.filled.Movie
@@ -103,10 +105,15 @@ import com.domovoi.app.LocalApp
 import com.domovoi.app.LocalToast
 import com.domovoi.app.data.LocalMedia
 import com.domovoi.app.data.PhoneFolders
-import com.domovoi.app.net.ApiException
 import com.domovoi.app.net.Page
 import com.domovoi.app.net.PageRequest
 import com.domovoi.app.net.SERVER_MAX_PAGE
+import com.domovoi.app.net.failureText
+import com.domovoi.app.net.AdminSession
+import com.domovoi.app.net.deleteFiles
+import com.domovoi.app.ui.screens.settings.AdminDeleteWords
+import com.domovoi.app.ui.screens.settings.deletesAdminHeld
+import com.domovoi.app.ui.screens.settings.filesDeleteLine
 import com.domovoi.app.net.rememberApi
 import com.domovoi.app.ui.components.LibraryRefreshBox
 import com.domovoi.app.ui.components.LibraryRefreshButton
@@ -262,8 +269,10 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
     LoadMoreNearEnd(gridState, pager)
     // Two different "no": the LIBRARY is read-only (editable=false), or THIS
     // DEVICE has been blocked by an admin (writable=false). Upload / move /
-    // import need both. Delete is admin-gated server-side and this app can't
-    // sign in as admin, so its button stays but the failure says so.
+    // import need both. Deleting from the server is admin-gated and this app
+    // can't sign in as admin, so the home server's rows offer no Delete and
+    // the list says where it is ([FILES_DELETE_ON_DASHBOARD]; the phone
+    // admin audit, 22 Nov 2026). This phone's own files still delete.
     val blocked = data?.writable == false
     val canWrite = editable && !blocked && libraryTakesFiles(selectedId)
     // "Send to home" is offered only while the server can actually be used.
@@ -298,6 +307,8 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
     }
     var printEntry by remember { mutableStateOf<FileEntry?>(null) }
     var scanning by remember { mutableStateOf(false) }
+    // "What does it say?" from the Scan sheet: the sheet closes, this opens.
+    var readingScan by remember { mutableStateOf<ScanJob?>(null) }
     // A scan WRITES into Documents: not offered where this device may not write.
     val canScanHere = printers?.hasScanner == true && selectedId == DOCUMENTS_LIBRARY_ID && canWrite
 
@@ -307,6 +318,9 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
     // where its own chat can run.
     val caps = LocalCapabilities.current
     val sharedScreen = LocalSharedScreen.current
+    // Deleting on the server: admin on this phone (AdminDeletes.kt).
+    val adminState by app.admin.state.collectAsState()
+    val serverDeletes = !source.onPhone && deletesAdminHeld(adminState, sharedScreen)
     val phoneChats = source.onPhone && AssistantSupport.available && !sharedScreen &&
         app.assistant.state.collectAsState().value.tier != DeviceTier.Unsupported
     val serverChats = !source.onPhone && caps.aiEnabled && selectedId == DOCUMENTS_LIBRARY_ID
@@ -419,6 +433,23 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
     fun doDelete(e: FileEntry) {
         val id = selectedId ?: return
         busy = "deleting"
+        if (!source.onPhone) {
+            // On the server, as admin on this phone (AdminSession.act).
+            scope.launch {
+                try {
+                    val r = app.admin.act { h, srv -> deleteFiles(app, id, listOf(e.rel), e.isDir, h, srv) }
+                    toast(AdminDeleteWords.filesDeleted(r.deleted, r.failed))
+                    pager.reload()
+                } catch (x: kotlinx.coroutines.CancellationException) {
+                    throw x
+                } catch (x: Exception) {
+                    toast(if (x is AdminSession.AdminUnavailable) x.message ?: "admin isn't available" else failureText("delete", x))
+                } finally {
+                    busy = null
+                }
+            }
+            return
+        }
         scope.launch {
             runCatching { source.delete(id, e) }
                 .onSuccess { r ->
@@ -428,18 +459,7 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
                     )
                     pager.reload()
                 }
-                .onFailure {
-                    // Delete is the one Files verb behind the admin password,
-                    // and this app has no admin session to present.
-                    val status = (it as? ApiException)?.status
-                    toast(
-                        if (status == 401 || status == 403) {
-                            "delete needs admin — use the dashboard, or ask an admin"
-                        } else {
-                            "delete failed: ${it.message}"
-                        },
-                    )
-                }
+                .onFailure { toast(failureText("delete", it)) }
             busy = null
         }
     }
@@ -517,7 +537,7 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
                     if (r.reindexTriggered) parts.append(" · indexing…")
                     toast(parts.toString())
                 }
-                .onFailure { toast(com.domovoi.app.net.failureText("send", it)) }
+                .onFailure { toast(failureText("send", it)) }
             busy = null
         }
     }
@@ -665,7 +685,7 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
                     Text(
                         (data?.blockedReason ?: "this device isn't allowed to change files") +
                             ". You can browse and download, but not upload, move or import. " +
-                            "An admin lifts the block in the dashboard under Settings → Phones & browsers.",
+                            AdminDeleteWords.LIFTED_WHERE,
                         style = MaterialTheme.typography.bodySmall,
                         color = Domovoi.colors.fgMuted,
                     )
@@ -774,7 +794,7 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
                                 // The web moves things by drag and drop; a phone
                                 // gets a destination picker instead (FilesMoveSheet).
                                 onMove = if (canWrite) ({ moveEntry = e }) else null,
-                                onDelete = if (editable) ({ confirmDelete = e }) else null,
+                                onDelete = if (editable && (source.onPhone || serverDeletes)) ({ confirmDelete = e }) else null,
                                 // Other only downloads: no printing from it.
                                 print = if (selectedId == OTHER_LIBRARY_ID) PrintOffer.None
                                 else printOffer(e.name, e.isDir, printers),
@@ -783,6 +803,15 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
                         }
                         item(key = "files-footer") {
                             PagedFooter(listing, "items", onRetry = pager::retry, onLoadMore = pager::loadMore)
+                            val deleteLine = filesDeleteLine(adminState, sharedScreen, FILES_DELETE_ON_DASHBOARD)
+                            if (editable && !source.onPhone && deleteLine != null) {
+                                Text(
+                                    deleteLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Domovoi.colors.fgMuted,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -832,7 +861,15 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
     }
 
     confirmDelete?.let { e ->
-        ConfirmDialog(
+        // On the server: the dashboard's words (files.jsx FilesDeleteConfirm).
+        if (!source.onPhone) ConfirmDialog(
+            title = AdminDeleteWords.filesTitle(1),
+            body = AdminDeleteWords.filesBody(if (e.isDir) 1 else 0, listOf(e.rel)),
+            confirmLabel = AdminDeleteWords.filesConfirmLabel(e.isDir),
+            destructive = true,
+            onConfirm = { doDelete(e) },
+            onDismiss = { confirmDelete = null },
+        ) else ConfirmDialog(
             title = if (e.isDir) "delete folder" else "delete file",
             body = if (e.isDir) {
                 "Delete \"${e.name}\" and everything inside it? This can't be undone."
@@ -953,8 +990,13 @@ internal fun FilesBrowser(source: FileSource, uploadMode: Boolean = false) {
             },
             onSaved = { pager.reload() },
             onDismiss = { scanning = false },
+            onWhatDoesItSay = { s ->
+                scanning = false
+                readingScan = s
+            },
         )
     }
+    readingScan?.let { s -> ScanReadSheet(scan = s, onDismiss = { readingScan = null }) }
 }
 
 @Composable

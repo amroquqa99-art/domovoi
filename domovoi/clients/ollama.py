@@ -26,6 +26,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, AsyncIterator, Protocol
 
+# Module level, not lazy: the web process (which streams the typed chat
+# through chat_stream) refuses a NEW domovoi.* import after boot
+# (web/backend/plugin_host.py), and this module is preloaded there.
+from domovoi import llm_activity
 from domovoi.config import normalize_think_setting, settings
 from domovoi.log_privacy import said
 
@@ -145,6 +149,37 @@ async def ps(base_url: str | None = None, timeout: float = 2.0) -> list[dict[str
     return await _ps_or_none(base_url, timeout) or []
 
 
+#: The oldest Ollama Domovoi runs on: Qwen3-VL, every tier's vision model,
+#: needs 0.12.7 (ollama.com/library/qwen3-vl, read 2026-10-28). The pinned
+#: release (docs/LINUX_HOST.md) is newer; this matters for an Ollama the
+#: household brings ("use my existing Ollama", OLLAMA_URL elsewhere).
+#: provision.sh's OLLAMA_MIN_VERSION is the same value (a test holds them).
+MIN_OLLAMA_VERSION = (0, 12, 7)
+
+
+async def server_version(base_url: str | None = None, timeout: float = 2.0) -> dict[str, Any]:
+    """What ``GET /api/version`` of the configured Ollama says, against
+    :data:`MIN_OLLAMA_VERSION`: ``{"version": "0.34.4" | None, "ok": True |
+    False | None, "min": "0.12.7"}``. ``ok`` is None when that can't be told:
+    Ollama didn't answer, or answered with no usable version (``0.0.0``, a
+    build from source). Never raises."""
+    import httpx
+
+    minimum = ".".join(map(str, MIN_OLLAMA_VERSION))
+    text = None
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as c:
+            resp = await c.get(f"{_ollama_base(base_url)}/api/version")
+            resp.raise_for_status()
+            payload = resp.json()
+        raw = payload.get("version") if isinstance(payload, dict) else None
+        text = raw.strip()[:40] if isinstance(raw, str) and raw.strip() else None
+    except Exception as e:  # noqa: BLE001 — unknown, not a failure
+        log.debug("ollama /api/version failed: %s", e)
+    parsed = _parse_ollama_version(text)
+    return {"version": text, "ok": None if parsed is None else parsed >= MIN_OLLAMA_VERSION, "min": minimum}
+
+
 def _parse_ollama_version(text: Any) -> tuple[int, int, int] | None:
     """``"0.34.2"`` → ``(0, 34, 2)``; a pre-release suffix ("0.9.1-rc0") is
     ignored. None for anything else, and for ``0.0.0``, which is what a
@@ -240,6 +275,7 @@ async def chat_stream(
     num_ctx: int | None = None,
     num_predict: int | None = None,
     temperature: float | None = None,
+    format: dict[str, Any] | str | None = None,
 ) -> AsyncIterator[str]:
     """Stream one multi-turn chat completion via ``POST /api/chat``, yielding
     assistant-content deltas as they arrive.
@@ -270,7 +306,9 @@ async def chat_stream(
     ``num_predict`` caps the reply's length in tokens (unset or 0: no cap);
     a reply stopped by it ends with ``done_reason`` ``"length"`` in
     ``stats``. ``temperature`` (None: the model's own) goes out as that
-    option: 0 for a call that copies (a letter's transcription)."""
+    option: 0 for a call that copies (a letter's transcription).
+    ``format`` (None: not sent) is Ollama's structured output: ``"json"``
+    or a JSON schema the reply must follow (the photo captions, 1.5.0)."""
     import httpx
 
     url = f"{_ollama_base(base_url)}/api/chat"
@@ -288,12 +326,18 @@ async def chat_stream(
         body["options"] = options
     if think is not None:
         body["think"] = think
+    if format is not None:
+        body["format"] = format
     # And the same keep_alive when this is one of the voice models.
     keep_alive = _keep_alive_for_model(model)
     if keep_alive is not None:
         body["keep_alive"] = keep_alive
     timeout = httpx.Timeout(connect=connect_timeout, read=None, write=30.0, pool=connect_timeout)
-    async with httpx.AsyncClient(timeout=timeout) as c:
+
+    # A generation in flight for as long as this stream is open
+    # (domovoi/llm_activity.py: on a Mac, speech is heard on the processor
+    # meanwhile).
+    async with llm_activity.generating("chat_stream"), httpx.AsyncClient(timeout=timeout) as c:
         while True:
             async with c.stream("POST", url, json=body) as resp:
                 if resp.status_code >= 400:
@@ -460,6 +504,33 @@ VOICE_QA_SYSTEM_PROMPT = (
 )
 
 
+# "Tell me, how far away is Saturn from Earth?" opens like an order, and
+# the prompt's "you can only talk ... when asked to, say I can't" made the
+# QA model refuse it ("I can't do that. Maybe try a search engine?", live
+# 2026-11-24) where the bare question is answered. A polite lead-in before
+# a question is dropped from what the model reads; the question is kept
+# whole. Only before a question word: "tell me a joke", "tell me about
+# Mars" and "let me know when ..." stay as they are.
+_QUESTION_LEAD_IN_RE = re.compile(
+    r"^\s*(?:(?:so|okay|ok|hey|well|um|uh)\b[,.]?\s+)?"
+    r"(?:(?:can|could|would|will) you\s+)?(?:please\s+)?"
+    r"(?:tell me|do you know|i(?:'d| would) like to know|i want to know|i wonder|i was wondering)"
+    r"\s*(?:,|:|\.\.\.)?\s+"
+    r"(?P<q>(?:how|what|what's|whats|when|where|who|whom|whose|why|which|is|are|was|were|does|did|has)\b.*)\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def plain_question(transcript: str) -> str:
+    """``transcript`` without a polite lead-in before its question ("tell
+    me, how far is Saturn?" → "how far is Saturn?"); else as it was."""
+    m = _QUESTION_LEAD_IN_RE.match(transcript or "")
+    if m is None:
+        return transcript
+    q = m.group("q").strip()
+    return q[:1].upper() + q[1:]
+
+
 def voice_qa_system_prompt(profile_prefix: str | None = None) -> str:
     """The spoken Q&A system prompt, with the speaker's profile blob (their
     memories, favorites, preferences) AFTER the fixed instructions. Ollama
@@ -487,7 +558,18 @@ def voice_qa_system_prompt(profile_prefix: str | None = None) -> str:
 # Domovoi's own promo image with "hey domo!" and qwen3-vl 2B replied "I see
 # you're excited to meet Domovoi ... I'm not a voice assistant". Written
 # chat, not speech: the reply is rendered as Markdown, so none of the voice
-# prompt's "no markdown, short sentences" here.
+# prompt's "no markdown, short sentences" here. Memories: a typed
+# "remember that …" / "forget that …" is done before the model is asked
+# (web/backend/api/chat_memory.py), so a model reply that says it will
+# remember or has forgotten something is never true; that sentence says
+# so (2026-11-25). House actions: a typed command ("announce dinner is
+# ready", "set a timer") is done by the house's router before the model is
+# asked (chat.py, the router hop), and the model is only asked when nothing
+# was done, so a reply that says it announced, set or played something, or
+# will, is never true (1.5.0: "I'll let them know…" while nothing was
+# announced). The last sentence says so, and gives it a true line to say
+# instead; it names no feature, so the model never says it can't set
+# timers or print.
 CHAT_SYSTEM_PROMPT = (
     "You are {bot}, this household's own assistant. You run on the "
     "household's own server and talk with the people who live here: by "
@@ -495,7 +577,14 @@ CHAT_SYSTEM_PROMPT = (
     "where this chat is. When someone greets you or says your name{nick}, "
     "they are talking to you: greet them back and answer as {bot}, in the "
     "first person. You are {bot}, not the person writing to you, and never "
-    "talk about {bot} as if it were someone else."
+    "talk about {bot} as if it were someone else. Printing is handled by "
+    "{bot} itself when someone asks (\"print this\"): never say you "
+    "can't print. You can't save or delete memories yourself, so never say "
+    "you'll remember something or that you've forgotten it: tell them to "
+    "write \"remember that …\" or \"forget that …\" and {bot} will do it. "
+    "If you were asked to do something in the house, it wasn't done: say so "
+    "plainly and suggest saying it again or saying it in a room; never say "
+    "you did it or will."
 )
 
 # Added for a call that carries pictures (the vision model). The model has
@@ -738,6 +827,10 @@ _EXTRACT_MEMORIES_SYSTEM_PROMPT = (
     "- Do NOT include transient state (what's happening right now, "
     "today's weather, current emotion).\n"
     "- Do NOT include facts about the assistant or third parties.\n"
+    "- Write each fact in the user's own words, first person, the way "
+    "they would say it: \"My pets are Biscuit and Pepper\", \"I'm "
+    "allergic to peanuts\". Never write \"the user\", \"they\" or "
+    "\"their\" for the user.\n"
     "- Confidence: 1.0 = the user explicitly stated it; 0.7 = "
     "strongly implied across multiple turns; 0.5 = only mentioned "
     "once in passing.\n"
@@ -1141,6 +1234,10 @@ class RealOllamaClient:
                 write=10.0,
                 pool=5.0,
             ),
+            # Counts each generation in flight (domovoi/llm_activity.py):
+            # on a Mac the speech service hears a turn on the processor
+            # instead while the shared graphics chip is busy here.
+            transport=llm_activity.TrackingTransport(),
         )
         self._url = url
         # See `cold_models`; shared with the cold-start twin (a shallow copy).
@@ -1632,7 +1729,7 @@ class RealOllamaClient:
         context — AFTER the fixed instructions (``voice_qa_system_prompt``).
         """
         messages = self._build_messages(
-            transcript, voice_qa_system_prompt(profile_prefix), history
+            plain_question(transcript), voice_qa_system_prompt(profile_prefix), history
         )
         text, problem = "", "empty"
         for attempt in (1, 2):
@@ -1679,7 +1776,8 @@ class RealOllamaClient:
         stream into speakable sentences (retry on nothing usable, never a
         cut tail) are domovoi.spoken_answer's."""
         return self.stream_qa(
-            transcript, system_prompt=voice_qa_system_prompt(profile_prefix), history=history,
+            plain_question(transcript), system_prompt=voice_qa_system_prompt(profile_prefix),
+            history=history,
         )
 
     # ── cold starts: what's loaded, a long-timeout twin, the warm-up ─────
@@ -1771,6 +1869,7 @@ class RealOllamaClient:
                     write=10.0,
                     pool=5.0,
                 ),
+                transport=llm_activity.TrackingTransport(),
             )
             twin._cold_twin = twin
             self._cold_twin = twin

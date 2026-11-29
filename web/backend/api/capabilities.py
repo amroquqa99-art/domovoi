@@ -24,7 +24,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter
 
-from domovoi.host_kind import host_kind
+from domovoi.host_kind import host_kind, mac_card_helper
 from domovoi.plugins_runtime.accent import manifest_accent
 
 from web.backend.plugin_host import HOST
@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/capabilities", tags=["capabilities"])
 
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.4.1"
 DOMOVOI_API = "1.0.0"
 
 # Static display table for CORE handlers (§8): name → label/tone. Kept
@@ -42,8 +42,10 @@ DOMOVOI_API = "1.0.0"
 # /api/capabilities never consults the core's in-memory registry.
 CORE_HANDLER_DISPLAY: list[dict[str, str]] = [
     {"name": "dismiss",       "label": "Dismiss",        "tone": "neutral"},
+    {"name": "support_session", "label": "Support session", "tone": "device"},
     {"name": "help",          "label": "Help",           "tone": "info"},
     {"name": "help_desk",     "label": "Help desk",      "tone": "info"},
+    {"name": "house_facts",   "label": "House facts",    "tone": "info"},
     {"name": "voice_profile", "label": "Voice Profile",  "tone": "info"},
     {"name": "wifi",          "label": "Wi-Fi",          "tone": "device"},
     {"name": "voice",         "label": "Voice",          "tone": "device"},
@@ -56,6 +58,7 @@ CORE_HANDLER_DISPLAY: list[dict[str, str]] = [
     {"name": "repeat",        "label": "Repeat",         "tone": "info"},
     {"name": "double_check",  "label": "Double-Check",   "tone": "info"},
     {"name": "dropin",        "label": "Drop-In",        "tone": "comms"},
+    {"name": "friend_houses", "label": "Friend Houses",  "tone": "info"},
     {"name": "intercom",      "label": "Intercom",       "tone": "comms"},
     {"name": "chat_mode",     "label": "Chat Mode",      "tone": "comms"},
     {"name": "printing",      "label": "Printing",       "tone": "device"},
@@ -68,6 +71,7 @@ CORE_HANDLER_DISPLAY: list[dict[str, str]] = [
     {"name": "playlist",      "label": "Playlists",      "tone": "media"},
     {"name": "music_alias",   "label": "Music names",    "tone": "media"},
     {"name": "music",         "label": "Music",          "tone": "media"},
+    {"name": "media_search",  "label": "Photos & videos", "tone": "media"},
     {"name": "library",       "label": "Library",        "tone": "media"},
 ]
 
@@ -87,7 +91,7 @@ def _features() -> dict[str, bool]:
     ``ai`` is live."""
     from domovoi import ai_features
 
-    # The household's AI switch (Settings → Models), read live from .env
+    # The household's AI switch (Settings → Chat & AI → Models), read live from .env
     # like the core does (domovoi/ai_features.py): false hides Chat in the
     # dashboard and the app, which treat a missing key as true (an older
     # server). Not restart-tier, unlike the flags below.
@@ -156,6 +160,9 @@ async def capabilities() -> dict[str, Any]:
         # Satellites page reads "wsl" to explain why USB adoption and
         # writing a card aren't offered on a Windows install.
         "host_kind": host_kind(),
+        # On a Mac: its menu-bar icon has Prepare an SD card... (the
+        # Satellites page's empty state points there instead of Finder).
+        "mac_card_helper": mac_card_helper(),
     }
 
 

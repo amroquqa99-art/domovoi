@@ -146,7 +146,8 @@ def lan_origin_regex(port: int | None = None) -> str:
     alternatives = [a.replace(r"(:\d+)?", suffix) for a in _LAN_ORIGIN_ALTERNATIVES]
     for name in configured_hosts():
         alternatives.append(re.escape(name.lstrip("*.")) + suffix)
-    return r"^https?://(" + r"|".join(alternatives) + r")$"
+    # \Z, not $: $ also matches before a final newline (CORE-46).
+    return r"^https?://(" + r"|".join(alternatives) + r")\Z"
 
 
 def origin_allowed(origin: str | None) -> bool:
@@ -262,6 +263,9 @@ UPLOAD_LIMITS: tuple[tuple[str, int], ...] = (
     # A document for a chat, and one a phone hands over to be read
     # (chat_documents.py caps the file itself at 100 MB, as it streams).
     ("/api/chat/documents", 101 * 1024 * 1024),
+    # A video for a chat: the body is the file, streamed to disk as it
+    # arrives (domovoi/chat_video/limits.py caps it at 2 GiB, as it streams).
+    ("/api/chat/videos", 2 * 1024 * 1024 * 1024 + 64 * 1024),
     # A phone chat's letter photo for the home server to read (D6): 8 MB
     # (web/backend/api/chat_letters.py MAX_PHOTO_BYTES) plus its form; the
     # handler reads it into memory, never spooled.
@@ -277,6 +281,11 @@ UPLOAD_LIMITS: tuple[tuple[str, int], ...] = (
     # (at most 100 MB, web/backend/api/printers.py) and posts it here.
     ("/v1/print/preview", 101 * 1024 * 1024),
     ("/v1/print/jobs", 101 * 1024 * 1024),
+    # An update from an offline kit (domovoi/kit_update.py): kit.json (at
+    # most 64 MiB, offline_kit/format.py MAX_KIT_JSON), then each file in
+    # chunks of at most 16 MiB (CHUNK_MAX), on the core and the web door.
+    ("/v1/admin/offline-kit/update", 65 * 1024 * 1024),
+    ("/api/offline-kit/update", 65 * 1024 * 1024),
 )
 
 
@@ -358,7 +367,7 @@ class BodyLimitMiddleware:
 
         if declared is not None and declared > limit:
             log.warning(
-                "refused %s %s: Content-Length %d over the %d-byte limit",
+                "refused %s %r: Content-Length %d over the %d-byte limit",
                 scope.get("method"), scope.get("path"), declared, limit,
             )
             await _send_413(send, limit, scope.get("path", "") or "")
@@ -374,7 +383,7 @@ class BodyLimitMiddleware:
                 read += len(message.get("body") or b"")
                 if read > limit:
                     log.warning(
-                        "cut off %s %s: body passed the %d-byte limit",
+                        "cut off %s %r: body passed the %d-byte limit",
                         scope.get("method"), scope.get("path"), limit,
                     )
                     responded = True
