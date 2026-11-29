@@ -391,12 +391,39 @@ public final class AwayModel {
 
     // MARK: the offer
 
-    /// A token was just accepted at home: offer away chat, once, if it isn't
-    /// set up.
-    public func paired() {
-        guard !enrolled else { return }
+    /// Why the offer is being made (core-0092).
+    public enum OfferMoment: Sendable {
+        /// A token was just accepted at home.
+        case paired
+        /// Someone claimed or confirmed their profile on this phone ("this is
+        /// me", "this phone belongs to").
+        case profileClaimed
+    }
+
+    /// Offer away chat, once for this moment: only while it isn't set up,
+    /// at home, and only when the house says it is available
+    /// (`GET /api/away/status` answers `house: on`; not `away_off` or
+    /// `internet_off`). "Not now" leaves the Settings switch as the way in;
+    /// the next claim offers it again.
+    public func offer(after moment: OfferMoment) async {
+        let at = server()
+        guard !enrolled, atHome, !offerUp, !ServerCredentials.isBlank(at) else { return }
+        let s: AwayStatus
+        do {
+            s = try await api.status()
+        } catch {
+            // Not on the home network (`lan_only`), a guest phone, a house
+            // from before away chat: no offer.
+            return
+        }
+        guard ServerCredentials.normalize(server()) == ServerCredentials.normalize(at), atHome, !enrolled else { return }
+        status = s
+        guard s.house == "on" else { return }
         offerUp = true
     }
+
+    /// A token was just accepted at home (``offer(after:)``).
+    public func paired() async { await offer(after: .paired) }
 
     public func offerAnswered(_ yes: Bool) {
         offerUp = false

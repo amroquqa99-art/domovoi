@@ -413,16 +413,17 @@ final class AwayModelTests: XCTestCase {
         calls.answers["POST /api/away/enroll"] = .success(Data("""
         {"onion":"\(String(repeating: "e", count: 56)).onion","port":80,"house_noise_pub":"\(AwayKeyCodec.base64url(house.key.publicKey))","proto":1,"state":"ready"}
         """.utf8))
+        calls.answers["GET /api/away/status"] = .success(Data(#"{"house":"on","enrolled":false,"state":null}"#.utf8))
         let keys = AwayKeyStore()
         let (m, _) = model(house, keys: keys, calls: calls)
-        m.paired()
+        await m.paired()
         XCTAssertTrue(m.offerUp)
         m.offerAnswered(true)
         XCTAssertFalse(m.offerUp)
         let on = await awayEventually { m.enrolled }
         XCTAssertTrue(on)
         XCTAssertEqual(keys.enrolment?.onion, String(repeating: "e", count: 56) + ".onion")
-        m.paired()
+        await m.paired()
         XCTAssertFalse(m.offerUp, "already set up: no offer")
     }
 
@@ -431,10 +432,12 @@ final class AwayModelTests: XCTestCase {
         let calls = Calls()
         calls.answers["POST /api/away/enroll"] = .failure(.refused(ApiFailure(status: 409, message: "",
                                                                               body: #"{"detail":"x","code":"away_off"}"#)))
+        calls.answers["GET /api/away/status"] = .success(Data(#"{"house":"on","enrolled":false,"state":null}"#.utf8))
         let (m, _) = model(house, calls: calls)
-        m.paired()
+        await m.paired()
+        XCTAssertTrue(m.offerUp)
         m.offerAnswered(false)
-        XCTAssertTrue(calls.seen.isEmpty)
+        XCTAssertEqual(calls.seen, ["GET /api/away/status"], "Not now enrols nothing")
         await m.turnOn()
         XCTAssertFalse(m.enrolled)
         XCTAssertEqual(m.line, AwayStrings.awayOff)

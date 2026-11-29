@@ -38,7 +38,7 @@ struct AwayChatSettingsCard: View {
                 Button(AwayStrings.turnOff) { Task { await away.turnOff() } }
                     .frame(minHeight: 44)
             } else {
-                Button(AwayStrings.offerYes) { Task { await away.turnOn() } }
+                Button(AwayStrings.turnOn) { Task { await away.turnOn() } }
                     .frame(minHeight: 44)
             }
         }

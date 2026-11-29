@@ -851,8 +851,9 @@ public final class ShellModel {
         dismissedPairing = false
         dismissedWithToken = nil
         refresh()
-        // The away chat offer, right after pairing (1.5.0).
-        away.paired()
+        // The away chat offer, right after pairing (1.5.0, core-0092).
+        let away = self.away
+        Task { await away.offer(after: .paired) }
     }
 
     /// `use this phone's media`, on the token-trouble card

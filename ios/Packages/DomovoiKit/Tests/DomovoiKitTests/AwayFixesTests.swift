@@ -670,3 +670,90 @@ final class AwayLeaveTests: XCTestCase {
         XCTAssertTrue(received.isEmpty)
     }
 }
+
+// MARK: - core-0092: the offer, on a profile claim and after pairing
+
+@MainActor
+final class AwayOfferTests: XCTestCase {
+
+    private func offered(house state: String, atHome: Bool = true, enrolled: Bool = false,
+                         moment: AwayModel.OfferMoment = .profileClaimed) async -> (Bool, AwayCalls) {
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        calls.answer("GET /api/away/status", #"{"house":"\#(state)","enrolled":false,"state":null}"#)
+        let keys = AwayKeyStore()
+        if enrolled { keys.keep(await fakeEnrolment(house: house, server: home)) }
+        let (m, _) = awayModel(house, keys: keys, calls: calls)
+        m.controller.homeChanged(atHome: atHome)
+        await m.offer(after: moment)
+        return (m.offerUp, calls)
+    }
+
+    func testTheWordsAndButtons() {
+        XCTAssertEqual(AwayStrings.offer, "Chat with your house when you're away? You can turn this off any time.")
+        XCTAssertEqual(AwayStrings.offerYes, "Yes")
+        XCTAssertEqual(AwayStrings.offerNo, "Not now")
+    }
+
+    func testOfferedOnAClaimAndAfterPairingWhenTheHouseHasItOn() async {
+        let (claim, calls) = await offered(house: "on")
+        XCTAssertTrue(claim)
+        XCTAssertEqual(calls.seen, ["GET /api/away/status"], "the house is asked first")
+        let (paired, _) = await offered(house: "on", moment: .paired)
+        XCTAssertTrue(paired)
+    }
+
+    func testNotOfferedWhenTheHouseHasItOffOrNoInternet() async {
+        let (off, _) = await offered(house: "away_off")
+        XCTAssertFalse(off)
+        let (internet, _) = await offered(house: "internet_off")
+        XCTAssertFalse(internet)
+    }
+
+    func testNotOfferedAwayOrWhenSetUpOrWhenTheStatusIsRefused() async {
+        let (away, awayCalls) = await offered(house: "on", atHome: false)
+        XCTAssertFalse(away)
+        XCTAssertTrue(awayCalls.seen.isEmpty, "not on the home network: nothing asked")
+        let (setUp, setUpCalls) = await offered(house: "on", enrolled: true)
+        XCTAssertFalse(setUp)
+        XCTAssertTrue(setUpCalls.seen.isEmpty)
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        calls.answers["GET /api/away/status"] = .failure(.refused(ApiFailure(status: 403, message: "",
+                                                                           body: #"{"code":"lan_only"}"#)))
+        let (m, _) = awayModel(house, calls: calls)
+        await m.offer(after: .profileClaimed)
+        XCTAssertFalse(m.offerUp)
+    }
+
+    func testOncePerClaimAndNotNowLeavesSettingsAsTheWayIn() async {
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        calls.answer("GET /api/away/status", #"{"house":"on","enrolled":false,"state":null}"#)
+        let (m, _) = awayModel(house, calls: calls)
+        await m.offer(after: .profileClaimed)
+        await m.offer(after: .profileClaimed)
+        XCTAssertTrue(m.offerUp)
+        XCTAssertEqual(calls.seen.count, 1, "one offer up at a time")
+        m.offerAnswered(false)
+        XCTAssertFalse(m.offerUp)
+        XCTAssertFalse(m.enrolled)
+        XCTAssertFalse(calls.seen.contains("POST /api/away/enroll"))
+        // The next claim is a new moment.
+        await m.offer(after: .profileClaimed)
+        XCTAssertTrue(m.offerUp)
+    }
+
+    func testYesEnrols() async {
+        let house = FakeAwayHouse()
+        let calls = AwayCalls()
+        calls.answer("GET /api/away/status", #"{"house":"on","enrolled":false,"state":null}"#)
+        calls.answer("POST /api/away/enroll", enrolAnswer(house, state: "starting"))
+        let (m, _) = awayModel(house, calls: calls)
+        await m.offer(after: .profileClaimed)
+        m.offerAnswered(true)
+        let on = await awayEventually { m.enrolled }
+        XCTAssertTrue(on)
+        XCTAssertEqual(m.line, AwayStrings.gettingReady)
+    }
+}

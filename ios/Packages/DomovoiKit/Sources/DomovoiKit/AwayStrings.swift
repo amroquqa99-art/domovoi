@@ -29,8 +29,11 @@ public enum AwayStrings {
     /// Over 32,000 code points (the home send's cap, core-0078).
     public static let tooLong = "That message is too long to send."
 
-    /// The offer, right after pairing and in Settings (core-0070).
+    /// The offer, on a profile claim, right after pairing and in Settings
+    /// (core-0070, core-0092), with its two buttons.
     public static let offer = "Chat with your house when you're away? You can turn this off any time."
+    public static let offerYes = "Yes"
+    public static let offerNo = "Not now"
 
     // MARK: this app's own
 
@@ -38,8 +41,8 @@ public enum AwayStrings {
     public static let marker = "Away"
     public static let markerLabel = "Away chat: talking to your house from away"
 
-    public static let offerYes = "Turn on"
-    public static let offerNo = "Not now"
+    /// Settings' own button.
+    public static let turnOn = "Turn on"
     public static let settingsTitle = "Chat from away"
     public static let settingsOn = "On for this phone"
     public static let settingsOff = "Off for this phone"
