@@ -270,7 +270,7 @@ def test_declared_confirmation_kinds_cover_known_flows() -> None:
         },
         "media_search": {"core.media_send"},
         # N20: "What should I announce?", and typed chat's read-back of the reply.
-        "intercom": {"core.intercom_what", "core.intercom_confirm"},
+        "intercom": {"core.intercom_what", "core.intercom_confirm", "core.intercom_tale"},
         "timer": {"core.timer_how_long"},
         "reminder": {"core.alarm_what_time", "core.reminder_what_when"},
     }

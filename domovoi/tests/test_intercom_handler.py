@@ -299,8 +299,7 @@ def test_the_message_is_what_to_say_in_the_words_said(said: str, announced: str)
 
 @pytest.mark.parametrize("said", [
     "let me know when the pizza is ready", "let me know if it rains", "let us know",
-    "tell me a joke", "tell me about the moon", "tell everyone a joke", "tell everyone a story",
-    "tell everybody another joke", "let everyone know things", "tell the kitchen dinner is ready",
+    "tell me a joke", "tell me about the moon", "let everyone know things", "tell the kitchen dinner is ready",
     "make an announcement sound better", "what makes an announcement good",
 ])
 def test_no_other_words_are_taken(said: str) -> None:
@@ -467,6 +466,62 @@ def test_these_are_not_a_message_for_someone(named_house, said: str) -> None:
 def test_split_known_takes_the_longest_name(named_house, said, kind, rest) -> None:
     t = named_house.split_known(said)
     assert t is not None and (t.kind, t.rest) == (kind, rest)
+
+
+@pytest.mark.parametrize(("said", "kind", "about"), [
+    ("tell everyone a joke", "a joke", None),
+    ("can you tell everyone a story", "a story", None),
+    ("tell the house a fun fact", "a fun fact", None),
+    ("tell everyone at home a joke about cats", "a joke", "about cats"),
+    ("Tell everybody another joke, please", "another joke", None),
+    ("tell the whole house a bedtime story about dragons", "a bedtime story", "about dragons"),
+])
+def test_a_joke_for_everyone_is_its_own_path_never_an_announcement(said, kind, about) -> None:
+    from domovoi.handlers.intercom import (
+        _LET_NAME_KNOW_RE, _TELL_HOUSE_TALE_RE, _TELL_KNOWN, _TELL_RE, _TELL_THAT_RE, IntercomHandler,
+    )
+
+    plain = _plain(said)
+    m = _TELL_HOUSE_TALE_RE.match(plain)
+    assert m and (m.group("kind"), m.group("about")) == (kind, about), said
+    # Never one of the announce paths.
+    assert not any(rx.match(plain) for rx in (_TELL_RE, _TELL_KNOWN, _LET_NAME_KNOW_RE, _TELL_THAT_RE)), said
+    hits = [fp.method.__name__ for fp in IntercomHandler().fast_paths if fp.pattern.match(plain)]
+    assert hits == ["_offer_tale"], said
+
+
+@pytest.mark.parametrize("said", [
+    "tell me a joke", "tell us a story", "tell everyone dinner is ready", "tell everyone the joke is on them",
+    "tell everyone a joke is not funny when it is about them, no",
+])
+def test_not_a_joke_for_everyone(said: str) -> None:
+    from domovoi.handlers.intercom import _TELL_HOUSE_TALE_RE
+
+    assert _TELL_HOUSE_TALE_RE.match(_plain(said)) is None, said
+
+
+def test_a_story_is_cut_at_a_sentence() -> None:
+    from domovoi.handlers.intercom import TALE_MAX_CHARS, cap_tale
+
+    story = " ".join(f"Sentence number {n} of the story goes here." for n in range(40))
+    cut = cap_tale(story)
+    assert len(cut) <= TALE_MAX_CHARS and cut.endswith("goes here.")
+    assert cap_tale("A short one.") == "A short one."
+    assert cap_tale("word " * 300).endswith("…")
+
+
+@pytest.mark.asyncio
+async def test_a_joke_for_everyone_with_ai_off_is_the_houses_ai_off_answer() -> None:
+    from domovoi import ai_features
+    from domovoi.handlers.intercom import _TELL_HOUSE_TALE_RE, CANT_MAKE_ONE_TEXT, IntercomHandler
+
+    ctx = Context(session_id=uuid4(), room_id="kitchen", online=True)
+    with ai_features.override(False):
+        joke = await IntercomHandler()._offer_tale(_TELL_HOUSE_TALE_RE.match("tell everyone a joke"), ctx, None)
+        fact = await IntercomHandler()._offer_tale(_TELL_HOUSE_TALE_RE.match("tell everyone a fun fact"), ctx, None)
+    assert joke.text == ai_features.off_request_line("tell me a joke") and not joke.announce_text
+    assert "can't tell jokes" in joke.text
+    assert fact.text == CANT_MAKE_ONE_TEXT and not fact.expect_followup
 
 
 def test_a_first_name_two_people_share_is_no_name(named_house) -> None:

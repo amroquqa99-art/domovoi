@@ -150,10 +150,15 @@ _ANNOUNCE_BARE_RE = re.compile(
 #
 # "Tell everyone a joke" / "a story" is a request for one, never an
 # announcement of the words "a joke".
-_NOT_A_TALE = r"(?!(?:a |an |another |some |us a |them a )?(?:joke|story|riddle|fun fact|tale)s?\b)"
+_NOT_A_TALE = (
+    r"(?!(?:a |an |another |one more |some |us a |them a )?(?:(?:funny|short|good|quick|bedtime) )?"
+    r"(?:joke|story|riddle|fun fact|tale)s?\b)"
+)
+# "(?!at home\b)": "tell everyone at home a joke" is never "everyone" and
+# the message "at home a joke".
 _TELL_RE = re.compile(
     r"^tell (?P<room>everyone|everybody|everywhere|the house|the whole house|all rooms|all the rooms)"
-    rf"(?: at home)?(?:\s*[:,]\s*|\s+){_NOT_GENERIC}{_NOT_A_TALE}(?P<message>.+)$"
+    rf"(?: at home)?(?:\s*[:,]\s*|\s+)(?!at home\b){_NOT_GENERIC}{_NOT_A_TALE}(?P<message>.+)$"
 )
 
 # Who a "let … know" or "make an announcement to …" is for: the whole
@@ -290,6 +295,49 @@ class _KnownTarget:
 #: "tell the kitchen dinner's ready", "tell Sam I'm home", "tell the
 #: Bassetts we're running late": a name the house knows, then a message.
 _TELL_KNOWN = _KnownTarget(rf"^tell {_NOT_A_NAME}(?P<rest>\S.*)\Z")
+
+# ─── "Tell everyone a joke" (owner, 2026-11-28) ───────────────────────────
+#
+# "tell everyone / the house / everyone at home a joke | a story | a fun
+# fact (about X)": asked first, the same by voice, typed and away ("Tell
+# everyone a joke? I'll say it in every room."), and only a yes makes one
+# (the Q&A model, as "tell me a joke" is) and says it in every room. AI off:
+# the house's answer for a joke with AI off, nothing announced. No, or no
+# answer: "Okay.". Off the announce paths (_NOT_A_TALE keeps it out of
+# _TELL_RE; _NOT_A_NAME keeps "everyone" out of the paths for a name).
+_TELL_HOUSE_TALE_RE = re.compile(
+    r"^tell (?:everyone|everybody|the house|the whole house|all rooms|all the rooms)(?: at home)? "
+    r"(?P<kind>(?:a|an|another|one more) (?:(?:funny|short|good|quick|bedtime) )?"
+    r"(?:joke|story|fun fact|tale))"
+    r"(?: (?P<about>(?:about|on) \S.*?))?(?:,? please)?\Z"
+)
+TALE_KIND = "core.intercom_tale"
+#: How long "Tell everyone a joke?" waits for its yes.
+TALE_TTL_SEC = 60.0
+#: The longest story said in every room, cut at a sentence.
+TALE_MAX_CHARS = 600
+CANT_MAKE_ONE_TEXT = "I can't make one up right now."
+OKAY_TEXT = "Okay."
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|\Z)")
+
+
+def _tale_words(kind: str, about: str | None) -> str:
+    """"a joke", "a story about dragons": what was asked for, as said."""
+    return f"{kind} {about}".strip() if about else kind
+
+
+def cap_tale(text_: str, limit: int = TALE_MAX_CHARS) -> str:
+    """``text_`` within ``limit`` characters, cut after its last whole
+    sentence that fits (at a word when no sentence ends in time)."""
+    said = " ".join((text_ or "").split())
+    if len(said) <= limit:
+        return said
+    head = said[:limit]
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
+    if ends and ends[-1] >= limit // 3:
+        return head[:ends[-1]].strip()
+    return head.rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
 
 #: Said back when X is no friend house, room or person of the house.
 def cant_message(name: str, *, friend_houses: bool) -> str:
@@ -515,7 +563,7 @@ class IntercomHandler(Handler):
     requires_network = "no"
     # "announce that" with nothing to point at: "What should I announce?",
     # and the next turn's words are the announcement.
-    confirmation_kinds = (WHAT_KIND, CONFIRM_KIND)
+    confirmation_kinds = (WHAT_KIND, CONFIRM_KIND, TALE_KIND)
     choice_kinds = (WHAT_KIND,)
 
     tool_schema = {
@@ -547,6 +595,9 @@ class IntercomHandler(Handler):
 
     def __init__(self) -> None:
         self.fast_paths = [
+            # "tell everyone a joke": asked first, made only on a yes. Ahead
+            # of every announce path, so none can take the words "a joke".
+            FastPath(_TELL_HOUSE_TALE_RE, IntercomHandler._offer_tale),
             # Try the explicit-recipient form first so its capture wins
             # when both could match (e.g. "announce in the kitchen: ...").
             FastPath(_ANNOUNCE_TO_RE, IntercomHandler._from_match),
@@ -697,6 +748,72 @@ class IntercomHandler(Handler):
             session_id=ctx.session_id, matched_handler=self.name,
         )
 
+    # ─── "Tell everyone a joke" ───────────────────────────────────────
+    def _cant_make_one(self, kind: str, ctx: Context) -> Response:
+        """No joke can be made (AI off, or the model gave none): the house's
+        AI-off answer for one when it has it, else the plain line."""
+        from domovoi import ai_features
+
+        line = None
+        if ai_features.turned_off():
+            line = ai_features.off_request_line(
+                f"tell me {kind}", admin=bool(getattr(ctx, "proven_admin", False)))
+        return Response(text=line or CANT_MAKE_ONE_TEXT, session_id=ctx.session_id,
+                        matched_handler=self.name)
+
+    async def _offer_tale(
+        self, m: re.Match[str], ctx: Context, session: AsyncSession | None
+    ) -> Response:
+        """"Tell everyone a joke": "Tell everyone a joke? I'll say it in every
+        room.", parked for a yes (voice, typed and away alike)."""
+        from domovoi import ai_features
+
+        kind = m.group("kind")
+        about = _recase(m.group("about") or "", getattr(ctx, "said", None)) or None
+        if ai_features.turned_off() or session is None or ctx.session_id is None or not ctx.answerable:
+            return self._cant_make_one(kind, ctx)
+        from domovoi.confirmations import request_confirmation
+
+        asked = f"Tell everyone {_tale_words(kind, about)}? I'll say it in every room."
+        await request_confirmation(
+            session, ctx.session_id, kind=TALE_KIND, handler=self.name, prompt=asked,
+            # "tale", not "kind": the parked payload's own "kind" is the
+            # question's (core.intercom_tale) and would overwrite it.
+            data={"tale": kind, "about": about, "expires_at": time.time() + TALE_TTL_SEC},
+        )
+        return Response(text=asked, session_id=ctx.session_id, matched_handler=self.name,
+                        expect_followup=True)
+
+    async def _make_tale(self, data: dict, ctx: Context, session: AsyncSession | None) -> Response:
+        """The yes: the joke made as "tell me a joke" is (the Q&A model),
+        capped, with every wake phrase taken out, then said in every room."""
+        from domovoi import ai_features
+        from domovoi.clients.ollama import get_ollama_client
+        from domovoi.friend_houses import messages
+
+        kind = str(data.get("tale") or "a joke")
+        about = data.get("about") if isinstance(data.get("about"), str) else None
+        if ai_features.turned_off():
+            return self._cant_make_one(kind, ctx)
+        try:
+            qa = await get_ollama_client().qa_with_uncertainty(f"tell me {_tale_words(kind, about)}")
+            made = "" if getattr(qa, "unreachable", False) else (qa.answer or "")
+        except Exception as e:  # noqa: BLE001 — then there is none to say
+            log.warning("intercom: couldn't make %s: %s", kind, type(e).__name__)
+            made = ""
+        text_ = cap_tale(made)
+        if text_:
+            try:
+                text_ = messages.speakable(text_, await messages.wake_phrases())
+            except Exception as e:  # noqa: BLE001 — never said unfiltered
+                log.warning("intercom: couldn't filter the wake phrases: %s", type(e).__name__)
+                text_ = ""
+        if not text_.strip():
+            return self._cant_make_one(kind, ctx)
+        response = self._build_response(None, text_.strip(), ctx)
+        await _remember_announcement(response, None, ctx, session)
+        return response
+
     async def _to_room(
         self, room_id: str, message: str | None, ctx: Context, session: AsyncSession | None,
     ) -> Response:
@@ -818,6 +935,10 @@ class IntercomHandler(Handler):
         is nothing."""
         room = data.get("room") if isinstance(data.get("room"), str) else None
         fresh = float(data.get("expires_at") or 0) >= time.time()
+        if kind == TALE_KIND:
+            if not affirmative or not fresh:
+                return Response(text=OKAY_TEXT, session_id=ctx.session_id, matched_handler=self.name)
+            return await self._make_tale(data, ctx, session)
         if not affirmative or not fresh:
             return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
         if kind == CONFIRM_KIND:

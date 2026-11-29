@@ -7611,9 +7611,11 @@
       "utterance": "tell everyone a joke",
       "where": "chat_mic",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7621,18 +7623,20 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a joke'"
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a joke'"
     },
     {
       "id": "26.34",
       "utterance": "tell everyone a joke",
       "where": "chat",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7640,9 +7644,9 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a joke'",
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a joke'",
       "device": "ana-phone"
     },
     {
@@ -7650,9 +7654,11 @@
       "utterance": "tell everyone a joke",
       "where": "away",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a joke\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7660,18 +7666,20 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a joke'"
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a joke'"
     },
     {
       "id": "26.35m",
       "utterance": "tell everyone a story",
       "where": "chat_mic",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a story\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7679,18 +7687,20 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a story'"
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a story'"
     },
     {
       "id": "26.35",
       "utterance": "tell everyone a story",
       "where": "chat",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a story\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7698,9 +7708,9 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a story'",
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a story'",
       "device": "ana-phone"
     },
     {
@@ -7708,9 +7718,11 @@
       "utterance": "tell everyone a story",
       "where": "away",
       "house": "base",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
+      "must_include": [
+        "^Tell everyone a story\\? I'll say it in every room\\.$"
+      ],
       "must_not_include": [
         "^Broadcasting to the house"
       ],
@@ -7718,9 +7730,9 @@
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "never the intercom's fast path: no longer announces 'a story'"
+      "note": "owner 2026-11-28: asked first, said in every room only on yes; never announces the words 'a story'"
     },
     {
       "id": "26.36m",

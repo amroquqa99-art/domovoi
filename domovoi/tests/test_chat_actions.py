@@ -438,8 +438,8 @@ async def test_no_to_the_typed_read_back_announces_nothing(db_session, open_gate
 @pytest.mark.parametrize(("said", "handler"), [
     ("let me know when the pizza is ready", "timer"),    # a timer instead (below)
     ("tell me a joke", None),
-    ("tell everyone a joke", None),
-    ("tell everyone a story", None),
+    ("tell everyone a joke", "intercom"),    # asked first (below), never the words "a joke"
+    ("tell everyone a story", "intercom"),
     ("let everyone know dinner's ready", "intercom"),
     ("tell the kitchen dinner is ready", None),     # no room known by that name here: the tool model's
     ("announce in the kitchen: dinner is ready", "intercom"),
@@ -677,6 +677,70 @@ async def test_let_me_know_when_offers_a_timer_by_voice_and_typed(db_session, op
         await s.commit()
 
 
+#: "tell everyone a joke" (owner, 2026-11-28): asked first, made on a yes.
+JOKE_ASKED = "Tell everyone a joke? I'll say it in every room."
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_joke_for_everyone_by_voice_is_asked_then_made_and_said_everywhere(db_session, rooms) -> None:
+    asked = await _say("tell everyone a joke")
+    assert (asked.matched_handler, asked.text, asked.expect_followup) == ("intercom", JOKE_ASKED, True)
+    assert not asked.announce_text
+    yes = await _say("yes", session_id=asked.session_id)
+    assert yes.text == "Broadcasting to the house."
+    assert yes.announce_text and "tell me a joke" in yes.announce_text and "stub qa" in yes.announce_text
+    assert sorted(yes.announce_to_rooms) == ["kitchen", "office"]
+    # "about X" is kept, and asked for.
+    about = await _say("Tell everyone at home a story about Dragons")
+    assert about.text == "Tell everyone a story about Dragons? I'll say it in every room."
+    told = await _say("yes", session_id=about.session_id)
+    assert "tell me a story about Dragons" in told.announce_text
+    # No: nothing.
+    fact = await _say("tell the house a fun fact")
+    assert fact.text == "Tell everyone a fun fact? I'll say it in every room."
+    no = await _say("no", session_id=fact.session_id)
+    assert (no.text, no.announce_text, no.announce_to_rooms) == ("Okay.", None, [])
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_joke_for_everyone_with_ai_off_announces_nothing(db_session, open_gate, rooms) -> None:
+    from domovoi import ai_features
+
+    with ai_features.override(False):
+        joke = await _say("tell everyone a joke")
+        fact = await _say("tell everyone a fun fact")
+        tid = await _thread()
+        async with _client() as c:
+            typed = await _text(c, tid, "tell everyone a joke", fast_paths_only=True)
+    await _fanned_out()
+    assert joke.text == typed["reply"] == ai_features.off_request_line("tell me a joke")
+    assert fact.text == "I can't make one up right now."
+    assert not joke.announce_text and not fact.announce_text and not joke.expect_followup
+    assert all(sat.said == [] for sat in rooms.values())
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_joke_for_everyone_typed_is_asked_and_only_a_yes_says_it(db_session, open_gate, rooms) -> None:
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, "tell everyone a joke", fast_paths_only=True)
+        assert (first["matched_handler"], first["reply"], first["expect_followup"]) == ("intercom", JOKE_ASKED, True)
+        no = await _text(c, tid, "no", fast_paths_only=True)
+        assert no["reply"] == "Okay."
+        await _fanned_out()
+        assert all(sat.said == [] for sat in rooms.values())
+        again = await _text(c, tid, "tell everyone a joke", fast_paths_only=True)
+        assert again["reply"] == JOKE_ASKED
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert yes["reply"] == "Broadcasting to the house."
+    assert rooms["kitchen"].said == rooms["office"].said
+    assert len(rooms["kitchen"].said) == 1 and "tell me a joke" in rooms["kitchen"].said[0]
+
+
 @requires_db
 @pytest.mark.asyncio
 async def test_a_message_for_someone_from_away_is_read_back_then_announced(
@@ -716,7 +780,8 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
             p = await phone(c, base)
             await enroll(c, p)
             chat_id = None
-            for said in ("tell the kitchen dinner is ready", "yes", "let Wrenna know dinner's ready", "yes"):
+            for said in ("tell the kitchen dinner is ready", "yes", "let Wrenna know dinner's ready", "yes",
+                         "tell everyone a joke", "yes"):
                 body = {"device_id": p["id"], "noise_pub": public_bytes(p["noise"]).hex(),
                         "request": {"op": "chat.send", "chat_id": chat_id, "client_id": str(uuid.uuid4()),
                                     "text": said},
@@ -727,7 +792,10 @@ async def test_a_message_for_someone_from_away_is_read_back_then_announced(
                 chat_id = out[0]["b"]["chat_id"]
                 finals.append(out[-1]["b"])
         await _fanned_out()
-        asked, done, asked_wren, done_wren = (f["message"] for f in finals)
+        asked, done, asked_wren, done_wren, asked_joke, done_joke = (f["message"] for f in finals)
+        assert asked_joke["content"] == JOKE_ASKED and done_joke["content"] == "Broadcasting to the house."
+        joke = rooms["kitchen"].said.pop()
+        assert "tell me a joke" in joke and rooms["office"].said.pop() == joke
         assert asked["content"] == "Announce “dinner is ready” in the kitchen?"
         assert asked["stats"]["matched_handler"] == "intercom"
         assert done["content"] == "Announcing in the kitchen."
