@@ -48,6 +48,10 @@ public actor AwaySession {
     private let clock: AwayClock
     private let handshakeTimeout: Double
     private let closedSink: @Sendable (AwayClosed) -> Void
+    /// The previous session's stop (B3): nothing opens before it finished,
+    /// so the old session's stop can't reach the engine after this one's
+    /// start and kill the new Tor.
+    private let after: Task<Void, Never>?
     private var current: AwayConnection?
     private var opening: Task<AwayConnection, Error>?
     private var stopped = false
@@ -58,8 +62,10 @@ public actor AwaySession {
         version: String,
         clock: AwayClock = .system,
         handshakeTimeout: Double = AwayConnection.handshakeTimeoutSec,
+        after: Task<Void, Never>? = nil,
         closed: @Sendable @escaping (AwayClosed) -> Void = { _ in }
     ) {
+        self.after = after
         self.enrolment = enrolment
         self.transport = transport
         self.version = version
@@ -73,7 +79,9 @@ public actor AwaySession {
         if stopped { throw AwayClosed.closedHere }
         if let current, await current.isOpen { return current }
         if let opening { return try await opening.value }
-        let task = Task { [enrolment, transport, version, clock, handshakeTimeout, closedSink] () throws -> AwayConnection in
+        let task = Task { [enrolment, transport, version, clock, handshakeTimeout, closedSink, after] () throws -> AwayConnection in
+            await after?.value
+            try Task.checkCancellation()
             let stream = try await transport.open(enrolment.endpoint, clientAuth: enrolment.clientAuth)
             let connection = AwayConnection(stream: stream, phoneKey: try enrolment.noiseKey(),
                                             housePublicKey: enrolment.houseNoisePublic, version: version, clock: clock)

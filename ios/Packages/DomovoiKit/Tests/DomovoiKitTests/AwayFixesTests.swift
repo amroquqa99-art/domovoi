@@ -126,3 +126,161 @@ final class AwayReadyStateTests: XCTestCase {
         XCTAssertEqual(transport.opens, 1, "no retry loop when the house is ready")
     }
 }
+
+// MARK: - B3: start, open and stop of the engine are serialised
+
+/// An engine whose start blocks until the test lets it go, and which notes
+/// every call in order.
+final class SlowEngine: AwayTorEngine, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _log: [String] = []
+    let release = DispatchSemaphore(value: 0)
+    let started = DispatchSemaphore(value: 0)
+    var blockStart = true
+    var startResult: Int32 = 0
+
+    var log: [String] { lock.lock(); defer { lock.unlock() }; return _log }
+    private func note(_ s: String) { lock.lock(); _log.append(s); lock.unlock() }
+
+    func start(stateDir: String, cacheDir: String, authDir: String) -> Int32 {
+        note("start")
+        started.signal()
+        if blockStart { release.wait() }
+        note("started")
+        return startResult
+    }
+
+    func open(onion: String, port: Int32) -> Int32 {
+        note("open")
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return -1 }
+        return fds[0]
+    }
+
+    func stop() { note("stop") }
+}
+
+final class AwayEngineOrderTests: XCTestCase {
+
+    private func dirs() -> AwayTorDirectories {
+        AwayTorDirectories(root: FileManager.default.temporaryDirectory
+            .appendingPathComponent("away-tor-\(UUID().uuidString)", isDirectory: true))
+    }
+
+    private let endpoint = AwayEndpoint(onion: String(repeating: "c", count: 56) + ".onion", port: 80)
+    private let key = AwayClientAuthKey(privateKey: Data(count: 32))
+
+    func testAStopDuringTheBootstrapIsNotLost() async throws {
+        let engine = SlowEngine()
+        let d = dirs()
+        defer { try? FileManager.default.removeItem(at: d.root) }
+        let transport = EngineAwayTransport(engine: engine, directories: d)
+        let endpoint = endpoint, key = key
+        let opening = Task { try await transport.open(endpoint, clientAuth: key) }
+        await withCheckedContinuation { c in DispatchQueue.global().async { engine.started.wait(); c.resume() } }
+        await transport.stop()
+        XCTAssertEqual(engine.log, ["start", "stop"], "stopped at once, not after the bootstrap")
+        engine.release.signal()
+        do {
+            _ = try await opening.value
+            XCTFail("a start that was stopped opened a stream")
+        } catch {
+            XCTAssertEqual(error as? AwayTransportError, .unreachable("Tor was stopped while starting"))
+        }
+        XCTAssertEqual(engine.log, ["start", "stop", "started", "stop"],
+                       "what the bootstrap started is stopped once it returns")
+        // The next open starts Tor again.
+        engine.blockStart = false
+        let stream = try await transport.open(endpoint, clientAuth: key)
+        await stream.close()
+        XCTAssertEqual(engine.log.suffix(3), ["start", "started", "open"])
+        await transport.stop()
+    }
+
+    func testTwoOpensAtOnceStartTorOnce() async throws {
+        let engine = SlowEngine()
+        let d = dirs()
+        defer { try? FileManager.default.removeItem(at: d.root) }
+        let transport = EngineAwayTransport(engine: engine, directories: d)
+        let endpoint = endpoint, key = key
+        let a = Task { try await transport.open(endpoint, clientAuth: key) }
+        let b = Task { try await transport.open(endpoint, clientAuth: key) }
+        await withCheckedContinuation { c in DispatchQueue.global().async { engine.started.wait(); c.resume() } }
+        try await Task.sleep(for: .milliseconds(50))
+        engine.release.signal()
+        let s1 = try await a.value
+        let s2 = try await b.value
+        XCTAssertEqual(engine.log, ["start", "started", "open", "open"])
+        await s1.close()
+        await s2.close()
+        await transport.stop()
+    }
+
+    func testAnyNonZeroStartIsAFailure() async {
+        for code: Int32 in [1, -1, -6, 42] {
+            let engine = SlowEngine()
+            engine.blockStart = false
+            engine.startResult = code
+            let d = dirs()
+            defer { try? FileManager.default.removeItem(at: d.root) }
+            let transport = EngineAwayTransport(engine: engine, directories: d)
+            do {
+                _ = try await transport.open(endpoint, clientAuth: key)
+                XCTFail("opened with start code \(code)")
+            } catch {}
+            XCTAssertFalse(engine.log.contains("open"), "\(code)")
+            await transport.stop()
+            XCTAssertFalse(engine.log.contains("stop"), "a failed start left nothing running")
+        }
+    }
+}
+
+/// A transport whose stop takes a while, noting the order of things.
+final class OrderedTransport: AwayTransport, @unchecked Sendable {
+    let house: FakeAwayHouse
+    private let lock = NSLock()
+    private var _log: [String] = []
+    var log: [String] { lock.lock(); defer { lock.unlock() }; return _log }
+    private func note(_ s: String) { lock.lock(); _log.append(s); lock.unlock() }
+
+    init(house: FakeAwayHouse) { self.house = house }
+
+    var available: Bool { true }
+
+    func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
+        note("open")
+        let (phone, houseEnd) = AwayPipeEnd.pair()
+        await house.serve(houseEnd)
+        return phone
+    }
+
+    func stop() async {
+        note("stop:begin")
+        try? await Task.sleep(for: .milliseconds(150))
+        note("stop:end")
+    }
+}
+
+@MainActor
+final class AwayControllerOrderTests: XCTestCase {
+
+    func testBackgroundThenForegroundTheOldStopFinishesBeforeTheNewOpen() async {
+        let house = FakeAwayHouse()
+        let keys = AwayKeyStore()
+        keys.keep(await fakeEnrolment(house: house, server: home))
+        let transport = OrderedTransport(house: house)
+        let c = AwayChatController(keys: keys, transport: transport, version: "1.5.0", server: { home },
+                                   stopDelay: 0.05)
+        c.homeChanged(atHome: false)
+        c.chatOpened()
+        let first = await awayEventually { c.phase == .ready }
+        XCTAssertTrue(first)
+        c.activeChanged(false)
+        c.activeChanged(true)
+        let second = await awayEventually { c.phase == .ready && transport.log.count >= 4 }
+        XCTAssertTrue(second, "\(transport.log)")
+        XCTAssertEqual(transport.log, ["open", "stop:begin", "stop:end", "open"],
+                       "the old session's stop can't reach the engine after the new one's start")
+        c.activeChanged(false)
+    }
+}

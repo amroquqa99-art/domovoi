@@ -67,6 +67,9 @@ public final class AwayChatController {
     private var session: AwaySession?
     private var sessionToken = 0
     private var stopping: Task<Void, Never>?
+    /// The last session's stop, still running or done (B3): the next session
+    /// opens nothing until it has finished.
+    private var lastStop: Task<Void, Never>?
 
     public init(
         keys: AwayKeyStore,
@@ -169,7 +172,7 @@ public final class AwayChatController {
         let server = enrolment.server
         let keys = keys
         let session = AwaySession(
-            enrolment: enrolment, transport: transport, version: version, clock: clock,
+            enrolment: enrolment, transport: transport, version: version, clock: clock, after: lastStop,
             closed: { [weak self] why in
                 Task { @MainActor in self?.connectionClosed(why, server: server, token: token, keys: keys) }
             }
@@ -276,7 +279,11 @@ public final class AwayChatController {
             directories?.removeAuth()
             return
         }
-        Task { @MainActor [weak self] in
+        let previous = lastStop
+        lastStop = Task { @MainActor [weak self] in
+            // One stop after another, in order, and Tor stopped off the main
+            // thread (the engine's stop runs on a queue of its own).
+            await previous?.value
             await s.stop()
             // Not when a new session started meanwhile: its key is the file.
             if self?.session == nil { directories?.removeAuth() }

@@ -199,13 +199,33 @@ public struct AwayTorDirectories: Sendable {
 /// An ``AwayTransport`` over an ``AwayTorEngine``: Tor starts at the first
 /// `open` (with the folders and the key file the controller wrote) and stops
 /// at ``stop()``; each stream is the fd the engine hands back.
+///
+/// **Start, open and stop are serialised** (B3, core-0078). The crate runs
+/// one Tor at a time and its bootstrap blocks for up to two minutes, so:
+///
+/// - `start` and `open` run one at a time, in call order, on one queue of
+///   their own (``engineQueue``): a second start never overlaps the first;
+/// - `stop` never waits for them. It moves ``generation`` on and stops the
+///   engine at once, so a stop during a bootstrap isn't lost: when that
+///   bootstrap returns, the start sees the generation moved, stops what it
+///   started and fails ("stopped while starting");
+/// - any non-zero start code is a failure; only 0 means running.
+///
+/// The controller adds the other half: a new session waits for the previous
+/// session's stop to finish before it opens anything
+/// (``AwaySession/init(enrolment:transport:version:clock:handshakeTimeout:after:closed:)``),
+/// so background-then-foreground can't let the old stop kill the new Tor.
 public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
-    // @unchecked: `started` is behind `lock`; the engine and the folders are
-    // Sendable.
+    // @unchecked: `started` and `generation` are behind `lock`; the engine
+    // and the folders are Sendable; `engineQueue` is a let.
     private let engine: any AwayTorEngine
     private let directories: AwayTorDirectories
     private let lock = NSLock()
     private var started = false
+    /// A start is bootstrapping right now.
+    private var starting = false
+    private var generation = 0
+    private let engineQueue = DispatchQueue(label: "org.codersfarm.domovoi.away-engine")
 
     public init(engine: any AwayTorEngine, directories: AwayTorDirectories) {
         self.engine = engine
@@ -214,29 +234,56 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
 
     public var available: Bool { true }
 
+    /// What one serialised start-and-open came to.
+    private enum Opened: Sendable {
+        case fd(Int32)
+        case failed(String)
+    }
+
     public func open(_ endpoint: AwayEndpoint, clientAuth: AwayClientAuthKey) async throws -> any AwayByteStream {
         let engine = engine
         let dirs = directories
-        if !isStarted {
-            try dirs.make()
-            let rc = await Self.offMain {
-                engine.start(stateDir: dirs.state.path, cacheDir: dirs.cache.path, authDir: dirs.auth.path)
+        let outcome: Opened = await withCheckedContinuation { continuation in
+            engineQueue.async { [self] in
+                continuation.resume(returning: self.startAndOpen(engine: engine, dirs: dirs, endpoint: endpoint))
             }
-            guard rc == 0 else { throw AwayTransportError.unreachable("Tor didn't start (\(rc))") }
-            setStarted(true)
         }
-        let fd = await Self.offMain { engine.open(onion: endpoint.onion, port: Int32(endpoint.port)) }
+        switch outcome {
+        case .fd(let fd): return FdAwayByteStream(fileDescriptor: fd)
+        case .failed(let why): throw AwayTransportError.unreachable(why)
+        }
+    }
+
+    /// On ``engineQueue`` only.
+    private func startAndOpen(engine: any AwayTorEngine, dirs: AwayTorDirectories, endpoint: AwayEndpoint) -> Opened {
+        let (running, asked) = beginStart()
+        if !running {
+            do { try dirs.make() } catch {
+                _ = markStarted(ifStill: -1)
+                return .failed("Tor's folders couldn't be made")
+            }
+            let rc = engine.start(stateDir: dirs.state.path, cacheDir: dirs.cache.path, authDir: dirs.auth.path)
+            let kept = markStarted(ifStill: rc == 0 ? asked : -1)
+            guard rc == 0 else { return .failed("Tor didn't start (\(rc))") }
+            guard kept else {
+                // A stop came while Tor was bootstrapping: it may have found
+                // nothing to stop yet, so this start's Tor is stopped here.
+                engine.stop()
+                return .failed("Tor was stopped while starting")
+            }
+        }
+        let fd = engine.open(onion: endpoint.onion, port: Int32(endpoint.port))
         guard fd >= 0 else {
             // Tor isn't running after all (stopped under us): start it next time.
-            if fd == Self.notStarted { setStarted(false) }
-            throw AwayTransportError.unreachable(Self.openFailure(fd))
+            if fd == Self.notStarted { _ = markStopped() }
+            return .failed(Self.openFailure(fd))
         }
-        return FdAwayByteStream(fileDescriptor: fd)
+        return .fd(fd)
     }
 
     public func stop() async {
-        guard isStarted else { return }
-        setStarted(false)
+        // Nothing running and nothing starting: nothing to stop.
+        guard markStopped() else { return }
         let engine = engine
         await Self.offMain { engine.stop() }
     }
@@ -244,7 +291,8 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
     /// The crate's `ERR_NOT_STARTED`.
     static let notStarted: Int32 = -2
 
-    /// Why `open` failed, by the crate's code (no key, no traffic in it).
+    /// Why `open` failed, by the crate's code (no key, no onion, no traffic
+    /// in it: these lines may be logged).
     static func openFailure(_ code: Int32) -> String {
         switch code {
         case -2: return "Tor isn't running"
@@ -255,8 +303,32 @@ public final class EngineAwayTransport: AwayTransport, @unchecked Sendable {
         }
     }
 
-    private var isStarted: Bool { lock.lock(); defer { lock.unlock() }; return started }
-    private func setStarted(_ v: Bool) { lock.lock(); started = v; lock.unlock() }
+    /// Whether Tor is running, and the generation a start begun now belongs
+    /// to (a start is marked as bootstrapping when it isn't).
+    private func beginStart() -> (running: Bool, generation: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if !started { starting = true }
+        return (started, generation)
+    }
+
+    /// The bootstrap ended. Running from now on only if it worked (`asked`
+    /// is its generation; -1 when it failed) and no stop came meanwhile.
+    private func markStarted(ifStill asked: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        starting = false
+        guard asked >= 0, generation == asked else { return false }
+        started = true
+        return true
+    }
+
+    /// Whether there was a Tor running or starting to stop.
+    private func markStopped() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let had = started || starting
+        started = false
+        generation += 1
+        return had
+    }
 
     /// Run a blocking engine call on a thread of its own.
     static func offMain<T: Sendable>(_ work: @Sendable @escaping () -> T) async -> T {
