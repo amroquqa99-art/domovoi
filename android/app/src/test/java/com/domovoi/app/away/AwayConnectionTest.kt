@@ -74,7 +74,8 @@ class AwayConnectionTest {
             pieces.forEachIndexed { i, p -> c.send(AwayWire.RESP, m.req, p, more = i < pieces.size - 1) }
             c.next()
         }.use { house ->
-            val client = AwayClient(connect(house).let { conn -> { conn } })
+            val conn = connect(house)
+            val client = AwayClient { conn }
             val page = client.list()
             assertTrue(page.toString().contains(big))
         }
@@ -193,7 +194,7 @@ class AwayConnectionTest {
             } catch (e: AwayRefused) {
                 assertEquals("rate", e.code)
                 assertEquals(30L, e.retryAfter)
-                assertEquals(AwayText.BUSY, e.line)
+                assertEquals(AwayText.RATE, e.line)
             }
             assertTrue(client.cancel(9))
         }

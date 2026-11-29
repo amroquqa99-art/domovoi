@@ -17,21 +17,51 @@ object AwayText {
     const val UNREACHABLE = "Can't reach your house."
     const val AWAY_OFF = "Chat from away is turned off on your house."
     const val INTERNET_OFF = "Your house's internet setting doesn't allow chat from away."
-    const val AI_OFF = "Your house's AI is turned off."
     const val NOT_SET_UP = "Away chat isn't set up for this phone any more."
     const val SET_UP_AGAIN = "Away chat needs setting up again at home."
     const val PICTURE = "That picture couldn't be sent."
-    const val BUSY = "Your house is busy. Try again shortly."
     const val WRONG = "Something went wrong."
 
-    /** The offer, right after pairing and in Settings. */
+    /** The house's own words for an ERR, per code (core-0094). */
+    const val BUSY = "Your house is still answering your last message."
+    const val RATE = "You're sending messages too fast. Wait a moment."
+    const val UNAVAILABLE = "Your house couldn't answer right now. Try again shortly."
+
+    /** More than 32,000 characters (code points): never sent. */
+    const val TOO_LONG = "That message is too long to send."
+
+    /** The house's away link is still coming up (state `starting`,
+     *  `publishing`, or one this phone doesn't know): keep connecting. */
+    const val STARTING = "Your house is getting ready. This can take a minute or two."
+
+    /** AI is off on the house (core-0103): the notice at the top of a chat,
+     *  and an `ai_off` refusal's words when it came without its own. */
+    const val AI_OFF = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
+
+    /** Under a message that didn't reach the house (core-0098). */
+    const val NOT_SENT = "Not sent. Tap to retry"
+
+    /** A "May I look this up online?" card away: its buttons can't answer
+     *  over the away link (core-0099). */
+    const val LOOKUP_AT_HOME = "Looking things up online works when you're home."
+
+    /** Turning away chat off from away, when the house couldn't do it now
+     *  (ERR unavailable / rate, or no answer): nothing changed. */
+    const val LEAVE_KEPT = "Your house couldn't turn chat from away off just now, so it's still on. Try again shortly."
+
+    /** The offer, right after pairing, on a profile claim, and in Settings. */
     const val OFFER = "Chat with your house when you're away? You can turn this off any time."
 
-    /** The line for an ERR [code] (§5, §8 item 6). */
-    fun forErr(code: String): String = when (code) {
-        "unsupported_picture" -> PICTURE
-        "unavailable", "busy", "rate" -> BUSY
-        "ai_off" -> AI_OFF
+    /** The line for an ERR [code] (§5, §8 item 6, core-0094). An `ai_off`
+     *  refusal says the house's own sentence ([detail]); `forbidden` too. */
+    fun forErr(code: String, detail: String = ""): String = when (code) {
+        "unsupported_picture", "picture_too_large" -> PICTURE
+        "busy" -> BUSY
+        "rate" -> RATE
+        "unavailable" -> UNAVAILABLE
+        "too_long", "too_large" -> TOO_LONG
+        "ai_off" -> detail.ifBlank { AI_OFF }
+        "forbidden" -> detail.ifBlank { WRONG }
         else -> WRONG
     }
 
@@ -41,17 +71,38 @@ object AwayText {
         "revoked" -> NOT_SET_UP
         else -> UNREACHABLE
     }
+
+    /** Whether the house's away link is still coming up: any state but
+     *  `ready` ("starting", "publishing", one added later); null is no answer. */
+    fun starting(state: String?): Boolean = state != null && state != "ready"
+
+    /** [text] with any onion address cut out, for a log line (Arti's error
+     *  text can name the address; core-0078). */
+    fun scrub(text: String?): String = (text ?: "").replace(ONION_IN_TEXT, "<onion>")
+
+    private val ONION_IN_TEXT = Regex("[a-z2-7]{56}(\\.onion)?", RegexOption.IGNORE_CASE)
 }
 
 /** A request the house refused, or a connection that ended under it. */
 class AwayRefused(val code: String, val detail: String, val retryAfter: Long? = null) :
-    Exception(AwayText.forErr(code)) {
-    val line: String get() = AwayText.forErr(code)
+    Exception(AwayText.forErr(code, detail)) {
+    val line: String get() = AwayText.forErr(code, detail)
 }
 
 /** The connection ended before the answer: [byeCode] is the house's BYE
  *  (`revoked`, `away_off`, …), null for a close without a word. */
 class AwayDropped(val byeCode: String?) : java.io.IOException(AwayText.forBye(byeCode))
+
+/** How `away.leave` went (§4.7). */
+sealed interface LeaveResult {
+    /** RESP {} (or BYE revoked right after it): the house took this phone
+     *  off; wipe the keys and the onion. */
+    data object Left : LeaveResult
+
+    /** Nothing happened (ERR unavailable / rate, any other ERR, or no
+     *  answer): keep the keys and say so. */
+    data class Kept(val code: String?, val retryAfter: Long?) : LeaveResult
+}
 
 /** What a `chat.send` (or a `chat.stream` that found a reply running)
  *  brings, in order. */
@@ -68,8 +119,9 @@ sealed interface SendUpdate {
     data class Done(val message: JsonObject?, val tooLarge: Boolean) : SendUpdate
 
     /** The reply failed with a home chat error code (`vision_model_missing`,
-     *  `ai_off`, `cancelled`, …) and its stored row, if any. */
-    data class Failed(val code: String?, val detail: String, val message: JsonObject?) : SendUpdate
+     *  `ai_off`, `cancelled`, …) and its stored row, if any. [tooLarge]: its
+     *  row didn't fit one event; read it from `chat.history` (§8 item 4). */
+    data class Failed(val code: String?, val detail: String, val message: JsonObject?, val tooLarge: Boolean = false) : SendUpdate
 
     /** `chat.stream` found nothing running: the reply is in history. */
     data object NotRunning : SendUpdate
@@ -83,20 +135,36 @@ sealed interface SendUpdate {
 }
 
 /**
- * The five requests (§4) over one [AwayConnection], with the phone's half
- * of §4.6: one running reply at a time on this phone ([replyLock]: a send,
- * or a stream picking one up; a second is refused here as `busy`), and at
- * most four open requests (a fifth waits in [AwayConnection.call]).
+ * The requests (§4) over one [AwayConnection], with the phone's half of
+ * §4.6: one running reply at a time on this phone ([replyLock]: a send, or
+ * a stream picking one up; a second is refused here as `busy`), and at most
+ * four open requests (a fifth waits in [AwayConnection.exchange]).
+ *
+ * The reply lock is taken only once the connection is up and the request
+ * is about to go out, never across "Connecting…" (core-0094), and every
+ * way out of a send or a stream lets it go (the answer, a drop, an
+ * exception, the collector cancelled or gone); so does the request's slot
+ * ([AwayConnection.exchange]). Refusals are logged by their code only,
+ * never with a message's words.
  */
-class AwayClient(private val connection: suspend () -> AwayConnection) {
+class AwayClient(
+    /** Where a refusal's code goes (logcat; a test's list). */
+    private val log: (String) -> Unit = { android.util.Log.i(TAG, it) },
+    private val connection: suspend () -> AwayConnection,
+) {
     private val replyLock = Mutex()
 
-    private suspend fun single(request: JsonObject): JsonObject {
-        val replies = connection().call(request)
+    /** Whether a send or a stream holds this phone's one reply now. */
+    val replyHeld: Boolean get() = replyLock.isLocked
+
+    private suspend fun single(request: JsonObject): JsonObject = connection().exchange(request) { replies ->
         for (r in replies) {
             when (r) {
-                is HouseReply.Resp -> return r.body
-                is HouseReply.Err -> throw AwayRefused(r.code, r.detail, r.retryAfter)
+                is HouseReply.Resp -> return@exchange r.body
+                is HouseReply.Err -> {
+                    log("${op(request)} refused: ${r.code}")
+                    throw AwayRefused(r.code, r.detail, r.retryAfter)
+                }
                 is HouseReply.Closed -> throw AwayDropped(r.code)
                 is HouseReply.Event -> Unit
             }
@@ -129,40 +197,77 @@ class AwayClient(private val connection: suspend () -> AwayConnection) {
         (single(AwayWire.cancel(chatId))["cancelled"] as? JsonPrimitive)?.booleanOrNull == true
 
     /**
+     * `away.leave` (§4.7): this phone turns away chat off for itself, from
+     * away. [LeaveResult.Left] only on RESP {} or the house's BYE revoked
+     * (it comes right after the RESP); anything else changed nothing.
+     */
+    suspend fun leave(): LeaveResult {
+        val conn = try {
+            connection()
+        } catch (e: AwayDropped) {
+            // Already refused as revoked: the house has no keys for this phone.
+            return if (e.byeCode == "revoked") LeaveResult.Left else LeaveResult.Kept(null, null)
+        }
+        return try {
+            conn.exchange(AwayWire.leave()) { replies ->
+                for (r in replies) {
+                    when (r) {
+                        is HouseReply.Resp -> return@exchange LeaveResult.Left
+                        is HouseReply.Err -> {
+                            log("away.leave refused: ${r.code}")
+                            return@exchange LeaveResult.Kept(r.code, r.retryAfter)
+                        }
+                        is HouseReply.Closed -> return@exchange if (r.code == "revoked") LeaveResult.Left else LeaveResult.Kept(null, null)
+                        is HouseReply.Event -> Unit
+                    }
+                }
+                LeaveResult.Kept(null, null)
+            }
+        } catch (e: java.io.IOException) {
+            LeaveResult.Kept(null, null)
+        }
+    }
+
+    /**
      * `chat.send`: [text] (empty only with a [picture], a JPEG already
      * made small: [AwayPicture]) into [chatId] (null: a new chat, private
      * to this phone). [clientId] makes a resend after a drop safe: the
-     * house answers the first send again (§4.3).
+     * house answers the first send again (§4.3), so a retry of the same
+     * message passes the same one.
      */
     fun send(chatId: Long?, text: String, picture: ByteArray? = null, clientId: String = AwayWire.newClientId()): Flow<SendUpdate> =
         flow {
             if (AwayWire.codePoints(text) > AwayWire.MAX_TEXT) {
-                emit(SendUpdate.Refused("too_large", "the message is too long", null))
+                emit(refusedHere("too_long", "the message is over 32,000 characters"))
                 return@flow
             }
             if (picture != null && picture.size > AwayWire.MAX_PICTURE) {
-                emit(SendUpdate.Refused("too_large", "the picture is larger than 1 MiB", null))
+                emit(refusedHere("picture_too_large", "the picture is larger than 1 MiB"))
                 return@flow
             }
             val info = picture?.let { PictureInfo.jpeg(it) }
+            val conn = try {
+                connection()
+            } catch (e: AwayDropped) {
+                // Never reached the house (silence, Tor, no keys): said, not thrown.
+                emit(SendUpdate.Dropped(e.byeCode))
+                return@flow
+            }
+            // The house's own limit for a picture (HOUSE_HELLO max_picture).
+            if (picture != null && conn.maxPicture > 0 && picture.size > conn.maxPicture) {
+                emit(refusedHere("picture_too_large", "the picture is larger than the house takes"))
+                return@flow
+            }
             // One running reply on this phone: a second send is refused
             // here, as the house would (busy), not queued.
             if (!replyLock.tryLock()) {
-                emit(SendUpdate.Refused("busy", "a reply is still being written", null))
+                emit(refusedHere("busy", "a reply is still being written"))
                 return@flow
             }
             try {
-                val replies = try {
-                    connection().call(AwayWire.send(chatId, clientId, text, info), picture)
-                } catch (e: TooLarge) {
-                    emit(SendUpdate.Refused("too_large", "the message is too long", null))
-                    return@flow
-                } catch (e: AwayDropped) {
-                    // Never reached the house (silence, Tor, no keys): said, not thrown.
-                    emit(SendUpdate.Dropped(e.byeCode))
-                    return@flow
-                }
-                follow(replies) { emit(it) }
+                conn.exchange(AwayWire.send(chatId, clientId, text, info), picture) { replies -> follow(replies) { emit(it) } }
+            } catch (e: TooLarge) {
+                emit(refusedHere("too_long", "the message is too long"))
             } finally {
                 replyLock.unlock()
             }
@@ -171,22 +276,29 @@ class AwayClient(private val connection: suspend () -> AwayConnection) {
     /** `chat.stream`: pick up this phone's reply still being written in
      *  [chatId] (after a drop, or reopening the chat). */
     fun stream(chatId: Long): Flow<SendUpdate> = flow {
+        val conn = try {
+            connection()
+        } catch (e: AwayDropped) {
+            emit(SendUpdate.Dropped(e.byeCode))
+            return@flow
+        }
         if (!replyLock.tryLock()) {
-            emit(SendUpdate.Refused("busy", "a reply is still being written", null))
+            emit(refusedHere("busy", "a reply is still being written"))
             return@flow
         }
         try {
-            val replies = try {
-                connection().call(AwayWire.stream(chatId))
-            } catch (e: AwayDropped) {
-                emit(SendUpdate.Dropped(e.byeCode))
-                return@flow
-            }
-            follow(replies) { emit(it) }
+            conn.exchange(AwayWire.stream(chatId)) { replies -> follow(replies) { emit(it) } }
         } finally {
             replyLock.unlock()
         }
     }
+
+    private fun refusedHere(code: String, detail: String): SendUpdate.Refused {
+        log("refused on this phone: $code")
+        return SendUpdate.Refused(code, detail, null)
+    }
+
+    private fun op(request: JsonObject): String = (request["op"] as? JsonPrimitive)?.contentOrNull ?: "?"
 
     private suspend fun follow(replies: kotlinx.coroutines.channels.ReceiveChannel<HouseReply>, emit: suspend (SendUpdate) -> Unit) {
         for (r in replies) {
@@ -211,11 +323,16 @@ class AwayClient(private val connection: suspend () -> AwayConnection) {
                             return
                         }
                         "error" -> {
+                            val code = (b["code"] as? JsonPrimitive)?.contentOrNull
+                            log("a reply ended with an error: ${code ?: "no code"}")
+                            val m = b["message"] as? JsonObject
                             emit(
                                 SendUpdate.Failed(
-                                    (b["code"] as? JsonPrimitive)?.contentOrNull,
+                                    code,
                                     (b["detail"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-                                    b["message"] as? JsonObject,
+                                    m,
+                                    tooLarge = (b["too_large"] as? JsonPrimitive)?.booleanOrNull == true ||
+                                        (m?.get("too_large") as? JsonPrimitive)?.booleanOrNull == true,
                                 ),
                             )
                             return
@@ -223,6 +340,7 @@ class AwayClient(private val connection: suspend () -> AwayConnection) {
                     }
                 }
                 is HouseReply.Err -> {
+                    log("chat request refused: ${r.code}")
                     emit(SendUpdate.Refused(r.code, r.detail, r.retryAfter))
                     return
                 }
@@ -233,5 +351,9 @@ class AwayClient(private val connection: suspend () -> AwayConnection) {
             }
         }
         emit(SendUpdate.Dropped(null))
+    }
+
+    private companion object {
+        const val TAG = "AwayChat"
     }
 }

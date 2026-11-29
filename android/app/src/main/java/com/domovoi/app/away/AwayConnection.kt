@@ -3,11 +3,13 @@ package com.domovoi.app.away
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
@@ -112,6 +114,10 @@ class AwayConnection private constructor(
         @Volatile var done = false
     }
 
+    /** How many requests hold one of the [AwayWire.OPEN_REQUESTS] slots
+     *  now (for tests: none may be left held once its caller is gone). */
+    val openRequests: Int get() = requests.size
+
     private fun start() {
         scope.launch { readLoop() }
         scope.launch { pingLoop() }
@@ -196,6 +202,7 @@ class AwayConnection private constructor(
         }
     }
 
+    @Synchronized
     private fun finish(req: Long, p: Pending) {
         if (p.done) return
         p.done = true
@@ -220,12 +227,34 @@ class AwayConnection private constructor(
     /**
      * Send [request] (one of §4's, as [AwayWire] builds them) and, for a
      * `chat.send` with a picture, its [picture] in BLOB pieces right after
-     * (stopping at once if the house refuses the request: §8 item 7). The
-     * channel carries the replies in order and closes when the request is
-     * over: a RESP that ends it, the last EVENT (`done` / `error`), an ERR,
-     * or [HouseReply.Closed].
+     * (stopping at once if the house refuses the request: §8 item 7), then
+     * hand its replies to [use], in order. The channel closes when the
+     * request is over: a RESP that ends it, the last EVENT (`done` /
+     * `error`), an ERR, or [HouseReply.Closed].
+     *
+     * Whatever way [use] ends (its answer, an exception, the caller
+     * cancelled or gone), the request's slot is free again when this
+     * returns: one the house hasn't finished is let go here (its later
+     * messages are dropped; the house still counts it until it ends, and
+     * says `busy` itself if that matters). A request cut off part-way
+     * through its picture (cancelled, or the write failed) can't be taken
+     * back on the wire, so the connection closes (BYE): the house drops the
+     * half-sent request at once instead of waiting out its 120 s.
      */
-    suspend fun call(request: JsonObject, picture: ByteArray? = null): ReceiveChannel<HouseReply> {
+    suspend fun <T> exchange(request: JsonObject, picture: ByteArray? = null, use: suspend (ReceiveChannel<HouseReply>) -> T): T {
+        val (req, p) = begin(request, picture)
+        try {
+            return use(p.channel)
+        } finally {
+            finish(req, p)
+        }
+    }
+
+    /** [exchange]'s first half, for callers that read the channel themselves
+     *  (tests). The slot is let go when the request ends. */
+    suspend fun call(request: JsonObject, picture: ByteArray? = null): ReceiveChannel<HouseReply> = begin(request, picture).second.channel
+
+    private suspend fun begin(request: JsonObject, picture: ByteArray?): Pair<Long, Pending> {
         val json = AwayWire.encode(request)
         if (json.size > AwayWire.MAX_REQ) throw TooLarge()
         open.acquire()
@@ -235,7 +264,7 @@ class AwayConnection private constructor(
         if (!isOpen) {
             p.channel.trySend(HouseReply.Closed(_closed.value?.code))
             finish(req, p)
-            return p.channel
+            return req to p
         }
         try {
             withContext(Dispatchers.IO) {
@@ -243,14 +272,21 @@ class AwayConnection private constructor(
                 if (picture != null) {
                     for (body in AwayWire.blobBodies(picture)) {
                         if (p.refused || !isOpen) break
+                        ensureActive()
                         write(AwayWire.message(AwayWire.BLOB, req, body))
                     }
                 }
             }
         } catch (e: IOException) {
             end(null)
+        } catch (e: Throwable) {
+            // Cancelled (or anything else) part-way: nothing half-sent may
+            // stay open on this connection.
+            withContext(NonCancellable + Dispatchers.IO) { close() }
+            finish(req, p)
+            throw e
         }
-        return p.channel
+        return req to p
     }
 
     /** Say BYE and close (the chat screen closed). */

@@ -6,8 +6,6 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -57,27 +55,45 @@ class ArtiTransport(context: Context) : AwayTransport {
     private val state = File(root, "state")
     private val cache = File(root, "cache")
     private val auth = File(root, "auth")
-    private val lock = Mutex()
 
+    /**
+     * Start, stop and the auth file are one at a time (core-0078 B3): a stop
+     * can't delete the auth file just before nativeStart reads it, nor stop
+     * a Tor that a later start brought up half-way. Every call here runs off
+     * the main thread (a stop can take seconds while a start finishes).
+     */
+    private val lock = Any()
+
+    /** Which onion and which client-auth key the running Tor was started
+     *  with: a new enrolment for the same onion (a new key) starts it again. */
     @Volatile private var runningFor: String? = null
 
     override suspend fun open(e: AwayEnrolment): AwayStream = withContext(Dispatchers.IO) {
-        lock.withLock {
-            if (runningFor != e.onionHost) startFor(e)
+        val fd = synchronized(lock) {
+            if (runningFor != startKey(e)) startFor(e)
+            ArtiTor.nativeOpen(e.onion, e.port)
         }
-        val fd = ArtiTor.nativeOpen(e.onion, e.port)
         if (fd < 0) {
-            Log.i(TAG, "onion connect failed ($fd): ${ArtiTor.nativeLastError()}")
+            Log.i(TAG, "onion connect failed ($fd): ${AwayText.scrub(ArtiTor.nativeLastError())}")
             when (fd) {
                 ArtiTor.ERR_CLIENT_AUTH -> throw OnionRefused(0xF4)
                 ArtiTor.ERR_NOT_FOUND -> throw OnionRefused(0xF0)
-                ArtiTor.ERR_NOT_STARTED -> { runningFor = null; throw IOException("Tor isn't running") }
+                ArtiTor.ERR_NOT_STARTED -> {
+                    synchronized(lock) { runningFor = null }
+                    throw IOException("Tor isn't running")
+                }
                 else -> throw IOException("the house's onion couldn't be reached")
             }
         }
         FdStream(ParcelFileDescriptor.adoptFd(fd))
     }
 
+    /** The running Tor's identity for [e]: its onion and a digest of its
+     *  client-auth key (never the key, never logged). */
+    private fun startKey(e: AwayEnrolment): String =
+        e.onionHost + ":" + AwayWire.sha256Hex(e.torPrivateBytes()).take(16)
+
+    /** Under [lock]. */
     private fun startFor(e: AwayEnrolment) {
         stopNative()
         private0700(root); private0700(state); private0700(cache)
@@ -95,14 +111,17 @@ class ArtiTransport(context: Context) : AwayTransport {
         // Android, so the check stops at filesDir (everything under it is
         // still checked; native/domovoi-tor/src/lib.rs says the same).
         val r = ArtiTor.nativeStart(state.absolutePath, cache.absolutePath, auth.absolutePath, root.parentFile?.absolutePath)
-        if (r < 0) {
-            val why = ArtiTor.nativeLastError()
+        // 0 is the only "started": any other code (an error, or stopped
+        // while starting) is a Tor that isn't running.
+        if (r != 0) {
+            val why = AwayText.scrub(ArtiTor.nativeLastError())
             auth.deleteRecursively()
+            runCatching { ArtiTor.nativeStop() }
             Log.w(TAG, "Tor didn't start ($r): $why")
             throw IOException("Tor didn't start")
         }
         Log.i(TAG, "Tor ready in ${(System.nanoTime() - started) / 1_000_000} ms")
-        runningFor = e.onionHost
+        runningFor = startKey(e)
     }
 
     private fun private0700(dir: File) {
@@ -110,15 +129,20 @@ class ArtiTransport(context: Context) : AwayTransport {
         Os.chmod(dir.absolutePath, "700".toInt(8))
     }
 
+    /** Under [lock]. */
     private fun stopNative() {
         if (runningFor != null) Log.i(TAG, "stopping Tor")
         runningFor = null
         runCatching { ArtiTor.nativeStop() }
     }
 
+    /** Blocks until any start in progress is over, then stops: call it off
+     *  the main thread (AwaySession does, on Dispatchers.IO). */
     override fun stop() {
-        stopNative()
-        runCatching { auth.deleteRecursively() }
+        synchronized(lock) {
+            stopNative()
+            runCatching { auth.deleteRecursively() }
+        }
     }
 
     /** One end of the library's socket pair as a stream. Closing shuts the

@@ -949,6 +949,20 @@ class Prefs(
         return awayVault.write(next)
     }
 
+    /** The house's away link as last heard for [server] ([state]: `ready`,
+     *  `starting`, `publishing`, …), kept with its enrolment; nothing else
+     *  about it changes (no re-check or note is cleared). */
+    @Synchronized
+    fun setAwayState(server: String, state: String?) {
+        val clean = ServerCredentials.normalize(server)
+        val e = awayEnrolmentFor(clean) ?: return
+        if (e.state == state) return
+        val next = ServerCredentials.withToken(awayRecords, clean, com.domovoi.app.away.AwayKeys.encode(e.copy(state = state)))
+        awayRecords = next
+        _awayChanged.value += 1
+        scope.launch { awayVault.write(next) }
+    }
+
     /** Wipe away chat's keys for [url] (and stop its link). */
     @Synchronized
     fun forgetAway(url: String) {

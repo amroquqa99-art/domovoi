@@ -184,6 +184,10 @@ object AwayWire {
 
     fun cancel(chatId: Long): JsonObject = buildJsonObject { put("op", "chat.cancel"); put("chat_id", chatId) }
 
+    /** `away.leave` (§4.7): this phone turns away chat off for itself, from
+     *  away. No other fields. */
+    fun leave(): JsonObject = buildJsonObject { put("op", "away.leave") }
+
     fun encode(obj: JsonElement): ByteArray = obj.toString().toByteArray(Charsets.UTF_8)
 
     /** A new `client_id`: a lower-case UUID. */

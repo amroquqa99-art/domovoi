@@ -293,6 +293,7 @@ class AppContainer(context: Context) {
                     "away_off" -> prefs.setAwayNote(server, com.domovoi.app.away.AwayText.AWAY_OFF)
                 }
             },
+            onReady = { prefs.setAwayState(prefs.serverUrl.value, "ready") },
         )
     }
 
@@ -300,8 +301,9 @@ class AppContainer(context: Context) {
     fun awayHttp(): com.domovoi.app.away.AwayHttp =
         com.domovoi.app.away.ApiAwayHttp(api, prefs.serverUrl.value, prefs.deviceId)
 
-    /** A server just paired on this phone: the shell offers away chat once
-     *  (ui/screens/settings/AwayChatCard.kt). Carries the server's address. */
+    /** A server just paired on this phone, or someone just claimed it as
+     *  theirs ("this is me", core-0092): the shell offers away chat once for
+     *  it (ui/screens/settings/AwayChatCard.kt). Carries the server's address. */
     val awayOffer = MutableStateFlow<String?>(null)
 
     /** Developer options (data/DeveloperOptions.kt): the benchmark and the

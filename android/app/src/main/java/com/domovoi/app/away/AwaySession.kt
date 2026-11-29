@@ -1,6 +1,8 @@
 package com.domovoi.app.away
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,8 +17,12 @@ sealed interface AwayLink {
     /** Nothing running. */
     data object Idle : AwayLink
 
-    /** Tor starting, or the handshake on its way: "Connecting to your house…". */
-    data object Connecting : AwayLink
+    /** Tor starting, or the handshake on its way: "Connecting to your house…"
+     *  ([starting]: the house said its away link is still coming up, so
+     *  "Your house is getting ready…" instead). */
+    data class Connecting(val starting: Boolean = false) : AwayLink {
+        val line: String get() = if (starting) AwayText.STARTING else AwayText.CONNECTING
+    }
 
     data object Connected : AwayLink
 
@@ -41,6 +47,9 @@ class AwaySession(
     private val version: String,
     private val scope: CoroutineScope,
     private val onSilence: (byeCode: String?) -> Unit = {},
+    /** A connection worked: the house's away link is up (its enrolment's
+     *  state is `ready` from now on). */
+    private val onReady: () -> Unit = {},
     private val graceMs: Long = STOP_AFTER_MS,
     private val opener: suspend (AwayStream, AwayEnrolment) -> AwayConnection = { stream, e ->
         AwayConnection.open(stream, e.noisePrivateBytes(), e.housePublicBytes() ?: throw AwaySilence("no house key"), version)
@@ -50,11 +59,27 @@ class AwaySession(
     val link: StateFlow<AwayLink> = _link
 
     private val lock = Mutex()
-    private var current: AwayConnection? = null
+    @Volatile private var current: AwayConnection? = null
     private var users = 0
     private var stopJob: Job? = null
 
+    /** A transport stop on its way (off the main thread): the next
+     *  connection waits for it, so an old stop never ends a new Tor. */
+    @Volatile private var stopping: Job? = null
+
     val client = AwayClient { connection() }
+
+    private val _aiOff = MutableStateFlow(false)
+
+    /** The house said its AI is off (an `ai_off` refusal, or a reply marked
+     *  as the first with AI off): away chat shows the notice and no attach.
+     *  The away requests carry no `ai_off` field, so this is what was heard
+     *  on this link; it starts over when the link stops. */
+    val aiOff: StateFlow<Boolean> = _aiOff
+
+    fun noteAiOff(off: Boolean) {
+        _aiOff.value = off
+    }
 
     init {
         AwayLinks.register(this)
@@ -99,17 +124,28 @@ class AwaySession(
 
     val inUse: Boolean @Synchronized get() = users > 0
 
-    /** Close the connection and stop the transport at once (a server
-     *  switch, an unpair, room mode). */
-    fun stopNow() {
+    /** Close the connection and stop the transport (a server switch, an
+     *  unpair, room mode, or shortly after the chat closed). Returns at once:
+     *  the closing and Tor's stop (which can take seconds) run on
+     *  Dispatchers.IO, and the next [connection] waits for them. */
+    fun stopNow(): Job {
+        val conn: AwayConnection?
         synchronized(this) {
             stopJob?.cancel()
             stopJob = null
+            conn = current
+            current = null
         }
-        current?.close()
-        current = null
-        transport.stop()
         _link.value = AwayLink.Idle
+        _aiOff.value = false
+        val previous = stopping
+        val job = scope.launch(Dispatchers.IO + NonCancellable) {
+            previous?.join()
+            runCatching { conn?.close() }
+            runCatching { transport.stop() }
+        }
+        stopping = job
+        return job
     }
 
     /** The open connection, or a new one (Tor first, if it isn't running).
@@ -122,34 +158,39 @@ class AwaySession(
             _link.value = AwayLink.Failed(AwayText.NOT_SET_UP)
             throw AwayDropped("revoked")
         }
-        _link.value = AwayLink.Connecting
+        val starting = AwayText.starting(e.state)
+        _link.value = AwayLink.Connecting(starting)
+        stopping?.join()
         val conn = try {
             val stream = transport.open(e)
             opener(stream, e)
         } catch (x: AwaySilence) {
-            onSilence(null)
-            _link.value = AwayLink.Failed(AwayText.UNREACHABLE)
+            // Still coming up (its onion may not be out yet): not a house
+            // that refused this phone, so no re-check; keep saying so.
+            if (!starting) onSilence(null)
+            _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)
         } catch (x: OnionRefused) {
             // F4/F5: the descriptor needs a client-auth key this phone
             // doesn't hold (any more). Like silence: re-check at home.
-            if (x.socksCode == 0xF4 || x.socksCode == 0xF5) onSilence(null)
-            _link.value = AwayLink.Failed(AwayText.UNREACHABLE)
+            if (!starting && (x.socksCode == 0xF4 || x.socksCode == 0xF5)) onSilence(null)
+            _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)
         } catch (x: java.io.IOException) {
-            _link.value = AwayLink.Failed(AwayText.UNREACHABLE)
+            _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)
         } catch (x: kotlinx.coroutines.CancellationException) {
-            if (_link.value == AwayLink.Connecting) _link.value = AwayLink.Idle
+            if (_link.value is AwayLink.Connecting) _link.value = AwayLink.Idle
             throw x
         } catch (x: Throwable) {
             // Anything else from the transport (a native library that won't
             // load, say) is a house that can't be reached, never a crash.
-            _link.value = AwayLink.Failed(AwayText.UNREACHABLE)
+            _link.value = AwayLink.Failed(unreachable(starting))
             throw AwayDropped(null)
         }
         current = conn
         _link.value = AwayLink.Connected
+        if (starting) runCatching { onReady() }
         scope.launch {
             val c = conn.closed.first { it != null } ?: return@launch
             if (current === conn) current = null
@@ -165,6 +206,8 @@ class AwaySession(
         }
         conn
     }
+
+    private fun unreachable(starting: Boolean) = if (starting) AwayText.STARTING else AwayText.UNREACHABLE
 
     companion object {
         /** "Shortly after the chat closes" (core-0070). */

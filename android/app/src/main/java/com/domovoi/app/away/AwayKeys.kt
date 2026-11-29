@@ -34,7 +34,10 @@ data class AwayEnrolment(
     val port: Int,
     val houseNoisePub: String,
     val proto: Int,
-    /** `ready` / `starting` as enrolment answered (a hint). */
+    /** The house's away link as last heard: `ready`, `starting`,
+     *  `publishing` (any but `ready` means still coming up:
+     *  [AwayText.starting]); from the enrolment's answer, a status read at
+     *  home, or `ready` once a connection worked. */
     val state: String? = null,
 ) {
     fun torPrivateBytes(): ByteArray = Base64.getDecoder().decode(torPrivate)
@@ -44,7 +47,8 @@ data class AwayEnrolment(
     /** The onion as Tor's `.auth_private` names it: no `.onion`. */
     val onionHost: String get() = onion.removeSuffix(".onion")
 
-    override fun toString(): String = "AwayEnrolment($onion:$port, proto $proto)"
+    /** Never the keys, and never the onion address (logs; core-0078). */
+    override fun toString(): String = "AwayEnrolment(port $port, proto $proto, state $state)"
 }
 
 /** A fresh pair of key pairs, before the house has answered. */

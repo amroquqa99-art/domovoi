@@ -40,7 +40,8 @@ data class AwayHouseStatus(
     /** `on`, `away_off` or `internet_off`. */
     val house: String,
     val enrolled: Boolean,
-    /** `ready`, `starting`, or null. */
+    /** `ready`, `starting`, `publishing` (any but `ready`: still coming
+     *  up, [AwayText.starting]), or null. */
     val state: String?,
 ) {
     /** What the app says about it, or null when all is well. */
@@ -129,6 +130,18 @@ object AwayEnroll {
         val told = runCatching { http.delete(ENROLL) }.isSuccess
         book.rememberAwayEnrolment(server, null)
         return told
+    }
+
+    /**
+     * Turn away chat off for this phone from away (§4.7): `away.leave` over
+     * the away link. Only when the house took it ([LeaveResult.Left]) are
+     * the keys and the onion wiped; otherwise nothing changed and they stay.
+     * At home it is [unenroll] (DELETE), as before.
+     */
+    suspend fun leaveFromAway(client: AwayClient, book: AwayKeyBook, server: String): LeaveResult {
+        val r = client.leave()
+        if (r is LeaveResult.Left) book.rememberAwayEnrolment(server, null)
+        return r
     }
 
     /** `GET /api/away/status`, or null when it couldn't be read. */
