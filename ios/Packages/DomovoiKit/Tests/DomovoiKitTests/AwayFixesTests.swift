@@ -412,3 +412,181 @@ final class AwayShouldFixTests: XCTestCase {
         await session.stop()
     }
 }
+
+// MARK: - core-0094: one text per code, and no lock left held
+
+final class AwaySlotTests: XCTestCase {
+
+    private func connect(_ house: FakeAwayHouse) async throws -> AwayConnection {
+        let transport = FakeAwayTransport(house: house)
+        let stream = try await transport.open(AwayEndpoint(onion: "x", port: 1), clientAuth: AwayClientAuthKey(privateKey: Data(count: 32)))
+        let c = AwayConnection(stream: stream, phoneKey: NoiseKeyPair.generate(), housePublicKey: house.key.publicKey,
+                               version: "1.5.0")
+        _ = try await c.open()
+        return c
+    }
+
+    private func eventually(_ c: AwayConnection, _ check: @escaping @Sendable (Int, Bool) -> Bool) async -> Bool {
+        for _ in 0..<300 {
+            if check(await c.openRequests, await c.sendRunning) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    func testEveryCodeHasItsOwnText() {
+        XCTAssertEqual(AwayStrings.line(for: AwayErr(code: "busy")), "Your house is still answering your last message.")
+        XCTAssertEqual(AwayStrings.line(for: AwayErr(code: "rate")), "You're sending messages too fast. Wait a moment.")
+        XCTAssertEqual(AwayStrings.line(for: AwayErr(code: "unavailable")), "Your house couldn't answer right now. Try again shortly.")
+        XCTAssertEqual(AwayStrings.line(for: AwayErr(code: "internal")), "Something went wrong.")
+        XCTAssertEqual(Set([AwayStrings.busy, AwayStrings.rate, AwayStrings.unavailable, AwayStrings.somethingWrong]).count, 4)
+        // A dropped connection or a timeout is never "busy".
+        for closed in [AwayClosed.silent, .lost, .timedOut, .closedHere, .protocolError("x"), .bye("idle")] {
+            XCTAssertEqual(awayFailureLine(closed), AwayStrings.unreachable, "\(closed)")
+        }
+        XCTAssertEqual(awayFailureLine(AwayTransportError.unreachable("the house's onion wasn't found")), AwayStrings.unreachable)
+    }
+
+    func testAReaderThatWalksAwayGivesItsSlotBack() async throws {
+        let house = FakeAwayHouse { _ in [] }   // never answers
+        let c = try await connect(house)
+        var readers: [Task<Void, Error>] = []
+        for i in 1...4 {
+            let answers = try await c.request(.cancel(chatID: Int64(i)))
+            readers.append(Task { for try await _ in answers {} })
+        }
+        let held = await c.openRequests
+        XCTAssertEqual(held, 4)
+        readers.forEach { $0.cancel() }
+        // The streams themselves go: nobody holds them.
+        let freed = await eventually(c) { open, _ in open == 0 }
+        XCTAssertTrue(freed, "abandoned answers keep no slot")
+        await c.close()
+    }
+
+    func testAnAbandonedSendLeavesNoLockAndAFinishedOneNeither() async throws {
+        let house = FakeAwayHouse { m in
+            guard m.kind == AwayKind.req.rawValue else { return [] }
+            return [(.resp, m.req, #"{"chat_id":1,"message_id":2}"#, false)]   // the reply never ends
+        }
+        let c = try await connect(house)
+        do {
+            let answers = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "hi",
+                                                    picture: nil, adminGrant: nil))
+            var it = answers.makeAsyncIterator()
+            _ = try await it.next()     // the RESP; then the reader goes
+        }
+        let freed = await eventually(c) { _, send in !send }
+        XCTAssertTrue(freed, "the send lock went with its reader")
+        // The next send reaches the house (its own busy is the house's word).
+        _ = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "again",
+                                      picture: nil, adminGrant: nil))
+        await house.waitFor(2)
+        let sends = await house.received.filter { $0.json["op"] as? String == "chat.send" }.count
+        XCTAssertEqual(sends, 2)
+        await c.close()
+    }
+
+    func testAConnectionThatDropsEndsEverythingItHeld() async throws {
+        let house = FakeAwayHouse { _ in [] }
+        let c = try await connect(house)
+        let a = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "hi", picture: nil, adminGrant: nil))
+        let b = try await c.request(.list(archived: false, limit: 50, cursor: nil))
+        await house.hangUp()
+        for s in [a, b] {
+            do { for try await _ in s {}; XCTFail("ended quietly") } catch { XCTAssertEqual(error as? AwayClosed, .lost) }
+        }
+        let open = await c.openRequests
+        let send = await c.sendRunning
+        XCTAssertEqual(open, 0)
+        XCTAssertFalse(send)
+    }
+}
+
+/// ChatModel's one-send-at-a-time (`sending`) on every way a send can end.
+@MainActor
+final class AwaySendLockTests: XCTestCase {
+
+    final class ScriptedLink: ChatAwayLink, @unchecked Sendable {
+        let lock = NSLock()
+        var script: [@Sendable () async throws -> AwaySendStart] = []
+        var sent: [(String, String)] = []
+        func threads(archived: Bool) async throws -> ChatThreadList { ChatThreadList() }
+        func messages(_ chatID: Int64) async throws -> ChatMessageList {
+            try DomovoiClient.decode(Data(#"{"messages":[]}"#.utf8), as: ChatMessageList.self)
+        }
+        func send(chatID: Int64?, clientID: String, text: String, picture: AwayPicture?) async throws -> AwaySendStart {
+            let next = take(clientID, text)
+            guard let next else { return Self.answered(chatID ?? 5) }
+            return try await next()
+        }
+        func resume(_ chatID: Int64) async throws -> AsyncThrowingStream<ServerEvent, Error>? { nil }
+        func cancel(_ chatID: Int64) async throws -> Bool { true }
+
+        private func take(_ clientID: String, _ text: String) -> (@Sendable () async throws -> AwaySendStart)? {
+            lock.lock(); defer { lock.unlock() }
+            sent.append((clientID, text))
+            return script.isEmpty ? nil : script.removeFirst()
+        }
+
+        static func answered(_ chat: Int64) -> AwaySendStart {
+            AwaySendStart(chatID: chat, messageID: 1, events: AsyncThrowingStream { c in
+                c.yield(ServerEvent(name: "done", data: #"{"id":2,"role":"assistant","content":"ok"}"#))
+                c.finish()
+            })
+        }
+    }
+
+    private func model(_ link: ScriptedLink) -> ChatModel {
+        let store = InMemoryShellStore(serverURL: home, token: "household-abc")
+        let container = AppContainer(store: store, vault: TokenVault(items: InMemoryKeychain()), lock: HouseholdLock(),
+                                     clock: { 0 }, configuration: StubURLProtocol.session(timeout: 1))
+        let m = ChatModel(in: container, deviceID: "ios-1", pins: ChatPinBook(place: SavedStateBox()))
+        m.useAway(link)
+        m.open(thread: 5, title: "t")
+        return m
+    }
+
+    /// After each way a send can end, the model takes the next send.
+    func testNoPathLeavesTheSendLockHeld() async {
+        let endings: [(String, @Sendable () async throws -> AwaySendStart)] = [
+            ("a drop during connect", { try await Task.sleep(for: .milliseconds(20)); throw AwayClosed.timedOut }),
+            ("the publishing window", { throw AwayTransportError.unreachable("the house's onion wasn't found") }),
+            ("an exception", { throw URLError(.cannotParseResponse) }),
+            ("the house's busy", { throw AwayErr(code: "busy") }),
+            ("a stream that drops", {
+                AwaySendStart(chatID: 5, messageID: 1, events: AsyncThrowingStream { c in
+                    c.yield(ServerEvent(name: "delta", data: #"{"type":"delta","text":"half"}"#))
+                    c.finish(throwing: AwayClosed.lost)
+                })
+            }),
+            ("a stream that ends without done", {
+                AwaySendStart(chatID: 5, messageID: 1, events: AsyncThrowingStream { c in c.finish() })
+            }),
+        ]
+        for (name, ending) in endings {
+            let link = ScriptedLink()
+            link.script = [ending]
+            let m = model(link)
+            XCTAssertTrue(m.send("first"), name)
+            let ended = await awayEventually { !m.sending }
+            XCTAssertTrue(ended, "\(name): the lock went")
+            XCTAssertTrue(m.send("second"), "\(name): the next send is taken")
+            let second = await awayEventually { !m.sending && link.sent.count == 2 }
+            XCTAssertTrue(second, name)
+        }
+    }
+
+    func testMovingOnMidSendLeavesNothingHeld() async {
+        let link = ScriptedLink()
+        link.script = [{ try await Task.sleep(for: .seconds(30)); throw AwayClosed.timedOut }]
+        let m = model(link)
+        XCTAssertTrue(m.send("first"))
+        XCTAssertTrue(m.sending)
+        m.open(thread: 6, title: "another")     // cancellation: the person moved on
+        XCTAssertFalse(m.sending)
+        XCTAssertTrue(m.send("second"))
+        let done = await awayEventually { !m.sending }
+        XCTAssertTrue(done)
+    }
+}

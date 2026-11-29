@@ -194,13 +194,16 @@ final class AwayConnectionTests: XCTestCase {
     func testOnlyOneSendRunsAtATime() async throws {
         let house = FakeAwayHouse()
         let c = try await connect(house)
-        _ = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "a", picture: nil, adminGrant: nil))
+        // Held: a send whose answer is still being read (one nobody reads
+        // any more gives its slot back, AwaySlotTests).
+        let first = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "a", picture: nil, adminGrant: nil))
         do {
             _ = try await c.request(.send(chatID: 1, clientID: AwayRequest.newClientID(), text: "b", picture: nil, adminGrant: nil))
             XCTFail("sent")
         } catch let err as AwayErr {
             XCTAssertEqual(err.code, "busy")
         }
+        withExtendedLifetime(first) {}
     }
 
     func testAQuietConnectionPings() async throws {

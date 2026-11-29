@@ -11,11 +11,20 @@ public enum AwayStrings {
     public static let unreachable = "Can't reach your house."
     public static let awayOff = "Chat from away is turned off on your house."
     public static let internetOff = "Your house's internet setting doesn't allow chat from away."
-    public static let aiOff = "Your house's AI is turned off."
+    /// ERR `ai_off` with no sentence of its own (the house's `detail` is said
+    /// when it has one; core-0103's sentence).
+    public static let aiOff = "AI is off on this house, so I can only do house commands, like timers, music and announcements."
     public static let notSetUpAnyMore = "Away chat isn't set up for this phone any more."
     public static let setUpAgainAtHome = "Away chat needs setting up again at home."
     public static let pictureFailed = "That picture couldn't be sent."
-    public static let busy = "Your house is busy. Try again shortly."
+    /// One text per refusal code (core-0094), shared with Android exactly.
+    /// `busy`: a reply is still running for this phone (the house's one, or
+    /// this phone's own one-send-at-a-time on the connection).
+    public static let busy = "Your house is still answering your last message."
+    /// `rate`: the house's request limit (honouring its `retry_after`).
+    public static let rate = "You're sending messages too fast. Wait a moment."
+    /// `unavailable`: the house couldn't answer this time.
+    public static let unavailable = "Your house couldn't answer right now. Try again shortly."
     public static let somethingWrong = "Something went wrong."
     /// Over 32,000 code points (the home send's cap, core-0078).
     public static let tooLong = "That message is too long to send."
@@ -58,8 +67,10 @@ public enum AwayStrings {
         switch err.code {
         case "unsupported_picture": return pictureFailed
         case "too_large": return hadPicture ? pictureFailed : somethingWrong
-        case "busy", "rate", "unavailable": return busy
-        case "ai_off": return aiOff
+        case "busy": return busy
+        case "rate": return rate
+        case "unavailable": return unavailable
+        case "ai_off": return err.detail.isEmpty ? aiOff : err.detail
         case "forbidden": return err.detail.isEmpty ? somethingWrong : err.detail
         default: return somethingWrong
         }

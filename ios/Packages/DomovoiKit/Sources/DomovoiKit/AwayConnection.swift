@@ -328,6 +328,17 @@ public actor AwayConnection {
         }
     }
 
+    /// Nobody reads `req`'s answer any more.
+    private func abandon(_ req: UInt32) {
+        guard pending.removeValue(forKey: req) != nil else { return }
+        if !slotWaiters.isEmpty { slotWaiters.removeFirst().resume() }
+    }
+
+    /// How many requests hold a slot (for the tests: nothing may stay held
+    /// once its flow has ended).
+    public var openRequests: Int { pending.count }
+    public var sendRunning: Bool { pending.values.contains { $0.request.isSend } }
+
     private func end(_ req: UInt32, _ error: (any Error)?) {
         guard let p = pending.removeValue(forKey: req) else { return }
         if let error { p.continuation.finish(throwing: error) } else { p.continuation.finish() }
@@ -364,6 +375,14 @@ public actor AwayConnection {
         let (answers, continuation) = AsyncThrowingStream<AwayAnswer, Error>.makeStream()
         let p = Pending(request, continuation)
         pending[req] = p
+        // A reader that walks away (a cancelled task, a screen that moved on)
+        // gives its slot back at once (core-0094): neither the four open
+        // requests nor the one running send stay held by an answer nobody
+        // reads. What the house still sends for it is read and dropped.
+        continuation.onTermination = { [weak self] why in
+            guard case .cancelled = why else { return }
+            Task { await self?.abandon(req) }
+        }
         for message in try AwayWire.requestMessages(req: req, json: json) {
             try await write(message)
         }

@@ -145,10 +145,13 @@ final class AwayChatClientTests: XCTestCase {
         XCTAssertEqual(awayFailureLine(AwayTransportError.notAvailable), "Can't reach your house.")
         XCTAssertEqual(awayFailureLine(AwayErr(code: "unsupported_picture")), "That picture couldn't be sent.")
         XCTAssertEqual(awayFailureLine(AwayErr(code: "too_large"), hadPicture: true), "That picture couldn't be sent.")
-        XCTAssertEqual(awayFailureLine(AwayErr(code: "busy")), "Your house is busy. Try again shortly.")
-        XCTAssertEqual(awayFailureLine(AwayErr(code: "rate", retryAfter: 3)), "Your house is busy. Try again shortly.")
-        XCTAssertEqual(awayFailureLine(AwayErr(code: "unavailable")), "Your house is busy. Try again shortly.")
-        XCTAssertEqual(awayFailureLine(AwayErr(code: "ai_off")), "Your house's AI is turned off.")
+        // One text per code (core-0094), shared with Android exactly.
+        XCTAssertEqual(awayFailureLine(AwayErr(code: "busy")), "Your house is still answering your last message.")
+        XCTAssertEqual(awayFailureLine(AwayErr(code: "rate", retryAfter: 3)), "You're sending messages too fast. Wait a moment.")
+        XCTAssertEqual(awayFailureLine(AwayErr(code: "unavailable")), "Your house couldn't answer right now. Try again shortly.")
+        XCTAssertEqual(awayFailureLine(AwayErr(code: "ai_off")),
+                       "AI is off on this house, so I can only do house commands, like timers, music and announcements.")
+        XCTAssertEqual(awayFailureLine(AwayErr(code: "ai_off", detail: "The house's own sentence.")), "The house's own sentence.")
         XCTAssertEqual(awayFailureLine(AwayErr(code: "bad_request")), "Something went wrong.")
         XCTAssertEqual(awayFailureLine(AwayErr(code: "internal")), "Something went wrong.")
         XCTAssertEqual(AwayStrings.internetOff, "Your house's internet setting doesn't allow chat from away.")
