@@ -113,6 +113,7 @@ SQL_ALLOWED: dict[str, tuple[str, str]] = {
     "web/backend/api/chat.py::_awaits_house_answer": (HELPER, "the checked send's thread's last reply"),
     "web/backend/api/chat.py::_assistant_row": (HELPER, "the reply the core wrote into the checked thread"),
     "web/backend/api/chat.py::_insert_reply_once": (HELPER, "the web's fixed reply into the checked send's thread"),
+    "web/backend/api/chat.py::_ai_off_first_reply": (HELPER, "prefixes the AI-off line on the checked send's own first reply"),
     "web/backend/api/chat.py::_take_back": (HELPER, "deletes the checked send's own refused user row (AI off), and the title it gave"),
     "web/backend/api/chat.py::_answer._finish_retry": (HELPER, "the reply stream of a checked retry"),
     "web/backend/api/chat.py::_answer._reply_events": (HELPER, "the reply stream of a checked send"),

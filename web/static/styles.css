@@ -2064,6 +2064,13 @@ a.home-att-row:hover { background: var(--brand-soft); }
 .chat-rail-scope button { flex: 1; font-size: 11px; padding: 4px 6px; border: 1px solid var(--border);
   border-radius: var(--r-sm); background: transparent; color: var(--fg-muted); cursor: pointer; }
 .chat-rail-scope button.on { background: var(--brand-soft); color: var(--fg); font-weight: 600; }
+/* AI off (chat.jsx ChatAiOffNotice): one line at the top of every chat
+   view saying the chat does house commands only. */
+.chat-ai-off-notice { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px;
+  font-size: 13px; color: var(--fg); background: var(--sunken); border: 1px solid var(--border-strong);
+  border-radius: var(--r-md); }
+.chat-ai-off-notice > span:first-child { margin-top: 2px; color: var(--fg-muted); }
+.chat-ai-off-notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 /* The thread: overscroll stays in it (no pull-to-refresh mid-reply). */
 .chat-thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 14px; padding: 4px 2px; }
 .chat-composer {
