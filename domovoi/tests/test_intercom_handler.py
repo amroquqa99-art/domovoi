@@ -468,6 +468,38 @@ def test_split_known_takes_the_longest_name(named_house, said, kind, rest) -> No
     assert t is not None and (t.kind, t.rest) == (kind, rest)
 
 
+@pytest.mark.parametrize(("said", "message"), [
+    ("let them know dinner's ready", "dinner's ready"),
+    ("Let them know that I am on my way", "I'm on my way"),
+    ("let them know: the car is here", "the car is here"),
+    ("tell them dinner is ready", "dinner is ready"),
+    ("tell them that we're leaving", "we're leaving"),
+    ("let them know", None),
+    ("let them know, please", None),
+])
+def test_let_them_know_is_every_room(said: str, message: str | None) -> None:
+    from domovoi.handlers.intercom import IntercomHandler, _clean_message, _match_message
+
+    plain = _plain(said)
+    hits = [fp for fp in IntercomHandler().fast_paths if fp.pattern.match(plain)]
+    assert [fp.method.__name__ for fp in hits][:1] == ["_from_request"], said
+    m = hits[0].pattern.match(plain)
+    assert m.groupdict().get("room") is None   # every room
+    got = _match_message(m)
+    assert (_clean_message(got, said) if got else None) == message
+
+
+@pytest.mark.parametrize("said", [
+    "tell them a joke", "tell them a story", "tell them about the party", "tell them to come down",
+    "tell them what time it is", "tell them things", "let him know", "let her know dinner's ready",
+])
+def test_these_them_phrasings_are_not_every_room(said: str) -> None:
+    from domovoi.handlers.intercom import _LET_THEM_KNOW_RE, _TELL_THEM_RE
+
+    plain = _plain(said)
+    assert _LET_THEM_KNOW_RE.match(plain) is None and _TELL_THEM_RE.match(plain) is None, said
+
+
 @pytest.mark.parametrize(("said", "kind", "about"), [
     ("tell everyone a joke", "a joke", None),
     ("can you tell everyone a story", "a story", None),

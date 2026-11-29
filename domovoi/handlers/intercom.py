@@ -174,6 +174,19 @@ _LET_KNOW_RE = re.compile(
 )
 # "let everyone know" with nothing to say: "What should I announce?".
 _LET_KNOW_BARE_RE = re.compile(rf"^let (?P<room>{_HOUSE_TARGET}) know(?:,? please)?\Z")
+# "let them know dinner's ready", "tell them that we're leaving" (Core,
+# 2026-11-28): every room, as "let everyone know" (the router keeps no
+# earlier person or room a "them" could point back at). "let them know"
+# alone asks "What should I announce?". Never "tell them a joke", "tell
+# them about …", "tell them to …", or a question ("tell them what …").
+_THEM_MESSAGE = (
+    r"(?:that\s+)?(?!(?:about|to|what|how|why|when|where|who|which|if|whether)\b|please\Z)"
+    rf"{_NOT_GENERIC}{_NOT_A_TALE}(?P<message>\S.*)"
+)
+_LET_THEM_KNOW_RE = re.compile(
+    rf"^let them know(?:(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}|,? please)?\Z"
+)
+_TELL_THEM_RE = re.compile(rf"^tell them(?:\s*[:,]\s*|\s+){_THEM_MESSAGE}\Z")
 # A request to make one ("can you make an announcement please", "I need to
 # make an announcement", "can I make an announcement"), with what to say
 # after it or not: "can you make an announcement please? need to tell
@@ -345,6 +358,18 @@ def cant_message(name: str, *, friend_houses: bool) -> str:
     return f"I can't send messages to {name}. I can announce it at home{tail}"
 
 
+def _room_connected(ctx: Context, room_id: str) -> bool:
+    """Whether ``room_id``'s satellite is connected now: the room speaks
+    for itself in ``app.state.active_sessions``, the map every
+    announcement is delivered through (an offline room there gets
+    nothing). No live house to ask (a test, a tool): as before, True."""
+    sessions = getattr(getattr(getattr(ctx, "app", None), "state", None), "active_sessions", None)
+    if sessions is None:
+        return True
+    want = house_names.fold(room_id)
+    return any(house_names.fold(str(r)) == want for r in list(sessions))
+
+
 def _friend_houses_on() -> bool:
     from domovoi.config import settings
 
@@ -472,7 +497,8 @@ def _announce_request(raw: str) -> tuple[str | None, str] | None:
     from domovoi.router import normalize_transcript, strip_leading_filler
 
     said = strip_leading_filler(normalize_transcript(raw or ""))
-    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE):
+    for rx in (_ANNOUNCE_TO_RE, _ANNOUNCE_BARE_RE, _TELL_RE, _LET_KNOW_RE, _MAKE_ANNOUNCEMENT_RE,
+               _LET_THEM_KNOW_RE, _TELL_THEM_RE):
         m = rx.match(said)
         if m is None:
             continue
@@ -609,6 +635,8 @@ class IntercomHandler(Handler):
             FastPath(_LET_KNOW_RE, IntercomHandler._from_request),
             FastPath(_LET_KNOW_BARE_RE, IntercomHandler._from_request),
             FastPath(_MAKE_ANNOUNCEMENT_RE, IntercomHandler._from_request),
+            FastPath(_LET_THEM_KNOW_RE, IntercomHandler._from_request),
+            FastPath(_TELL_THEM_RE, IntercomHandler._from_request),
             # One room, a person or a friend house ("tell the kitchen …",
             # "let Sam know …", "tell grandma that …"): _from_target. After
             # the house's own words, so "let everyone know" stays theirs.
@@ -824,6 +852,8 @@ class IntercomHandler(Handler):
                 text=f"The {house_names.room_name(room_id)} has no speaker connected, so I can't announce there.",
                 session_id=ctx.session_id, matched_handler=self.name,
             )
+        if not _room_connected(ctx, room_id):
+            return await self._room_offline(room_id, message, ctx, session)
         if message is None:
             return await self._ask_what(room_id, ctx, session)
         if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
@@ -831,6 +861,40 @@ class IntercomHandler(Handler):
         response = self._build_response(room_id, message, ctx)
         await _remember_announcement(response, room_id, ctx, session)
         return response
+
+    async def _offer_every_room(
+        self, lead: str, question: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """``lead`` (the room isn't connected), then ``question``, the offer
+        to tell every room instead, parked as a yes/no (yes broadcasts it,
+        no is "Okay, I won't announce anything."). With nothing to say yet:
+        "What should I announce?" for every room. Never an announcement into
+        a room no one can hear (N22)."""
+        if message is None:
+            return await self._ask_what(None, ctx, session, lead=f"{lead} I'd announce it to every room.")
+        if session is None or ctx.session_id is None or not ctx.answerable:
+            return Response(
+                text=f"{lead} To tell every room, say “announce” and the message.",
+                session_id=ctx.session_id, matched_handler=self.name,
+            )
+        return await self._read_back(None, message, ctx, session, text=f"{lead} {question}")
+
+    async def _room_offline(
+        self, room_id: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """A named room whose satellite isn't connected (N22)."""
+        return await self._offer_every_room(
+            f"The {house_names.room_name(room_id)} isn't connected right now.",
+            "Want me to announce it to every room instead?", message, ctx, session)
+
+    async def _person_offline(
+        self, person: str, message: str | None, ctx: Context, session: AsyncSession | None,
+    ) -> Response:
+        """A person last heard in a room whose satellite is offline now
+        (N22): which room is never said."""
+        return await self._offer_every_room(
+            f"I can't reach {person} right now.", "Want me to announce it to every room?",
+            message, ctx, session)
 
     async def _to_person(
         self, person_id: int, person: str, message: str | None, ctx: Context,
@@ -853,6 +917,9 @@ class IntercomHandler(Handler):
             except Exception as e:  # noqa: BLE001 — then where they are isn't known
                 log.warning("intercom: couldn't read where someone was heard: %s", type(e).__name__)
         if room is not None:
+            if not _room_connected(ctx, room):
+                # Heard there lately, but its satellite is offline now (N22).
+                return await self._person_offline(person, message, ctx, session)
             if message is None:
                 return await self._ask_what(room, ctx, session, person=person)
             if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
@@ -875,7 +942,8 @@ class IntercomHandler(Handler):
 
     def _to_person_now(self, room: str, message: str, person: str, ctx: Context) -> Response:
         """Announced in ``room`` for ``person``; the reply names the person,
-        never the room (see :meth:`_to_person`)."""
+        never the room (see :meth:`_to_person`). The caller has checked the
+        room is connected (:meth:`_deliver_parked`)."""
         response = self._build_response(room, message, ctx)
         if response.announce_to_rooms:
             response.text = f"Announcing to {person}."
@@ -946,12 +1014,31 @@ class IntercomHandler(Handler):
             if not message:
                 return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
             person = data.get("person") if isinstance(data.get("person"), str) else None
+            offline = await self._offline_offer(room, person, message, ctx, session)
+            if offline is not None:
+                return offline
             if person and room:
                 return self._to_person_now(room, message, person, ctx)
             response = self._build_response(room, message, ctx)
             await _remember_announcement(response, room, ctx, session)
             return response
         return await self._ask_what(room, ctx, session)
+
+    async def _offline_offer(
+        self, room: str | None, person: str | None, message: str, ctx: Context, session: AsyncSession | None,
+    ) -> Response | None:
+        """At the yes (or the words after "What should I announce?"): a single
+        room gone offline since it was chosen gets the offer to tell every
+        room (N22), never an announcement no one hears. None: go ahead (a
+        broadcast, or a room still connected)."""
+        if room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS:
+            return None
+        targets = _resolve_target_rooms(room)
+        if not targets or len(targets) != 1 or _room_connected(ctx, targets[0]):
+            return None
+        if person:
+            return await self._person_offline(person, message, ctx, session)
+        return await self._room_offline(targets[0], message, ctx, session)
 
     async def _read_back(
         self, room: str | None, message: str, ctx: Context, session: AsyncSession, *,
@@ -1010,6 +1097,9 @@ class IntercomHandler(Handler):
         person = data.get("person") if isinstance(data.get("person"), str) and room else None
         if person:
             message = f"{person}, {message}"
+        offline = await self._offline_offer(room, person, message, ctx, session)
+        if offline is not None:
+            return offline
         if ctx.trigger == "typed" and session is not None and ctx.session_id is not None:
             return await self._read_back(room, message, ctx, session, person=person)
         if person:

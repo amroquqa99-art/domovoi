@@ -178,7 +178,8 @@ Music in target rooms is auto-resumed after the announcement plays
 | "let everyone know dinner's ready" / "let the house know that …" | Broadcast |
 | "make an announcement" / "can I make an announcement" | Asks "What should I announce?"; the next words are the announcement |
 | "can you make an announcement please? need to tell everyone at home that I am on my way" | Broadcasts "I'm on my way" |
-| "tell the kitchen dinner's ready" / "let the garage know …" | One room, when the house has a room by that name ("Announcing in the kitchen.") |
+| "let them know dinner's ready" / "tell them that …" | Broadcast, as "let everyone know" ("let them know" alone asks what) |
+| "tell the kitchen dinner's ready" / "let the garage know …" | One room, when the house has a room by that name ("Announcing in the kitchen."); its satellite offline: "The kitchen isn't connected right now. Want me to announce it to every room instead?" (yes broadcasts) |
 | "let Sam know dinner's ready" / "tell Sam that …" | A person of the household: announced ("Sam, dinner's ready") in the room Sam was last heard in, within 15 minutes, and answered "Announcing to Sam." (typed: "Announce "…" to Sam?"): no reply ever says which room someone is in. Not known: "I don't know which room Sam is in. I can announce it to every room. Should I?" |
 | "let the Bassetts know …" / "tell the Bassetts …" | A friend house: Friend Houses reads the message back and sends it on "yes" |
 | "tell everyone a joke" / "tell the house a story about …" / "… a fun fact" | Asks first: "Tell everyone a joke? I'll say it in every room."; on "yes" the Q&A model makes one (a story cut at about 600 characters, wake phrases taken out) and it is broadcast; "no": "Okay.". AI off: the house's AI-off line, nothing announced |

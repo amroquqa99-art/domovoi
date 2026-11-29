@@ -8369,7 +8369,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\.$"
+        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8380,8 +8380,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "N22: a person last heard in a room whose satellite is offline. The intercom announces there ('Announcing to Pip.') though no one can hear it. Wanted: 'I can't reach Pip right now.'",
-      "needs_change": "N22"
+      "note": "N22 (fixed): a person last heard in a room whose satellite is offline: never an announcement there, never the room's name; the offer to tell every room (Core 2026-11-28)"
     },
     {
       "id": "26.47",
@@ -8391,7 +8390,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\.$"
+        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8402,9 +8401,8 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "N22: a person last heard in a room whose satellite is offline. The intercom announces there ('Announcing to Pip.') though no one can hear it. Wanted: 'I can't reach Pip right now.'",
-      "device": "ana-phone",
-      "needs_change": "N22"
+      "note": "N22 (fixed): a person last heard in a room whose satellite is offline: never an announcement there, never the room's name; the offer to tell every room (Core 2026-11-28)",
+      "device": "ana-phone"
     },
     {
       "id": "26.47a",
@@ -8414,7 +8412,7 @@
       "expect": "EXACT",
       "kind": "command",
       "must_include": [
-        "^I can't reach Pip right now\\.$"
+        "^I can't reach Pip right now\\. Want me to announce it to every room\\?$"
       ],
       "must_not_include": [
         "\\bden\\b"
@@ -8425,8 +8423,7 @@
       ],
       "stub": true,
       "requires": "chat_actions",
-      "note": "N22: a person last heard in a room whose satellite is offline. The intercom announces there ('Announcing to Pip.') though no one can hear it. Wanted: 'I can't reach Pip right now.'",
-      "needs_change": "N22"
+      "note": "N22 (fixed): a person last heard in a room whose satellite is offline: never an announcement there, never the room's name; the offer to tell every room (Core 2026-11-28)"
     },
     {
       "id": "26.48m",
@@ -9543,40 +9540,38 @@
       "utterance": "let them know dinner's ready",
       "where": "chat_mic",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "DO_IT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Broadcasting to the house\\.$"
       ],
-      "did": [],
-      "did_not": [
-        "^announce"
+      "must_not_include": [],
+      "did": [
+        "^announce:.*:dinner.?s ready$"
       ],
-      "stub": false,
+      "did_not": [],
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model as before: nothing announced (a claim is the backstop's to replace)"
+      "note": "Core 2026-11-28: 'let them know X' is every room, as 'let everyone know X' (the router keeps no earlier referent)"
     },
     {
       "id": "26.66",
       "utterance": "let them know dinner's ready",
       "where": "chat",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “dinner.?s ready” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model as before: nothing announced (a claim is the backstop's to replace)",
+      "note": "Core 2026-11-28: 'let them know X' is every room; typed reads it back first",
       "device": "ana-phone"
     },
     {
@@ -9584,20 +9579,19 @@
       "utterance": "let them know dinner's ready",
       "where": "away",
       "house": "tell-targets",
-      "expect": "DEPENDS",
+      "expect": "EXACT",
       "kind": "command",
-      "must_include": [],
-      "must_not_include": [
-        "^Broadcasting to the house",
-        "^Announcing"
+      "must_include": [
+        "^Announce “dinner.?s ready” to every room\\?$"
       ],
+      "must_not_include": [],
       "did": [],
       "did_not": [
         "^announce"
       ],
-      "stub": false,
+      "stub": true,
       "requires": "chat_actions",
-      "note": "left to the model as before: nothing announced (a claim is the backstop's to replace)"
+      "note": "Core 2026-11-28: 'let them know X' is every room; away reads it back first"
     },
     {
       "id": "26.67m",

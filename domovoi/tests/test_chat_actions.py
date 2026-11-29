@@ -677,6 +677,118 @@ async def test_let_me_know_when_offers_a_timer_by_voice_and_typed(db_session, op
         await s.commit()
 
 
+# ─── N22: a room that is offline (Core, 2026-11-28) ─────────────────────────
+#
+# The den has a music player but its satellite isn't connected; Pipkin was
+# last heard there. Nothing is announced into it: the offer to tell every
+# room instead, a yes broadcasts, a no announces nothing.
+
+PIP = "Pipkin Denholm"
+DEN_OFFLINE = "The den isn't connected right now. Want me to announce it to every room instead?"
+PIP_OFFLINE = "I can't reach Pipkin right now. Want me to announce it to every room?"
+
+
+@pytest.fixture
+async def den(rooms, monkeypatch):
+    """The den: a music player, no connected satellite; Pipkin Denholm last
+    heard there a minute ago."""
+    monkeypatch.setattr(mpd_mod, "_room_ports", {**mpd_mod._room_ports, "den": (6653, 8053)})
+    async with SessionLocal() as s:
+        pid = (await s.execute(text("INSERT INTO people (name) VALUES (:n) RETURNING id"),
+                               {"n": PIP})).scalar_one()
+        await s.execute(text(
+            "INSERT INTO intents_log (room_id, transcript, matched_handler, matched_path, person_id, at) "
+            "VALUES ('den', 'what time is it', 'clock', 'fast', :p, now() - interval '1 minute')"),
+            {"p": pid})
+        await s.commit()
+    yield SimpleNamespace(id=pid)
+    async with SessionLocal() as s:
+        await s.execute(text("DELETE FROM intents_log WHERE person_id = :p"), {"p": pid})
+        await s.execute(text("DELETE FROM people WHERE id = :p"), {"p": pid})
+        await s.commit()
+
+
+@requires_db
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "asked", "announced"), [
+    ("tell the den dinner is ready", DEN_OFFLINE, "dinner is ready"),
+    ("let the den know that the car is here", DEN_OFFLINE, "the car is here"),
+    ("let Pipkin know dinner's ready", PIP_OFFLINE, "Pipkin, dinner's ready"),
+    ("Tell Pipkin that I am on my way", PIP_OFFLINE, "Pipkin, I'm on my way"),
+])
+async def test_an_offline_room_is_offered_every_room_by_voice(db_session, rooms, den, said, asked, announced) -> None:
+    first = await _say(said)
+    assert (first.matched_handler, first.text, first.expect_followup) == ("intercom", asked, True), said
+    assert not first.announce_text and not first.announce_to_rooms
+    yes = await _say("yes", session_id=first.session_id)
+    assert (yes.text, yes.announce_text) == ("Broadcasting to the house.", announced)
+    again = await _say(said)
+    no = await _say("no", session_id=again.session_id)
+    assert (no.text, no.announce_text, no.announce_to_rooms) == ("Okay, I won't announce anything.", None, [])
+    assert "den" not in first.text.lower() or first.text == DEN_OFFLINE   # a person's room is never said
+
+
+@requires_db
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("said", "asked", "announced"), [
+    ("tell the den dinner is ready", DEN_OFFLINE, "dinner is ready"),
+    ("let Pipkin know dinner's ready", PIP_OFFLINE, "Pipkin, dinner's ready"),
+])
+async def test_an_offline_room_is_offered_every_room_typed(db_session, open_gate, rooms, den, said, asked,
+                                                            announced) -> None:
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, said, fast_paths_only=True)
+        assert (first["reply"], first["expect_followup"]) == (asked, True), said
+        await _fanned_out()
+        assert all(sat.said == [] for sat in rooms.values())
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert yes["reply"] == "Broadcasting to the house."
+    assert rooms["kitchen"].said == rooms["office"].said == [announced]
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_a_room_gone_offline_before_the_yes_is_offered_every_room(db_session, open_gate, rooms) -> None:
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, "tell the office the printer is free", fast_paths_only=True)
+        assert first["reply"] == "Announce “the printer is free” in the office?"
+        del core_app.state.active_sessions["office"]   # its satellite drops
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+        assert yes["reply"] == ("The office isn't connected right now. "
+                                "Want me to announce it to every room instead?")
+        again = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert again["reply"] == "Broadcasting to the house."
+    assert rooms["kitchen"].said == ["the printer is free"] and rooms["office"].said == []
+
+
+# ─── "let them know …", "tell them …": every room (Core, 2026-11-28) ─────────
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_let_them_know_is_every_room_by_voice_and_typed(db_session, open_gate, rooms) -> None:
+    said = await _say("let them know dinner's ready")
+    assert (said.text, said.announce_text) == ("Broadcasting to the house.", "dinner's ready")
+    told = await _say("Tell them that I am on my way")
+    assert (told.text, told.announce_text) == ("Broadcasting to the house.", "I'm on my way")
+    bare = await _say("let them know")
+    assert bare.text == WHAT_TO_ANNOUNCE_TEXT and bare.expect_followup
+    tid = await _thread()
+    async with _client() as c:
+        first = await _text(c, tid, "let them know dinner's ready", fast_paths_only=True)
+        assert first["reply"] == "Announce “dinner's ready” to every room?"
+        await _fanned_out()
+        assert all(sat.said == [] for sat in rooms.values())
+        yes = await _text(c, tid, "yes", fast_paths_only=True)
+    await _fanned_out()
+    assert yes["reply"] == "Broadcasting to the house."
+    assert rooms["kitchen"].said == rooms["office"].said == ["dinner's ready"]
+
+
 #: "tell everyone a joke" (owner, 2026-11-28): asked first, made on a yes.
 JOKE_ASKED = "Tell everyone a joke? I'll say it in every room."
 
