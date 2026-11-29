@@ -84,4 +84,107 @@ def asks_yes_no(text: str) -> bool:
     return bool(_YES_NO_OPENER.match(last))
 
 
-__all__ = ["A_TIME", "HOW_LONG", "YES_NO", "ask", "asks_yes_no", "pick_cue", "typed"]
+# ─── Reading the answer (owner, 2026-11-29) ───────────────────────────────
+#
+# Every yes/no prompt says "Say yes or no.", so people answer the way they
+# talk: "yeah please", "go for it", "nah", "not now". This is the one word
+# list the house reads a yes or a no by: the router's confirmation pre-empt
+# (router._YES_RE / _NO_RE / _parse_yes_no are these), early_commit's whole
+# answers, the music choice, the voice-ID replies and the detail questions
+# (handlers/shared/ask_detail.py) all use it. Input is normalized
+# (router.normalize_transcript: lowercase, no trailing punctuation).
+
+#: Words that open a yes. "ok" / "okay" are a yes only as a whole answer
+#: (below): "okay, set a timer" is a command, never a yes to whatever was
+#: asked.
+YES_WORDS = (
+    "yes", "yeah", "yep", "yup", "sure", "correct", "right", "that's right", "exactly",
+    "affirmative", "that is right", "that's correct", "confirmed", "go ahead", "do it",
+    "sounds good", "please do", "go for it",
+)
+#: Words that open a no. "stop", "cancel" and "don't" are a no only as a
+#: whole answer: "stop the music" is the music's.
+NO_WORDS = (
+    "no", "nope", "nah", "wrong", "incorrect", "that's wrong", "not quite", "not exactly",
+    "never mind", "nevermind", "not now", "forget it", "forget about it", "don't bother",
+)
+_WHOLE_YES = ("ok", "okay")
+_WHOLE_NO = ("stop", "cancel", "don't", "do not")
+#: What may follow a whole-answer word and leave it whole.
+_POLITE = r"(?:,? (?:please|thanks|thank you|then|it|that))?"
+
+
+def _alt(words: tuple[str, ...]) -> str:
+    return "|".join(re.escape(w).replace(r"\ ", " ") for w in sorted(words, key=len, reverse=True))
+
+
+#: A reply that starts with a yes / a no (router._YES_RE / router._NO_RE).
+YES_RE = re.compile(rf"^(?:(?:{_alt(YES_WORDS)})\b|(?:{_alt(_WHOLE_YES)}){_POLITE}\Z)")
+NO_RE = re.compile(rf"^(?:(?:{_alt(NO_WORDS)})\b|(?:{_alt(_WHOLE_NO)}){_POLITE}\Z)")
+#: The whole reply is the answer, a thank-you at most after it
+#: (early_commit commits these early; a detail question re-asks on a yes).
+COMPLETE_YES_RE = re.compile(
+    rf"^(?:{_alt(YES_WORDS + _WHOLE_YES)})(?:,? (?:{_alt(YES_WORDS + _WHOLE_YES)}))?"
+    r"(?:,? (?:please|thanks|thank you))?\Z"
+)
+COMPLETE_NO_RE = re.compile(
+    rf"^(?:{_alt(NO_WORDS + _WHOLE_NO)})(?:,? (?:please|thanks|thank you|that|it))?\Z"
+)
+COMPLETE_ANSWER_RE = re.compile(
+    rf"^(?:(?:{_alt(YES_WORDS + _WHOLE_YES)})(?:,? (?:please|thanks|thank you))?"
+    rf"|(?:{_alt(NO_WORDS + _WHOLE_NO)})(?:,? (?:please|thanks|thank you))?)\Z"
+)
+#: Words that take a yes back: "yeah, no", "yes, no wait" are a no
+#: (the room check's rule, handlers/voice_profile.py, reads these too).
+#: ("not" and "actually" are left to the room check's own reading, which
+#: adds them: "sure, why not" and "yes, actually" are a yes.)
+TAKE_BACK_WORDS = frozenset(
+    "no nope nah wasn't wasnt isn't isnt wait don't".split()
+)
+_WORD_RE = re.compile(r"[a-z']+")
+
+
+def parse_yes_no(transcript: str) -> bool | None:
+    """True for a yes, False for a no, None for neither. A yes whose own
+    words take it back ("yeah, no", "yes, no wait") is a no."""
+    t = (transcript or "").strip()
+    m = YES_RE.match(t)
+    if m:
+        rest = set(_WORD_RE.findall(t[m.end():]))
+        return not (rest & TAKE_BACK_WORDS)
+    if NO_RE.match(t):
+        return False
+    return None
+
+
+#: Said when an answer still matches nothing: the question is dropped.
+DIDNT_CATCH = "Sorry, I didn't catch that."
+_LEAD_IN_RE = re.compile(r"^(?:by the way|okay|ok|also|and|so|got it|sure|thanks),\s*", re.I)
+
+
+def reask_line(asked: str | None, cue: str = YES_NO) -> str:
+    """The question asked once more after an answer that matched nothing:
+    "Sorry, I didn't catch that. Should I send it? Say yes or no." —
+    ``asked`` is what was said last (its last question and the cue after
+    it are kept); without one, the cue alone."""
+    text = (asked or "").strip()
+    at = text.rfind("?")
+    if at < 0:
+        return f"{DIDNT_CATCH} {cue}"
+    head = text[: at + 1]
+    start = max(head.rfind(". ", 0, at), head.rfind("! ", 0, at), head.rfind("? ", 0, at))
+    question = _LEAD_IN_RE.sub("", head[start + 2 if start >= 0 else 0:].strip())
+    question = question[:1].upper() + question[1:]
+    tail = text[at + 1:].strip()
+    if not tail.startswith("Say "):
+        # Typed, or an open question ("What should I announce?"): the
+        # yes/no cue only after a yes/no question.
+        tail = cue if asks_yes_no(question) else ""
+    return f"{DIDNT_CATCH} {question} {tail}".strip()
+
+
+__all__ = [
+    "A_TIME", "COMPLETE_ANSWER_RE", "COMPLETE_NO_RE", "COMPLETE_YES_RE", "DIDNT_CATCH", "HOW_LONG", "NO_RE",
+    "NO_WORDS", "TAKE_BACK_WORDS", "YES_NO", "YES_RE", "YES_WORDS", "ask", "asks_yes_no",
+    "parse_yes_no", "pick_cue", "reask_line", "typed",
+]

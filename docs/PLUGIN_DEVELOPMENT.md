@@ -1622,6 +1622,12 @@ handler waits on (it parks a confirmation or sets `expect_followup`):
    "Say the first or the second." A typed turn (`ctx.trigger == "typed"`:
    the web chat, the phone's chat, away chat) gets the question without
    it. The radio plugin's `_asked` helper is a worked example.
+4. Read the answer with the core's words, not your own list: a plain
+   yes/no question gets them through the router (your
+   `handle_confirmation` sees "yeah please", "go for it", "nah", "not
+   now", and "yeah, no" as a no); a choice reads its reply with
+   `domovoi.sdk.choices.parse_choice_reply`. A reply it can't read is
+   asked about once more by the core, then dropped.
 
 Core enforces this for its own prompts and the bundled plugins in
 `domovoi/tests/test_confirm_question_wording.py`.

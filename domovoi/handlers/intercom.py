@@ -1181,7 +1181,7 @@ class IntercomHandler(Handler):
         if kind != WHAT_KIND or float(data.get("expires_at") or 0) < time.time():
             return None
         said = (transcript or "").strip()
-        if not said or _NEVER_MIND_RE.match(said):
+        if not said or _NEVER_MIND_RE.match(said) or asking.COMPLETE_NO_RE.match(said):
             return Response(text=NOTHING_ANNOUNCED_TEXT, session_id=ctx.session_id, matched_handler=self.name)
         if _pointer(said) is not None:
             return None

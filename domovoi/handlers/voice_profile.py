@@ -1039,9 +1039,9 @@ def _drop_answer_words(text: str, name: str) -> str:
 
 
 #: Words that take a yes back ("yeah, no", "yes — no wait, that was Sam").
-_TAKE_BACK_WORDS = frozenset(
-    "no nope nah not wasn't wasnt isn't isnt wait actually never".split()
-)
+#: The house's one list (domovoi/asking.py), plus words that only take back
+#: a yes to "was that you?" ("not me", "actually, that was Sam").
+_TAKE_BACK_WORDS = asking.TAKE_BACK_WORDS | frozenset("not actually never".split())
 #: "… that was Sam", "my name is Sam": the yes names somebody.
 _NAMES_SOMEONE_RE = re.compile(
     r"\b(?:my name(?:'s| is)|i'm|i am|call me|this is|that was|that's|it was|it's|it is)"

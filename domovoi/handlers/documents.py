@@ -531,7 +531,7 @@ class DocumentsHandler(Handler):
             picks = (state or {}).get("pick") if isinstance(state, dict) else None
             if not picks:
                 return None
-            if _NEITHER.match(said):
+            if _NEITHER.match(said) or asking.parse_yes_no(said) is False:
                 await self._set(session, ctx, READING_KEY, None)
                 return self._reply(ctx, "Okay.")
             from domovoi.handlers.printing import _pick_from
@@ -546,10 +546,11 @@ class DocumentsHandler(Handler):
         if not isinstance(state, dict) or not state.get("rel"):
             return None
         if kind == DOC_LENGTH:
-            if _STOP.match(said) or _NEITHER.match(said):
+            answer = asking.parse_yes_no(said)
+            if _STOP.match(said) or _NEITHER.match(said) or answer is False:
                 await self._set(session, ctx, READING_KEY, None)
                 return self._reply(ctx, "Okay.")
-            whole, start = bool(_WHOLE.search(said)), bool(_START.search(said))
+            whole, start = bool(_WHOLE.search(said)) or bool(answer), bool(_START.search(said))
             if not whole and not start:
                 return None
             try:
@@ -569,7 +570,9 @@ class DocumentsHandler(Handler):
         if _STOP.match(said):
             await self._set(session, ctx, READING_KEY, None)
             return self._reply(ctx, "Okay, I've stopped reading.")
-        if _PAUSE.match(said):
+        # A no of the house's one list (domovoi/asking.py) pauses, as "no"
+        # always has; so does a yes that takes itself back ("yeah, no").
+        if _PAUSE.match(said) or asking.parse_yes_no(said) is False:
             if interrupted:
                 state["pos"] = state.get("last", 0)
                 await self._set(session, ctx, READING_KEY, state)
@@ -577,7 +580,7 @@ class DocumentsHandler(Handler):
             return self._reply(ctx, "Okay. Say continue reading when you want the rest.")
         if _AGAIN.search(said) and not _MORE.match(said):
             return await self._resume(state, ctx, session, at=int(state.get("last") or 0))
-        if _MORE.match(said) or _CONTINUE_RE.match(said):
+        if _MORE.match(said) or _CONTINUE_RE.match(said) or asking.parse_yes_no(said):
             return await self._resume(state, ctx, session, at=int(state.get("last") or 0) if interrupted else None)
         if interrupted:
             # Something else said over the part: it is answered as usual,

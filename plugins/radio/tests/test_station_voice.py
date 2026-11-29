@@ -214,6 +214,37 @@ async def test_no_drops_it_and_a_correction_plays_the_one_named(stub_sdk, db_ses
 
 
 @requires_db
+async def test_natural_answers_to_did_you_mean(stub_sdk, db_session) -> None:
+    """Owner 2026-11-29: the house's one word list (core domovoi/asking.py,
+    read through the SDK's choice reader): a natural yes plays, a natural
+    no or a yes taken back drops it, and words it can't read are left to
+    the router (None), which asks once more and then drops the question."""
+    await _favorites(db_session)
+    h = RadioHandler(stub_sdk)
+    await h._stream_by_name("low 5 24-7", _ctx(), db_session)
+    data = stub_sdk.sessions.confirmations[-1]["data"]
+    for said in ("nah", "not now", "no thanks", "yeah, no", "yes, no wait"):
+        resp = await h.handle_choice_reply(KIND, data, said, _ctx(), db_session)
+        assert resp.text == "OK.", said
+    assert _plays(stub_sdk) == []
+    assert await h.handle_choice_reply(KIND, data, "purple elephant", _ctx(), db_session) is None
+    resp = await h.handle_choice_reply(KIND, data, "yeah please", _ctx(), db_session)
+    assert resp.text == "Streaming Lofi 24/7."
+    resp = await h.handle_choice_reply(KIND, data, "go for it", _ctx(), db_session)
+    assert resp.text == "Streaming Lofi 24/7."
+
+
+def test_the_cue_is_voice_only() -> None:
+    from types import SimpleNamespace
+
+    from domovoi_plugin_radio.handlers.radio import _asked
+
+    q = "Did you mean Jazz FM?"
+    assert _asked(SimpleNamespace(trigger="followup"), q, "Say yes or no.") == q + " Say yes or no."
+    assert _asked(SimpleNamespace(trigger="typed"), q, "Say yes or no.") == q
+
+
+@requires_db
 async def test_two_close_favorites_are_offered_and_an_ordinal_picks(stub_sdk, db_session) -> None:
     await _favorites(db_session)
     h = RadioHandler(stub_sdk)

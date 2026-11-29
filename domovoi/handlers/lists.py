@@ -548,7 +548,7 @@ class ListsHandler(Handler):
         if not items or float(data.get("expires_at") or 0) < time.time():
             return None
         said = " ".join((transcript or "").lower().replace(".", " ").replace("?", " ").split())
-        if _NEVER_MIND_RE.match(said):
+        if _NEVER_MIND_RE.match(said) or asking.COMPLETE_NO_RE.match(said.strip(" ,!")):
             return self._reply(ctx, "Okay, I didn't add anything.")
         m = _WHICH_REPLY_RE.match(said)
         if m is None:

@@ -16,8 +16,17 @@ a way that would otherwise get reported as a bug.
   I'm on my way. Should I send it to every room?" (was "Announce “I'm on
   my way” to every room?"). The dashboard chat shows **Yes** and **No**
   buttons under a yes/no question from the house.
-- **What to know.** The answers are unchanged: "yes", "no", "the first
-  one" still work. A reply row's `stats` carries `yes_no: true` when the
+- **Answers in your own words.** "Yeah please", "go for it", "sounds
+  good", "okay" are a yes; "nah", "no thanks", "never mind", "not now",
+  "cancel" a no; "yeah, no" is a no. A yes or no that also asks for
+  something does both ("no, what time is it"). Words the house can't read,
+  said right after the question, get the question once more ("Sorry, I
+  didn't catch that. Should I send it? Say yes or no."), then it's
+  dropped. After a scanned page, "one more" or "there's another" scans the
+  next and "no, we're done" or "that's the last one" saves the scan.
+- **What to know.** "yes", "no", "the first one" still work. "Okay",
+  "stop" and "cancel" answer a question only when said alone: "okay, set a
+  timer" and "stop the music" are commands. A reply row's `stats` carries `yes_no: true` when the
   house asked a yes/no question. A script that matched the old wording
   ("Want me to …?", "Announce “…” to …?") needs the new one.
 

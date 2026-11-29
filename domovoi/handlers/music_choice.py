@@ -341,6 +341,18 @@ def parse_choice_reply(transcript: str, n: int) -> ChoiceReply:
     # "Uh, yes." / "Oh, no.": the interjection is no part of the answer.
     core = _INTERJECTION_RE.sub("", t).strip()
 
+    from domovoi import asking
+
+    # 0. a no of the house's one list (domovoi/asking.py) said whole ("not
+    # now", "no thanks"), or a yes that takes itself back ("yeah, no"): a
+    # no. "stop", "cancel" and the dismissals ("never mind", "forget it")
+    # stay the turns of their own they always were (the music stops, the
+    # dismissal answers): the question is dropped with them.
+    took_back = asking.YES_RE.match(core) is not None and asking.parse_yes_no(core) is False
+    whole_no = (asking.COMPLETE_NO_RE.match(core) is not None and not _NOT_A_NAME_RE.match(core)
+                and not core.startswith(("stop", "cancel")))
+    if (took_back or whole_no) and _no_rest(core) is None:
+        return _DECLINE
     # 1. yes, and whatever follows it.
     m = _YES_RE.match(core) or _MORE_YES_RE.match(core)
     if m is not None:
@@ -725,6 +737,10 @@ class MusicChoiceMixin:
 
     confirmation_kinds: tuple[str, ...] = (MUSIC_CHOICE_KIND,)
     choice_kinds: tuple[str, ...] = (MUSIC_CHOICE_KIND,)
+    #: The question asks itself again (:meth:`_ask_again`); a reply it
+    #: hands back (None) is a turn of its own, never asked about again by
+    #: the router.
+    asks_again_itself: bool = True
 
     # ── asking ──
     async def ask_did_you_mean(

@@ -43,23 +43,16 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from domovoi import asking
 from domovoi.router import RoutePlan, plan_route
 
 # A yes/no answer that is the whole utterance: the words the router's
-# confirmation pre-empt accepts (router._YES_RE / _NO_RE), and at most a
-# thank-you after them. "yes, and add the other one too" is not complete.
-_COMPLETE_ANSWER_RE = re.compile(
-    r"^(?:yes|yeah|yep|yup|sure|correct|right|that's right|exactly|affirmative|"
-    r"that is right|that's correct|confirmed|"
-    r"no|nope|nah|wrong|incorrect|that's wrong|not quite|not exactly)"
-    r"(?:,? (?:please|thanks|thank you))?$"
-)
+# confirmation pre-empt accepts (the house's one list, domovoi/asking.py),
+# and at most a thank-you after them. "yes, and add the other one too" is
+# not complete.
+_COMPLETE_ANSWER_RE = asking.COMPLETE_ANSWER_RE
 # The yes half of it: all a parked CHOICE commits early on.
-_COMPLETE_YES_RE = re.compile(
-    r"^(?:yes|yeah|yep|yup|sure|correct|right|that's right|exactly|affirmative|"
-    r"that is right|that's correct|confirmed)"
-    r"(?:,? (?:please|thanks|thank you))?$"
-)
+_COMPLETE_YES_RE = asking.COMPLETE_YES_RE
 
 # Sentence punctuation with more words after it: Whisper writes a pause
 # between clauses as a full stop ("What time is it? In Tokyo."), and an

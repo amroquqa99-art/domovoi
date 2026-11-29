@@ -99,9 +99,35 @@ _DRAFT_WORDS = re.compile(r"^(?:the|my|this|that) (?:draft|letter|cover letter|r
 # Never ours: the music library's rescans.
 _NOT_SCAN_RE = re.compile(r"^scan for |^(?:re)?scan (?:my |the )?(?:music|library|songs|tracks)")
 
-_DONE_RE = re.compile(r"^(?:done|that's it|that is it|that's all|that is all|finished|i'm done|no|nope|"
-                      r"no more|no thanks|stop|save it)\b")
-_MORE_RE = re.compile(r"^(?:yes|yeah|yep|yup|sure|ok|okay|another|one more|next|ready|go|go ahead)\b")
+# The answers to "Should I scan it? Say yes, or say done." (owner,
+# 2026-11-29). Done: a no of the house's one list (domovoi/asking.py), or
+# words that say the pages are finished anywhere in the reply ("no, we're
+# done", "that was it, we're done", "nope, finished", "that's the last
+# one"). Another page: a yes of the list, or "one more", "there's another",
+# "go", "next". Done is read first, so "yeah, no, we're done" is done.
+_DONE_RE = re.compile(
+    r"^(?:done|that's it|that is it|that was it|that's all|that is all|that was all|finished"
+    r"|save it|no more)\b"
+    r"|\b(?:done|finished|no more|that's all|that is all|that was the last|the last one"
+    r"|that's the last|no more pages)\b"
+)
+_MORE_RE = re.compile(
+    r"^(?:another|one more|there's another|there is another|there's one more|next|ready|go"
+    r"|scan it|scan another)\b"
+)
+
+
+def _scan_answer(t: str) -> str | None:
+    """"done", "more", or None (not an answer) for a reply to the
+    another-page question."""
+    if _DONE_RE.search(t):
+        return "done"
+    yes = asking.parse_yes_no(t)
+    if yes is False:
+        return "done"
+    if yes or _MORE_RE.match(t):
+        return "more"
+    return None
 _ORDINALS = {"first": 0, "1st": 0, "one": 0, "second": 1, "2nd": 1, "two": 1, "third": 2, "3rd": 2, "three": 2,
              "last": -1}
 
@@ -767,12 +793,13 @@ class PrintingHandler(Handler):
                                   session: AsyncSession) -> Response | None:
         t = transcript.lower().strip()
         if kind == SCAN_MORE:
-            if _DONE_RE.match(t):
+            answer = _scan_answer(t)
+            if answer == "done":
                 return await self._scan_done(data, ctx, session)
-            if _MORE_RE.match(t):
+            if answer == "more":
                 return await self._scan_more(data, ctx, session)
             return None
-        if re.match(r"^(?:no|nope|cancel|never mind|nevermind|neither|none)\b", t):
+        if asking.parse_yes_no(t) is False or re.match(r"^(?:neither|none)\b", t):
             return self._reply(ctx, "OK.")
         if kind == PRINT_PICK:
             docs = [d for d in data.get("docs") or [] if isinstance(d, dict)]

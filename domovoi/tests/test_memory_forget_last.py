@@ -245,8 +245,13 @@ async def test_a_pending_question_is_dropped_not_forgotten(db_session) -> None:
             talk.session_id, "who won", "Probably them. Want me to check that online?", 20)
         await db_session.commit()
         r = await talk(said, person_id=alex)
-        assert r.matched_handler == "memory"
-        assert r.text in _ACKS, said
+        if said == "forget it":
+            # A natural no (domovoi/asking.py, owner 2026-11-29): the
+            # question's own handler declines it.
+            assert r.matched_handler == "double_check" and r.matched_path == "confirmation"
+        else:
+            assert r.matched_handler == "memory"
+            assert r.text in _ACKS, said
         assert (await talk.context()).get(PENDING_CONFIRMATION_KEY) is None
     assert await _bodies(db_session, alex) == ["I like jazz"]
 

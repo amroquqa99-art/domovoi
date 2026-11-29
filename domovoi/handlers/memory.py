@@ -726,8 +726,10 @@ class MemoryHandler(Handler):
         new turn (None)."""
         if kind != FORGET_WHAT_KIND or float(data.get("expires_at") or 0) < time.time():
             return None
+        from domovoi import asking
+
         said = (transcript or "").strip()
-        if _NEVER_MIND_RE.match(said):
+        if _NEVER_MIND_RE.match(said) or asking.COMPLETE_NO_RE.match(said):
             return Response(text=_ack(), session_id=ctx.session_id, matched_handler=self.name)
         if said.startswith("forget "):
             # A whole forget command: the fast paths take it as one.
