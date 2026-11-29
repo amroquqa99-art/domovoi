@@ -67,7 +67,7 @@ PRIYA_OFFICE = np.full(16_000, 1111, dtype=np.int16).tobytes()
 PRIYA_HERE = np.full(16_000, 2222, dtype=np.int16).tobytes()
 STRANGER = np.full(16_000, 3333, dtype=np.int16).tobytes()
 
-ROOM_QUESTION = "I already know someone called Priya. Is that you?"
+ROOM_QUESTION = "I already know someone called Priya. Is that you? Say yes or no."
 #: What a satellite's introduction asks once the voice is saved, while it
 #: has heard less than eight seconds of it (2026-11-16).
 COUNT_TEXT = "Last bit: count from one to ten for me, at your normal voice."
@@ -453,7 +453,7 @@ async def test_the_room_question_takes_no_answer_from_a_chat_mic(db_session) -> 
 
 async def test_a_name_taken_between_the_question_and_the_yes_gets_the_sample_not_a_twin(room) -> None:
     asked = await room.say("My name is Ana.", PRIYA_HERE)
-    assert _reply(asked) == "Nice to meet you! How do you spell that?"
+    assert _reply(asked) == "Nice to meet you! How do you spell that? Say the letters one at a time."
     ana = await _person("Ana", (PRIYA_OFFICE, "office"))   # enrolled elsewhere meanwhile
     done = await room.say("Yes.", PRIYA_HERE, trigger="followup")
     assert _reply(done) == COUNT_TEXT
@@ -685,4 +685,4 @@ async def test_after_the_rename_my_name_finds_the_one_person(db_session) -> None
         )
         r = await VoiceProfileHandler()._start_self_intro("Alex", ctx, s)
         await s.commit()
-    assert r.text == "I already know someone called Alex. Is that you?"
+    assert r.text == "I already know someone called Alex. Is that you? Say yes or no."

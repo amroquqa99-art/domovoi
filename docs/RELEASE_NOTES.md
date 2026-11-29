@@ -4,6 +4,23 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — Questions you can hear are questions
+
+- **What changed.** Every question the house waits on now ends on the
+  question, in a clear question form, and by voice an answer cue follows:
+  "I'll say a joke in every room. Should I go ahead? Say yes or no." (was
+  "Tell everyone a joke? I'll say it in every room."). The speech voice
+  has no rising inflection, so the old prompts sounded like statements.
+  Typed chat (dashboard, phone, away) gets the same question without the
+  cue, and a typed announcement is read back as "Here's the announcement:
+  I'm on my way. Should I send it to every room?" (was "Announce “I'm on
+  my way” to every room?"). The dashboard chat shows **Yes** and **No**
+  buttons under a yes/no question from the house.
+- **What to know.** The answers are unchanged: "yes", "no", "the first
+  one" still work. A reply row's `stats` carries `yes_no: true` when the
+  house asked a yes/no question. A script that matched the old wording
+  ("Want me to …?", "Announce “…” to …?") needs the new one.
+
 ## 1.5.0 (unreleased) — "Tell them to …" is said as given
 
 - **What changed.** "Tell them to come down", "tell everyone to wash
@@ -11,8 +28,8 @@ a way that would otherwise get reported as a bug.
   instruction in every room as it was said ("Come down.", "Keep it down,
   please."), with the speaker in front when the house knows who asked
   ("Alex says: come down."). By voice it is announced at once; typed in a
-  chat or from away it is read back first ("Announce “Come down.” to
-  every room?"). Before, the tool model wrote its own line and could name
+  chat or from away it is read back first ("Here's the announcement: Come
+  down. Should I send it to every room?"). Before, the tool model wrote its own line and could name
   a room the house doesn't have.
 - **What to know.** "Tell them a joke", "tell them about …", "tell them
   what …" and "let him / her know …" still go to the model.

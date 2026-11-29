@@ -624,7 +624,7 @@ from uuid import UUID
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import text
 
-from domovoi import ai_features, command_captures, join_problems, lan_address
+from domovoi import ai_features, asking, command_captures, join_problems, lan_address
 from domovoi import fast_lane
 from domovoi import room_ids
 from domovoi import voice_activity
@@ -9354,7 +9354,9 @@ async def ring_target_for_dropin(initiator_room: str, target: "StreamSession") -
     await target._suppress_music_for(target)
     try:
         await target.prompt_dropin(
-            f"The {peer_label} wants to drop in. Do you want to let them in?"
+            # Only ever said in a room: the answer cue always follows
+            # (domovoi/asking.py).
+            f"The {peer_label} wants to drop in. Should I let them in? {asking.YES_NO}"
         )
     except Exception as e:
         log.warning(

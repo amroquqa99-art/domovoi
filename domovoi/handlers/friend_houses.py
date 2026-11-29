@@ -46,7 +46,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import off_answers
+from domovoi import asking, off_answers
 from domovoi.confirmations import request_confirmation
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.models import Context, Intent, Response
@@ -407,7 +407,7 @@ class FriendHousesHandler(Handler):
             data={"friend_id": friend.id, "name": friend.local_name, "text": body,
                   "expires_at": time.time() + CONFIRM_TTL_SEC},
         )
-        return self._reply(ctx, prompt, ask=True,
+        return self._reply(ctx, asking.ask(ctx, prompt), ask=True,
                            history_text=f"I asked whether to send \"{body}\" to a friend house.")
 
     async def handle_confirmation(self, kind: str, data: dict, affirmative: bool, ctx: Context,

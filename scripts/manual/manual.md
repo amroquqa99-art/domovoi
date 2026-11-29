@@ -1362,7 +1362,7 @@ Podcasts, Audiobooks, and plugged-in drives.
   ([Settings → Chat & AI → Photos and videos](#settings/photos-and-videos)), ask for them by voice or in a chat. The answer says
   how many it found and that they're on the Photos page; a chat also
   shows them. By voice, when it knows your voice and a phone is marked as
-  yours, it asks "Do you want them on your phone?" and a yes sends them there as
+  yours, it asks "Should I send them to your phone?" and a yes sends them there as
   a chat. With **Recognize faces** on, a name finds that person's
   photos, for a voice Domovoi recognizes, never a guest's.
 
@@ -1500,7 +1500,7 @@ plain summary of what it says, and the whole text if you want it.
   press it and the answer appears when it's ready. Older scans have the same button in [Settings → Household →
   Printers & scanners](#settings/printers), under **recent jobs**.
 - **By voice:** "scan this letter". When it's saved, Domovoi asks
-  "Want me to tell you what it says?". Say yes for the short summary, then
+  "Should I tell you what it says?". Say yes for the short summary, then
   yes again to hear all of it.
 - **Show the full text** shows every page's words.
 - Once a scan is read, [Ask about a document](#node:ask-document) works

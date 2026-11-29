@@ -56,7 +56,8 @@ from domovoi.uncertainty import (
 )
 
 JOKE = "What do you call a fake noodle? An impasta!"
-OFFER = "Want me to check that online?"
+#: The offer, and by voice the answer cue after it (domovoi/asking.py).
+OFFER = "Should I check that online? Say yes or no."
 
 
 class _Chat:
@@ -533,7 +534,8 @@ async def test_the_models_own_lookup_offer_is_parked_not_asked_twice(db_session)
     resp, row = await _route_real(
         db_session, "Who is the head coach of the Cowboys?", _Chat(answer)
     )
-    assert resp.text == answer
+    # The model's own offer, then only the answer cue (domovoi/asking.py).
+    assert resp.text == answer + " Say yes or no."
     assert OFFER not in resp.text
     assert resp.expect_followup is True
     pending = (await SessionRepository(db_session).get_context(resp.session_id))[

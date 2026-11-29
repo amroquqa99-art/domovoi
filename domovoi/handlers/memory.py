@@ -134,7 +134,7 @@ def forgotten_text(body: str) -> str:
     path (G5): "forget that <fact>", a bare "forget that", the answer to
     "Forget what?", by voice and in typed chat."""
     return f"OK, forgotten: {(body or '').rstrip(' .!?')}."
-_FORGET_WHAT_TEXT = 'Forget what? Tell me which thing, like "that I like jazz".'
+_FORGET_WHAT_TEXT = 'What should I forget? Say which thing, like "that I like jazz".'
 # A reply to "Forget what?" that drops the question.
 _NEVER_MIND_RE = re.compile(
     r"^(?:no|nope|nah|nothing|never ?mind|nvm|forget it|forget about it|cancel|"

@@ -592,7 +592,7 @@ async def test_both_readings_names_asks(house, monkeypatch) -> None:
     ctx = _ctx(session_id=uuid4())
     resp = await _say("play dancing in the garage", ctx)
     assert resp.text == (
-        "Did you mean Dancing in the Garage by Ana Lark? Say no to play dancing in the garage instead."
+        "Did you mean Dancing in the Garage by Ana Lark? Say yes, or say no to play dancing in the garage instead."
     )
     assert resp.expect_followup is True and house.lib.played == []
     (park,) = parked
@@ -807,7 +807,7 @@ async def test_a_did_you_mean_about_the_garage_plays_the_answer_in_the_garage(ho
     monkeypatch.setattr(music_choice, "request_confirmation", _park)
     ctx = _ctx(session_id=uuid4())
     resp = await _say("play glass harber in the garage", ctx)
-    assert resp.text == "Did you mean Glass Harbor?"
+    assert resp.text == "Did you mean Glass Harbor? Say yes or no."
     assert resp.expect_followup is True
     (park,) = parked
     assert park["data"]["play_room"] == "garage" and park["data"]["room_id"] == "garage"

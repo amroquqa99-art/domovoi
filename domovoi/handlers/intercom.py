@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # (and any later swap) can rebind the attribute on the mpd module without
 # leaving a stale reference here. See test_intercom_handler for the
 # pattern.
+from domovoi import asking
 from domovoi.clients import mpd as _mpd
 from domovoi.dropin_common import room_may_reach_other_rooms
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
@@ -352,6 +353,15 @@ def _tale_words(kind: str, about: str | None) -> str:
     return f"{kind} {about}".strip() if about else kind
 
 
+def _announcement_line(message: str) -> str:
+    """"Here's the announcement: I'm on my way.": the words of a read-back,
+    their own sentence before the question (domovoi/asking.py)."""
+    said = " ".join((message or "").split())
+    if not said.endswith((".", "!", "?", "…")):
+        said += "."
+    return f"Here's the announcement: {said}"
+
+
 def cap_tale(text_: str, limit: int = TALE_MAX_CHARS) -> str:
     """``text_`` within ``limit`` characters, cut after its last whole
     sentence that fits (at a word when no sentence ends in time)."""
@@ -439,7 +449,8 @@ LAST_ANNOUNCEMENT_KEY = "intercom_last_announcement"
 ANNOUNCE_AGAIN_WINDOW_SEC = 300.0
 #: The parked question (a choice: its reply is the announcement).
 WHAT_KIND = "core.intercom_what"
-#: Typed chat reads the reply back first ("Announce "X" to every room?").
+#: Typed chat reads the reply back first ("Here's the announcement: X.
+#: Should I send it to every room?").
 CONFIRM_KIND = "core.intercom_confirm"
 #: How long "What should I announce?" (and its read-back) stays answerable.
 WHAT_TTL_SEC = 60.0
@@ -774,7 +785,8 @@ class IntercomHandler(Handler):
     ) -> Response:
         """"Tell everyone …", "let the house know …", "make an announcement
         …": by voice, announced at once, as "announce …" is; typed, read
-        back first ("Announce "X" to every room?", then a yes), since these
+        back first ("Here's the announcement: X. Should I send it to every
+        room?", then a yes), since these
         are also everyday prose. With nothing to say ("can you make an
         announcement please"): "What should I announce?". A pointer ("tell
         everyone that") repeats, as for "announce that"."""
@@ -795,7 +807,8 @@ class IntercomHandler(Handler):
     ) -> Response:
         """"Tell them to come down": every room hears the instruction as
         given (:func:`_instruction`), by voice at once; typed, read back
-        first ("Announce "Come down." to every room?")."""
+        first ("Here's the announcement: Come down. Should I send it to every
+        room?")."""
         line = _instruction(m.group("message"), getattr(ctx, "said", None), await _speaker_name(ctx, session))
         if line is None:
             return await self._ask_what(None, ctx, session)
@@ -886,8 +899,9 @@ class IntercomHandler(Handler):
     async def _offer_tale(
         self, m: re.Match[str], ctx: Context, session: AsyncSession | None
     ) -> Response:
-        """"Tell everyone a joke": "Tell everyone a joke? I'll say it in every
-        room.", parked for a yes (voice, typed and away alike)."""
+        """"Tell everyone a joke": "I'll say a joke in every room. Should I go
+        ahead?", parked for a yes (voice, typed and away alike; a voice turn
+        adds "Say yes or no.", domovoi/asking.py)."""
         from domovoi import ai_features
 
         kind = m.group("kind")
@@ -896,7 +910,7 @@ class IntercomHandler(Handler):
             return self._cant_make_one(kind, ctx)
         from domovoi.confirmations import request_confirmation
 
-        asked = f"Tell everyone {_tale_words(kind, about)}? I'll say it in every room."
+        asked = asking.ask(ctx, f"I'll say {_tale_words(kind, about)} in every room. Should I go ahead?")
         await request_confirmation(
             session, ctx.session_id, kind=TALE_KIND, handler=self.name, prompt=asked,
             # "tale", not "kind": the parked payload's own "kind" is the
@@ -979,7 +993,7 @@ class IntercomHandler(Handler):
         """A named room whose satellite isn't connected (N22)."""
         return await self._offer_every_room(
             f"The {house_names.room_name(room_id)} isn't connected right now.",
-            "Want me to announce it to every room instead?", message, ctx, session)
+            "Should I announce it to every room instead?", message, ctx, session)
 
     async def _person_offline(
         self, person: str, message: str | None, ctx: Context, session: AsyncSession | None,
@@ -987,7 +1001,7 @@ class IntercomHandler(Handler):
         """A person last heard in a room whose satellite is offline now
         (N22): which room is never said."""
         return await self._offer_every_room(
-            f"I can't reach {person} right now.", "Want me to announce it to every room?",
+            f"I can't reach {person} right now.", "Should I announce it to every room?",
             message, ctx, session)
 
     async def _to_person(
@@ -1001,7 +1015,7 @@ class IntercomHandler(Handler):
         Privacy (Core, 2026-11-28): where someone is is never said to
         whoever asks, at home or from away. The room is chosen here and
         kept in the parked question's data; every reply and read-back names
-        the person only ("Announcing to Sam.", "Announce "…" to Sam?"), and
+        the person only ("Announcing to Sam.", "… Should I send it to Sam?"), and
         the announcement isn't remembered for "announce that" (its repeat
         would name the room)."""
         room: str | None = None
@@ -1028,11 +1042,9 @@ class IntercomHandler(Handler):
                 text=f"{unknown} To tell every room, say “announce” and the message.",
                 session_id=ctx.session_id, matched_handler=self.name,
             )
-        what = f"“{message}”" if ctx.trigger == "typed" else "it"
-        return await self._read_back(
-            None, message, ctx, session,
-            text=f"{unknown} I can announce {what} to every room. Should I?",
-        )
+        ask = (f"{_announcement_line(message)} Should I send it to every room?" if asking.typed(ctx)
+               else "Should I announce it to every room?")
+        return await self._read_back(None, message, ctx, session, text=f"{unknown} {ask}")
 
     def _to_person_now(self, room: str, message: str, person: str, ctx: Context) -> Response:
         """Announced in ``room`` for ``person``; the reply names the person,
@@ -1090,7 +1102,7 @@ class IntercomHandler(Handler):
         )
 
     async def handle_confirmation(self, kind, data, affirmative, ctx, session) -> Response:
-        """A yes or no: to the read-back ("Announce "X" to every room?"),
+        """A yes or no: to the read-back ("… Should I send it to every room?"),
         yes announces it; to "What should I announce?" (the router hands a
         choice's reply to :meth:`handle_choice_reply` first), yes asks again,
         since a yes is not what to announce. No, or a question gone stale,
@@ -1138,10 +1150,11 @@ class IntercomHandler(Handler):
         self, room: str | None, message: str, ctx: Context, session: AsyncSession, *,
         text: str | None = None, person: str | None = None,
     ) -> Response:
-        """Typed chat: "Announce "X" to every room?" (or "in the kitchen",
-        or "to Sam": a person's room is never said), parked for a yes,
-        before what was typed is broadcast. ``text``: the question asked
-        instead (an offer, :meth:`_to_person`)."""
+        """Typed chat: "Here's the announcement: X. Should I send it to every
+        room?" (or "to the kitchen", or "to Sam": a person's room is never
+        said), parked for a yes, before what was typed is broadcast: the
+        words first, the question last (domovoi/asking.py). ``text``: the
+        question asked instead (an offer, :meth:`_to_person`)."""
         from domovoi.confirmations import request_confirmation
 
         if person and room:
@@ -1149,7 +1162,7 @@ class IntercomHandler(Handler):
         elif room is None or _normalize_room_phrase(room) in _BROADCAST_TARGETS:
             where = "to every room"
         else:
-            where = f"in the {house_names.room_name(_normalize_room_phrase(room))}"
+            where = f"to the {house_names.room_name(_normalize_room_phrase(room))}"
         await request_confirmation(
             session, ctx.session_id, kind=CONFIRM_KIND, handler=self.name,
             data={"room": room, "text": message, "person": person if room else None,
@@ -1157,8 +1170,8 @@ class IntercomHandler(Handler):
             prompt="announce read-back",
         )
         return Response(
-            text=text or f"Announce \u201c{message}\u201d {where}?", session_id=ctx.session_id,
-            matched_handler=self.name, expect_followup=True,
+            text=asking.ask(ctx, text or f"{_announcement_line(message)} Should I send it {where}?"),
+            session_id=ctx.session_id, matched_handler=self.name, expect_followup=True,
         )
 
     async def handle_choice_reply(self, kind, data, transcript, ctx, session) -> Response | None:

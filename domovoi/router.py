@@ -11,7 +11,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import ai_features, loud_room, registered_values
+from domovoi import ai_features, asking, loud_room, registered_values
 from domovoi.clients.mpd import MPDNotProvisioned
 from domovoi.clients.ollama import QAWithUncertainty, SearchSubject, get_ollama_client
 from domovoi.config import settings
@@ -84,7 +84,7 @@ _LLM_UNREACHABLE_TEXT = (
 # in under a second, and the user heard that the model was down.
 _NO_ANSWER_TEXT = "Sorry, I don't have an answer for that."
 
-_ONLINE_CHECK_OFFER = "Want me to check that online?"
+_ONLINE_CHECK_OFFER = "Should I check that online?"
 
 #: Said when the turn itself raised: a handler's or a plugin's bug, a
 #: database that went away mid-turn (capability N5: a failure is said out
@@ -998,7 +998,7 @@ async def _ask_loud(
         session_id, PENDING_CONFIRMATION_KEY, payload,
     )
     return Response(
-        text=payload["prompt"],
+        text=asking.ask(ctx, payload["prompt"]),
         session_id=session_id,
         matched_handler=handler.name,
         matched_path="fast",
@@ -1821,10 +1821,7 @@ async def _route_turn(intent: Intent, ctx: Context, session: AsyncSession) -> Re
             phrase = (subj.subject or "").strip() or _VOLATILE_SUBJECT_FALLBACK.get(
                 category, "that"
             )
-            answer = (
-                "I'd need the internet to get you that. "
-                f"Want me to check {phrase}?"
-            )
+            answer = asking.ask(ctx, f"I'd need the internet to get you that. Should I check {phrase}?")
             parked = False
             try:
                 await request_confirmation(
@@ -2163,6 +2160,10 @@ async def _finish_qa(
     history_text = answer if (offer and memory_offer_made) else None
     if offer:
         answer = _end_sentence(answer) + " " + offer
+    if expect_followup:
+        # A parked offer (ours, or the model's own "…can I look that up?"):
+        # a voice turn hears the answer cue after it (domovoi/asking.py).
+        answer = asking.ask(ctx, answer)
     response = Response(
         text=answer,
         session_id=session_id,
@@ -2183,4 +2184,7 @@ async def _finish_qa(
         latency_ms=latency_ms(),
     )
     rest = " ".join(part for part in (note, offer) if part)
+    if expect_followup:
+        # What is said after a streamed answer carries the cue too.
+        rest = asking.ask(ctx, rest).strip()
     return response, (rest if spoken else response.text)

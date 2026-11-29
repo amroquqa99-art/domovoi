@@ -162,8 +162,8 @@ def test_sound_alike_names(heard: str, known: str, alike: bool) -> None:
 
 #: A satellite's introduction asks for the spelling (2026-11-16): the
 #: answer settles the name and is more of the voice.
-JORDAN_ASKED = voice_profile._SPELL_TEXT
-JORDYN_AGAIN = "Got it, Jordyn: J, O, R, D, Y, N. Is that right?"
+JORDAN_ASKED = f"{voice_profile._SPELL_TEXT} {voice_profile._SPELL_CUE}"
+JORDYN_AGAIN = "Got it, Jordyn: J, O, R, D, Y, N. Is that right? Say yes or no."
 
 
 @requires_db
@@ -193,10 +193,10 @@ async def test_yes_but_spelled_is_taken_as_spelled_then_the_voice_is_collected(r
 async def test_a_no_asks_for_the_name_and_a_spelling_answers_it(room) -> None:
     await room.say("My name is Jordan.", STRANGER)
     asked = await room.say("No.", STRANGER, trigger="followup")
-    assert _reply(asked) == voice_profile._ASK_NAME_TEXT
+    assert _reply(asked) == f"{voice_profile._ASK_NAME_TEXT} {voice_profile._ASK_NAME_CUE}"
     assert (await room.pending())["stage"] == "ask_name"
     again = await room.say("P. R. I. Y. A.", STRANGER, trigger="followup")
-    assert _reply(again) == "Got it, Priya: P, R, I, Y, A. Is that right?"
+    assert _reply(again) == "Got it, Priya: P, R, I, Y, A. Is that right? Say yes or no."
     done = await room.say("Yeah.", STRANGER, trigger="followup")
     assert _reply(done) == voice_profile._COUNT_TEXT
     assert [n for _pid, n in await _people()] == ["Priya"]
@@ -252,7 +252,7 @@ async def test_the_question_runs_out(room, monkeypatch) -> None:
 @requires_db
 async def test_a_spelled_introduction_is_read_back_as_spelled(room) -> None:
     asked = await room.say("My name is J. O. R. D. Y. N.", STRANGER)
-    assert _reply(asked) == "Nice to meet you, Jordyn. That's J, O, R, D, Y, N. Did I get that right?"
+    assert _reply(asked) == "Nice to meet you, Jordyn. That's J, O, R, D, Y, N. Did I get that right? Say yes or no."
 
 
 @requires_db
@@ -271,7 +271,7 @@ async def test_the_answer_is_still_taken_after_a_restart_forgot_the_choice(room)
 
 # ─── Sound-alikes ─────────────────────────────────────────────────────────
 
-SOUND_ALIKE_ASKED = "Did you mean Jordan? I already know someone called Jordan."
+SOUND_ALIKE_ASKED = "I already know someone called Jordan. Did you mean Jordan? Say yes or no."
 
 
 @requires_db
@@ -297,7 +297,7 @@ async def test_a_no_to_the_sound_alike_reads_the_new_name_back(room) -> None:
     jordan = await _person("Jordan", (PRIYA_OFFICE, "office"))
     await room.say("My name is Jordyn.", STRANGER)
     asked = await room.say("No.", STRANGER, trigger="followup")
-    assert _reply(asked) == voice_profile._SPELL_TEXT
+    assert _reply(asked) == f"{voice_profile._SPELL_TEXT} {voice_profile._SPELL_CUE}"
     done = await room.say("Yes.", STRANGER, trigger="followup")
     assert _reply(done) == voice_profile._COUNT_TEXT
     assert [n for _pid, n in await _people()] == ["Jordan", "Jordyn"]
@@ -322,7 +322,7 @@ async def test_a_correction_to_a_known_name_asks_about_that_person(room) -> None
     jordan = await _person("Jordan", (PRIYA_OFFICE, "office"))
     await room.say("My name is Priya.", STRANGER)
     asked = await room.say("No, it's Jordan.", STRANGER, trigger="followup")
-    assert _reply(asked) == "I already know someone called Jordan. Is that you?"
+    assert _reply(asked) == "I already know someone called Jordan. Is that you? Say yes or no."
     assert (await room.pending())["person_id"] == jordan
 
 

@@ -160,7 +160,7 @@ async def test_volatile_question_emits_subject_offer(db_session) -> None:
     response = await route(intent, ctx, db_session)
     await db_session.commit()
     assert response.matched_path == "volatile_offer"
-    assert "want me to check" in response.text.lower()
+    assert "should i check" in response.text.lower() and response.text.endswith("Say yes or no.")
     # No confident local guess was spoken (qa_with_uncertainty skipped).
     assert "stub qa" not in response.text.lower()
     assert response.expect_followup is True

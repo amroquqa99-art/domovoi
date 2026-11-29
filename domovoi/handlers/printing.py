@@ -39,6 +39,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.confirmations import request_confirmation
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.models import Context, Intent, Response
@@ -135,6 +136,11 @@ def _number_word(n: int) -> str:
     return {1: "one", 2: "two", 3: "three"}.get(n, str(n))
 
 
+#: After each page off the glass: what to do first, then the question.
+_SCAN_MORE_TEXT = "Got it. If there's another page, put it on the glass. Should I scan it?"
+_SCAN_MORE_CUE = "Say yes, or say done."
+
+
 def _pick_from(transcript: str, names: list[str]) -> int | None:
     t = transcript.lower().strip()
     for word, idx in _ORDINALS.items():
@@ -218,12 +224,15 @@ class PrintingHandler(Handler):
         return Response(text=text, session_id=ctx.session_id, matched_handler=self.name,
                         expect_followup=ask, data=data or {})
 
-    async def _ask(self, ctx: Context, session: AsyncSession, kind: str, text: str, data: dict) -> Response:
+    async def _ask(self, ctx: Context, session: AsyncSession, kind: str, text: str, data: dict, *,
+                   cue: str = asking.YES_NO) -> Response:
+        """Park the question; a voice turn hears ``cue`` after it
+        (domovoi/asking.py)."""
         if ctx.session_id is None or not ctx.answerable:
             return self._reply(ctx, text.rsplit(".", 1)[0] + ". Say it again with the details, or use Settings, "
                                "Printers and scanners.")
         await request_confirmation(session, ctx.session_id, kind=kind, handler=self.name, data=data, prompt=text)
-        return self._reply(ctx, text, ask=True)
+        return self._reply(ctx, asking.ask(ctx, text, cue), ask=True)
 
     @staticmethod
     def _room_label(ctx: Context) -> str | None:
@@ -344,8 +353,8 @@ class PrintingHandler(Handler):
             row = await devices.pick_printer(None, ctx.satellite_room_id)
             devices.ipp_printer(row)
         except devices.AmbiguousPrinter as e:
-            return self._reply(ctx, _said("Which printer? Print it from the draft in the chat, or say print and the "
-                                          "document's name on %s." % devices.the(e.names[0])))
+            return self._reply(ctx, _said("There's more than one printer. Print it from the draft in the chat, or "
+                                          "say print and the document's name on %s." % devices.the(e.names[0])))
         except devices.DeviceError as e:
             return self._reply(ctx, _said(self._no_printer_text(str(e), admin=ctx.proven_admin)))
         title = "%s v%d" % (d.title, d.version)
@@ -420,8 +429,10 @@ class PrintingHandler(Handler):
                 names = [d.title for d in found]
                 return await self._ask(
                     ctx, session, PRINT_PICK,
-                    _said("I found %s: %s. Which one?" % (_number_word(len(names)), _list_words(names))),
+                    _said("I found %s: %s. Which one should I print?" % (_number_word(len(names)),
+                                                                          _list_words(names))),
                     {"docs": [{"rel": d.rel, "title": d.title} for d in found], "wanted": wanted},
+                    cue=asking.pick_cue(len(names)),
                 )
             doc_rel = found[0].rel
         try:
@@ -431,8 +442,9 @@ class PrintingHandler(Handler):
             names = e.names[:3]
             return await self._ask(
                 ctx, session, PRINT_PRINTER,
-                _said("Which printer, %s?" % " or ".join(devices.the(n) for n in names)),
+                _said("Which printer should I use, %s?" % " or ".join(devices.the(n) for n in names)),
                 {"doc": doc_rel, "wanted": wanted, "printers": names},
+                cue=asking.pick_cue(len(names)),
             )
         except devices.DeviceError as e:
             return self._reply(ctx, _said(self._no_printer_text(str(e), admin=ctx.proven_admin)))
@@ -586,8 +598,10 @@ class PrintingHandler(Handler):
         names = [f["make_and_model"] for f in fresh[:3]]
         return await self._ask(
             ctx, session, PRINTER_PICK,
-            _said("I found %s: %s. Which one?" % (_number_word(len(names)), _list_words([_a(n) for n in names]))),
+            _said("I found %s: %s. Which one should I add?" % (_number_word(len(names)),
+                                                                _list_words([_a(n) for n in names]))),
             {"found": [{"key": f["key"], "model": f["make_and_model"]} for f in fresh[:3]]},
+            cue=asking.pick_cue(len(names)),
         )
 
     async def _add(self, key: str, ctx: Context) -> Response:
@@ -615,7 +629,8 @@ class PrintingHandler(Handler):
         try:
             printer, st = await scans.status(None, ctx.satellite_room_id)
         except devices.AmbiguousPrinter as e:
-            return self._reply(ctx, _said("Which scanner? Choose a default in Settings, Printers and scanners. "
+            return self._reply(ctx, _said("There's more than one scanner. Choose a default in Settings, Printers "
+                                          "and scanners. "
                                           "I can scan on %s." % " or ".join(devices.the(n) for n in e.names[:3])))
         except devices.DeviceError as e:
             if "no scanner" in str(e).lower():
@@ -649,9 +664,7 @@ class PrintingHandler(Handler):
                                   origin="voice", room_id=ctx.satellite_room_id)
         except scans.ScanRefused as e:
             return self._reply(ctx, _said(str(e)))
-        return await self._ask(ctx, session, SCAN_MORE,
-                               "Got it. Another page? Put it on the glass and say yes, or say done.",
-                               {"scan": s.id})
+        return await self._ask(ctx, session, SCAN_MORE, _SCAN_MORE_TEXT, {"scan": s.id}, cue=_SCAN_MORE_CUE)
 
     async def _scan_more(self, data: dict, ctx: Context, session: AsyncSession) -> Response:
         from domovoi.printing import scans
@@ -662,10 +675,8 @@ class PrintingHandler(Handler):
             return self._reply(ctx, _said(str(e)))
         if s.error:
             return await self._ask(ctx, session, SCAN_MORE, _said(s.error + " Say done to save what I have."),
-                                   {"scan": s.id})
-        return await self._ask(ctx, session, SCAN_MORE,
-                               "Got it. Another page? Put it on the glass and say yes, or say done.",
-                               {"scan": s.id})
+                                   {"scan": s.id}, cue="")
+        return await self._ask(ctx, session, SCAN_MORE, _SCAN_MORE_TEXT, {"scan": s.id}, cue=_SCAN_MORE_CUE)
 
     async def _scan_done(self, data: dict, ctx: Context, session: AsyncSession) -> Response:
         from domovoi.printing import scans
@@ -687,7 +698,7 @@ class PrintingHandler(Handler):
         # Offered only when the scan reader took the scan (read_id: this
         # server can read scans), never as a question it can't answer.
         if scans.reader() is not None and s.path and getattr(s, "read_id", None):
-            return await self._ask(ctx, session, SCAN_READ, text + " Want me to tell you what it says?",
+            return await self._ask(ctx, session, SCAN_READ, text + " Should I tell you what it says?",
                                    {"path": s.path})
         return self._reply(ctx, text)
 
@@ -735,7 +746,7 @@ class PrintingHandler(Handler):
             # The scan reader answers (spoken summary, whether there's more).
             said, more = said if isinstance(said, tuple) else (said, False)
             if more and path and ctx.session_id is not None and ctx.answerable:
-                return await self._ask(ctx, session, SCAN_READ_ALL, said + " Want me to read all of it?",
+                return await self._ask(ctx, session, SCAN_READ_ALL, said + " Should I read all of it?",
                                        {"path": path})
             return self._reply(ctx, said)
         if kind == SCAN_READ_ALL:

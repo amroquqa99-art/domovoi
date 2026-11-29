@@ -116,7 +116,7 @@ from domovoi.clients.voice_embedder import (
     UNAVAILABLE_SPOKEN,
     voice_id_unavailable,
 )
-from domovoi import owner_easter_eggs, role_claims
+from domovoi import asking, owner_easter_eggs, role_claims
 from domovoi.config import settings
 from domovoi.db.repositories import (
     PeopleRepository,
@@ -506,7 +506,9 @@ def _corrected_question(name: str) -> str:
 _ROLE_CLAIM_NAME_TEXT = 'I learn people by name. Say "my name is" and then your name.'
 
 #: Said after a plain "no" to the read-back.
-_ASK_NAME_TEXT = "Sorry about that. What's your name? You can spell it if you like."
+_ASK_NAME_TEXT = "Sorry about that. What's your name?"
+#: Said after it on a voice turn (domovoi/asking.py).
+_ASK_NAME_CUE = "Say it, or spell it."
 #: Said after a correction whose name couldn't be read ("yes, but it's
 #: spelled wrong"), or a "no" to a name that sounded the same.
 _ASK_SPELLING_TEXT = "Sorry, how do you spell it? Say the letters one at a time."
@@ -569,6 +571,8 @@ _STAGE_SENTENCE = "sentence"
 _COLLECT_STAGES = (_STAGE_COUNT, _STAGE_SENTENCE)
 
 _SPELL_TEXT = "Nice to meet you! How do you spell that?"
+#: Said after it on a voice turn (domovoi/asking.py).
+_SPELL_CUE = "Say the letters one at a time."
 _COUNT_TEXT = "Last bit: count from one to ten for me, at your normal voice."
 
 
@@ -918,7 +922,7 @@ async def maybe_inject_third_party_ask(
         log.warning("maybe_inject_third_party_ask: park-pending failed: %s", e)
         return False
 
-    ask = f" By the way, was that {name}?"
+    ask = " " + asking.ask(ctx, f"By the way, was that {name}?")
     response.text = (response.text or "").rstrip() + ask
     response.expect_followup = True
     log.info(
@@ -978,7 +982,7 @@ _ROOM_CHECK_ASKED: dict[tuple[int, str], float] = {}
 #: counting starts only on a second yes. "start" is kept as a test hook
 #: only: the first yes starts the counting, as it did from 2026-11-22.
 ROOM_CHECK_LEARNING = "offer"
-ROOM_LEARN_OFFER_TEXT = "Thanks. Want me to learn your voice better here? It takes about a minute."
+ROOM_LEARN_OFFER_TEXT = "Thanks. It takes about a minute. Should I learn your voice better here?"
 #: How long a room stays quiet about the learning after offering it to a
 #: person (a no, no answer, or anything else ends the offer), in seconds.
 ROOM_LEARN_OFFER_QUIET_SEC = 7 * 24 * 3600.0
@@ -1248,7 +1252,7 @@ async def maybe_ask_room_check(
         log.warning("room check: asking failed: %s", e)
         return False
     _ROOM_CHECK_ASKED[(person_id, room)] = time.time()
-    response.text = (response.text or "").rstrip() + f" By the way, was that you, {person[1]}?"
+    response.text = (response.text or "").rstrip() + " " + asking.ask(ctx, f"By the way, was that you, {person[1]}?")
     response.expect_followup = True
     log.info("room check: asked person_id=%d in room=%s (score %.3f)", person_id, room, best)
     return True
@@ -1884,9 +1888,9 @@ class VoiceProfileHandler(Handler):
         if first and clips is not None and not spelled:
             # A satellite's introduction: the spelling both settles the
             # name and is more of the voice.
-            text, stage = _SPELL_TEXT, _STAGE_SPELL
+            text, stage = asking.ask(ctx, _SPELL_TEXT, _SPELL_CUE), _STAGE_SPELL
         else:
-            text = _intro_question(name) if first else _corrected_question(name)
+            text = asking.ask(ctx, _intro_question(name) if first else _corrected_question(name))
             stage = _STAGE_CONFIRM
         return await self._park_intro(
             name, embedding, ctx, session, claimed_by=claimed_by,
@@ -1994,7 +1998,7 @@ class VoiceProfileHandler(Handler):
             )
         log.info("heard name %r sounds like person_id=%d %r: asking", said(heard), person_id, name)
         return Response(
-            text=f"Did you mean {name}? I already know someone called {name}.",
+            text=asking.ask(ctx, f"I already know someone called {name}. Did you mean {name}?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -2040,7 +2044,7 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         return Response(
-            text=f"Should I add this phone's voice to {name}?",
+            text=asking.ask(ctx, f"Should I add this phone's voice to {name}?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -2091,7 +2095,7 @@ class VoiceProfileHandler(Handler):
                 matched_handler=self.name,
             )
         return Response(
-            text=f"I already know someone called {name}. Is that you?",
+            text=asking.ask(ctx, f"I already know someone called {name}. Is that you?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -2363,7 +2367,7 @@ class VoiceProfileHandler(Handler):
         heard = str(data.get("name") or data.get("heard") or "") or None
         return await self._park_intro(
             "", embedding, ctx, session, claimed_by=_claimed_by(data),
-            text=_ASK_SPELLING_TEXT if spelling else _ASK_NAME_TEXT,
+            text=_ASK_SPELLING_TEXT if spelling else asking.ask(ctx, _ASK_NAME_TEXT, _ASK_NAME_CUE),
             stage=_STAGE_ASK_NAME, heard=heard, clips=clips,
         )
 
@@ -3079,7 +3083,7 @@ class VoiceProfileHandler(Handler):
         _ROOM_LEARN_OFFERED[key] = time.time()
         log.info("room check: person_id=%d confirmed in room=%s, offered learning", person_id, room_id)
         return Response(
-            text=ROOM_LEARN_OFFER_TEXT, session_id=ctx.session_id,
+            text=asking.ask(ctx, ROOM_LEARN_OFFER_TEXT), session_id=ctx.session_id,
             matched_handler=self.name, expect_followup=True,
         )
 

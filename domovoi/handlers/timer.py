@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.db.repositories import TimerRepository, utcnow
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.handlers.shared import ask_detail
@@ -55,7 +56,7 @@ _ASK_RE = re.compile(
     r"(?:a |an |another |one more )?(?:new |quick )?timer(?: for (?:me|us))?(?:,? please)?\Z"
 )
 ASK_DURATION_KIND = "core.timer_how_long"
-ASK_DURATION_TEXT = "Sure. How long should it be?"
+ASK_DURATION_TEXT = "Sure. How long should the timer be?"
 
 # "Let me know when the pizza is ready", "tell me when the laundry is
 # done" (1.5.0): the house can't sense the pizza, so it never says "I'll let
@@ -81,8 +82,8 @@ _LET_ME_KNOW_WHEN_RE = re.compile(
     r"(?P<event>\S.*?)(?:,? please)?\Z"
 )
 #: The offer: "ready" only when the event says so.
-CANT_SENSE_READY_TEXT = "I can't tell when it's ready, but I can set a timer. How long?"
-CANT_SENSE_TEXT = "I can't tell when that happens, but I can set a timer. How long?"
+CANT_SENSE_READY_TEXT = "I can't tell when it's ready, but I can set a timer. How long should it be?"
+CANT_SENSE_TEXT = "I can't tell when that happens, but I can set a timer. How long should it be?"
 _READY_RE = re.compile(r"\bready\b")
 
 # "timer for 10 minutes for the pasta" stores the label "the pasta". Every
@@ -247,7 +248,7 @@ class TimerHandler(Handler):
     ) -> Response:
         return await ask_detail.ask(
             self, ctx, session, kind=ASK_DURATION_KIND, question=ASK_DURATION_TEXT,
-            prefixes=("timer for ",),
+            prefixes=("timer for ",), cue=asking.HOW_LONG,
         )
 
     async def _offer_timer(
@@ -258,6 +259,7 @@ class TimerHandler(Handler):
         question = CANT_SENSE_READY_TEXT if _READY_RE.search(m.group("event")) else CANT_SENSE_TEXT
         return await ask_detail.ask(
             self, ctx, session, kind=ASK_DURATION_KIND, question=question, prefixes=("timer for ",),
+            cue=asking.HOW_LONG,
         )
 
     async def handle_choice_reply(

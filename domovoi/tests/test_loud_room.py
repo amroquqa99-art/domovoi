@@ -328,7 +328,7 @@ async def test_a_house_changing_loud_command_is_asked_about_and_yes_runs_it(db_s
 
     lst = await _shopping(db_session)
     asked = await _route(db_session, "add oat milk to the shopping list", room="lr-r2")
-    assert asked.text == "It's loud in here. Should I add oat milk to the shopping list?"
+    assert asked.text == "It's loud in here. Should I add oat milk to the shopping list? Say yes or no."
     assert asked.expect_followup is True and asked.data.get("loud_confirm") is True
     assert "oat milk" not in await _items(db_session, lst), "nothing runs before the yes"
     pending = (await SessionRepository(db_session).get_context(asked.session_id))[

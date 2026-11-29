@@ -300,7 +300,8 @@ async def test_the_question_names_the_first_two_candidates(parks, fake_resolver)
                        heard="glass harber", reason="fuzzy")
     resp = await _music().ask_did_you_mean(three, {"any": "glass harber"},
                                            Context(room_id=ROOM, session_id=sid), None)
-    assert resp.text == "Did you mean Glass Harbor, or the album Moonlit Static by Glass Harbor?"
+    assert resp.text == ("Did you mean Glass Harbor, or the album Moonlit Static by Glass Harbor? "
+                         "Say the first or the second.")
     assert resp.expect_followup is True
     assert resp.music_action is None and resp.music_stream_url is None
     assert resp.matched_handler == "music"
@@ -325,7 +326,7 @@ async def test_a_song_is_named_with_its_artist_and_one_candidate_is_asked_alone(
                      heard="paper lantern", reason="fuzzy")
     resp = await _music().ask_did_you_mean(one, {"any": "paper lantern"},
                                            Context(room_id=ROOM, session_id=uuid4()), None)
-    assert resp.text == "Did you mean Paper Lantern Parade by The Velvet Kites?"
+    assert resp.text == "Did you mean Paper Lantern Parade by The Velvet Kites? Say yes or no."
 
 
 @pytest.mark.parametrize("why", ["setting_off", "no_session", "not_answerable", "no_candidates"])
@@ -434,7 +435,8 @@ async def _asked(db_session) -> object:
     or the album Moonlit Static by Glass Harbor?" — through route()."""
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "Play glass harber.")
-    assert resp.text == "Did you mean Glass Harbor, or the album Moonlit Static by Glass Harbor?"
+    assert resp.text == ("Did you mean Glass Harbor, or the album Moonlit Static by Glass Harbor? "
+                         "Say the first or the second.")
     assert resp.expect_followup is True and resp.music_action is None
     assert resp.matched_handler == "music" and resp.matched_path == "fast"
     assert str(sid) in confirmations.CHOICE_PARKED
@@ -523,7 +525,7 @@ async def test_a_bare_name_the_resolver_is_unsure_of_asks_again(db_session, fake
         "ask", (cand(KITES, 0.77),), heard="cold harbour", reason="fuzzy")
     sid = await _asked(db_session)
     resp = await _say(db_session, sid, "cold harbour")
-    assert resp.text == "Did you mean The Velvet Kites?"
+    assert resp.text == "Did you mean The Velvet Kites? Say yes or no."
     assert resp.expect_followup is True and resp.music_action is None
     assert resp.matched_path == "confirmation"
     pending = await _pending(db_session, sid)
@@ -534,7 +536,7 @@ async def test_a_bare_name_the_resolver_is_unsure_of_asks_again(db_session, fake
     assert fake_resolver.played_labels == ["The Velvet Kites"]
 
 
-REASK = "Which one, Glass Harbor or the album Moonlit Static?"
+REASK = "Which one do you want, Glass Harbor or the album Moonlit Static? Say the first or the second."
 
 
 @requires_db
@@ -675,7 +677,7 @@ def two_songs(fake_resolver, monkeypatch):
 async def _asked_which(db_session):
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "Play in too deep.")
-    assert resp.text == "Did you mean In Too Deep by Sum 41, or In Too Deep by Ominem?"
+    assert resp.text == "Did you mean In Too Deep by Sum 41, or In Too Deep by Ominem? Say the first or the second."
     assert resp.expect_followup is True
     return sid
 
@@ -721,7 +723,7 @@ async def test_a_play_after_filler_with_one_close_title_asks_never_the_model(
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "Then wait. Play should be here.")
     assert resp.matched_handler == "music" and resp.matched_path == "fast"
-    assert resp.text == "Did you mean Should Be You by Pale Orchard?"
+    assert resp.text == "Did you mean Should Be You by Pale Orchard? Say yes or no."
     assert fake_resolver.resolved == [{"any": "should be here"}]
     resp = await _say(db_session, sid, "Yes.")
     assert fake_resolver.played_labels == ["Should Be You"]
@@ -731,7 +733,8 @@ async def test_a_play_after_filler_with_one_close_title_asks_never_the_model(
 async def test_which_one_unanswered_twice_says_so_in_the_artists_names(db_session, two_songs) -> None:
     sid = await _asked_which(db_session)
     resp = await _say(db_session, sid, "Quiet ember.", trigger="followup")
-    assert resp.text == "Which one, Sum 41 or Ominem?" and resp.expect_followup is True
+    assert resp.text == "Which one do you want, Sum 41 or Ominem? Say the first or the second." \
+        and resp.expect_followup is True
     resp = await _say(db_session, sid, "Biomina.", trigger="followup")
     assert [c.ref.artist_label for c in two_songs.played] == ["Eminem"]
 
@@ -771,14 +774,15 @@ async def test_a_reply_that_only_holds_an_options_name_never_plays_it(
 ) -> None:
     sid = await _session(db_session)
     resp = await _say(db_session, sid, "Play lights.")
-    assert resp.text == "Did you mean Lights by Aster Vale, or Bright Lights by Ninefold?"
+    assert resp.text == "Did you mean Lights by Aster Vale, or Bright Lights by Ninefold? Say the first or the second."
     resp = await _say(db_session, sid, said, trigger="followup")
     assert two_lights.played == [], said
     if said.startswith(("Play", "No, play")):
         # A request of its own: today's search for the words said.
         assert two_lights.resolved[-1] == {"any": said.split("lay ", 1)[1].rstrip(".").lower()}
     elif said == "Turn off the lights.":
-        assert resp.text == "Which one, Lights or Bright Lights?"  # no fast path here: asked again
+        # no fast path here: asked again
+        assert resp.text == "Which one do you want, Lights or Bright Lights? Say the first or the second."
     else:
         assert resp.matched_path == "fast"                      # the music's own stop / pause
 

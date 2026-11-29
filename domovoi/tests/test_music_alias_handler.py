@@ -228,7 +228,7 @@ async def test_many_names_one_at_a_time_then_list_them(voice) -> None:
 async def test_a_taken_name_asks_to_replace_it(voice) -> None:
     await voice("when i say gramps i mean hearth ensemble")
     r = await voice("when i say gramps i mean ember choir")
-    assert r.text == "Gramps already means Hearth Ensemble. Should I replace it?"
+    assert r.text == "Gramps already means Hearth Ensemble. Should I replace it? Say yes or no."
     assert r.expect_followup is True
     pending = await _pending(voice)
     assert (pending["handler"], pending["kind"]) == ("music_alias", "core.alias_replace")
@@ -248,7 +248,7 @@ async def test_no_leaves_it_and_another_room_may_not_replace(voice) -> None:
     assert (await repo.find_alias(voice.db, "gramps")).target_key == "hearthensemble"
     # asked from another room, unrecognized: the question is asked, the yes refused
     r = await voice("when i say gramps i mean ember choir", room="den")
-    assert r.text.endswith("Should I replace it?")
+    assert r.text.endswith("Should I replace it? Say yes or no.")
     r = await voice("yes", room="den")
     assert r.text == "Only an admin can change that one — someone else added it."
     assert (await repo.find_alias(voice.db, "gramps")).target_key == "hearthensemble"
@@ -258,7 +258,7 @@ async def test_no_leaves_it_and_another_room_may_not_replace(voice) -> None:
 @pytest.mark.asyncio
 async def test_a_fair_guess_at_the_target_is_asked_about(voice) -> None:
     r = await voice("when i say the embers i mean ember quire")
-    assert r.text == "Do you mean Ember Choir?" and r.expect_followup
+    assert r.text == "Do you mean Ember Choir? Say yes or no." and r.expect_followup
     assert (await _pending(voice))["kind"] == "core.alias_target"
     assert await repo.find_alias(voice.db, "the embers") is None       # nothing written yet
     r = await voice("yeah")
@@ -523,7 +523,7 @@ async def test_do_you_mean_takes_a_correction(voice) -> None:
     "No, I mean Hearth Ensemble" hit the yes/no pre-empt's ``^no\b`` and
     the correction was lost. It is a choice now: the whole reply counts."""
     r = await voice("when i say the embers i mean ember quire")
-    assert r.text == "Do you mean Ember Choir?"
+    assert r.text == "Do you mean Ember Choir? Say yes or no."
     r = await voice("No, I mean Hearth Ensemble.")
     assert r.matched_path == "confirmation"
     assert r.text == "Got it — when you say the embers, I'll play Hearth Ensemble."

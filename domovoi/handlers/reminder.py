@@ -75,7 +75,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import household_time
+from domovoi import asking, household_time
 from domovoi.db.repositories import TimerRepository, notify_timers_changed, utcnow
 from domovoi.handlers.base import FastPath, Handler, HandlerDisplay
 from domovoi.handlers.shared import ask_detail
@@ -732,7 +732,7 @@ class ReminderHandler(Handler):
     ) -> Response:
         return await ask_detail.ask(
             self, ctx, session, kind=ASK_ALARM_KIND, question=ASK_ALARM_TEXT,
-            prefixes=("set an alarm for ",),
+            prefixes=("set an alarm for ",), cue=asking.A_TIME,
         )
 
     async def _ask_reminder(

@@ -202,7 +202,8 @@ def _m(regex, said):
 async def test_message_reads_it_back_and_sends_only_on_yes(house) -> None:
     h = fhv.FriendHousesHandler()
     r = await h._send(_m(fhv._MESSAGE_RE, "message the smiths dinners at six"), house.ctx, house.session)
-    assert r.text == "Your message to The Smiths says: dinners at six. Should I send it?" and r.expect_followup
+    assert r.text == "Your message to The Smiths says: dinners at six. Should I send it? Say yes or no." \
+        and r.expect_followup
     parked = house.parked[0]
     no = await h.handle_confirmation(fhv.SEND_KIND, parked, False, house.ctx, house.session)
     assert "won't" in no.text and await fm.conversations() == []
@@ -219,10 +220,10 @@ async def test_send_the_name_a_message_saying_reads_it_back(house) -> None:
     assert "the smiths" in fhv._NAMES["forms"]
     said = "send the smiths a message saying, how now, brown cow"
     r = await h._send_named(_m(fhv._SEND_NAMED_RE, said), house.ctx, house.session)
-    assert r.text == "Your message to The Smiths says: how now, brown cow. Should I send it?"
+    assert r.text == "Your message to The Smiths says: how now, brown cow. Should I send it? Say yes or no."
     assert r.expect_followup
     r = await h._send(_m(fhv._TEXT_ASK_RE, "ask the smiths if theyre coming"), house.ctx, house.session)
-    assert r.text == "Your message to The Smiths says: if theyre coming. Should I send it?"
+    assert r.text == "Your message to The Smiths says: if theyre coming. Should I send it? Say yes or no."
     yes = await h.handle_confirmation(fhv.SEND_KIND, house.parked[0], True, house.ctx, house.session)
     assert yes.text == "Queued for The Smiths. It'll go when their house is reachable."
 
@@ -240,7 +241,7 @@ async def test_intercom_hands_a_friend_house_to_friend_houses(house) -> None:
 
     r = await IntercomHandler().execute_from_tool(
         {"room": "the Smiths", "message": "Dinner's at six"}, house.ctx, house.session)
-    assert r.text == "Your message to The Smiths says: Dinner's at six. Should I send it?"
+    assert r.text == "Your message to The Smiths says: Dinner's at six. Should I send it? Say yes or no."
     assert house.parked and house.parked[0]["text"] == "Dinner's at six"
     other = await IntercomHandler().execute_from_tool(
         {"room": "the Joneses", "message": "Hi"}, house.ctx, house.session)
@@ -264,7 +265,7 @@ async def test_intercom_fast_paths_hand_a_friend_house_to_friend_houses(house) -
     ):
         assert fast_path_winner(said) in ("intercom", "friend_houses"), said
         r = await h._from_target(_m(regex, said), house.ctx, house.session)
-        assert r.text == "Your message to The Smiths says: dinners at six. Should I send it?", said
+        assert r.text == "Your message to The Smiths says: dinners at six. Should I send it? Say yes or no.", said
         assert not r.announce_text
     assert [p["text"] for p in house.parked] == ["dinners at six"] * 3
     other = await h._from_target(_m(intercom._TELL_THAT_RE, "tell the joneses that hi"), house.ctx, house.session)
@@ -496,6 +497,6 @@ async def test_send_my_friend_a_message_with_one_friend_reads_it_back(house) -> 
     h = fhv.FriendHousesHandler()
     r = await h._send_to_a_friend(
         _m(fhv._TO_A_FRIEND_RE, "send my friend a message saying dinner at six"), house.ctx, house.session)
-    assert r.text == "Your message to The Smiths says: dinner at six. Should I send it?"
+    assert r.text == "Your message to The Smiths says: dinner at six. Should I send it? Say yes or no."
     r = await h._send_to_a_friend(_m(fhv._TO_A_FRIEND_RE, "message a friend"), house.ctx, house.session)
     assert r.text == "What should I tell The Smiths?"

@@ -125,7 +125,7 @@ async def test_what_should_i_announce_then_yes(db_session, web, rooms, ai_off, c
         done = await _send(c, tid, "yes")
     await _fanned_out()
     assert asked["content"] == "What should I announce?"
-    assert told["content"] == "Announce “Dinner is ready” to every room?"
+    assert told["content"] == "Here's the announcement: Dinner is ready. Should I send it to every room?"
     assert done["content"] == "Broadcasting to the house."
     assert rooms["kitchen"].said == ["Dinner is ready"]
     assert web.model_calls == 0

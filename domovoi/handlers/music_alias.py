@@ -48,6 +48,7 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from domovoi import asking
 from domovoi.clients.mpd import MPDNotProvisioned, get_mpd_client_for
 from domovoi.confirmations import request_confirmation
 from domovoi.db import library_aliases as repo
@@ -484,7 +485,7 @@ class MusicAliasHandler(Handler):
                     data={"alias": alias, "target": target.to_dict(), "ref": best.ref.to_dict()},
                     prompt=prompt,
                 )
-                return self._reply(ctx, prompt, expect_followup=True,
+                return self._reply(ctx, asking.ask(ctx, prompt), expect_followup=True,
                                    data={"alias": alias, "candidate": best.to_dict()})
         if res.decision == "none" and (
             unknown == "decline"
@@ -527,7 +528,7 @@ class MusicAliasHandler(Handler):
                           "folder": folder},
                     prompt=prompt,
                 )
-                return self._reply(ctx, prompt, expect_followup=True,
+                return self._reply(ctx, asking.ask(ctx, prompt), expect_followup=True,
                                    data={"alias": alias, "existing_id": existing.id})
             return self._reply(ctx, f"{_cap(alias)} already means {other}.")
         if outcome.status == "forbidden":

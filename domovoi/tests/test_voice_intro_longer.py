@@ -65,7 +65,7 @@ from domovoi.voice_identifier import (
     IdentificationResult,
 )
 
-SPELL = "Nice to meet you! How do you spell that?"
+SPELL = "Nice to meet you! How do you spell that? Say the letters one at a time."
 COUNT = "Last bit: count from one to ten for me, at your normal voice."
 SENTENCE = (
     "Thanks — one more: say 'Good morning Domovoi, what's on today?' like you "
@@ -278,7 +278,7 @@ async def test_yes_to_the_spelling_question_keeps_the_heard_name(room) -> None:
 async def test_no_its_another_name_is_still_read_back(room) -> None:
     await room.say("My name is Jordan.", _pcm(1.0, 661))
     again = await room.say("No, it's Priya.", _pcm(1.0, 662), trigger="followup")
-    assert _reply(again) == "Got it, Priya: P, R, I, Y, A. Is that right?"
+    assert _reply(again) == "Got it, Priya: P, R, I, Y, A. Is that right? Say yes or no."
     assert await _people() == []
     assert _reply(await room.say("Yes.", _pcm(1.0, 663), trigger="followup")) == COUNT
     assert [n for _p, n in await _people()] == ["Priya"]
@@ -301,7 +301,7 @@ async def test_a_reintroduction_for_someone_known_collects_too(room) -> None:
     "my name is Priya" asks "Is that you?", and the yes goes on listening."""
     priya = await _person("Priya")
     asked = await room.say("My name is Priya.", _pcm(4.0, 681))
-    assert _reply(asked) == "I already know someone called Priya. Is that you?"
+    assert _reply(asked) == "I already know someone called Priya. Is that you? Say yes or no."
     done = await room.say("Yes, that's me.", _pcm(4.0, 682), trigger="followup")
     assert _reply(done) == "Thanks, Priya! I'll know your voice now."
     assert await _samples(priya) == [("satellite", ROOM)]
@@ -436,7 +436,7 @@ async def test_a_grey_zone_turn_asks_once_and_yes_saves_that_clip_to_that_room(
     pid, voice = await _known_person(db_session)
     ctx, response = await _turn(db_session)
     assert await maybe_ask_room_check(db_session, ctx=ctx, response=response, ident=_ident(pid, voice))
-    assert response.text == "It's five o'clock. By the way, was that you, Priya?"
+    assert response.text == "It's five o'clock. By the way, was that you, Priya? Say yes or no."
     assert response.expect_followup is True
     pending = await _pending(db_session, ctx.session_id)
     assert pending["kind"] == "core.room_check" and pending["person_id"] == pid
@@ -588,7 +588,7 @@ async def test_the_ask_rides_on_the_turns_hooks(db_session, quiet_rooms) -> None
         db_session, response=response, ctx=ctx, ident=_ident(pid, voice), person_id=None,
         transcript="what time is it", audio_seconds=1.5,
     )
-    assert response.text.endswith("By the way, was that you, Priya?")
+    assert response.text.endswith("By the way, was that you, Priya? Say yes or no.")
     # Not for a named voice.
     voice_profile._ROOM_CHECK_ASKED.clear()
     ctx2, named = await _turn(db_session)
@@ -668,7 +668,7 @@ LEARN_AFTER_CHECK = (
     "Thanks, Priya. Let me learn your voice better here: count from one to "
     "ten for me, at your normal voice."
 )
-OFFER = "Thanks. Want me to learn your voice better here? It takes about a minute."
+OFFER = "Thanks. It takes about a minute. Should I learn your voice better here? Say yes or no."
 LEARN_AFTER_OFFER = (
     "Great. Let me learn your voice better here: count from one to ten for "
     "me, at your normal voice."
@@ -1179,7 +1179,7 @@ async def test_a_good_sample_in_the_room_keeps_the_plain_reply(room) -> None:
 # recording replaces X's samples in THAT room only, and only once it holds
 # more speech than they did.
 
-IS_THAT_YOU = "I already know someone called Sarah. Is that you?"
+IS_THAT_YOU = "I already know someone called Sarah. Is that you? Say yes or no."
 LEARN_AFTER_YES = (
     "Thanks, Sarah. Let me learn your voice better here: count from one to "
     "ten for me, at your normal voice."

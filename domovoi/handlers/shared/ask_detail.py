@@ -47,24 +47,26 @@ _TAIL_RE = re.compile(r"(?:,?\s+(?:please|thanks|thank you))+\Z")
 
 async def ask(
     handler: Any, ctx: Context, session: AsyncSession, *, kind: str, question: str,
-    prefixes: tuple[str, ...],
+    prefixes: tuple[str, ...], cue: str = "",
 ) -> Response:
     """Ask ``question`` and park it: the reply is completed with each of
     ``prefixes`` in turn ("timer for " + "five minutes") and run through
-    ``handler``'s fast paths."""
+    ``handler``'s fast paths. ``cue`` ("Say how long.") follows the
+    question on a voice turn (domovoi/asking.py)."""
+    from domovoi import asking
     from domovoi.confirmations import request_confirmation
 
     if ctx.session_id is not None:
         try:
             await request_confirmation(
                 session, ctx.session_id, kind=kind, handler=handler.name, prompt=question,
-                data={"prefixes": list(prefixes), "expires_at": time.time() + TTL_SEC},
+                data={"prefixes": list(prefixes), "cue": cue, "expires_at": time.time() + TTL_SEC},
             )
         except Exception as e:  # noqa: BLE001 — the question is still asked
             log.warning("couldn't park %s: %s", kind, e)
     return Response(
-        text=question, session_id=ctx.session_id, matched_handler=handler.name,
-        expect_followup=ctx.session_id is not None,
+        text=asking.ask(ctx, question, cue if ctx.session_id is not None else ""), session_id=ctx.session_id,
+        matched_handler=handler.name, expect_followup=ctx.session_id is not None,
     )
 
 
@@ -102,7 +104,7 @@ async def answer(
         if not question:
             return None
         return await ask(handler, ctx, session, kind=kind, question=question,
-                         prefixes=tuple(data.get("prefixes") or ()))
+                         prefixes=tuple(data.get("prefixes") or ()), cue=str(data.get("cue") or ""))
     from domovoi.handlers.base import as_fast_path
     from domovoi.router import run_fast_path
 

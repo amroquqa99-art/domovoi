@@ -64,7 +64,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domovoi import ai_features, egress, news_service
+from domovoi import ai_features, asking, egress, news_service
 from domovoi.config import settings
 from domovoi.db.repositories import SessionRepository
 from domovoi.confirmations import request_confirmation
@@ -526,9 +526,12 @@ class NewsHandler(Handler):
             parts.append(f"The oldest is {self._topic_phrase(oldest)}.")
         if newest.get("title") and newest.get("title") != oldest.get("title"):
             parts.append(f"The newest is {self._topic_phrase(newest)}.")
-        parts.append(
-            "Want me to read the latest, fetch new ones, or read the oldest?"
-        )
+        # The choices are commands of their own: typed, they are the
+        # question; said, the cue (domovoi/asking.py).
+        if asking.typed(ctx):
+            parts.append("Which should I do: read the latest, fetch new ones, or read the oldest?")
+        else:
+            parts.append("Which should I do? Say read the latest, fetch new ones, or read the oldest.")
         # Arm expect_followup so the satellite captures the choice without a
         # re-wake; the choices are their own fast paths.
         return Response(
@@ -602,8 +605,8 @@ class NewsHandler(Handler):
             data={"subject": subject, "count": count},
         )
         return Response(
-            text=f"That means going online to fetch news about {subject}. "
-            "Want me to?",
+            text=asking.ask(ctx, f"That means going online to fetch news about {subject}. "
+                            "Should I go online?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -621,8 +624,8 @@ class NewsHandler(Handler):
             return await self._with_lead(ctx, session, cached, _offline_lead())
         await self._park(ctx, session, kind="core.news_fetch_topics")
         return Response(
-            text="That means going online to check your topics for updates. "
-            "Want me to?",
+            text=asking.ask(ctx, "That means going online to check your topics for updates. "
+                            "Should I go online?"),
             session_id=ctx.session_id,
             matched_handler=self.name,
             expect_followup=True,
@@ -841,7 +844,8 @@ class NewsHandler(Handler):
         if ctx.session_id is not None:
             paragraphs = [
                 *paragraphs,
-                "Do you want more on any of them?" if len(items) > 1 else "Do you want more on it?",
+                asking.ask(ctx, "Do you want more on any of them?", "Say tell me more about, and which one.")
+                if len(items) > 1 else asking.ask(ctx, "Do you want more on it?", "Say more on that."),
             ]
         text_ = "\n\n".join(p for p in paragraphs if p)
         await self._remember_read(ctx, session, items, text_)
@@ -970,9 +974,9 @@ class NewsHandler(Handler):
                         parts.append(f"That's from {source}.")
                 elif can:
                     ask = True
-                    parts.append(
-                        "That's all the feed gave me. Want me to read the full article online?"
-                    )
+                    parts.append(asking.ask(
+                        ctx, "That's all the feed gave me. Should I read the full article online?"
+                    ))
                 elif why:
                     parts.append(why)
                 elif not summary:

@@ -3523,7 +3523,7 @@
        "only": "dashboard"
       },
       {
-       "text": "With **Understand photos and videos** on ([Settings → Chat & AI → Photos and videos](route:settings/photos-and-videos)), ask for them by voice or in a chat. The answer says how many it found and that they're on the Photos page; a chat also shows them. By voice, when it knows your voice and a phone is marked as yours, it asks \"Do you want them on your phone?\" and a yes sends them there as a chat. With **Recognize faces** on, a name finds that person's photos, for a voice Domovoi recognizes, never a guest's."
+       "text": "With **Understand photos and videos** on ([Settings → Chat & AI → Photos and videos](route:settings/photos-and-videos)), ask for them by voice or in a chat. The answer says how many it found and that they're on the Photos page; a chat also shows them. By voice, when it knows your voice and a phone is marked as yours, it asks \"Should I send them to your phone?\" and a yes sends them there as a chat. With **Recognize faces** on, a name finds that person's photos, for a voice Domovoi recognizes, never a guest's."
       }
      ]
     },
@@ -3825,7 +3825,7 @@
        "text": "After a scan, press **What does it say?** on the Scan sheet (on the dashboard, or in the app's Files → Documents). While Domovoi is still reading, the button says how far it has got (\"reading page 2 of 3\"); press it and the answer appears when it's ready. Older scans have the same button in [Settings → Household → Printers & scanners](route:settings/printers), under **recent jobs**."
       },
       {
-       "text": "**By voice:** \"scan this letter\". When it's saved, Domovoi asks \"Want me to tell you what it says?\". Say yes for the short summary, then yes again to hear all of it."
+       "text": "**By voice:** \"scan this letter\". When it's saved, Domovoi asks \"Should I tell you what it says?\". Say yes for the short summary, then yes again to hear all of it."
       },
       {
        "text": "**Show the full text** shows every page's words."
