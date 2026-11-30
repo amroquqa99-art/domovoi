@@ -15,13 +15,20 @@ The compliments fixture is installed through the real pipeline into a tmp
 * a dev registration: untouched;
 * applied migrations the bundled copy doesn't carry: kept;
 * no row at all (a fresh house): registered bundled, as before.
+
+And the review fixes: "reinstall" from a tombstone runs the same migration
+check and waits for a restart when the slug's code is already imported; a
+takeover moves the files first (never overwriting a .previous entry), puts
+them back on failure, finishes after a crash, and parks a leftover copy.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -34,6 +41,7 @@ from domovoi.plugins_runtime import installer
 from domovoi.plugins_runtime import loader as loader_mod
 from domovoi.plugins_runtime import registry as reg
 from domovoi.plugins_runtime.installer import (
+    InstallError,
     confirm_install,
     disable_plugin,
     enable_plugin,
@@ -102,14 +110,31 @@ def _bundle(roots: dict, version: str, *, v002: bool = False, v001: str | None =
     return home
 
 
-async def _install_zip(version: str, *, enabled: bool = True, source: str = "zip") -> None:
+def _zip_with_v002(version: str) -> bytes:
+    """The fixture at ``version`` with a second migration (a zip newer than
+    the bundled copy's chain)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(io.BytesIO(build_fixture_zip(version=version))) as src:
+            for info in src.infolist():
+                zf.writestr(info.filename, src.read(info.filename))
+        zf.writestr("migrations/V002__mood.sql", V002)
+    return buf.getvalue()
+
+
+async def _install_zip(
+    version: str, *, enabled: bool = True, source: str = "zip", v002: bool = False,
+    load: bool = False,
+) -> None:
     """Installed from a zip (or GitHub) the way a house did before the
-    bundle, then a restart: nothing imported yet."""
-    staged = await stage_zip(build_fixture_zip(version=version), source_ref="compliments.zip")
-    await confirm_install(staged.staged_id, load=False, enabled=enabled)
+    bundle, then a restart: nothing imported yet (unless ``load``)."""
+    data = _zip_with_v002(version) if v002 else build_fixture_zip(version=version)
+    staged = await stage_zip(data, source_ref="compliments.zip")
+    await confirm_install(staged.staged_id, load=load, enabled=enabled)
     if source != "zip":
         await reg.update_plugin(SLUG, install_source=source)
-    _forget_imports()
+    if not load:
+        _forget_imports()
 
 
 async def _scalar(sql: str):
@@ -288,8 +313,9 @@ async def test_applied_migrations_the_bundle_lacks_keep_the_zip(env, caplog) -> 
     row = await reg.get_plugin(SLUG)
     assert row is not None and not row.bundled and row.version == "1.0.0"
     assert SLUG in LOADER.loaded
-    assert any("applied migration V001 is not the bundled 1.1.0's" in r.getMessage()
-               for r in caplog.records)
+    assert any("its applied migration V001 is not the bundled copy's, so the bundled 1.1.0"
+               in r.getMessage() for r in caplog.records)
+    assert (env["installed"] / SLUG).is_dir()          # its files never moved
 
 
 async def test_a_fresh_house_gets_the_bundled_copy(env) -> None:
@@ -302,3 +328,164 @@ async def test_a_fresh_house_gets_the_bundled_copy(env) -> None:
     assert row.install_source == "bundled" and row.install_dir == str(home.resolve())
     assert SLUG in LOADER.loaded
     assert list(await _ledger()) == [1]
+
+
+# ─── review fixes (Opus review of 3fa5a97b) ─────────────────────────────────
+
+async def _expect_refused_reinstall(env) -> str:
+    with pytest.raises(InstallError) as exc:
+        await enable_plugin(SLUG)
+    assert exc.value.code == "bundled_incompatible"
+    tomb = await reg.get_plugin(SLUG)
+    assert tomb is not None and tomb.status == "uninstalled" and not tomb.bundled
+    assert not tomb.enabled and SLUG not in LOADER.loaded
+    return str(exc.value)
+
+
+async def test_reinstall_refuses_a_schema_newer_than_the_bundled_copy(env) -> None:
+    """A newer zip (with V002) was kept at boot, then uninstalled with its
+    data: the bundled 1.0.0 (V001 only) is older than that schema, so
+    "reinstall" keeps the tombstone and says why."""
+    _bundle(env, "1.0.0")
+    await _install_zip("1.1.0", v002=True)
+    await _boot()                                   # newer zip kept
+    assert not (await reg.get_plugin(SLUG)).bundled
+    await uninstall_plugin(SLUG, data="keep")
+
+    msg = await _expect_refused_reinstall(env)
+    assert "V002 is newer than the bundled copy" in msg
+    assert "compliments 1.1.0 or newer from its zip" in msg.lower()
+    assert list(await _ledger()) == [1, 2]          # nothing ran or dropped
+
+
+async def test_reinstall_refuses_a_different_migration_chain(env) -> None:
+    _bundle(env, "1.1.0", v001="CREATE TABLE compliments_log (id BIGSERIAL PRIMARY KEY);\n")
+    await _install_zip("1.0.0")
+    await _boot()                                   # drift: zip kept
+    await uninstall_plugin(SLUG, data="keep")
+
+    msg = await _expect_refused_reinstall(env)
+    assert "V001 is not the bundled copy's" in msg
+
+
+async def test_reinstall_after_the_zip_code_was_imported_waits_for_a_restart(env) -> None:
+    """Uninstall unloads a plugin but can't un-import it: a reinstall in the
+    same process would load the cached zip module under the bundled
+    manifest, so it is staged for the restart like confirm_install."""
+    _bundle(env, "1.2.0")
+    await _install_zip("1.0.0", load=True)
+    assert SLUG in LOADER.loaded
+    await uninstall_plugin(SLUG, data="keep")
+
+    result = await enable_plugin(SLUG)
+
+    assert result == {"enabled": True, "slug": SLUG, "restart_required": True}
+    assert SLUG not in LOADER.loaded
+    assert LOADER.pending_restart[SLUG]["to_version"] == "1.2.0"
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and row.bundled and row.enabled and row.status == "ok"
+
+
+async def test_an_existing_previous_entry_is_never_overwritten(env) -> None:
+    keep = env["previous"] / f"{SLUG}-1.0.0"
+    keep.mkdir()
+    (keep / "precious.txt").write_text("an earlier copy", encoding="utf-8")
+    await _install_zip("1.0.0")
+    _bundle(env, "1.0.0")
+
+    await _boot()
+
+    assert (keep / "precious.txt").read_text(encoding="utf-8") == "an earlier copy"
+    assert (env["previous"] / f"{SLUG}-1.0.0-2" / "domovoi-plugin.toml").is_file()
+    assert (await reg.get_plugin(SLUG)).bundled
+
+
+async def test_a_failed_takeover_puts_the_zip_files_back(env, monkeypatch) -> None:
+    await _install_zip("1.0.0")
+    _bundle(env, "1.1.0")
+
+    async def boom(self):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(loader_mod.PluginMigrationRunner, "apply_all", boom)
+    await LOADER.shutdown()
+    await LOADER.discover_and_load_all()
+
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and not row.bundled and row.version == "1.0.0"
+    assert (env["installed"] / SLUG / "domovoi-plugin.toml").is_file()
+    assert list(env["previous"].iterdir()) == []
+
+
+async def test_a_takeover_interrupted_after_the_move_finishes_next_boot(env) -> None:
+    """A crash between moving the files aside and writing the row leaves
+    the zip row naming a dir that is gone; the next boot completes it."""
+    await _install_zip("1.0.0")
+    home = _bundle(env, "1.0.0")
+    installer._park_previous(SLUG, env["installed"] / SLUG, "1.0.0")
+
+    await _boot()
+
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and row.bundled and row.install_dir == str(home.resolve())
+    assert row.status == "ok" and SLUG in LOADER.loaded
+
+
+async def test_a_leftover_installed_copy_is_parked_for_a_bundled_row(env) -> None:
+    """A bundled row with an old installed/<slug> beside it (a move that
+    didn't happen): parked in .previous, so it isn't flagged every boot
+    and a later zip install isn't refused with install_dir_exists."""
+    _bundle(env, "1.0.0")
+    await _boot()
+    leftover = env["installed"] / SLUG
+    shutil.copytree(FIXTURE, leftover, ignore=shutil.ignore_patterns("__pycache__"))
+    other = env["installed"] / "somethingelse"
+    other.mkdir()
+
+    await _boot()
+
+    assert not leftover.exists()
+    assert (env["previous"] / f"{SLUG}-1.0.0" / "domovoi-plugin.toml").is_file()
+    assert other.is_dir()                            # not ours: left alone
+    assert LOADER.unregistered_dirs == [str(other)]
+
+
+async def test_a_zip_over_a_tombstone_refreshes_the_whole_row(env) -> None:
+    _bundle(env, "1.0.0")
+    await _boot()
+    await reg.update_plugin(SLUG, name="Old", publisher="Old Co", license="BSD-3-Clause",
+                            domovoi_api=">=1.0,<1.1")
+    await uninstall_plugin(SLUG, data="keep")
+
+    staged = await stage_zip(build_fixture_zip(version="1.5.0"), source_ref="compliments.zip")
+    await confirm_install(staged.staged_id, load=False)
+
+    from domovoi.plugins_runtime.manifest import parse_manifest
+
+    want = parse_manifest((FIXTURE / "domovoi-plugin.toml").read_text(encoding="utf-8"))
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and not row.bundled and row.version == "1.5.0"
+    assert (row.name, row.publisher, row.license, row.domovoi_api) == (
+        want.name, want.publisher, want.license, want.domovoi_api,
+    )
+
+
+async def test_a_dev_registration_over_a_tombstone(env, tmp_path) -> None:
+    from domovoi.plugins_runtime import cli
+    from domovoi.plugins_runtime.manifest import parse_manifest
+
+    _bundle(env, "1.0.0")
+    await _boot()
+    await uninstall_plugin(SLUG, data="keep")
+    work = tmp_path / "work" / SLUG
+    shutil.copytree(FIXTURE, work, ignore=shutil.ignore_patterns("__pycache__"))
+    manifest = parse_manifest((work / "domovoi-plugin.toml").read_text(encoding="utf-8"))
+
+    await cli._dev_register(work, manifest)
+
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and row.status == "ok" and row.enabled
+    assert (row.bundled, row.install_source, row.install_dir) == (False, "dev", str(work))
+    await _boot()                                    # the loader leaves it as dev
+    row = await reg.get_plugin(SLUG)
+    assert row is not None and row.install_source == "dev" and not row.bundled

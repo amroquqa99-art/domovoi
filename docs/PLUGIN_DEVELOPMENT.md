@@ -3041,7 +3041,9 @@ Python dists are refcounted: only dists *newly installed by your plugin* and
 not declared by any other installed plugin are pip-uninstalled. Bundled
 plugins are tombstoned rather than deleted (and never auto-re-register),
 and so is a zip or GitHub install of a slug the checkout also bundles;
-**reinstall** on the Plugins page brings the bundled copy back.
+**reinstall** on the Plugins page brings the bundled copy back, unless the
+kept schema has migrations the bundled copy doesn't carry (a newer zip's),
+in which case it stays uninstalled and says so (`bundled_incompatible`).
 
 A plugin Domovoi starts bundling may already be installed from its zip or
 from GitHub. At boot the bundled copy takes over when its version is the
