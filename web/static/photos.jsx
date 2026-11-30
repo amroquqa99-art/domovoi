@@ -92,12 +92,16 @@ const photosFromPersonItem = (it) => ({
  * opens its details by a tap on the tile itself. */
 const PhotosTile = ({ item, onOpen, onInfo }) => {
   const video = item.kind === 'video';
+  // A picture not made yet (204) loads when the worker says it is saved.
+  const thumb = useMediaThumb(video ? photosPosterUrl(item.library_id, item.path)
+                                    : photosThumbUrl(item.library_id, item.path));
   return (
     <div className="photos-tile-wrap">
       <button type="button" className="photos-tile" onClick={() => onOpen(item)}
               aria-label={`${video ? 'play' : 'open'} ${item.name}`}>
         <span className="photos-tile-img">
-          <img src={video ? photosPosterUrl(item.library_id, item.path) : photosThumbUrl(item.library_id, item.path)}
+          <img src={thumb.src} onError={thumb.onError}
+               style={thumb.waiting ? { visibility: 'hidden' } : undefined}
                alt="" loading="lazy" decoding="async" draggable={false}/>
           {video && (
             <span className="photos-tile-badge">
