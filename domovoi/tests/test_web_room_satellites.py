@@ -112,6 +112,13 @@ const rooms = [
   { room_id: 'porch', satellites: [] },
 ];
 const sats = [{ room_id: 'kitchen' }, { room_id: 'den' }, { room_id: 'kitchen_2' }, { room_id: 'garage' }];
+const withDevices = [{ room_id: 'kitchen', devices: [{ satellite_id: 'kitchen' }, { satellite_id: 'kitchen_2' }] },
+                     { room_id: 'kitchen_2', devices: [] }];
+const porchRooms = [{ room_id: 'porch', name: 'Porch',
+                      satellites: [{ satellite_id: 'porch_pi' }, { satellite_id: 'porch_phone' }] }];
+const porchRows = [{ room_id: 'porch_pi' }, { room_id: 'porch_phone' }];
+const watchDoc = ({ connected, version, reasons }) => ({ rooms: [{ room_id: 'r', satellites: [
+  { satellite_id: 's1', connected, version, health: { reasons: reasons.map((code) => ({ code })) } }] }] });
 const p = (s) => s.split('/');
 return {
   room: t(p('room/kitchen'), rooms, sats),
@@ -126,10 +133,27 @@ return {
   forRow: w.__rfr({ room_id: 'kitchen' }, rooms),
   forStray: w.__rfr({ room_id: 'kitchen_2' }, rooms),
   forLoose: w.__rfr({ room_id: 'garage' }, rooms),
-  stray: [w.rowIsOtherRoomsSatellite({ room_id: 'kitchen_2' }, rooms),
-          w.rowIsOtherRoomsSatellite({ room_id: 'kitchen' }, rooms),
-          w.rowIsOtherRoomsSatellite({ room_id: 'garage' }, rooms),
-          w.rowIsOtherRoomsSatellite({ room_id: 'kitchen_2' }, null)],
+  stray: [w.rowIsOtherRoomsSatellite(sats[2], rooms, sats),
+          w.rowIsOtherRoomsSatellite(sats[0], rooms, sats),
+          w.rowIsOtherRoomsSatellite(sats[3], rooms, sats),
+          w.rowIsOtherRoomsSatellite(sats[2], null, sats)],
+  // Before the rooms answer: a row another row lists among its devices.
+  early: [w.rowIsOtherRoomsSatellite(withDevices[1], null, withDevices),
+          w.rowIsOtherRoomsSatellite(withDevices[0], null, withDevices)],
+  // A room with no row of its own (its satellites still waiting): its first
+  // satellite's row stands in for it; the second is folded into that card.
+  standIn: [w.rowIsOtherRoomsSatellite(porchRows[0], porchRooms, porchRows),
+            w.rowIsOtherRoomsSatellite(porchRows[1], porchRooms, porchRows),
+            (w.roomForRow(porchRows[0], porchRooms) || {}).room_id],
+  watch: {
+    running: w.__ruw(watchDoc({ connected: true, version: 'old1', reasons: ['upgrading'] }), 's1', 'new2'),
+    restarting: w.__ruw(watchDoc({ connected: false, version: 'old1', reasons: ['upgrading'] }), 's1', 'new2'),
+    done: w.__ruw(watchDoc({ connected: true, version: 'new2', reasons: [] }), 's1', 'new2'),
+    rolled: w.__ruw(watchDoc({ connected: true, version: 'old1', reasons: ['upgrade_rolled_back'] }), 's1', 'new2'),
+    old: w.__ruw(watchDoc({ connected: true, version: 'old1', reasons: ['needs_upgrade'] }), 's1', 'new2'),
+    gone: w.__ruw(watchDoc({ connected: false, version: 'old1', reasons: ['offline'] }), 's1', 'new2'),
+    unread: w.__ruw(null, 's1', 'new2'),
+  },
   hrefs: [w.roomDrawerHref('kitchen'), w.roomDrawerHref('kitchen', 'kitchen_2'), w.satDrawerHref('den')],
 };
 """
@@ -183,6 +207,9 @@ def _drawer(focus=None, admin=True, room=KITCHEN, row=None):
                       "admin": admin, "focus": focus},
             "fnProps": ["onClose", "onAddSatellite", "fire", "refresh"],
             "api": {"GET /api/config/version": {"sha": "new2222"},
+                    "GET /api/rooms": {"rooms": [{**KITCHEN, "satellites": [
+                        {**x, "version": "new2222", "health": _h("ok", "online")}
+                        for x in KITCHEN["satellites"]]}]},
                     "POST /api/satellites/kitchen/upgrade": {"requested": True, "expected_sha": "new2222"},
                     "POST /api/satellites/kitchen_2/upgrade": {"requested": True, "expected_sha": "new2222"}},
             "script": _DRAWER}
@@ -190,7 +217,8 @@ def _drawer(focus=None, admin=True, room=KITCHEN, row=None):
 
 SCENARIOS = {
     "targets": {"files": FILES,
-                "component": "(window.__rdt = roomDrawerTarget, window.__rfr = roomDrawerForRow, () => null)",
+                "component": "(window.__rdt = roomDrawerTarget, window.__rfr = roomDrawerForRow,"
+                             " window.__ruw = roomUpgradeWatch, () => null)",
                 "script": _TARGETS},
     "icons": {"files": FILES, "component": "SatelliteHealthIcons", "props": {"room": KITCHEN},
               "setup": _SETUP, "script": _ICONS},
@@ -209,6 +237,10 @@ SCENARIOS = {
                           "fnProps": ["onAct"], "setup": _SETUP, "script": _HOME_ROW},
     "drawer_focus": _drawer(focus={"satId": "kitchen_3", "at": 1}, row=_row("kitchen")),
     "drawer_list": _drawer(),
+    "drawer_screen": {**_drawer(focus={"satId": "kitchen_tv", "at": 1}, row=_row("kitchen")),
+                      "props": {"room": KITCHEN, "row": _row("kitchen"), "rooms": ROOMS["rooms"],
+                                "sats": [_row("kitchen"), {**_row("kitchen_tv"), "sat_type": "video"}],
+                                "admin": True, "focus": {"satId": "kitchen_tv", "at": 1}}},
     "drawer_household": _drawer(admin=False),
     "link_room_sat": _page("#settings/rooms/room/kitchen/sat/kitchen_2"),
     "link_sat": _page("#settings/rooms/sat/kitchen_3"),
@@ -272,8 +304,10 @@ def test_a_card_opens_its_room_a_second_devices_row_opens_its_room_on_it(driven)
     assert t["forRow"] == {"roomId": "kitchen", "rowId": None, "satId": None}
     assert t["forStray"] == {"roomId": "kitchen", "rowId": None, "satId": "kitchen_2"}
     assert t["forLoose"] == {"roomId": None, "rowId": "garage", "satId": None}
-    # Folded into its room; without the rooms list nothing is hidden.
+    # Folded into its room; without the rooms list (and no `devices`) not.
     assert t["stray"] == [True, False, False, False]
+    assert t["early"] == [True, False]
+    assert t["standIn"] == [False, True, "porch"]
     assert t["hrefs"] == ["#settings/rooms/room/kitchen", "#settings/rooms/room/kitchen/sat/kitchen_2",
                           "#settings/rooms/sat/den"]
 
@@ -375,7 +409,22 @@ def test_upgrade_all_posts_each_behind_satellite_in_turn(driven):
     assert r["upgradeAll"] is True
     assert r["calls"] == ["POST /api/satellites/kitchen/upgrade", "POST /api/satellites/kitchen_2/upgrade"]
     assert "Kitchen Pi" in r["asked"][0] and "Kitchen phone" in r["asked"][0]
-    assert ["fire", "Upgrading 2 of 2"] in r["fired"]
+    assert "One at a time" in r["asked"][0] and "may stop listening" in r["asked"][0]
+    assert ["fire", "Upgraded 2 of 2"] in r["fired"]
+    assert "Kitchen Pi upgraded" in r["listText"] and "Kitchen phone upgraded" in r["listText"]
+
+
+def test_upgrade_all_waits_for_each_satellite_to_come_back(driven):
+    w = driven["targets"]["watch"]
+    assert (w["running"], w["restarting"], w["unread"]) == ("running", "running", "running")
+    assert w["done"] == "done" and w["rolled"] == "rolled_back"
+    assert w["old"] == "old_code" and w["gone"] == "not_back"
+
+
+def test_a_screen_satellite_keeps_its_controls_in_its_own_view(driven):
+    r = driven["drawer_screen"]
+    assert r["opened"] == "kitchen_tv"
+    assert "Restart kiosk" in r["text"] and "Restart satellite" in r["text"]
 
 
 def test_upgrade_all_is_the_admins(driven):

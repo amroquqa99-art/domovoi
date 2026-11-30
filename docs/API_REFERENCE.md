@@ -1710,20 +1710,22 @@ out themselves. Each satellite adds `kind` (its icon: `voice` for a Pi or a
 spare PC, `phone` for a phone in room mode, `video` for a screen, which
 gets no icon yet; `tablet` is reserved, no device reports one today),
 `version` (the code it last synced, `null` when it never reported one),
-`last_seen_at` (its pairing's last accepted hello, or `null`) and `health`:
+`last_seen_at` (when it was last heard from: its newest health sample, else
+its last accepted hello after its pairing; `null` when it was never heard
+from) and `health`:
 
 | Field | Meaning |
 |---|---|
-| `state` | `ok` online and fine · `warn` online with a problem, or upgrading (it still works) · `down` offline, or online but it can't hear · `off` not set up yet (never paired, never heard from) |
+| `state` | `ok` online and fine · `warn` online with a problem, or upgrading (it still works) · `down` offline, or online but it can't hear · `off` not set up yet (never connected, approved or not) |
 | `reasons` | `[{code, label, severity}]`, most serious first; `severity` is the state the reason pushes it to (`off`, `down`, `warn`) or `info` (said, changes nothing) |
 | `label` | one line for a tooltip or a screen reader: `online` when connected, then each reason's label (`"online, needs upgrade"`, `"offline"`) |
-| `hears` | it can hear a wake word now: connected, its microphone on, no `down` reason |
+| `hears` | it can hear a wake word now: connected, its microphone on and expected on, no `down` reason |
 
 Reason codes and their labels:
 
 | `code` | `severity` | `label` | When |
 |---|---|---|---|
-| `not_set_up` | off | not set up yet | not connected, no pairing, never heard from |
+| `not_set_up` | off | not set up yet | not connected and never heard from (approved or adopted, but it never connected) |
 | `offline` | down | offline | not connected (and not upgrading) |
 | `mic_blocked` | down | microphone blocked | its health sample says the OS hands the mic silence (a phone's privacy switch) |
 | `mic_silent` | down | microphone not working | the mic is expected on and delivers no frames |
@@ -1737,7 +1739,8 @@ Reason codes and their labels:
 | `power_weak` | warn | power supply too weak | under-voltage now (not only in the past) |
 | `setting_ignored` | warn | a setting was ignored | it replaced a stored setting with its default |
 | `battery_low` | warn | battery low | 20 % or less and not on its charger |
-| `mic_off` | info | microphone turned off | a build with voice input off: `hears` is false |
+| `mic_off` | info | microphone turned off | its health sample says the mic isn't expected on now (a phone in room mode paused, a Pi's voice gate): `hears` is false |
+| `no_mic` | info | no microphone | a build with no voice input (a screen, a mic-less kiosk): `hears` is false, by design |
 
 A health sample older than five minutes is ignored. Low disk, a speaker
 that fails to play, a model it can't reach and a satellite switched off on
@@ -1745,11 +1748,13 @@ purpose are not reported: no satellite sends those signals today.
 
 Each room adds `health`: `{state, label, hearing, total, problems}`.
 `state` is `empty` with no satellites, `deaf` when no satellite can hear
-(`hears` false for all), `warn` when some satellite is `warn` or `down` but
-one still hears, else `ok` (a satellite that isn't set up yet is no problem
-on its own). `label`: `no satellites`, `can't hear`, `a satellite needs
-attention` / `N satellites need attention`, `all satellites fine` (one:
-`satellite fine`). `hearing`: satellites that hear, `problems`: satellites
+(`hears` false for all) and at least one is meant to, `warn` when some
+satellite is `warn` or `down` but one still hears, else `ok` (a satellite
+that isn't set up yet is no problem on its own). A room whose satellites
+all have `no_mic` never listens by design: `ok` (`warn` with a problem),
+label `no microphone`, never `deaf`. `label`: `no satellites`, `can't
+hear`, `no microphone`, `a satellite needs attention` / `N satellites need
+attention`, `all satellites fine` (one: `satellite fine`). `hearing`: satellites that hear, `problems`: satellites
 `warn` or `down`.
 
 The room drawer's address on the dashboard is

@@ -41,13 +41,28 @@ def test_offline_is_down_and_deaf() -> None:
     assert h["label"] == "offline" and _codes(Signals(connected=False)) == ["offline"]
 
 
-def test_never_paired_never_seen_is_off_not_set_up() -> None:
+def test_never_connected_is_off_not_set_up() -> None:
     sig = Signals(connected=False, paired=False, ever_seen=False)
     h = satellite_health(sig)
     assert h["state"] == "off" and h["label"] == "not set up yet" and h["hears"] is False
-    # Paired, or heard from once: it is set up, so it is offline.
-    assert satellite_health(Signals(connected=False, paired=True, ever_seen=False))["state"] == "down"
+    # Approved or adopted (paired) but never connected: still being set up.
+    assert satellite_health(Signals(connected=False, paired=True, ever_seen=False))["state"] == "off"
+    # Heard from once: it is set up, so it is offline.
+    assert satellite_health(Signals(connected=False, paired=True, ever_seen=True))["state"] == "down"
     assert satellite_health(Signals(connected=False, paired=False, ever_seen=True))["state"] == "down"
+
+
+def test_last_heard_is_the_newest_sample_else_a_hello_after_the_pairing() -> None:
+    t0 = dt.datetime(2026, 11, 29, 9, 0, tzinfo=dt.timezone.utc)
+    later = t0 + dt.timedelta(minutes=5)
+    sample = t0 + dt.timedelta(minutes=9)
+    lh = room_health.last_heard
+    assert lh(sample_at=sample, hello_at=later, paired_at=t0) == sample
+    assert lh(sample_at=None, hello_at=later, paired_at=t0) == later
+    # The approval stamps both at once: never heard.
+    assert lh(sample_at=None, hello_at=t0, paired_at=t0) is None
+    assert lh(sample_at=None, hello_at=None, paired_at=t0) is None
+    assert lh(sample_at=None, hello_at=later, paired_at=None) == later
 
 
 def test_needs_upgrade_is_warn_and_still_hears() -> None:
@@ -89,9 +104,11 @@ REASON_CASES = [
     (Signals(connected=True, sample={"settings_ignored": ["x"]}), "setting_ignored", "warn", True),
     (Signals(connected=True, sample={"battery": {"percent": 12, "charging": False, "on_power": False}}),
      "battery_low", "warn", True),
-    (Signals(connected=True, mic_enabled=False), "mic_off", "ok", False),
+    (Signals(connected=True, mic_enabled=False), "no_mic", "ok", False),
+    (Signals(connected=True, sample={**IDLE, "mic_expected": False}), "mic_off", "ok", False),
     (Signals(connected=False), "offline", "down", False),
     (Signals(connected=False, paired=False, ever_seen=False), "not_set_up", "off", False),
+    (Signals(connected=False, paired=True, ever_seen=False), "not_set_up", "off", False),
 ]
 
 
@@ -131,7 +148,19 @@ def test_the_most_serious_reason_comes_first_and_sets_the_state() -> None:
 
 def test_a_mic_less_device_is_not_called_broken_for_a_silent_mic() -> None:
     sig = Signals(connected=True, mic_enabled=False, sample={**IDLE, "mic_fps": 0.0})
-    assert _codes(sig) == ["mic_off"]
+    assert _codes(sig) == ["no_mic"]
+
+
+def test_a_muted_or_gated_mic_does_not_hear() -> None:
+    # A phone in room mode paused, a Pi's voice gate: the sample says the mic
+    # isn't expected now. It is not counted as hearing, so its room is deaf.
+    sig = Signals(connected=True, sample={**IDLE, "mic_expected": False, "mic_fps": 0.0})
+    h = satellite_health(sig)
+    assert _codes(sig) == ["mic_off"] and h["hears"] is False
+    assert h["label"] == "online, microphone turned off"
+    assert rollup([h])["state"] == "deaf"
+    with_pi = rollup([h, satellite_health(Signals(connected=True, sample=IDLE))])
+    assert with_pi["state"] == "ok" and with_pi["hearing"] == 1
 
 
 def test_a_stale_sample_says_nothing() -> None:
@@ -149,8 +178,8 @@ def test_a_stale_sample_says_nothing() -> None:
 # ─── the room roll-up ─────────────────────────────────────────────────────
 
 
-def _h(state, hears):
-    return {"state": state, "hears": hears}
+def _h(state, hears, *codes):
+    return {"state": state, "hears": hears, "reasons": [{"code": c} for c in codes]}
 
 
 @pytest.mark.parametrize("sats, state", [
@@ -164,7 +193,11 @@ def _h(state, hears):
     ([_h("down", False)], "deaf"),
     ([_h("down", False), _h("down", False)], "deaf"),
     ([_h("off", False)], "deaf"),                         # nothing in the room can hear
-    ([_h("ok", False)], "deaf"),                          # a mic-less device alone
+    ([_h("ok", False, "mic_off")], "deaf"),               # a muted mic alone
+    ([_h("ok", False, "no_mic")], "ok"),                  # a screen with no mic: listens by design never
+    ([_h("ok", False, "no_mic"), _h("ok", False, "no_mic")], "ok"),
+    ([_h("warn", False, "no_mic", "needs_upgrade")], "warn"),
+    ([_h("ok", False, "no_mic"), _h("down", False)], "deaf"),   # the room's listener is offline
     ([_h("warn", False), _h("off", False)], "deaf"),      # upgrading, offline for now
 ])
 def test_room_rollup(sats, state) -> None:
@@ -181,6 +214,7 @@ def test_room_rollup_labels() -> None:
     assert rollup([_h("ok", True), _h("warn", True), _h("down", False)])["label"] == \
         "2 satellites need attention"
     assert rollup([_h("ok", True), _h("ok", True)])["label"] == "all satellites fine"
+    assert rollup([_h("ok", False, "no_mic")])["label"] == "no microphone"
 
 
 # ─── icon kind ────────────────────────────────────────────────────────────
@@ -228,8 +262,88 @@ async def test_the_rooms_api_carries_satellite_and_room_health(house, admin, mon
     assert a["health"]["state"] == "warn" and a["health"]["hears"] is True
     assert a["health"]["label"] == "online, needs upgrade"
     assert [r["code"] for r in a["health"]["reasons"]] == ["needs_upgrade"]
-    assert b["health"]["state"] == "down" and b["health"]["label"] == "offline"
-    assert "last_seen_at" in b
-    assert kitchen["health"] == {"state": "warn", "label": "2 satellites need attention",
-                                 "hearing": 1, "total": 2, "problems": 2}
+    # Paired by the fixture, never connected: not set up yet, never heard.
+    assert b["health"]["state"] == "off" and b["health"]["label"] == "not set up yet"
+    assert b["last_seen_at"] is None
+    assert kitchen["health"] == {"state": "warn", "label": "a satellite needs attention",
+                                 "hearing": 1, "total": 2, "problems": 1}
     assert den["health"]["state"] == "deaf"
+
+
+@requires_db
+async def test_last_heard_comes_from_the_newest_health_sample(house, admin, monkeypatch) -> None:  # noqa: F811
+    h = house
+    at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(core_app.state, "satellite_health",
+                        {h["c"]: {"received_at": at.isoformat(), "sample": {"idle": True}}},
+                        raising=False)
+    async with _core() as c:
+        body = (await c.get("/v1/admin/rooms", headers=admin)).json()
+    den = next(r for r in body["rooms"] if r["room_id"] == h["den"])
+    c_sat = den["satellites"][0]
+    assert dt.datetime.fromisoformat(c_sat["last_seen_at"]) == at
+    # Heard from, now gone: offline, not "not set up".
+    assert c_sat["health"]["state"] == "down" and c_sat["health"]["label"] == "offline"
+
+
+# ─── the per-device routes answer for that device only ────────────────────
+
+
+def _speaker(sid, room):
+    async def restart():
+        _speaker.restarted.append(sid)
+
+    return SimpleNamespace(satellite_id=sid, room_id=room, mic_enabled=True, request_restart=restart,
+                           abilities=Abilities(declared=False, names=frozenset()))
+
+
+_speaker.restarted = []
+
+
+@requires_db
+async def test_an_offline_satellite_is_not_answered_by_another_device(house, admin) -> None:  # noqa: F811
+    from domovoi.main import _live_device
+
+    h = house
+    reg = room_devices.registry(core_app)
+    await reg.refresh()
+    phone = _speaker(h["b"], h["kitchen"])
+    core_app.state.active_sessions = {h["kitchen"]: phone}
+    core_app.state.active_satellites = {h["b"]: phone}
+    _speaker.restarted.clear()
+    # The Pi (a known satellite) is offline: nothing, never the phone.
+    assert _live_device(h["a"]) is None
+    assert _live_device(h["b"]) is phone
+    # An older caller's room id (no satellite has it): the room's speaker.
+    assert _live_device(h["kitchen"]) is phone
+    async with _core() as c:
+        r = await c.post("/v1/admin/satellite/restart", json={"room_id": h["a"]}, headers=admin)
+        assert r.status_code == 404 and "not connected" in r.json()["detail"]
+        assert _speaker.restarted == []
+        r = await c.post("/v1/admin/satellite/restart", json={"room_id": h["kitchen"]}, headers=admin)
+        assert r.status_code == 200, r.text
+    assert _speaker.restarted == [h["b"]]
+
+
+def test_a_device_whose_id_is_its_rooms_is_still_itself() -> None:
+    """A satellite from before 1.5.0 connects by its room's id and may be
+    only in the room map; it is the device asked for, not another one."""
+    from domovoi.main import _live_device
+
+    state = SimpleNamespace(active_sessions={}, active_satellites={})
+    reg = room_devices.RoomDevices(state)
+    reg.note("study", "study")
+    pi = SimpleNamespace(satellite_id="study", room_id="study")
+    phone = SimpleNamespace(satellite_id="study_phone", room_id="study")
+    saved = getattr(core_app.state, "room_devices", None)
+    core_app.state.room_devices = reg
+    try:
+        state.active_sessions["study"] = pi
+        assert _live_device("study") is pi
+        # The Pi gone, the phone speaking for the room: "study" names the Pi.
+        state.active_sessions["study"] = phone
+        state.active_satellites["study_phone"] = phone
+        assert _live_device("study") is None
+        assert _live_device("study_phone") is phone
+    finally:
+        core_app.state.room_devices = saved

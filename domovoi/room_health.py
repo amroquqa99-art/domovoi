@@ -85,6 +85,7 @@ REASONS: dict[str, tuple[str, str]] = {
     "setting_ignored": (WARN, "a setting was ignored"),
     "battery_low": (WARN, "battery low"),
     "mic_off": ("info", "microphone turned off"),
+    "no_mic": ("info", "no microphone"),
 }
 
 #: A health sample older than this says nothing about now (one arrives a
@@ -185,7 +186,8 @@ def satellite_health(sig: Signals) -> dict[str, Any]:
     if not sig.connected:
         if sig.upgrade_state == "running":
             codes.append("upgrading")
-        elif not sig.paired and not sig.ever_seen:
+        elif not sig.ever_seen:
+            # Approved or adopted (paired) but never connected: still being set up.
             codes.append("not_set_up")
         else:
             codes.append("offline")
@@ -203,9 +205,14 @@ def satellite_health(sig: Signals) -> dict[str, Any]:
             codes.append("update_on_device")
         if sig.settings_ignored or sig.sample.get("settings_ignored"):
             codes.append("setting_ignored")
-        if not sig.mic_enabled:
+        # A build with no voice input (a screen, a mic-less kiosk) doesn't
+        # listen by design; a mic the device itself has turned off for now
+        # (a phone in room mode paused, a Pi's voice gate: the health
+        # sample's mic_expected false) doesn't listen either, but it should.
+        muted = sig.sample.get("mic_expected") is False
+        if not sig.mic_enabled or muted:
             codes = [c for c in codes if c not in ("mic_silent", "mic_dropping", "not_listening")]
-            codes.append("mic_off")
+            codes.append("no_mic" if not sig.mic_enabled else "mic_off")
     order = {OFF: 0, DOWN: 1, WARN: 2, "info": 3}
     seen: set[str] = set()
     reasons = []
@@ -216,7 +223,8 @@ def satellite_health(sig: Signals) -> dict[str, Any]:
     sevs = {r["severity"] for r in reasons}
     state = OFF if OFF in sevs else DOWN if DOWN in sevs else WARN if WARN in sevs else OK
     words = (["online"] if sig.connected else []) + [r["label"] for r in reasons]
-    hears = sig.connected and sig.mic_enabled and DOWN not in sevs
+    hears = (sig.connected and sig.mic_enabled and sig.sample.get("mic_expected") is not False
+             and DOWN not in sevs)
     return {"state": state, "reasons": reasons, "label": ", ".join(words), "hears": hears}
 
 
@@ -235,15 +243,22 @@ def room_health(sats: list[dict[str, Any]]) -> dict[str, Any]:
     """A room's roll-up from its satellites' :func:`satellite_health`
     answers: ``{state, label, hearing, total, problems}``.
 
-    ``deaf`` when no satellite can hear (however many there are), ``warn``
-    when one or more set-up satellites aren't ``ok`` but one still hears,
-    ``ok`` when every set-up satellite is fine, ``empty`` with none. A
-    satellite that isn't set up yet is no problem on its own."""
+    ``deaf`` when no satellite can hear and at least one is meant to,
+    ``warn`` when one or more set-up satellites aren't ``ok`` but one still
+    hears, ``ok`` when every set-up satellite is fine, ``empty`` with none.
+    A satellite that isn't set up yet is no problem on its own. A room
+    whose satellites all have no microphone by design (``no_mic``: a
+    screen) isn't deaf: it never listens, and says "no microphone"."""
     total = len(sats)
     hearing = sum(1 for h in sats if h.get("hears"))
     problems = sum(1 for h in sats if h.get("state") in (WARN, DOWN))
+    by_design = sum(1 for h in sats
+                    if any(r.get("code") == "no_mic" for r in h.get("reasons") or ()))
     if total == 0:
         state, label = ROOM_EMPTY, "no satellites"
+    elif hearing == 0 and by_design == total:
+        state = ROOM_WARN if problems else ROOM_OK
+        label = "no microphone"
     elif hearing == 0:
         state, label = ROOM_DEAF, "can't hear"
     elif problems:
@@ -254,6 +269,20 @@ def room_health(sats: list[dict[str, Any]]) -> dict[str, Any]:
         state, label = ROOM_OK, "all satellites fine" if total > 1 else "satellite fine"
     return {"state": state, "label": label, "hearing": hearing, "total": total,
             "problems": problems}
+
+
+def last_heard(*, sample_at: datetime | None, hello_at: datetime | None,
+               paired_at: datetime | None) -> datetime | None:
+    """When a satellite was last heard from: its newest health sample (one
+    a minute while it is connected), else its last accepted hello. An
+    approval or a USB adoption stamps the pairing's ``last_seen_at`` and
+    ``paired_at`` in one statement, so a hello no later than the pairing
+    means it was never heard; None then."""
+    if sample_at is not None:
+        return sample_at
+    if hello_at is not None and (paired_at is None or hello_at > paired_at):
+        return hello_at
+    return None
 
 
 # ── gathering (the one impure part) ───────────────────────────────────────

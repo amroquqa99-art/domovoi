@@ -1030,14 +1030,37 @@ const satHealthName = (sat, roomName) => {
 const roomDrawerHref = (roomId, satId) =>
   `#settings/rooms/room/${encodeURIComponent(roomId)}${satId ? `/sat/${encodeURIComponent(satId)}` : ''}`;
 const satDrawerHref = (satId) => `#settings/rooms/sat/${encodeURIComponent(satId)}`;
-/* A GET /api/satellites row that is a satellite of ANOTHER room (a second
- * device has a row of its own): it lives inside that room, so the Rooms
- * page and Home don't draw it as a room of its own. `rooms` is GET
- * /api/rooms's list; without it (not loaded, a guest) nothing is hidden. */
-const rowIsOtherRoomsSatellite = (row, rooms) => {
+/* The room a GET /api/satellites row belongs to (`rooms`: GET /api/rooms's
+ * list): the room with its id, else the room holding the satellite of that
+ * id (a second device has a row of its own). Null when neither. */
+const roomForRow = (row, rooms) => {
   const roomList = Array.isArray(rooms) ? rooms : [];
-  if (!row || roomList.some((r) => r.room_id === row.room_id)) return false;
-  return roomList.some((r) => (r.satellites || []).some((x) => x.satellite_id === row.room_id));
+  if (!row) return null;
+  return roomList.find((r) => r.room_id === row.room_id)
+    || roomList.find((r) => (r.satellites || []).some((x) => x.satellite_id === row.room_id))
+    || null;
+};
+/* A row that is a satellite of ANOTHER room, already drawn by that room's
+ * card: the Rooms page and Home don't draw it as a room of its own. A room
+ * with no row of its own (its satellites all still waiting to connect, so
+ * no music player yet) is drawn by its first satellite's row, which then
+ * stands in for the room. Before GET /api/rooms answers (or for a guest,
+ * who can't read it) a row another row lists among its `devices` is hidden
+ * too, so the card doesn't show and then vanish. */
+const rowIsOtherRoomsSatellite = (row, rooms, rows) => {
+  const rowList = Array.isArray(rows) ? rows : [];
+  if (!row) return false;
+  if (Array.isArray(rooms)) {
+    if (rooms.some((r) => r.room_id === row.room_id)) return false;
+    const home = roomForRow(row, rooms);
+    if (!home) return false;
+    if (rowList.some((x) => x.room_id === home.room_id)) return true;
+    const ids = new Set((home.satellites || []).map((x) => x.satellite_id));
+    const first = rowList.find((x) => ids.has(x.room_id));
+    return !!first && first.room_id !== row.room_id;
+  }
+  return rowList.some((x) => x !== row && x.room_id !== row.room_id
+    && (x.devices || []).some((d) => d.satellite_id === row.room_id));
 };
 
 /* One small icon per satellite of a room, each a link to the room drawer
@@ -5579,7 +5602,7 @@ Object.assign(window, {
   ConnectAsk, connectShows, ConnectPrompt,
   satCan, satBoardLabel, SAT_BOARD_LABELS,
   SAT_KIND_ICON, SAT_HEALTH_TONE, ROOM_HEALTH_TONE, ROOM_HEALTH_ICON, satelliteName, satHealthName,
-  roomDrawerHref, satDrawerHref, rowIsOtherRoomsSatellite, SatelliteHealthIcons,
+  roomDrawerHref, satDrawerHref, roomForRow, rowIsOtherRoomsSatellite, SatelliteHealthIcons,
   DeleteConfirmDialog, useDeleteConfirm, askConfirm, askPrompt, TrustServerPrompt, WriteBlockedNotice,
   CaptureChip, useAdminSignedIn, adminReloadState, useAdminReloadState, AdminSignedOutNotice,
   PluginAiOffNotice,

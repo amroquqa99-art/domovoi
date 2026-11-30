@@ -331,7 +331,7 @@ const SatCard = ({ s, room = null, onOpen, tick, coreDown = false }) => {
         <StatusDot tone={online ? 'ok' : 'idle'} live={online}/>
         <div style={{ fontSize: 18, fontWeight: 600, letterSpacing: '-0.01em', flex: 1, minWidth: 0,
                       color: online ? 'var(--fg)' : 'var(--fg-muted)' }}>
-          {s.room_id}
+          {room && room.room_id !== s.room_id ? room.name : s.room_id}
         </div>
         {satBoardLabel(s) && (
           <span className="sat-board-badge" title={`board: ${s.board}`}>
@@ -2712,6 +2712,10 @@ const SatDeviceView = ({ sat, room, roomRow, sats, fire, refresh, onBack, onClos
         {onBack && <IconButton name="chevron-left" title="All satellites" onClick={onBack}/>}
         {SAT_KIND_ICON[s.kind || 'voice'] && <Icon name={SAT_KIND_ICON[s.kind || 'voice']} size={16}/>}
         <div style={{ fontSize: 15, fontWeight: 600, flex: 1, minWidth: 120 }}>{name}</div>
+        <SatRoomBattery s={s} online={online}/>
+        {!online && s.battery && s.battery.probably_out && (
+          <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>probably out of battery</span>
+        )}
         <SatHealthPill sat={sat}/>
       </div>
       {!room && (
@@ -2766,6 +2770,8 @@ const SatDeviceView = ({ sat, room, roomRow, sats, fire, refresh, onBack, onClos
                           : <div className="mono">{s.wakes_on.text}</div>}
               </>
             )}
+            <div className="label">voice</div>
+            <RoomVoicePicker s={s} fire={fire} refresh={refresh}/>
             <div className="label">version</div>
             <div className="mono" style={{ color: s.version ? 'var(--fg)' : 'var(--fg-faint)' }}>{s.version || '—'}</div>
             <div className="label">last heard</div>
@@ -2780,6 +2786,7 @@ const SatDeviceView = ({ sat, room, roomRow, sats, fire, refresh, onBack, onClos
             </div>
           </div>
           {online && <VolumeControl s={s} fire={fire}/>}
+          {s.sat_type === 'video' && satCan(s, 'display') && <VideoControls s={s} fire={fire}/>}
           <SatMaintenance s={s} fire={fire} onClose={onClose} refresh={refresh}/>
         </>
       )}
@@ -4427,58 +4434,127 @@ const RoomSatelliteRow = ({ room, sat, rooms, admin, canOpen = true, onOpen, fir
 
 /* "Upgrade all" for a room: every connected satellite the server says is
  * behind (health reason `needs_upgrade`, which it gives only to a device
- * that can sync its code), one after another through the same per-device
- * endpoint and its one-upgrade-at-a-time lock (a 409 for one already under
- * way is reported and skipped). Each press is recorded like the device's
- * own button's, so its view locks until it is back. Admin only. */
+ * that can sync its code), one at a time through the same per-device
+ * endpoint and its one-upgrade-at-a-time lock. Truly one at a time: the
+ * next starts only once the last is back on the new code (or said it
+ * rolled back, or didn't come back within SAT_UPGRADE_WAIT_MS: reported,
+ * and the next one goes ahead). So at most one satellite of the room is
+ * restarting at any moment. Each press is recorded like the device's own
+ * button's, so its view locks until it is back. Admin only. */
+const ROOM_UPGRADE_POLL_MS = 3000;
 const roomUpgradeTargets = (room) => (room && room.satellites || []).filter((s) =>
   s.connected && s.health && (s.health.reasons || []).some((r) => r.code === 'needs_upgrade'));
 
+// Where one satellite's upgrade stands, from a GET /api/rooms answer (the
+// server's health: `upgrading` while its record runs).
+const roomUpgradeWatch = (doc, satId, expected) => {
+  const sat = ((doc && doc.rooms) || []).flatMap((r) => r.satellites || [])
+    .find((x) => x.satellite_id === satId);
+  if (!sat) return 'running';
+  const codes = ((sat.health && sat.health.reasons) || []).map((r) => r.code);
+  if (codes.includes('upgrading')) return 'running';
+  if (!sat.connected) return 'not_back';
+  if (codes.includes('upgrade_rolled_back')) return 'rolled_back';
+  if (expected && sat.version && sat.version !== expected) return 'old_code';
+  return 'done';
+};
+const ROOM_UPGRADE_SAID = {
+  done: 'upgraded', rolled_back: 'came back on its old code (its Logs say why)',
+  old_code: 'is still on its old code (its Logs say why)', not_back: 'didn’t come back yet',
+  timeout: 'no word within 6 minutes', already: 'was already upgrading', refused: 'refused',
+};
+
 const RoomUpgradeAll = ({ room, fire, refresh }) => {
-  const [busy, setBusy] = React.useState(false);
+  const [run, setRun] = React.useState(null);   // {at, index, total, name, results: [[name, outcome]]}
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const busy = !!(run && run.index != null);
+  React.useEffect(() => {
+    if (!busy) return undefined;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
   const targets = roomUpgradeTargets(room);
-  if (!targets.length && !busy) return null;
-  const run = async () => {
-    const names = targets.map((s) => roomSatName(s, room));
+  if (!targets.length && !run) return null;
+  const waitBack = async (satId, expected) => {
+    const start = Date.now();
+    for (;;) {
+      let doc = null;
+      try { doc = await apiGet('/api/rooms', { quiet: true }); } catch { doc = null; }
+      const v = roomUpgradeWatch(doc, satId, expected);
+      if (v !== 'running') return v;
+      if (Date.now() - start > SAT_UPGRADE_WAIT_MS) return 'timeout';
+      await new Promise((r) => setTimeout(r, ROOM_UPGRADE_POLL_MS));
+    }
+  };
+  const start = async () => {
+    const list = targets.slice();
+    const names = list.map((s) => roomSatName(s, room));
     if (!await askConfirm(
-      `Upgrade ${targets.length === 1 ? '1 satellite' : `${targets.length} satellites`} in the ${room.name}?\n\n${names.join('\n')}\n\n` +
-      `Each one pulls the new software from the Domovoi server and restarts, dropping offline ` +
-      `for a few seconds; one that won't start on the new code rolls back by itself.`)) return;
-    setBusy(true);
-    const sent = [];
-    const refused = [];
-    for (const s of targets) {
+      `Upgrade ${list.length === 1 ? '1 satellite' : `${list.length} satellites`} in the ${room.name}?\n\n${names.join('\n')}\n\n` +
+      `One at a time: each pulls the new software from the Domovoi server and restarts, and the next ` +
+      `starts once it is back. While one restarts the room may stop listening for a moment. ` +
+      `One that won't start on the new code rolls back by itself.`)) return;
+    const results = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const s = list[i];
+      const name = roomSatName(s, room);
+      setRun({ at: Date.now(), index: i, total: list.length, name, results: results.slice() });
+      setNowMs(Date.now());
+      let outcome;
       try {
         const res = await apiPost(`/api/satellites/${encodeURIComponent(s.satellite_id)}/upgrade`, {});
         const rec = res && res.upgrade;
         const startedMs = rec && rec.started_at ? Date.parse(rec.started_at) : NaN;
+        const expected = (res && res.expected_sha) || null;
         satUpgradePresses.set(s.satellite_id, {
-          at: Date.now(), expected: (res && res.expected_sha) || null,
-          serverStartedMs: Number.isFinite(startedMs) ? startedMs : null,
+          at: Date.now(), expected, serverStartedMs: Number.isFinite(startedMs) ? startedMs : null,
         });
-        sent.push(roomSatName(s, room));
+        outcome = await waitBack(s.satellite_id, expected);
       } catch (e) {
-        const why = e && e.status === 409 ? 'already upgrading' : (mutationErrorText(e, 'upgrade', { kept: false }) || 'refused');
-        refused.push(`${roomSatName(s, room)}: ${why}`);
+        outcome = e && e.status === 409 ? 'already' : 'refused';
         // A sign-in that didn't happen: stop asking for the rest.
-        if (e && (e.status === 401 || e.status === 403)) break;
+        if (e && (e.status === 401 || e.status === 403)) { results.push([name, outcome]); break; }
       }
+      results.push([name, outcome]);
     }
-    setBusy(false);
-    fire(sent.length
-      ? `Upgrading ${sent.length} of ${targets.length}${refused.length ? ` · ${refused.join(' · ')}` : ''}`
-      : `Nothing upgraded · ${refused.join(' · ')}`);
+    setRun({ index: null, total: list.length, results });
+    const ok = results.filter(([, o]) => o === 'done').length;
+    fire(`Upgraded ${ok} of ${list.length}` + results.filter(([, o]) => o !== 'done')
+      .map(([n, o]) => ` · ${n} ${ROOM_UPGRADE_SAID[o]}`).join(''));
     try { refresh(); } catch { /* the next read */ }
   };
   return (
     <div className="room-upgrade-all" style={{ padding: '10px 16px', borderBottom: '1px solid var(--border-soft)',
-                                                display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-      <span style={{ flex: 1, minWidth: 160, fontSize: 12, color: 'var(--fg-muted)' }}>
-        {targets.length === 1 ? '1 satellite here needs an upgrade.' : `${targets.length} satellites here need an upgrade.`}
-      </span>
-      <Button variant="primary" icon="download-cloud" disabled={busy} onClick={run}>
-        {busy ? 'Upgrading…' : 'Upgrade all'}
-      </Button>
+                                                display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span style={{ flex: 1, minWidth: 160, fontSize: 12, color: 'var(--fg-muted)' }}>
+          {busy ? `Upgrading ${run.name} (${run.index + 1} of ${run.total})…`
+            : targets.length === 1 ? '1 satellite here needs an upgrade.'
+              : targets.length ? `${targets.length} satellites here need an upgrade.` : 'Upgrade finished.'}
+          {busy && <span className="mono" style={{ marginLeft: 6, color: 'var(--fg-faint)' }}>
+            {satUpgradeClock(nowMs - run.at)}</span>}
+        </span>
+        {targets.length > 0 && (
+          <Button variant="primary" icon="download-cloud" disabled={busy} onClick={start}>
+            {busy ? 'Upgrading…' : 'Upgrade all'}
+          </Button>
+        )}
+      </div>
+      {busy && (
+        <div className="room-upgrade-note" style={{ fontSize: 11, color: 'var(--fg-faint)' }}>
+          One satellite at a time, each once the last is back. While one restarts the room may stop
+          listening for a moment.
+        </div>
+      )}
+      {run && run.results.length > 0 && (
+        <ul className="room-upgrade-results" style={{ listStyle: 'none', margin: 0, padding: 0, fontSize: 12 }}>
+          {run.results.map(([n, o]) => (
+            <li key={n} data-outcome={o} style={{ color: o === 'done' ? 'var(--ok-ink)' : 'var(--warn-ink)' }}>
+              {n} {ROOM_UPGRADE_SAID[o]}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 };
@@ -5109,9 +5185,10 @@ const SatellitesPage = ({ embedded = false } = {}) => {
   }, []);
   const drawerRoom = drawer && drawer.roomId ? roomList.find(r => r.room_id === drawer.roomId) || null : null;
   const drawerRow = drawer ? sats.find(s => s.room_id === (drawer.roomId || drawer.rowId)) || null : null;
-  const roomOfRow = (s) => roomList.find(r => r.room_id === s.room_id) || null;
-  // A second device's own row lives inside its room: no card of its own.
-  const cardRows = sats.filter(s => !rowIsOtherRoomsSatellite(s, roomList));
+  const roomOfRow = (s) => roomForRow(s, roomList);
+  // A second device's own row lives inside its room: no card of its own
+  // (components.jsx). Until the rooms answer, `null`: hidden by `devices`.
+  const cardRows = sats.filter(s => !rowIsOtherRoomsSatellite(s, roomsDoc ? roomList : null, sats));
   const onlineCount = sats.filter(s => s.status === 'online').length;
   const offlineCount = sats.filter(s => s.status === 'offline').length;
   const waitingCount = sats.filter(s => s.status === 'waiting').length;

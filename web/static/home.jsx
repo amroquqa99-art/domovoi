@@ -904,7 +904,7 @@ const HomeRoomRow = ({ s, stale, sinceFetchSec, nextTimerLeft, busy, onAct,
          title={`${room ? room.name : s.room_id} in Settings → Rooms`}>
         <div className="home-room-top">
           <StatusDot tone={online ? 'ok' : s.status === 'waiting' ? 'warn' : 'idle'} live={online && !stale}/>
-          <span className="home-room-name">{s.room_id}</span>
+          <span className="home-room-name">{room && room.room_id !== s.room_id ? room.name : s.room_id}</span>
           {pill}
         </div>
         {body}
@@ -982,7 +982,7 @@ const HomeRooms = ({ rooms, answered, failed, dbDown, stale, fetchedAt, timerLef
                        nextTimerLeft={timerLeftByRoom[s.room_id]}
                        busy={!!busy[s.room_id]} onAct={onAct}
                        rooms={rooms} groups={groups} onGroup={onGroup}
-                       room={(roomInfo || []).find((r) => r.room_id === s.room_id) || null}/>
+                       room={roomForRow(s, roomInfo)}/>
         ))}
       </div>
     );
@@ -1522,8 +1522,10 @@ const HomePage = ({ counts, badges }) => {
   // A Wi-Fi push newer than the last read wins for rx/tx; nothing else.
   const wifiNow = wifiPush && wifiPush.at >= satsAt ? wifiPush.map : null;
   const roomList = roomsDoc.data && Array.isArray(roomsDoc.data.rooms) ? roomsDoc.data.rooms : null;
-  // A second device's own row lives inside its room (components.jsx).
-  const rooms = (Array.isArray(sats.data) ? sats.data : []).filter((s) => !rowIsOtherRoomsSatellite(s, roomList)).map((s) => {
+  // A second device's own row lives inside its room (components.jsx); until
+  // the rooms answer, by the rows' own `devices`, so nothing flickers.
+  const satRows = Array.isArray(sats.data) ? sats.data : [];
+  const rooms = satRows.filter((s) => !rowIsOtherRoomsSatellite(s, roomList, satRows)).map((s) => {
     const w = wifiNow && wifiNow[s.room_id];
     if (!w || typeof w !== 'object') return s;
     return { ...s, wifi: { ...(s.wifi || {}), rx_mbits: w.rx_mbits, tx_mbits: w.tx_mbits,

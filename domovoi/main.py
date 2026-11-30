@@ -3670,10 +3670,29 @@ async def admin_dropin_end(body: _AdminDropInEndBody) -> dict[str, Any]:
 def _live_device(any_id: str) -> Any | None:
     """The live session of a satellite by its id, else the speaker of the
     room by that id (1.5.0, domovoi/room_devices.py). The device routes
-    take a satellite id; every device from before 1.5.0 has its room's."""
+    take a satellite id; every device from before 1.5.0 has its room's.
+
+    An id that names a KNOWN satellite answers for that device only: when
+    it isn't connected the answer is None (the routes say "not connected"),
+    never another device of its room. Restarting or upgrading "the Kitchen
+    Pi" must not restart the Kitchen phone because the Pi is off (a device
+    from before 1.5.0 has its room's id, and it may have moved, or share the
+    room with others). Only an id that is no known satellite, a room id from
+    an older caller, still reaches the room's speaker."""
     from domovoi import room_devices
 
-    return room_devices.registry(app).session_for(any_id)
+    reg = room_devices.registry(app)
+    live = reg.satellites.get(any_id)
+    if live is not None:
+        return live
+    speaker = reg.sessions.get(any_id)
+    # The room's speaker IS this device (one from before 1.5.0 connects by
+    # its room's id): that is still the device asked for.
+    if speaker is not None and getattr(speaker, "satellite_id", any_id) == any_id:
+        return speaker
+    if reg.is_known_satellite(any_id):
+        return None
+    return speaker
 
 
 def _live_devices() -> list[Any]:
@@ -7168,7 +7187,8 @@ class _MergeRoomsBody(BaseModel):
 
 
 def _satellite_view(row: dict[str, Any], *, server_sha: str | None = None,
-                    upgrades: dict[str, Any] | None = None) -> dict[str, Any]:
+                    upgrades: dict[str, Any] | None = None,
+                    sample_at: dict[str, Any] | None = None) -> dict[str, Any]:
     from domovoi import room_devices, room_health
 
     reg = room_devices.registry(app)
@@ -7179,9 +7199,18 @@ def _satellite_view(row: dict[str, Any], *, server_sha: str | None = None,
         live = speaker if getattr(speaker, "satellite_id", None) == sid else None
     cannot_claim = _cannot_claim(live, row["room_id"])
     synced = (getattr(app.state, "satellite_synced_sha", None) or {}).get(sid)
-    last_seen = row.get("last_seen_at")
-    ever_seen = (last_seen is not None or synced is not None
-                 or sid in (getattr(app.state, "satellite_health", None) or {}))
+    # Last heard: the newest health sample (kept ones, and this process's
+    # latest), else a hello after its pairing (room_health.last_heard).
+    mem = (getattr(app.state, "satellite_health", None) or {}).get(sid)
+    samples = [t for t in ((sample_at or {}).get(sid), _parse_iso(
+        mem.get("received_at") if isinstance(mem, dict) else None)) if t is not None]
+    last_seen = room_health.last_heard(
+        sample_at=max(samples) if samples else None,
+        hello_at=row.get("last_seen_at"), paired_at=row.get("paired_at"))
+    # Ever connected: heard from, a version reported, connected now, or (a
+    # device from before 1.5.0, whose id is its room's) its music player met it.
+    ever_seen = (last_seen is not None or synced is not None or live is not None
+                 or row.get("player_connected_at") is not None)
     # Health, defined once (domovoi/room_health.py): every reader shows
     # these fields and none works them out for itself.
     health = room_health.satellite_health(room_health.signals_for(
@@ -7217,6 +7246,18 @@ def _satellite_view(row: dict[str, Any], *, server_sha: str | None = None,
     }
 
 
+def _parse_iso(value: Any) -> Any:
+    from datetime import datetime, timezone
+
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
 def _cannot_claim(live: Any, room_id: str) -> bool:
     from domovoi import wake_claims
 
@@ -7231,6 +7272,19 @@ def _cannot_claim(live: Any, room_id: str) -> bool:
         return False
 
 
+async def _health_sample_times() -> dict[str, Any]:
+    """Each satellite's newest kept health sample time (V022), in its own
+    session so a missing table can't spoil the rooms read. {} on failure."""
+    try:
+        async with session_scope() as s:
+            rows = await s.execute(text(
+                "SELECT satellite_id, max(received_at) FROM satellite_health GROUP BY satellite_id"))
+            return {r[0]: r[1] for r in rows.all() if r[1] is not None}
+    except Exception as e:  # noqa: BLE001
+        log.debug("rooms: health sample times unavailable: %s", e)
+        return {}
+
+
 async def _rooms_payload(s: Any) -> dict[str, Any]:
     import time
 
@@ -7241,10 +7295,13 @@ async def _rooms_payload(s: Any) -> dict[str, Any]:
     rooms = await repo.list()
     devices = (await s.execute(text(
         "SELECT s.satellite_id, s.room_id, s.name, s.sat_type, s.board, "
-        "s.output_latency_us, s.calibrated_at, p.last_seen_at, "
+        "s.output_latency_us, s.calibrated_at, p.last_seen_at, p.paired_at, "
+        "m.last_connected_at AS player_connected_at, "
         "(p.satellite_id IS NOT NULL) AS paired FROM satellites s "
-        "LEFT JOIN satellite_pairings p USING (satellite_id) ORDER BY s.satellite_id"
+        "LEFT JOIN satellite_pairings p USING (satellite_id) "
+        "LEFT JOIN mpd_rooms m ON m.room_id = s.satellite_id ORDER BY s.satellite_id"
     ))).mappings().all()
+    sample_at = await _health_sample_times()
     # What "needs upgrade" compares against: the version the upgrade route
     # sends (cached; the snapshot reads the same), and the upgrade records.
     try:
@@ -7257,7 +7314,8 @@ async def _rooms_payload(s: Any) -> dict[str, Any]:
     for d in devices:
         reg.note(d["satellite_id"], d["room_id"])
         by_room.setdefault(d["room_id"], []).append(
-            _satellite_view(dict(d), server_sha=server_sha, upgrades=upgrades))
+            _satellite_view(dict(d), server_sha=server_sha, upgrades=upgrades,
+                            sample_at=sample_at))
     out = []
     names: dict[str, list[dict[str, Any]]] = {}
     from domovoi.room_calibration import get_calibration
