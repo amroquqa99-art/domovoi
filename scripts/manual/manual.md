@@ -327,6 +327,9 @@ two-way call into a room.
 - "let everyone know I'm on my way" (typed in a chat, it is read back first)
 - "make an announcement" (Domovoi asks what to say)
 - "tell the kitchen dinner's ready"
+- "let Sam know dinner's ready" (said in the room where Sam was last
+  heard; the reply names Sam, never the room)
+- "tell everyone a joke" (Domovoi asks first, and needs AI features on)
 - "drop in on the kitchen"
 - "hang up"
 - "any messages"
@@ -2521,6 +2524,10 @@ among them, and each opens its part of Health.
   the incident, once you know why it happened. **behind the scenes** shows
   what is watched, with **check now** and **rebuild the music player
   image**.
+- *(admin)* **Recent problems** lists the newest warnings and errors the
+  server logged since it last started, with **copy**. They are kept in
+  memory only, so a restart empties the list. Read a copy before you post
+  it: it can name rooms and plugins.
 - An admin sees every detail. A shared screen, and other devices (as set
   by **Problems on Home** in [Settings → System →
   Advanced](#settings/advanced), under **show the settings**), may see
