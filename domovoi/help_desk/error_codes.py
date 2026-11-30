@@ -358,6 +358,13 @@ ERROR_CODES: dict[str, ErrorHelp] = {
                                   "plugins"),
     "github_url_invalid": _e("That isn't a GitHub plugin address",
                              "Paste the plugin's GitHub page address (github.com/owner/name).", "plugins"),
+    "bundled_incompatible": _e("The built-in copy can't take over this plugin's data",
+                               "The plugin you uninstalled left data from a newer version than the one built "
+                               "into Domovoi. Install that version, or a newer one, from its zip file instead.",
+                               "plugins"),
+    "bundled_invalid": _e("The built-in copy of this plugin is damaged",
+                          "Domovoi's own copy of the plugin failed its checks. Updating Domovoi puts it right.",
+                          "plugins"),
     "install_dir_exists": _e("The plugin's folder is already there",
                              "A folder from an earlier install is in the way." + _PLUGIN_RETRY, "plugins"),
     "install_failed": _e("The install failed",

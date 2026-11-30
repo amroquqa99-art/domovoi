@@ -3045,7 +3045,21 @@ Uninstall asks **keep** (default) or **purge**:
 
 Python dists are refcounted: only dists *newly installed by your plugin* and
 not declared by any other installed plugin are pip-uninstalled. Bundled
-plugins are tombstoned rather than deleted (and never auto-re-register).
+plugins are tombstoned rather than deleted (and never auto-re-register),
+and so is a zip or GitHub install of a slug the checkout also bundles;
+**reinstall** on the Plugins page brings the bundled copy back, unless the
+kept schema has migrations the bundled copy doesn't carry (a newer zip's),
+in which case it stays uninstalled and says so (`bundled_incompatible`).
+
+A plugin Domovoi starts bundling may already be installed from its zip or
+from GitHub. At boot the bundled copy takes over when its version is the
+same or newer (semver): the row becomes a bundled one, the schema, its
+migration ledger, the data dir and the enabled state stay, only the newer
+migrations run, and the old `installed/<slug>` moves to
+`~/.domovoi/plugins/.previous/<slug>-<version>`. A newer installed copy,
+a tombstone, a `domovoi plugin dev` registration, or applied migrations the
+bundled copy doesn't carry with the same checksums all leave the install
+as it is.
 The plugin's files are deleted only when the installer put them there
 (`~/.domovoi/plugins/installed/<slug>`): uninstalling a plugin registered
 in place with `domovoi plugin dev` removes its registry row and leaves your
