@@ -375,11 +375,19 @@ final class NetworkWatchTests: XCTestCase {
         XCTAssertTrue(facts.addresses.isEmpty, "a path carries no addresses; the interface half does")
         try XCTSkipUnless(path.status == .satisfied, "SKIPPED, NOT PASSED — the build Mac has no satisfied path, so there are no interfaces or gateways to find")
         XCTAssertFalse(facts.iface.isEmpty)
-        // `NWPath.gateways` is real and populated: measured as
-        // `[192.168.1.1:0]` on the build Mac, which is the open question the
-        // plan left ("the gateway where the path reports it").
-        XCTAssertFalse(facts.gateways.isEmpty, "the default path reported no gateway")
         XCTAssertTrue(facts.transports.contains("ipv4") || facts.transports.contains("ipv6"))
+        // Whatever the path reports as its gateways is what the facts carry,
+        // one string each (this holds with none, too).
+        XCTAssertEqual(Set(path.gateways.map { "\($0)" }), facts.gateways)
+        // `NWPath.gateways` is real and populated on a Mac on a network:
+        // measured as `[192.168.1.1:0]` on the build Mac, which is the open
+        // question the plan left ("the gateway where the path reports it").
+        // The Simulator's default path is satisfied but reports no gateway at
+        // all, and a Mac on a network without a router has none either, so
+        // that half is skipped there rather than failed: it measures the
+        // machine's network, not the code.
+        try XCTSkipIf(path.gateways.isEmpty, "SKIPPED, NOT PASSED — this machine's default path reports no gateway (the Simulator's never does)")
+        XCTAssertFalse(facts.gateways.isEmpty, "the default path reported no gateway")
     }
 
     func testTheInterfaceListReportsThisMachinesOwnAddresses() throws {
