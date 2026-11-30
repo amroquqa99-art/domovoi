@@ -66,6 +66,13 @@ ERROR_CODES: dict[str, ErrorHelp] = {
         "people",
     ),
     # ── chat replies (stats.error_code) ──────────────────────────────────
+    "chat_failed": _e(
+        "Something went wrong with that message",
+        "Domovoi hit a problem answering it, so nothing was done. Your message is back in the "
+        "box: send it again. If it keeps happening, an admin can see what went wrong in "
+        "Settings → System → Health → Recent problems.",
+        "chat",
+    ),
     "thread_not_found": _e(
         "That chat isn't there any more",
         "The chat was deleted, or it's a private chat of someone else's that this phone or "
