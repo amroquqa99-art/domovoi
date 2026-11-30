@@ -290,8 +290,8 @@ public final class MusicPlaylistDetailModel {
                 )
             } catch let trouble {
                 self?.say(shuffle
-                    ? houseFailure(trouble, MusicMoreStrings.shufflePlaylistFailed)
-                    : houseFailure(trouble, MusicMoreStrings.playPlaylistFailed), failed: true)
+                    ? roomPlayFailure(trouble, MusicMoreStrings.shufflePlaylistFailed)
+                    : roomPlayFailure(trouble, MusicMoreStrings.playPlaylistFailed), failed: true)
             }
         }
         return true

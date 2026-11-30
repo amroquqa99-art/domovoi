@@ -124,7 +124,7 @@ public final class MusicPlaylistsModel {
                     playlistID: playlist.id, shuffle: false, deviceID: deviceID, listener: listener
                 )
             } catch let trouble {
-                self?.toast = houseFailure(trouble, MusicMoreStrings.playPlaylistFailed)
+                self?.toast = roomPlayFailure(trouble, MusicMoreStrings.playPlaylistFailed)
             }
         }
         return true

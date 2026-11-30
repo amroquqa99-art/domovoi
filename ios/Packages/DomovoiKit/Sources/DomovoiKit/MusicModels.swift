@@ -547,9 +547,11 @@ public enum MusicStrings {
     /// A failed play in a room (core-0090/0091): the house's own `detail`
     /// sentence as sent; a plain sentence naming the room when it sent none;
     /// never a status code, "Not Found" or the raw body. A play that never
-    /// reached the house says so the way every other write does.
+    /// reached the house says so the way every other write does. A detail
+    /// that reads like a log line ("MPD error: …") is never shown
+    /// (``roomPlayErrorText(_:)``).
     public static func playFailed(_ error: DomovoiError, room: String? = nil) -> String {
-        if let said = error.houseSentence { return said }
+        if let said = error.houseSentence { return roomPlayErrorText(said) }
         guard error.failure != nil else { return failureText("play", error) }
         if let room, !room.isEmpty { return couldNotPlay(in: room) }
         return couldNotPlayHere
