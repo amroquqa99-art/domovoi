@@ -268,9 +268,13 @@ _NO_RE = asking.NO_RE
 # that...", and the add-to-library fast path matches as expected. Repeat the
 # alternation under a `+` so stacked filler ("could you please add
 # ...") collapses in one substitution.
+# A greeting first ("Hey!", "Hi,", "Hello, Domovoi.", "Hey Domovoi,"; owner
+# 2026-11-29: "Hey! Can you announce something for me?") is filler too; the
+# wake name after it as well. A greeting alone is never stripped (it needs
+# words after it), and the model's paths still read the words as said.
 _LEADING_FILLER_RE = re.compile(
     r"^(?:"
-    r"(?:hey|um|uh|so|well|alright)[,.!\s]+"
+    r"(?:hey|hi|hello|um|uh|so|well|alright)(?:[,\s]+domovoi)?[,.!\s]+"
     r"|(?:yeah|yes|yep|ok|okay)[,.!\s]+"
     r"|(?:please|pls|plz)[,.!\s]+"
     r"|(?:can|could|would|will) (?:you|u)(?:[,\s]+(?:please|pls|plz))?[,\s]+"

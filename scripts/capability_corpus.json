@@ -10945,6 +10945,293 @@
       "did_not": [
         "^announce"
       ]
+    },
+    {
+      "id": "26.96v",
+      "utterance": "Hey! Can you announce something for me?",
+      "where": "voice",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: asked to announce with nothing said yet: 'What should I announce?' by voice, typed and away, never the chat model; the greeting is filler"
+    },
+    {
+      "id": "26.96",
+      "utterance": "Hey! Can you announce something for me?",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: asked to announce with nothing said yet: 'What should I announce?' by voice, typed and away, never the chat model; the greeting is filler"
+    },
+    {
+      "id": "26.96a",
+      "utterance": "Hey! Can you announce something for me?",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: asked to announce with nothing said yet: 'What should I announce?' by voice, typed and away, never the chat model; the greeting is filler"
+    },
+    {
+      "id": "26.97v",
+      "utterance": "I have an announcement to make",
+      "where": "voice",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: 'I have an announcement', 'can I announce something?': the request, asked what to announce"
+    },
+    {
+      "id": "26.97",
+      "utterance": "Can I announce something?",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: typed with a '?' it is still the request (typed_chat.prose_question), never the chat model's"
+    },
+    {
+      "id": "26.97a",
+      "utterance": "Can I announce something?",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^What should I announce\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: typed with a '?' it is still the request (typed_chat.prose_question), never the chat model's"
+    },
+    {
+      "id": "26.98m",
+      "utterance": "In the office, tell Alex dinner is ready",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Announcing in the office\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:office:alex, dinner is ready$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: the room named in the sentence wins over the room the person was last heard in; by voice at once"
+    },
+    {
+      "id": "26.98",
+      "utterance": "In the office, tell Alex dinner is ready",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: Alex, dinner is ready\\. Should I send it to the office\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: the room named wins; typed and away read back first (was a raw 500 on the dashboard)"
+    },
+    {
+      "id": "26.98a",
+      "utterance": "In the office, tell Alex dinner is ready",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: Alex, dinner is ready\\. Should I send it to the office\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: the room named wins; typed and away read back first"
+    },
+    {
+      "id": "26.99m",
+      "utterance": "tell Wrenna in the kitchen dinner is ready",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Announcing in the kitchen\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:kitchen:wrenna, dinner is ready$"
+      ],
+      "did_not": [
+        "^announce:office"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: Wrenna was last heard in the office; the kitchen, named, wins"
+    },
+    {
+      "id": "26.99",
+      "utterance": "tell Wrenna in the kitchen dinner is ready",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: Wrenna, dinner is ready\\. Should I send it to the kitchen\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: the room named wins over where the person was last heard"
+    },
+    {
+      "id": "26.99a",
+      "utterance": "tell Wrenna in the kitchen dinner is ready",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: Wrenna, dinner is ready\\. Should I send it to the kitchen\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: the room named wins over where the person was last heard"
+    },
+    {
+      "id": "26.100m",
+      "utterance": "in the kitchen, let everyone know the pizza is here",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Announcing in the kitchen\\.$"
+      ],
+      "must_not_include": [],
+      "did": [
+        "^announce:kitchen:the pizza is here$"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: 'everyone' in a named room is that room"
+    },
+    {
+      "id": "26.100",
+      "utterance": "in the kitchen, let everyone know the pizza is here",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: the pizza is here\\. Should I send it to the kitchen\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: 'everyone' in a named room is that room"
+    },
+    {
+      "id": "26.100a",
+      "utterance": "in the kitchen, let everyone know the pizza is here",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "^Here's the announcement: the pizza is here\\. Should I send it to the kitchen\\?$"
+      ],
+      "must_not_include": [],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "owner 2026-11-29: 'everyone' in a named room is that room"
     }
   ]
 }
