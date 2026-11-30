@@ -107,6 +107,33 @@ a way that would otherwise get reported as a bug.
   device linked to nobody is told to say "this is me" before memory
   commands work for it. API_REFERENCE.md has the send route's steps.
 
+## 1.5.0 (unreleased) — Play: games and cards for the household, built in
+
+- **What changed.** Domovoi now ships two Coders Farm plugins (MIT) the
+  way it ships Radio: **Games** 0.1.7, the dashboard's **Play** page
+  (device-only player profiles, a lobby, rooms with a join code), and
+  **Cards** 0.2.3 (Countdown, Go Fish and Spades, played on that page).
+  A new server registers both on first boot, switched on. Either can be
+  disabled or uninstalled on the Plugins page; an uninstall is remembered
+  across restarts and updates, and **reinstall** on its row brings the
+  bundled copy back.
+- **Installed from a zip before?** At the first boot of this version, a
+  Games or Cards installed from its release zip (or from GitHub) switches
+  to the bundled copy when the bundled version is the same or newer. Its
+  tables, profiles, saved by-mail games and on/off state carry over; only
+  migrations newer than the installed ones run. The Plugins page then
+  shows the bundled version with the **bundled** badge, and the log says
+  "plugin games: using the bundled 0.1.7 (was installed from a zip,
+  0.1.5)". The old zip's files move to
+  `~/.domovoi/plugins/.previous/<slug>-<version>` and can be deleted. A
+  zip that is newer than the bundled copy stays as it is, and one you
+  uninstalled stays uninstalled.
+- **What to know.** Playing with a friend house (Play Online) stays off
+  until an admin turns on "Apps with this friend" for that friend and
+  allows Games for them, on the Friend Houses page. Bundled plugins
+  update with Domovoi, so the Plugins page no longer offers a zip or
+  GitHub upgrade for these two. Nothing to do; no core migration.
+
 ## 1.5.0 (unreleased) — Fixes from the code scan
 
 - **What changed.** GitHub's code scanning (CodeQL) flagged these; each

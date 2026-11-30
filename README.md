@@ -64,7 +64,8 @@ offline does. Whether it uses the internet at all is your choice:
 Out of the box it handles music and your media library, videos, audiobooks and
 podcasts, files and documents (with printing and scanning on network
 printers), internet radio (via the bundled [radio plugin](plugins/radio)),
-then timers and reminders, room-to-room intercom and drop-in, voice notes,
+household games on the dashboard's Play page (the bundled
+[games](plugins/games) and [cards](plugins/cards) plugins), then timers and reminders, room-to-room intercom and drop-in, voice notes,
 per-person voice profiles, news briefings, song lyrics, a calendar, and a text
 chat that can read pictures and documents. Everything else is a plugin away —
 installed from the dashboard as a zip upload or a GitHub URL.
@@ -780,6 +781,11 @@ own, shown only when Coders Farm's Radio or image plugin is installed
 Coders Farm, MIT) is the reference example — internet radio and FM via
 RTL-SDR, with station search, favorites, live tuning, and passive song
 detection that feeds the media-acquisition queue.
+The bundled **[games](plugins/games)** hub and **[cards](plugins/cards)**
+(Coders Farm, MIT) add the Play page: device-only player profiles, rooms
+with a join code, and Countdown, Go Fish and Spades. Like radio they are
+on by default and can be removed on the Plugins page. Playing with a
+friend house stays off until an admin turns it on for that friend.
 
 Installing (dashboard → Plugins, admin login required):
 
