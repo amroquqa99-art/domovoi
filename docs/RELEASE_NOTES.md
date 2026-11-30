@@ -58,7 +58,7 @@ a way that would otherwise get reported as a bug.
 - **What to know.** The ring fix is in the satellite code: press
   **Upgrade satellite** on each room. The group fix is the core's alone.
 
-## 1.5.0 (unreleased) — Typed chat does house commands, and never claims one it didn't do
+## 1.5.0 (unreleased) — Typed chat does house commands, and catches a reply claiming one it didn't do
 
 - **What changed.** With AI on too, a typed chat message on the
   dashboard, the phone or from away that is a house command ("set a timer
