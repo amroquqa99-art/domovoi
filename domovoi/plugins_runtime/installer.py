@@ -215,8 +215,18 @@ def _park_previous(slug: str, src: Path, version: str) -> Path:
 def _ships_bundled(slug: str) -> bool:
     """Whether this checkout bundles a plugin with this slug
     (``plugins/<slug>/domovoi-plugin.toml``)."""
+    import os
+
+    from domovoi.plugins_runtime.manifest import SLUG_RE
+
+    if not SLUG_RE.match(slug or ""):
+        return False
     try:
-        return (_loader.bundled_root() / slug / "domovoi-plugin.toml").is_file()
+        root = os.path.realpath(_loader.bundled_root())
+        manifest = os.path.realpath(os.path.join(root, slug, "domovoi-plugin.toml"))
+        if not manifest.startswith(root + os.sep):
+            return False
+        return os.path.isfile(manifest)
     except OSError:  # pragma: no cover — unreadable checkout
         return False
 
