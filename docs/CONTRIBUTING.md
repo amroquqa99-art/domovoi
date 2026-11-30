@@ -570,7 +570,10 @@ installed with Domovoi (core, dashboard, satellite, bundled plugins):
   phone's native libraries, option-ext inside away chat's Tor); never patch
   such files. One crate in away chat's Tor is under the Unlicense alone
   (async_executors 0.7.0); like option-ext, the owner approved it on
-  2026-11-28, and both apps credit it by name. Anything else outside this
+  2026-11-28, and both apps credit it by name. Also owner-approved
+  (2026-11-30), for the crates inside away chat's Tor: Unicode-3.0 (the
+  ICU crates and unicode-ident), Zlib (foldhash, slotmap, zlib-rs) and
+  CC0-1.0 (notify). Anything else outside this
   list is the owner's call, asked before it lands.
 * **Fonts** may be under the SIL Open Font License 1.1, with the licence
   text kept beside the font files: the Liberation Sans and Serif fonts in

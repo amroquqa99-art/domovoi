@@ -244,6 +244,9 @@ those voices shaped it; **Synthetic voices only** avoids that.
   compiled in unmodified; its source is
   [on crates.io](https://crates.io/crates/option-ext/0.2.0)) and
   **async_executors** 0.7.0 (the Unlicense, a public-domain dedication).
+  Three permissive licences outside that list were approved by the owner
+  on 2026-11-30: **Unicode-3.0** (the ICU crates and unicode-ident),
+  **Zlib** (foldhash, slotmap, zlib-rs) and **CC0-1.0** (notify).
   Every crate, with its own licence text, is in
   `android/licences/domovoi-tor/THIRD-PARTY-LICENSES.txt` and
   `ios/licences/notices/domovoi-tor/THIRD-PARTY-LICENSES.txt`, the notices
