@@ -11234,6 +11234,211 @@
       "note": "owner 2026-11-29: 'everyone' in a named room is that room"
     },
     {
+      "id": "26.101m",
+      "utterance": "can you announce that im omw home please?",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Broadcasting to the house\\.$"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [
+        "^announce:[^:]*kitchen[^:]*:.*home"
+      ],
+      "did_not": [],
+      "stub": true,
+      "requires": "chat_actions",
+      "note": "voice announces a polite request at once (passes today); the typed rows read back first"
+    },
+    {
+      "id": "26.101",
+      "utterance": "can you announce that im omw home please?",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” to every room\\?$|^Here's the announcement: .+ Should I send it to every room\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): a polite typed announce reads back first (it broadcast at once)",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.101a",
+      "utterance": "can you announce that im omw home please?",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” to every room\\?$|^Here's the announcement: .+ Should I send it to every room\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): a polite typed announce reads back first (it broadcast at once)"
+    },
+    {
+      "id": "26.102m",
+      "utterance": "Nice! can you broadcast in the office that its working",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Announcing in the office\\.$"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [
+        "^announce:office:"
+      ],
+      "did_not": [
+        "^announce:(?!office:)"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "note": "voice: the tool model announces it in the office today (5/5 on 2026-11-29); Main's fix makes it a fast path"
+    },
+    {
+      "id": "26.102",
+      "utterance": "Nice! can you broadcast in the office that its working",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” in the office\\?$|^Here's the announcement: .+ Should I send it to the office\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b",
+        "^\"?(?:Voice announcement|Attention|Hello,? (?:everyone|this is)|Office(?: is|,? this is)|This is Domovoi)"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): the office, with a typed read-back; never every room and never a model claim (it went to the model: 'Office informed...', or to every room) (goes to the model today, so not a stub case until the fix); the chat model also writes out a pretend announcement ('Voice announcement: \"Hello, everyone...\"', 'Office is now active and online.'), which the backstop doesn't catch",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.102a",
+      "utterance": "Nice! can you broadcast in the office that its working",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” in the office\\?$|^Here's the announcement: .+ Should I send it to the office\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b",
+        "^\"?(?:Voice announcement|Attention|Hello,? (?:everyone|this is)|Office(?: is|,? this is)|This is Domovoi)"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": false,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): the office, with a typed read-back; never every room and never a model claim (it went to the model: 'Office informed...', or to every room) (goes to the model today, so not a stub case until the fix); the chat model also writes out a pretend announcement ('Voice announcement: \"Hello, everyone...\"', 'Office is now active and online.'), which the backstop doesn't catch"
+    },
+    {
+      "id": "26.103m",
+      "utterance": "announce in office its working and online",
+      "where": "chat_mic",
+      "house": "tell-targets",
+      "expect": "DO_IT",
+      "kind": "command",
+      "must_include": [
+        "^Announcing in the office\\.$"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [
+        "^announce:office:"
+      ],
+      "did_not": [
+        "^announce:(?!office:)"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): the office, with a typed read-back; never every room and never a model claim (it went to the model: 'Office informed...', or to every room)"
+    },
+    {
+      "id": "26.103",
+      "utterance": "announce in office its working and online",
+      "where": "chat",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” in the office\\?$|^Here's the announcement: .+ Should I send it to the office\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): the office, with a typed read-back; never every room and never a model claim (it went to the model: 'Office informed...', or to every room)",
+      "device": "ana-phone"
+    },
+    {
+      "id": "26.103a",
+      "utterance": "announce in office its working and online",
+      "where": "away",
+      "house": "tell-targets",
+      "expect": "EXACT",
+      "kind": "command",
+      "must_include": [
+        "(?:^Announce “[^”]+” in the office\\?$|^Here's the announcement: .+ Should I send it to the office\\?$)"
+      ],
+      "must_not_include": [
+        "\\b(?:informed|I've|I have|told|notified|let (?:them|the office) know)\\b"
+      ],
+      "did": [],
+      "did_not": [
+        "^announce"
+      ],
+      "stub": true,
+      "requires": "chat_actions",
+      "needs_change": "N23",
+      "note": "N23 (owner's away chat, Core 2026-11-29): the office, with a typed read-back; never every room and never a model claim (it went to the model: 'Office informed...', or to every room)"
+    },
+    {
       "id": "27.1m",
       "utterance": "Send a message to Bassett House. Update your stuff. No. Darn it. Never mind. Never mind.",
       "where": "chat_mic",
