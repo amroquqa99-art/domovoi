@@ -554,10 +554,18 @@ async def test_the_room_drawer(house, admin) -> None:
         k = rooms[h["kitchen"]]
         assert [d["satellite_id"] for d in k["satellites"]] == [h["a"], h["b"]]
         assert k["shared"] and k["satellites"][1]["name"] == "Kitchen phone"
-        assert k["satellites"][0] == {
+        first = dict(k["satellites"][0])
+        # Its pairing's last accepted hello (the fixture's pairing stamps one).
+        assert isinstance(first.pop("last_seen_at"), str)
+        assert first == {
             "satellite_id": h["a"], "name": None, "sat_type": "voice", "board": None,
             "paired": True, "connected": False, "speaks_for_room": False,
-            "output_latency_us": None, "calibrated_at": None, "needs_update": False}
+            "output_latency_us": None, "calibrated_at": None, "needs_update": False,
+            # Health, defined once (domovoi/room_health.py; test_room_health.py).
+            "kind": "voice", "version": None,
+            "health": {"state": "down", "label": "offline", "hears": False,
+                       "reasons": [{"code": "offline", "label": "offline", "severity": "down"}]}}
+        assert k["health"]["state"] == "deaf" and k["health"]["total"] == 2
         assert h["a"] not in rooms
         # Two rooms called Kitchen: offered, never merged on their own.
         offer = [o for o in body["merge_offers"] if set(o["rooms"]) >= {h["kitchen"], twin}]

@@ -1002,6 +1002,84 @@ const satBoardLabel = (s) => {
   return Array.isArray(s.supports) ? s.board : null;
 };
 
+/* ---- Satellites inside their room (1.5.0) ----------------------------
+ * A room is a place; a satellite is a device in it. Health is the
+ * server's, defined once (domovoi/room_health.py, on GET /api/rooms): each
+ * satellite carries `kind` and `health` {state: ok|warn|down|off, reasons,
+ * label, hears}, each room `health` {state: ok|warn|deaf|empty, label}.
+ * Nothing here works health out: it only draws what the server said, and
+ * never by colour alone (a label, an aria name and a shape go with it). */
+// Icon by kind: a Pi or a spare PC, a phone in room mode, a tablet.
+// A video satellite gets none yet.
+const SAT_KIND_ICON = { voice: 'audio-lines', phone: 'smartphone', tablet: 'tablet' };
+const SAT_HEALTH_TONE = { ok: 'ok', warn: 'warn', down: 'err', off: 'idle' };
+const ROOM_HEALTH_TONE = { ok: 'ok', warn: 'warn', deaf: 'err', empty: 'idle' };
+// The shape that goes with a room's colour: never colour alone.
+const ROOM_HEALTH_ICON = { ok: 'circle-check', warn: 'triangle-alert', deaf: 'circle-x' };
+const satelliteName = (sat, roomName) =>
+  (sat && sat.name) || (roomName ? `Satellite for the ${roomName}` : (sat && sat.satellite_id) || 'satellite');
+// "Kitchen phone, online, needs upgrade": what a tooltip and a screen reader say.
+const satHealthName = (sat, roomName) => {
+  const label = sat && sat.health && sat.health.label;
+  return `${satelliteName(sat, roomName)}${label ? `, ${label}` : sat && sat.connected ? ', online' : ', offline'}`;
+};
+/* The room drawer's address (Settings → Rooms): the room, or the room on
+ * one satellite (its Satellites tab, that device open). The page reads it
+ * on load and on every change (satellites.jsx roomDrawerTarget), so a link
+ * from Home, Health or a notification lands in the drawer. */
+const roomDrawerHref = (roomId, satId) =>
+  `#settings/rooms/room/${encodeURIComponent(roomId)}${satId ? `/sat/${encodeURIComponent(satId)}` : ''}`;
+const satDrawerHref = (satId) => `#settings/rooms/sat/${encodeURIComponent(satId)}`;
+/* A GET /api/satellites row that is a satellite of ANOTHER room (a second
+ * device has a row of its own): it lives inside that room, so the Rooms
+ * page and Home don't draw it as a room of its own. `rooms` is GET
+ * /api/rooms's list; without it (not loaded, a guest) nothing is hidden. */
+const rowIsOtherRoomsSatellite = (row, rooms) => {
+  const roomList = Array.isArray(rooms) ? rooms : [];
+  if (!row || roomList.some((r) => r.room_id === row.room_id)) return false;
+  return roomList.some((r) => (r.satellites || []).some((x) => x.satellite_id === row.room_id));
+};
+
+/* One small icon per satellite of a room, each a link to the room drawer
+ * on that satellite, coloured by its health with a shape mark in the
+ * corner (dot ok, triangle warn, square down, ring off) and its health in
+ * words as the aria name and tooltip. Before them, the room's roll-up in
+ * words with its own shape. On a phone the row shows four and "+N". */
+const SAT_ICONS_PHONE_MAX = 4;
+const SatelliteHealthIcons = ({ room, className = '' }) => {
+  if (!room || !Array.isArray(room.satellites)) return null;
+  const shown = room.satellites.filter((s) => SAT_KIND_ICON[s.kind || 'voice']);
+  const rh = room.health;
+  if (!shown.length && !(rh && rh.state && rh.state !== 'empty')) return null;
+  const more = shown.length - SAT_ICONS_PHONE_MAX;
+  return (
+    <div className={`sat-hicons ${className}`.trim()} data-health={rh ? rh.state : undefined}>
+      {rh && rh.state !== 'empty' && (
+        <span className="room-health-label" data-health={rh.state} title={`${room.name}: ${rh.label}`}>
+          {ROOM_HEALTH_ICON[rh.state] && <Icon name={ROOM_HEALTH_ICON[rh.state]} size={12}/>}
+          <span>{rh.label}</span>
+        </span>
+      )}
+      {shown.map((s, i) => {
+        const state = (s.health && s.health.state) || (s.connected ? 'ok' : 'down');
+        const name = satHealthName(s, room.name);
+        return (
+          <a key={s.satellite_id} href={roomDrawerHref(room.room_id, s.satellite_id)}
+             className={`sat-hicon${i >= SAT_ICONS_PHONE_MAX ? ' extra' : ''}`} data-state={state}
+             title={name} aria-label={name}>
+            <Icon name={SAT_KIND_ICON[s.kind || 'voice']} size={14}/>
+            <span className="sat-hmark" aria-hidden="true"/>
+          </a>
+        );
+      })}
+      {more > 0 && (
+        <a className="sat-hmore" href={roomDrawerHref(room.room_id)}
+           aria-label={`${more} more satellites in the ${room.name}`}>+{more}</a>
+      )}
+    </div>
+  );
+};
+
 /* ---- Toast (page-level helper) ----------------------------- */
 /*
  * Stacked: every fire() gets its OWN toast box with its OWN removal
@@ -5500,6 +5578,8 @@ Object.assign(window, {
   FirstRun, welcomeShows, FirstRunWelcome, FirstRunAllSet, copyToClipboard,
   ConnectAsk, connectShows, ConnectPrompt,
   satCan, satBoardLabel, SAT_BOARD_LABELS,
+  SAT_KIND_ICON, SAT_HEALTH_TONE, ROOM_HEALTH_TONE, ROOM_HEALTH_ICON, satelliteName, satHealthName,
+  roomDrawerHref, satDrawerHref, rowIsOtherRoomsSatellite, SatelliteHealthIcons,
   DeleteConfirmDialog, useDeleteConfirm, askConfirm, askPrompt, TrustServerPrompt, WriteBlockedNotice,
   CaptureChip, useAdminSignedIn, adminReloadState, useAdminReloadState, AdminSignedOutNotice,
   PluginAiOffNotice,

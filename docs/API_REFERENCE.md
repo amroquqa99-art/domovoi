@@ -1659,12 +1659,21 @@ ids.
         {"satellite_id": "kitchen", "name": null, "sat_type": "voice",
          "board": null, "paired": true, "connected": true, "speaks_for_room": true,
          "output_latency_us": 0, "calibrated_at": "2026-11-22T15:00:00+00:00",
-         "needs_update": false},
+         "needs_update": false, "kind": "voice", "version": "ab12cd3",
+         "last_seen_at": "2026-11-29T09:58:00+00:00",
+         "health": {"state": "warn", "label": "online, needs upgrade", "hears": true,
+                    "reasons": [{"code": "needs_upgrade", "label": "needs upgrade",
+                                 "severity": "warn"}]}},
         {"satellite_id": "kitchen_2", "name": "Kitchen phone", "sat_type": "voice",
          "board": "android_room", "paired": true, "connected": false,
          "speaks_for_room": false, "output_latency_us": null, "calibrated_at": null,
-         "needs_update": true}
-      ]
+         "needs_update": false, "kind": "phone", "version": null,
+         "last_seen_at": "2026-11-28T21:10:00+00:00",
+         "health": {"state": "down", "label": "offline", "hears": false,
+                    "reasons": [{"code": "offline", "label": "offline", "severity": "down"}]}}
+      ],
+      "health": {"state": "warn", "label": "2 satellites need attention",
+                 "hearing": 1, "total": 2, "problems": 2}
     }
   ],
   "merge_offers": [{"name": "Kitchen", "rooms": ["kitchen", "kitchen_3"]}],
@@ -1692,6 +1701,62 @@ until it is tuned, and cleared by a move. `tunable_speakers`: connected
 speakers of the room that can take part in tuning (it needs two).
 `calibration`: the last run's `Calibration`, or `null` (kept until the core
 restarts).
+
+#### Room and satellite health (1.5.0)
+
+Health is worked out once, on the server (`domovoi/room_health.py`), and
+carried here; the dashboard and the phone apps show it and never work it
+out themselves. Each satellite adds `kind` (its icon: `voice` for a Pi or a
+spare PC, `phone` for a phone in room mode, `video` for a screen, which
+gets no icon yet; `tablet` is reserved, no device reports one today),
+`version` (the code it last synced, `null` when it never reported one),
+`last_seen_at` (its pairing's last accepted hello, or `null`) and `health`:
+
+| Field | Meaning |
+|---|---|
+| `state` | `ok` online and fine · `warn` online with a problem, or upgrading (it still works) · `down` offline, or online but it can't hear · `off` not set up yet (never paired, never heard from) |
+| `reasons` | `[{code, label, severity}]`, most serious first; `severity` is the state the reason pushes it to (`off`, `down`, `warn`) or `info` (said, changes nothing) |
+| `label` | one line for a tooltip or a screen reader: `online` when connected, then each reason's label (`"online, needs upgrade"`, `"offline"`) |
+| `hears` | it can hear a wake word now: connected, its microphone on, no `down` reason |
+
+Reason codes and their labels:
+
+| `code` | `severity` | `label` | When |
+|---|---|---|---|
+| `not_set_up` | off | not set up yet | not connected, no pairing, never heard from |
+| `offline` | down | offline | not connected (and not upgrading) |
+| `mic_blocked` | down | microphone blocked | its health sample says the OS hands the mic silence (a phone's privacy switch) |
+| `mic_silent` | down | microphone not working | the mic is expected on and delivers no frames |
+| `not_listening` | down | not listening for its wake word | no turn open and the wake loop hasn't beaten for 30 s (or never armed) |
+| `upgrading` | warn | upgrading | an upgrade this server asked for is running (offline meanwhile is expected) |
+| `needs_upgrade` | warn | needs upgrade | it can sync its code and its version differs from the server's |
+| `update_on_device` | warn | needs an update on the device | it can't share a wake word with the room's other satellites (older app or image; same as `needs_update`) |
+| `upgrade_rolled_back` | warn | last upgrade rolled back | its last upgrade came back on the old code |
+| `reboot_needed` | warn | needs a restart | its health sample asks for a reboot |
+| `mic_dropping` | warn | microphone dropping sound | the mic delivers 20 frames a second or fewer |
+| `power_weak` | warn | power supply too weak | under-voltage now (not only in the past) |
+| `setting_ignored` | warn | a setting was ignored | it replaced a stored setting with its default |
+| `battery_low` | warn | battery low | 20 % or less and not on its charger |
+| `mic_off` | info | microphone turned off | a build with voice input off: `hears` is false |
+
+A health sample older than five minutes is ignored. Low disk, a speaker
+that fails to play, a model it can't reach and a satellite switched off on
+purpose are not reported: no satellite sends those signals today.
+
+Each room adds `health`: `{state, label, hearing, total, problems}`.
+`state` is `empty` with no satellites, `deaf` when no satellite can hear
+(`hears` false for all), `warn` when some satellite is `warn` or `down` but
+one still hears, else `ok` (a satellite that isn't set up yet is no problem
+on its own). `label`: `no satellites`, `can't hear`, `a satellite needs
+attention` / `N satellites need attention`, `all satellites fine` (one:
+`satellite fine`). `hearing`: satellites that hear, `problems`: satellites
+`warn` or `down`.
+
+The room drawer's address on the dashboard is
+`#settings/rooms/room/<room_id>`, on one satellite
+`#settings/rooms/room/<room_id>/sat/<satellite_id>`, and
+`#settings/rooms/sat/<satellite_id>` opens whichever room that satellite is
+in now.
 
 `Calibration`:
 

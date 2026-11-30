@@ -4921,8 +4921,8 @@ when its install command is run again, as on Windows.
 * **Its own room's key only.** A laptop holds its pairing token
   (`~/.domovoi/pairing_token`, 0600) and the pinned fingerprint — never the
   household device token, so it can reach no file, chat, people or music
-  route of the dashboard. **Retire room** (or **Reset pairing**) in the
-  dashboard revokes it. A phone in room mode holds the same: its room's key
+  route of the dashboard. **Retire satellite** (or **Reset pairing**) in the
+  dashboard (the room's **Satellites** tab, the satellite) revokes it. A phone in room mode holds the same: its room's key
   and the pin.
 * **No root helpers, ever.** The installer never installs
   `domovoi-apply-payload`, `domovoi-sync-time`, `domovoi-reboot`, a sudoers

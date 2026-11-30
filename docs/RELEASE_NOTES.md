@@ -4,6 +4,28 @@ Newest first. Only things an operator has to KNOW go here — a change that
 needs an action, changes an answer a client depends on, or is invisible in
 a way that would otherwise get reported as a bug.
 
+## 1.5.0 (unreleased) — Satellites live inside their room
+
+- **What changed.** A room's satellites are its **Satellites** tab now:
+  the room drawer (Settings → Household → Rooms, a room) lists each one
+  with its icon, name, health and version, and opening one shows its own
+  controls in the tab (Restart satellite, Upgrade satellite, Reset
+  pairing, Retire, volume, wake words, its Health, microphone, light ring
+  and other settings, logs, diagnostics). **Upgrade all** upgrades every
+  satellite of the room that needs it, one at a time. The separate
+  satellite drawer is gone; everything that opened it opens the room on
+  that satellite. Room cards (Home and Settings → Rooms) show one small
+  icon per satellite, coloured by its health with a shape mark and its
+  health in words, and a thin accent for the room: yellow when a
+  satellite needs something, red when nothing in the room can hear.
+- **What to know.** `GET /api/rooms` adds `kind`, `version`,
+  `last_seen_at` and `health` to each satellite and `health` to each room
+  (docs/API_REFERENCE.md, "Room and satellite health"); nothing was
+  removed. The buttons are named **Restart satellite**, **Upgrade
+  satellite** and **Retire satellite** (they were "… room"). The room
+  drawer's address is `#settings/rooms/room/<room>` (on a satellite:
+  `…/sat/<satellite>`); the help desk's room problems link there.
+
 ## 1.5.0 (unreleased) — Fixes from the code scan
 
 - **What changed.** GitHub's code scanning (CodeQL) flagged these; each

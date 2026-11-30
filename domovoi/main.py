@@ -7167,8 +7167,9 @@ class _MergeRoomsBody(BaseModel):
     rooms: list[str] = Field(..., min_length=1, max_length=50)
 
 
-def _satellite_view(row: dict[str, Any]) -> dict[str, Any]:
-    from domovoi import room_devices
+def _satellite_view(row: dict[str, Any], *, server_sha: str | None = None,
+                    upgrades: dict[str, Any] | None = None) -> dict[str, Any]:
+    from domovoi import room_devices, room_health
 
     reg = room_devices.registry(app)
     sid = row["satellite_id"]
@@ -7176,6 +7177,18 @@ def _satellite_view(row: dict[str, Any]) -> dict[str, Any]:
     if live is None:
         speaker = reg.sessions.get(row["room_id"])
         live = speaker if getattr(speaker, "satellite_id", None) == sid else None
+    cannot_claim = _cannot_claim(live, row["room_id"])
+    synced = (getattr(app.state, "satellite_synced_sha", None) or {}).get(sid)
+    last_seen = row.get("last_seen_at")
+    ever_seen = (last_seen is not None or synced is not None
+                 or sid in (getattr(app.state, "satellite_health", None) or {}))
+    # Health, defined once (domovoi/room_health.py): every reader shows
+    # these fields and none works them out for itself.
+    health = room_health.satellite_health(room_health.signals_for(
+        app.state, satellite_id=sid, live=live, paired=bool(row.get("paired")),
+        ever_seen=ever_seen, server_sha=server_sha, cannot_claim=cannot_claim,
+        upgrades=upgrades or {},
+    ))
     return {
         "satellite_id": sid,
         "name": row.get("name"),
@@ -7191,7 +7204,16 @@ def _satellite_view(row: dict[str, Any]) -> dict[str, Any]:
         # software that can't claim (an older phone app or image): it still
         # works, its duplicate turns are dropped, and the drawer nudges
         # "Update the app on this phone." (owner answer Q6).
-        "needs_update": _cannot_claim(live, row["room_id"]),
+        "needs_update": cannot_claim,
+        # Which icon it gets (voice | phone | video; tablet reserved), the
+        # code version it last synced (null: never reported), when it was
+        # last heard from (its pairing's last accepted hello), and its health:
+        # {state: ok|warn|down|off, reasons: [{code, label, severity}],
+        # label, hears}. docs/API_REFERENCE.md, "Room and satellite health".
+        "kind": room_health.satellite_kind(row.get("board"), row.get("sat_type")),
+        "version": synced,
+        "last_seen_at": last_seen.isoformat() if last_seen is not None else None,
+        "health": health,
     }
 
 
@@ -7210,21 +7232,32 @@ def _cannot_claim(live: Any, room_id: str) -> bool:
 
 
 async def _rooms_payload(s: Any) -> dict[str, Any]:
-    from domovoi import room_devices
+    import time
+
+    from domovoi import room_devices, room_health
 
     reg = room_devices.registry(app)
     repo = RoomsRepository(s)
     rooms = await repo.list()
     devices = (await s.execute(text(
         "SELECT s.satellite_id, s.room_id, s.name, s.sat_type, s.board, "
-        "s.output_latency_us, s.calibrated_at, "
+        "s.output_latency_us, s.calibrated_at, p.last_seen_at, "
         "(p.satellite_id IS NOT NULL) AS paired FROM satellites s "
         "LEFT JOIN satellite_pairings p USING (satellite_id) ORDER BY s.satellite_id"
     ))).mappings().all()
+    # What "needs upgrade" compares against: the version the upgrade route
+    # sends (cached; the snapshot reads the same), and the upgrade records.
+    try:
+        server_sha: str | None = await git_version.cached_current_sha()
+    except Exception:  # noqa: BLE001 — no git: nobody is flagged behind
+        server_sha = None
+    upgrades = satellite_upgrades.view(getattr(app.state, "satellite_upgrades", {}) or {},
+                                       time.time())
     by_room: dict[str, list[dict[str, Any]]] = {}
     for d in devices:
         reg.note(d["satellite_id"], d["room_id"])
-        by_room.setdefault(d["room_id"], []).append(_satellite_view(dict(d)))
+        by_room.setdefault(d["room_id"], []).append(
+            _satellite_view(dict(d), server_sha=server_sha, upgrades=upgrades))
     out = []
     names: dict[str, list[dict[str, Any]]] = {}
     from domovoi.room_calibration import get_calibration
@@ -7242,6 +7275,9 @@ async def _rooms_payload(s: Any) -> dict[str, Any]:
             # the last run's outcome (kept until the core restarts).
             "tunable_speakers": len(cal.participants(r["room_id"])),
             "calibration": cal.last.get(r["room_id"]),
+            # The room's roll-up of its satellites' health:
+            # {state: ok|warn|deaf|empty, label, hearing, total, problems}.
+            "health": room_health.room_health([x["health"] for x in sats]),
         })
         names.setdefault(r["name"].strip().casefold(), []).append(r)
     # Rooms that share a name (label-grouped before 1.5.0): offered as a

@@ -789,7 +789,7 @@ const HomeStopTitle = (s) => {
  * paused. A quiet room has none: starting something in a room belongs to
  * the Music page, which picks the room and the track together. */
 const HomeRoomRow = ({ s, stale, sinceFetchSec, nextTimerLeft, busy, onAct,
-                       rooms = [], groups = null, onGroup = null }) => {
+                       rooms = [], groups = null, onGroup = null, room = null }) => {
   const online = s.status === 'online';
   const np = s.now_playing;
   const song = HomeRoomSong(s);
@@ -894,9 +894,14 @@ const HomeRoomRow = ({ s, stale, sinceFetchSec, nextTimerLeft, busy, onAct,
     }
   }
 
+  // The room's satellites (1.5.0): one icon each, bottom right, each a
+  // link to the room drawer on it; the card's accent is the room's health.
+  // Not while the core is down: the last known health would be a guess.
+  const health = room && !stale && room.health ? room.health.state : undefined;
   return (
-    <div className={`home-room${online && !stale ? '' : ' dim'}`} data-room={s.room_id}>
-      <a className="home-room-main" href="#settings/rooms" title={`${s.room_id} in Settings → Rooms`}>
+    <div className={`home-room${online && !stale ? '' : ' dim'}`} data-room={s.room_id} data-health={health}>
+      <a className="home-room-main" href={room ? roomDrawerHref(room.room_id) : '#settings/rooms'}
+         title={`${room ? room.name : s.room_id} in Settings → Rooms`}>
         <div className="home-room-top">
           <StatusDot tone={online ? 'ok' : s.status === 'waiting' ? 'warn' : 'idle'} live={online && !stale}/>
           <span className="home-room-name">{s.room_id}</span>
@@ -906,6 +911,7 @@ const HomeRoomRow = ({ s, stale, sinceFetchSec, nextTimerLeft, busy, onAct,
         {chips.length > 0 && <div className="home-room-chips">{chips}</div>}
       </a>
       {actions && <div className="home-room-actions">{actions}</div>}
+      {room && !stale && <SatelliteHealthIcons room={room} className="home-room-sats"/>}
     </div>
   );
 };
@@ -932,7 +938,7 @@ const HomeStopAll = ({ count, busy, onConfirm }) => {
 };
 
 const HomeRooms = ({ rooms, answered, failed, dbDown, stale, fetchedAt, timerLeftByRoom, busy, stoppingAll,
-                     onAct, onStopAll, groups = null, onGroup = null }) => {
+                     onAct, onStopAll, groups = null, onGroup = null, roomInfo = null }) => {
   const playing = stale ? [] : rooms.filter((s) => HomeRoomRank(s) === 0);
   const head = (
     <div className="home-sec-head">
@@ -975,7 +981,8 @@ const HomeRooms = ({ rooms, answered, failed, dbDown, stale, fetchedAt, timerLef
           <HomeRoomRow key={s.room_id} s={s} stale={stale} sinceFetchSec={since}
                        nextTimerLeft={timerLeftByRoom[s.room_id]}
                        busy={!!busy[s.room_id]} onAct={onAct}
-                       rooms={rooms} groups={groups} onGroup={onGroup}/>
+                       rooms={rooms} groups={groups} onGroup={onGroup}
+                       room={(roomInfo || []).find((r) => r.room_id === s.room_id) || null}/>
         ))}
       </div>
     );
@@ -1394,6 +1401,10 @@ const HomePage = ({ counts, badges }) => {
                                             refetchOnAuth: true });
   // Named groups (V060) for the rooms' "play in upstairs too": a household
   // read, never issued for a guest.
+  // The rooms and the satellites in each (1.5.0): each card's satellite
+  // icons and health come from here, the server's words (GET /api/rooms,
+  // domovoi/room_health.py). A household read, never issued for a guest.
+  const roomsDoc = useApiObject(guest ? null : '/api/rooms', HOME_QUIET);
   const musicGroups = useApiObject(guest ? null : '/api/music/groups',
                                    { eventTypes: ['music.now_playing.changed'], quiet: true });
   const acq = useApiObject('/api/acquisitions?status=pending&limit=100',
@@ -1432,6 +1443,13 @@ const HomePage = ({ counts, badges }) => {
 
   // When the rooms and the timers were last read (each read is a new object).
   const satsAt = React.useMemo(() => Date.now(), [sats.data]);
+  // Every re-read of the rooms re-reads their satellites' health too (not
+  // the mount's first: that one is already under way).
+  const roomsReadOnce = React.useRef(false);
+  React.useEffect(() => {
+    if (!roomsReadOnce.current) { roomsReadOnce.current = true; return; }
+    if (!guest) roomsDoc.refresh();
+  }, [sats.data]);
   const timersAt = React.useMemo(() => Date.now(), [timers.data]);
 
   // Rooms: a push re-reads, debounced; a dead socket polls instead. A
@@ -1503,7 +1521,9 @@ const HomePage = ({ counts, badges }) => {
   const dbDown = !!(health.data && health.data.db_reachable === false);
   // A Wi-Fi push newer than the last read wins for rx/tx; nothing else.
   const wifiNow = wifiPush && wifiPush.at >= satsAt ? wifiPush.map : null;
-  const rooms = (Array.isArray(sats.data) ? sats.data : []).map((s) => {
+  const roomList = roomsDoc.data && Array.isArray(roomsDoc.data.rooms) ? roomsDoc.data.rooms : null;
+  // A second device's own row lives inside its room (components.jsx).
+  const rooms = (Array.isArray(sats.data) ? sats.data : []).filter((s) => !rowIsOtherRoomsSatellite(s, roomList)).map((s) => {
     const w = wifiNow && wifiNow[s.room_id];
     if (!w || typeof w !== 'object') return s;
     return { ...s, wifi: { ...(s.wifi || {}), rx_mbits: w.rx_mbits, tx_mbits: w.tx_mbits,
@@ -1718,7 +1738,8 @@ const HomePage = ({ counts, badges }) => {
                        dbDown={dbDown} stale={coreDown} fetchedAt={satsAt} timerLeftByRoom={timerLeftByRoom}
                        busy={busy} stoppingAll={stoppingAll}
                        onAct={onAct} onStopAll={onStopAll}
-                       groups={musicGroups.data ? musicGroups.data.groups : null} onGroup={onGroup}/>
+                       groups={musicGroups.data ? musicGroups.data.groups : null} onGroup={onGroup}
+                       roomInfo={roomList}/>
           )}
           <div className="home-pair">
             <HomeTimers active={active} done={done} now={now} shared={shared}

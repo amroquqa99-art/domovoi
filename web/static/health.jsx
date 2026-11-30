@@ -340,7 +340,9 @@ const healthChecks = ({ viewer, health, rooms, plugins, pluginErrors, acq,
 
   // ── rooms ──
   const list = Array.isArray(rooms) ? rooms : null;
-  const roomItems = (xs) => xs.map((s) => ({ name: s.room_id, href: '#settings/rooms' }));
+  // Each room a check names opens the room drawer on it (satellites.jsx
+  // roomDrawerTarget finds the room a satellite is in now).
+  const roomItems = (xs) => xs.map((s) => ({ name: s.room_id, href: satDrawerHref(s.room_id) }));
   const roomCheck = (c, pick, problem, okText) => {
     if (waits) return add(wait(c));
     if (!list) return add(unread(c));
