@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -52,7 +53,7 @@ from domovoi.plugins_runtime.manifest import (
     parse_manifest,
     validate_plugin_dir,
 )
-from domovoi.plugins_runtime.migrations import PluginMigrationRunner
+from domovoi.plugins_runtime.migrations import PluginMigrationRunner, discover_migrations
 from domovoi.plugins_runtime.workers import WORKERS, LongRunWorker, Worker
 from domovoi.sdk.facade import PluginSDK, build_sdk
 
@@ -580,6 +581,19 @@ class PluginLoader:
                         )
                         continue
                     rows = {r.slug: r for r in await reg.list_plugins()}
+                elif not row.bundled and row.status != "uninstalled":
+                    # 1b. The same slug installed from a zip or GitHub
+                    #     before Domovoi shipped it: the bundled copy takes
+                    #     over when it is at least as new (_adopt_bundled).
+                    try:
+                        if await self._adopt_bundled(row, child, manifest):
+                            rows = {r.slug: r for r in await reg.list_plugins()}
+                    except Exception as e:  # noqa: BLE001 — per-plugin isolation
+                        log.error(
+                            "plugin %s: could not switch to the bundled copy, "
+                            "so the installed %s stays (retried next boot): %s: %s",
+                            manifest.slug, row.version, type(e).__name__, e,
+                        )
 
         # 2. Installed dirs with no registry row → ignored + flagged
         #    (hand-copying is not an install path, §3.4/§3.7).
@@ -645,6 +659,99 @@ class PluginLoader:
                     pass
 
     # ── helpers ──────────────────────────────────────────────────────────────
+
+    async def _adopt_bundled(
+        self, row: reg.PluginRecord, bundled_dir: Path, manifest: PluginManifest
+    ) -> bool:
+        """Switch a zip or GitHub install to the bundled copy of the same
+        slug, at boot, before anything is imported. True when it did.
+
+        Houses that installed a plugin from its release zip before Domovoi
+        bundled it keep that zip install, since step 1 registers a bundled
+        plugin only when no row exists. So the bundled copy takes over here
+        when its version is at least the installed one (semver, not string
+        order), and only when:
+
+        * the row came from a zip or GitHub (``dev`` registrations, the
+          developer's working copy, are never touched);
+        * it is not a tombstone (the caller checks: the user uninstalled it);
+        * the bundled migrations extend the applied ones: every applied
+          version is a bundled file with the same checksum. Otherwise the
+          catch-up would refuse the load, so the installed copy stays.
+
+        What stays: the plugin's schema and its migration ledger (only the
+        newer bundled files run), its data folder (``plugins/data/<slug>``,
+        which was never inside the install dir), its enabled state, status
+        and pip report. What changes: the row becomes a bundled row
+        pointing at the checkout, with the bundled manifest. The old files
+        (``installed/<slug>``, code only) move to
+        ``.previous/<slug>-<version>``; nothing is deleted."""
+        from domovoi.plugins_runtime import installer
+        from domovoi.plugins_runtime.update_check import compare, parse_version
+
+        slug = manifest.slug
+        if row.install_source not in ("zip", "github"):
+            return False
+        have, ship = parse_version(row.version), parse_version(manifest.version)
+        if have is None or ship is None:
+            log.warning(
+                "plugin %s: keeping the installed %s (its version and the "
+                "bundled %s can't be compared)", slug, row.version, manifest.version,
+            )
+            return False
+        if compare(ship, have) < 0:
+            log.info(
+                "plugin %s: keeping the installed %s (newer than the bundled %s)",
+                slug, row.version, manifest.version,
+            )
+            return False
+
+        runner = PluginMigrationRunner(slug, bundled_dir / manifest.migrations_dir)
+        files = {
+            mf.version: mf.checksum
+            for mf in discover_migrations(bundled_dir / manifest.migrations_dir)
+        }
+        for url in runner.database_urls:
+            for version, checksum in (await runner.ledger(url)).items():
+                if files.get(version) != checksum:
+                    log.warning(
+                        "plugin %s: keeping the installed %s: its applied "
+                        "migration V%03d is not the bundled %s's, so the "
+                        "bundled copy can't take over its data",
+                        slug, row.version, version, manifest.version,
+                    )
+                    return False
+        await runner.apply_all()   # only the bundled files not applied yet
+
+        source = "GitHub" if row.install_source == "github" else "a zip"
+        await reg.update_plugin(
+            slug,
+            bundled=True, install_source="bundled", source_ref=None,
+            install_dir=str(bundled_dir.resolve()),
+            name=manifest.name, version=manifest.version,
+            domovoi_api=manifest.domovoi_api, publisher=manifest.publisher,
+            license=manifest.license, manifest=manifest.raw,
+        )
+        log.info(
+            "plugin %s: using the bundled %s (was installed from %s, %s)",
+            slug, manifest.version, source, row.version,
+        )
+        if manifest.version != row.version:
+            await installer._fh_hook_upgrade(slug, row.manifest, manifest.raw)
+
+        if installer._owns_install_dir(row) and Path(row.install_dir).is_dir():
+            prev = installer.previous_root() / f"{slug}-{row.version}"
+            try:
+                prev.parent.mkdir(parents=True, exist_ok=True)
+                if prev.exists():
+                    shutil.rmtree(prev)
+                shutil.move(row.install_dir, str(prev))
+            except OSError as e:
+                log.warning(
+                    "plugin %s: the old files at %s stay where they are "
+                    "(not moved to %s): %s", slug, row.install_dir, prev, e,
+                )
+        return True
 
     async def _sync_bundled_row(self, row: reg.PluginRecord) -> None:
         """Bring a bundled plugin's registry row up to the checkout.
