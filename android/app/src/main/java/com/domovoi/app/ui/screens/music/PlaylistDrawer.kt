@@ -58,8 +58,7 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
-import com.domovoi.app.net.playFailedText
-import com.domovoi.app.net.houseErrorText
+import com.domovoi.app.net.housePlayErrorText
 import com.domovoi.app.net.failureText
 
 /** Playlist detail drawer — tracks in playback order, play/shuffle to a
@@ -132,7 +131,7 @@ internal fun PlaylistDrawer(
             // The whole playlist becomes the room's queue, Up next armed after it.
             action = { playPlaylistInRoom(app, room, playlist.id, shuffle) },
             onSuccess = { refreshNP() },
-            onFailure = { toast(houseErrorText(it, playFailedText(room))) },
+            onFailure = { toast(housePlayErrorText(it, room)) },
         )
         onClose()
     }

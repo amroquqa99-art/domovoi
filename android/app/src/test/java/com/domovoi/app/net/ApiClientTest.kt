@@ -226,6 +226,47 @@ class ApiClientTest {
         assertNull(houseErrorCode(IOException("reset")))
     }
 
+    /** 1.5.0: a failed "Play on…"/cast/play-in-room shows the house's
+     *  detail only when it is one of its own plain sentences. */
+    @Test fun plainHouseDetailLetsOnlyPlainSentencesThrough() {
+        val fallback = "The house couldn't play it there. Try again."
+        assertEquals(fallback, HOUSE_PLAY_FALLBACK)
+        assertEquals("Nothing is playing in Kitchen.", plainHouseDetail("Nothing is playing in Kitchen."))
+        assertEquals("The garage speaker is off.", plainHouseDetail("  The garage speaker is off. "))
+        for (technical in listOf(
+            "MPD error: No such song",
+            "ConnectionRefusedError: [Errno 111] Connection refused",
+            "error: timeout",
+            "Error: timeout",
+            "KeyError: 'room_id'",
+            "java.io.IOException: closed",
+            "Traceback (most recent call last):",
+            "mpd didn't answer",
+            "[Errno 111] Connection refused",
+            "play failed: ERROR: bad track",
+            "errno 2 from the player",
+            "MPDerror: x",
+        )) assertEquals(technical, fallback, plainHouseDetail(technical))
+        assertEquals(fallback, plainHouseDetail(null))
+        assertEquals(fallback, plainHouseDetail(""))
+        assertEquals(fallback, plainHouseDetail("   "))
+        // A plain sentence that merely says "error" is not technical.
+        assertEquals("There was an error in the room. Try again.", plainHouseDetail("There was an error in the room. Try again."))
+    }
+
+    @Test fun housePlayErrorTextFiltersTheHousesDetail() {
+        fun err(status: Int, reason: String, body: String) =
+            ApiException(status, apiErrorMessage(status, reason, body), body = body)
+        assertEquals("Nothing is playing in Kitchen.",
+            housePlayErrorText(err(409, "Conflict", """{"detail":"Nothing is playing in Kitchen."}"""), "kitchen"))
+        assertEquals(HOUSE_PLAY_FALLBACK,
+            housePlayErrorText(err(502, "Bad Gateway", """{"detail":"MPD error: No such song"}"""), "kitchen"))
+        assertEquals(HOUSE_PLAY_FALLBACK,
+            housePlayErrorText(err(502, "Bad Gateway", """{"detail":{"code":"x","message":"ConnectionRefusedError: [Errno 111]"}}"""), "kitchen"))
+        // No sentence from the house: the plain line naming the room, as before.
+        assertEquals("Couldn't play that in kitchen.", housePlayErrorText(err(500, "Internal Server Error", "oops"), "kitchen"))
+    }
+
     @Test fun failureText_fallsBackWhenThereIsNoMessage() {
         assertEquals("Poll failed. Try again.", failureText("Poll", ApiException(502, "")))
         assertEquals(

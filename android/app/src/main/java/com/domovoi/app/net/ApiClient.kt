@@ -129,6 +129,46 @@ fun houseErrorText(e: Throwable, fallback: String): String = when {
     else -> houseDetail(e) ?: fallback
 }
 
+/** What a failed "Play on…"/cast/play-in-room says when the house's detail
+ *  is not one of its own plain sentences (the iPhone app says the same). */
+const val HOUSE_PLAY_FALLBACK = "The house couldn't play it there. Try again."
+
+// The same rules as the iPhone app's.
+/** An "error:"-style prefix anywhere, any case ("MPD error: …", "error: timeout"). */
+private val ERROR_PREFIX = Regex("""(?i)error\s*:""")
+/** The words "mpd" and "errno", and "traceback" anywhere, any case. */
+private val TECHNICAL_WORDS = Regex("""(?i)\bmpd\b|\berrno\b|traceback""")
+/** An exception-like name: an identifier ending in Error/Exception,
+ *  case-sensitive so a plain "error" in a sentence doesn't trip it
+ *  ("ConnectionRefusedError", "KeyError", "java.io.IOException"). */
+private val EXCEPTION_NAME = Regex("""\b[A-Za-z_][A-Za-z0-9_.$]*(Error|Exception)\b""")
+
+/** True when [text] reads like a program's error rather than a sentence
+ *  for a person: an "error:" prefix, MPD, errno, a traceback, an exception name. */
+fun isTechnicalDetail(text: String): Boolean =
+    ERROR_PREFIX.containsMatchIn(text) || TECHNICAL_WORDS.containsMatchIn(text) ||
+        EXCEPTION_NAME.containsMatchIn(text)
+
+/**
+ * The house's [detail] for a failed play/cast/queue change, shown only when
+ * it is one of its own plain sentences (trimmed); anything technical-looking
+ * ([isTechnicalDetail]), blank or missing is [HOUSE_PLAY_FALLBACK].
+ */
+fun plainHouseDetail(detail: String?): String {
+    val text = detail?.trim().orEmpty()
+    return if (text.isEmpty() || isTechnicalDetail(text)) HOUSE_PLAY_FALLBACK else text
+}
+
+/**
+ * What a failed play in a room says: an admin-only refusal says only that;
+ * the house's sentence through [plainHouseDetail]; no sentence at all, the
+ * plain line naming the room ([playFailedText]).
+ */
+fun housePlayErrorText(e: Throwable, room: String? = null): String = when {
+    e is ApiException && isAdminRefusal(e.status, e.body) -> ADMIN_ONLY
+    else -> houseDetail(e)?.let(::plainHouseDetail) ?: playFailedText(room)
+}
+
 /** core-0091's plain line for a play the house refused without a word of
  *  its own: with the room when it is known. */
 fun playFailedText(room: String? = null): String =

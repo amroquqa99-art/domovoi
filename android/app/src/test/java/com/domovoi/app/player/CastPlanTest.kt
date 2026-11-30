@@ -355,6 +355,14 @@ class CastPlanTest {
         assertFalse(bare, bare.contains("502"))
     }
 
+    @Test fun aTechnicalDetailFromTheHouseIsNeverShown() {
+        val body = "{\"detail\":\"MPD error: No such song\"}"
+        assertEquals(
+            "The house couldn't play it there. Try again.",
+            CastPlanner.failureNote(ApiException(502, "502 Bad Gateway: $body", body = body), "office"),
+        )
+    }
+
     @Test fun thePartIsReadFromTheWholeBodyOrTheMessage() {
         // The message keeps 200 characters of the body; the part is read
         // from the whole body when there is one.

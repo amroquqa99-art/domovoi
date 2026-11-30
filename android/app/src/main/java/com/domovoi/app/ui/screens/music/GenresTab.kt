@@ -75,8 +75,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import java.net.URLEncoder
-import com.domovoi.app.net.playFailedText
-import com.domovoi.app.net.houseErrorText
+import com.domovoi.app.net.housePlayErrorText
 import com.domovoi.app.net.failureText
 
 /*
@@ -376,7 +375,7 @@ internal fun GenreDrawer(
                 })
             },
             onSuccess = { refreshNP() },
-            onFailure = { toast(houseErrorText(it, playFailedText(r))) },
+            onFailure = { toast(housePlayErrorText(it, r)) },
         )
         onClose()
     }
@@ -400,7 +399,7 @@ internal fun GenreDrawer(
                 toast("added ${send.size} song" + (if (send.size == 1) "" else "s") + " · ${genre.name} to $r's queue")
                 refreshNP()
             },
-            onFailure = { toast(failureText("add", it)) },
+            onFailure = { toast(houseQueueDetail(it) ?: failureText("add", it)) },
         )
     }
 

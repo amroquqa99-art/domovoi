@@ -68,8 +68,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
-import com.domovoi.app.net.playFailedText
-import com.domovoi.app.net.houseErrorText
+import com.domovoi.app.net.housePlayErrorText
 import com.domovoi.app.net.failureText
 
 /**
@@ -198,7 +197,7 @@ fun MusicScreen() {
                 })
             },
             onSuccess = { nowPlaying.refresh() },
-            onFailure = { toast(houseErrorText(it, playFailedText(room))) },
+            onFailure = { toast(housePlayErrorText(it, room)) },
         )
     }
 
@@ -334,7 +333,7 @@ fun MusicScreen() {
             // The whole playlist becomes the room's queue, Up next armed after it.
             action = { playPlaylistInRoom(app, room, p.id, shuffle = false) },
             onSuccess = { nowPlaying.refresh() },
-            onFailure = { toast(houseErrorText(it, playFailedText(room))) },
+            onFailure = { toast(housePlayErrorText(it, room)) },
         )
     }
 

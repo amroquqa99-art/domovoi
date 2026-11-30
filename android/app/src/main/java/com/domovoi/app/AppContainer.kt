@@ -59,6 +59,12 @@ import java.util.concurrent.TimeUnit
 class AppContainer(context: Context) {
     val prefs = Prefs(context)
 
+    private val settingsContext: Context = context.applicationContext
+
+    /** This phone's name as sent to the house: the one its owner set on the
+     *  phone, never its model (net/DeviceRegistry.kt [com.domovoi.app.net.listenerName]). */
+    fun phoneName(): String = com.domovoi.app.net.phoneName(settingsContext)
+
     /** The networks the phone is on, as one fingerprint every identity
      *  verdict is keyed to (net/NetworkWatch.kt). Registered with
      *  ConnectivityManager by DomovoiApplication. A change also cancels
