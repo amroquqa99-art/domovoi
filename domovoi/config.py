@@ -501,7 +501,7 @@ class Settings(BaseSettings):
     # Read timeout (seconds) for a call to a model Ollama doesn't have
     # loaded yet: the load and the prompt prefill come before the first
     # byte, so the ordinary ollama_timeout_sec could cut a slow load off
-    # and turn it into "my language model isn't answering". Only used when
+    # and turn it into "the AI isn't answering". Only used when
     # /api/ps shows the model isn't loaded.
     ollama_load_timeout_sec: float = 300.0
     # When a spoken question has waited about 3 s (interim.INTERIM_AFTER_SEC)

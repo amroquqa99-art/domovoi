@@ -71,7 +71,7 @@ _VOLATILE_SUBJECT_FALLBACK = {
 # what's broken, then what still works, so the user can tell a dead
 # language model from a dead satellite.
 _LLM_UNREACHABLE_TEXT = (
-    "My language model isn't answering right now — timers, music and "
+    "The AI isn't answering right now — timers, music and "
     "the clock still work."
 )
 
@@ -103,7 +103,7 @@ _SLOW_ANSWER_TEXT = interim.SLOW_TEXT
 # would be untrue, and not the outage line: Ollama is fine, the model isn't
 # there, and the words say where to get it.
 _QA_MODEL_MISSING_TEXT = (
-    "My question-answering model isn't installed yet — an admin can add it "
+    "The AI for answering questions isn't installed yet — an admin can add it "
     "in Settings, Models. Timers, music and the clock still work."
 )
 

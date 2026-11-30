@@ -481,7 +481,7 @@ When a chat gets no reply, the exception itself, with Ollama's address, is in th
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| "Domovoi couldn't reach its language model." | Ollama is stopped, restarting, or `OLLAMA_URL` points elsewhere | Check `ollama ps` / `systemctl status ollama` on the server, and `OLLAMA_URL` (default `http://localhost:11434`) |
+| "Domovoi couldn't reach its AI." | Ollama is stopped, restarting, or `OLLAMA_URL` points elsewhere | Check `ollama ps` / `systemctl status ollama` on the server, and `OLLAMA_URL` (default `http://localhost:11434`) |
 
 ### I deployed, and the dashboard still shows the old thing
 

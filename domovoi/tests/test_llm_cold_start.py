@@ -5,7 +5,7 @@ pays a cold start — the load plus the router's tool-schema prefill, ~54 s
 against ~4 s warm — and nothing loaded the models except the first
 question: after a core restart, a model switch or an Ollama restart, the
 room sat silent through it, and a load slower than the 120 s read timeout
-would have ended in "My language model isn't answering right now".
+would have ended in "The AI isn't answering right now".
 
 Pinned here:
   * keep_alive per model (the tool model may have its own), and the

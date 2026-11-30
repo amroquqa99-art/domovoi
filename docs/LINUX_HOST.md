@@ -1385,7 +1385,7 @@ Health then says *speech recognition is stuck · the rooms can't understand
 anyone until Domovoi restarts*; a request that merely timed out shows a
 warning there for 15 minutes. A request that timed out later, while its
 answer was being worked out, gets its own row (*a spoken request got no
-answer in time · the language model may be slow or still loading*), with
+answer in time · the AI may be slow or still starting up*), with
 no advice to restart. When speech recognition has been stuck for
 `VOICE_SPEECH_RESTART_AFTER_SEC` (600 s) — every speech worker stuck, or
 one stuck with no decode finishing since and a request timed out on it

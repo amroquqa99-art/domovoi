@@ -14,6 +14,11 @@ a way that would otherwise get reported as a bug.
   be told. A model that wasn't listed but answers quickly hears nothing
   first. The setting keeps its name (`OLLAMA_COLD_START_NOTICE`, Settings →
   *Say "one moment" when an answer is slow*) and turns both lines off.
+  The other spoken and chat lines say "the AI" instead of "my language
+  model": "The AI isn't answering right now — timers, music and the clock
+  still work.", "The AI for answering questions isn't installed yet …",
+  and the chat's "Domovoi couldn't reach its AI.", "The AI took too long
+  to answer." and "The AI couldn't answer this message.".
 - **What to know.** Fast-path commands (timers, music, announcements) and
   typed or away chat never get the line. The `response_start` frame of
   the core's line carries `matched_handler: "interim"` (was

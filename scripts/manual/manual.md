@@ -273,7 +273,7 @@ household allows the internet.
 - "I'm set up for home commands" or "I can't look that up with AI turned
   off": AI chat and questions are off for your home. Commands still work.
   See [When AI is off](#node:ai-off).
-- "My question-answering model isn't installed yet": AI is on but its
+- "The AI for answering questions isn't installed yet": AI is on but its
   model hasn't been downloaded. An admin can download it in [Settings →
   Chat & AI → Models](#settings/models).
 - "My search helper isn't running": ask whoever set up Domovoi.

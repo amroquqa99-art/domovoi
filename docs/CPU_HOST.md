@@ -682,7 +682,7 @@ doesn't list it), that call gets `ollama_load_timeout_sec` (300 s) instead of th
 `ollama_timeout_sec`, so a slow load never ends in "my language model isn't
 answering". A model that isn't installed at all (Ollama's `/api/tags` doesn't
 list it: never downloaded, or deleted) is never "woken": the router model is
-skipped, and a question hears "My question-answering model isn't installed
+skipped, and a question hears "The AI for answering questions isn't installed
 yet — an admin can add it in Settings, Models."
 
 A spoken question that has waited about 3 seconds from the start of
