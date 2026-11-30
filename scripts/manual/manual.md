@@ -2603,8 +2603,9 @@ off](#node:ai-off).
 - **Something needs attention on Home**: it opens [Health](#node:health).
 - **A room doesn't answer**: see [Your rooms](#node:rooms).
 - **Every satellite is offline**: see [Restarting](#node:restart).
-- **"Just a moment, I'm waking up my language model"**: normal once after
-  a restart.
+- **"One moment" or "Just a moment, I'm getting ready"**: the answer is
+  taking a few seconds to start. Normal now and then, and once after a
+  restart.
 - **"I'm set up for home commands"**: AI chat and questions are off. See
   [When AI is off](#node:ai-off).
 - **The dashboard looks old after an update**: reload the page once.

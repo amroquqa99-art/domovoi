@@ -6133,7 +6133,7 @@
        "text": "**Every satellite is offline**: see [Restarting](node:restart)."
       },
       {
-       "text": "**\"Just a moment, I'm waking up my language model\"**: normal once after a restart."
+       "text": "**\"One moment\" or \"Just a moment, I'm getting ready\"**: the answer is taking a few seconds to start. Normal now and then, and once after a restart."
       },
       {
        "text": "**\"I'm set up for home commands\"**: AI chat and questions are off. See [When AI is off](node:ai-off)."

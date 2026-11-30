@@ -1356,7 +1356,7 @@ time limit (`domovoi/turn_watchdog.py`):
 | Speech recognition (the wait for the room's previous decode, the decode itself, a speculative copy's result, the second hearing) | 3 × the recording, at least 20 s, at most 40 s | `VOICE_STT_TIMEOUT_MIN_SEC`, `VOICE_STT_TIMEOUT_AUDIO_FACTOR`, `VOICE_STT_TIMEOUT_MAX_SEC` |
 | Voice identification | 10 s (the turn then goes on unidentified) | `VOICE_IDENTIFY_TIMEOUT_SEC` |
 | The turn up to the start of routing | 150 s | `VOICE_REPLY_TIMEOUT_SEC` |
-| Routing, up to the first reply frame (the reply, or the "waking up my language model" line before a cold model load) | `OLLAMA_LOAD_TIMEOUT_SEC` + 2 × `OLLAMA_TIMEOUT_SEC` + 30 s (570 s by default) from the start of routing | derived |
+| Routing, up to the first reply frame (the reply, or the "One moment." line said while it is slow) | `OLLAMA_LOAD_TIMEOUT_SEC` + 2 × `OLLAMA_TIMEOUT_SEC` + 30 s (570 s by default) from the start of routing | derived |
 
 Why these numbers: faster-whisper runs well under real time even on a
 CPU, so three times the recording means something is wrong, not slow; the
